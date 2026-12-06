@@ -580,7 +580,8 @@ the router to restore direct decision forwarding.
 
 The reference RTX 4090 serves **Qwen4 35B-A3B** by default and **Swift Flash-Next IQ3_S** on request. This setup needs
 a [Basalt Ada](https://github.com/armandodollia/basalt_ada) build that can serve the chosen packs, the matching CUDA
-runtime, and Basalt's Python environment.
+runtime, and Basalt's Python environment. The public fork lists the Ada build, disk-parking work and experimental
+decision and looping branches. [Basalt Ada source branches](https://github.com/armandodollia/basalt_ada#basalt-ada-fork-and-home-assistant)
 
 1. Copy [basalt/qwen4-swift.example.json](basalt/qwen4-swift.example.json) to your own profile and set the paths to the packed models and cache.
    Its server binds to `127.0.0.1:8081`, the example orchestrator's `cluster.localPorts.llm`. Match those ports if
