@@ -1,0 +1,37 @@
+{
+  "version": 2,
+  "models": [
+    {
+      "resident-experts": true,
+      "vram-reserve-mib": 1536,
+      "model": "C:/Models/Basalt/models/Qwen4-35B-A3B-UD-Q4_K_XL-MTP.basalt",
+      "alias": "home",
+      "gpu": "0",
+      "max-context": 1048576,
+      "kv": "int8",
+      "vision": "dynamic",
+      "reasoning-effort": "low",
+      "spec": 8,
+      "mtp-window": 32768
+    },
+    {
+      "resident-experts": true,
+      "vram-reserve-mib": 800,
+      "expert-profile-save": "C:/Models/Basalt/cache/swift-iq3s-learned.prof",
+      "conversation-cache-disk-mib": 51200,
+      "conversation-cache-dir": "C:/Models/Basalt/cache/conv-cache",
+      "model": "C:/Models/Basalt/models/Swift-FN-IQ3_S.basalt",
+      "alias": "qwen3.8-flash-next",
+      "gpu": "0",
+      "kv": "int8",
+      "max-context": 131072,
+      "kv-resident": 32768,
+      "vision": "dynamic",
+      "reasoning-effort": "none"
+    }
+  ],
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8081
+  }
+}

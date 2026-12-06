@@ -1,0 +1,248 @@
+# Benchmarks
+
+These are the recorded runs for this voice pipeline and its local model experiments. Voice accuracy counts the
+expected fields and confidence gates. “Action on fallback” counts a selected device action on an input labeled
+`other`. The replays sent scoring requests and did not actuate devices. Timings describe the measured endpoint
+or named workload. Each row gives its own case count because the suites changed over time.
+
+## Machines
+
+| Machine | CPU | GPU | Memory | Runtime |
+| --- | --- | --- | --- | --- |
+| 4090 desktop | AMD Ryzen 7 7800X3D | NVIDIA RTX 4090, 24 GiB | 64 GiB RAM | Windows, CUDA. Basalt, Strata and llama.cpp Jev |
+| 3080 worker | AMD Ryzen 7 5800X | NVIDIA RTX 3080, 10 GiB | 32 GiB RAM | Windows, CUDA. llama.cpp Jev, Whisper and Piper |
+| Steam Deck | AMD Custom APU 0405 | AMD RDNA 2 iGPU, shared memory | 16 GiB unified | Linux. RADV Vulkan and Rusticl OpenCL |
+| Mac | Apple M5 Pro | 20-core Apple GPU | 24 GiB unified | macOS. Metal, LiteRT GPU, MNN Metal and MLX |
+
+## Live decision route
+
+Same 143-case set on the RTX 3080. The E4B bare check used the existing production-style prompt profile.
+The live tuned run used the deployed prompt and transcript normalizer through the router.
+
+| Model / route | Machine | Passed | Median ms | p95 ms | Action on fallback |
+| --- | --- | --- | --- | --- | --- |
+| Gemma 4 12B IT UD-Q4_K_XL baseline | 3080 | 142/143 | 190 | 205 | 0 |
+| Gemma 4 E4B QAT UD-Q4_K_XL, bare | 3080 | 122/143 | 126 | 129 | 14 |
+| Gemma 4 E4B QAT UD-Q4_K_XL, tuned live | 3080 | 143/143 | 144 | 167 | 0 |
+
+The deployed E4B configuration uses 4K context, 24 decision sequences and f16 KV. After rollout the worker
+showed 5,629 MiB free with Whisper and Piper healthy. The isolated E4B replay before deployment passed
+143/143 at 159 ms p95. The earlier 3080 prompt-only A/B on the 12B scored 63/75 with the original
+instructions and 75/75 with the immediate-action instructions in both passes. Warm p95 was 211 ms and
+210 ms respectively. The original profile chose an action on 12 fallback cases per pass. The revised profile
+chose zero.
+
+## Jev and Basalt decision experiments
+
+These rows use the fixed-choice API. Serial and batched Basalt rows came from a separate experiment from the
+head-to-head and can have different scores even with the same model name.
+
+| Model / scoring | Machine / runtime | Passed | Median s | p95 s | During chat s |
+| --- | --- | --- | --- | --- | --- |
+| Gemma 4 12B IT UD-Q4_K_XL head-to-head | 3080 Jev | 46/49 | 0.191 | 0.206 | 0.203 (median) |
+| Qwen4 35B-A3B UD-Q4_K_XL head-to-head | 4090 Basalt | 41/49 | 0.852 | 0.872 | 2.094 (median) |
+| Qwen4 35B-A3B, serial | 4090 Basalt | 43/49 | 1.447 | — | 2.704 |
+| Qwen4 35B-A3B, batched | 4090 Basalt | 43/49 | 0.825 | — | 2.157 |
+| Swift Flash-Next IQ3_S, serial | 4090 Basalt | 46/49 | 2.887 | — | 4.844 |
+| Swift Flash-Next IQ3_S, batched | 4090 Basalt | 46/49 | 2.174 | — | 3.953 |
+| Qwen4 xhigh interpretation plus batched decisions | 4090 Basalt | 39/49 | 2.221 | 2.638 | — |
+
+The initial route replay recorded the following totals before the packed-scoring comparison.
+
+| Model | Machine | Passed | Median s | p95 s |
+| --- | --- | --- | --- | --- |
+| Gemma 4 12B IT | 3080 Jev | 46/49 | 0.194 | 0.216 |
+| Qwen4 35B-A3B | 4090 Basalt | 43/49 | 1.451 | 1.464 |
+| Swift Flash-Next IQ3_S | 4090 Basalt | 46/49 | 2.833 | 2.853 |
+
+In the original voice survey, the live 12B on the 3080 passed 41/41 saved commands (197 ms median,
+208 ms p95) and 5/8 guard commands (194 ms median, 221 ms p95). The Qwen4 xhigh experiment generated a median of 244 tokens before scoring, with
+1.379 s median spent on interpretation. Both the delayed-command and multi-action checks still missed.
+The batched API tests verified field probabilities with more than 20 choices and multi-token labels.
+
+## Gemma candidate runs
+
+All rows below use llama.cpp Jev on CUDA. The E2B and E4B rows use QAT UD-Q4_K_XL. The 12B rows use
+either QAT Q4_0 or the original IT UD-Q4_K_XL.
+
+| Model / route | Machine | Passed | Median ms | p95 ms | Action on fallback |
+| --- | --- | --- | --- | --- | --- |
+| 12B QAT, expanded | 4090 | 142/143 | 100 | 113 | 0 |
+| 12B QAT, frozen | 4090 | 95/95 | 105 | 116 | 0 |
+| E2B, base | 4090 | 65/99 | 64 | 79 | 20 |
+| E4B, initial | 4090 | 86/99 | 85 | 100 | 10 |
+| E4B, base on frozen set | 4090 | 93/95 | 88 | 102 | 1 |
+| E4B, step 48 LoRA | 4090 | 68/95 | 95 | 111 | 0 |
+| E4B, examples profile | 4090 | 91/99 | 80 | 100 | 3 |
+| E4B, refined profile | 4090 | 94/99 | 82 | 99 | 0 |
+| E4B, strict profile | 4090 | 96/99 | 84 | 99 | 0 |
+| E4B, final-command profile | 4090 | 99/99 | 83 | 104 | 0 |
+| E4B, tuned and isolated | 4090 | 143/143 | 94 | 116 | 0 |
+| E4B, tuned with Qwen4 sharing GPU | 4090 | 143/143 | 104 | 1,381 | 0 |
+| 12B IT baseline, 99 cases | 3080 | 99/99 | 199 | 214 | 0 |
+| 12B IT baseline, frozen | 3080 | 95/95 | 197 | 210 | 0 |
+| 12B IT baseline, expanded | 3080 | 142/143 | 199 | 213 | 0 |
+
+The E4B LoRA was trained with MLX on the Mac (726 training examples, 36 validation examples,
+80 steps, rank 8 on the last eight layers). That checkpoint had 89/95 exact matches before confidence gates,
+with 21 correct answers below a gate. A separate 78-case teacher-label batch on fictional devices matched
+78/78. No student distillation result is part of this benchmark set.
+
+## Smaller models and alternate runtimes
+
+Jev on the RTX 3080 and Steam Deck used the same E4B checkpoint and the same tuned replay.
+Other engines use their individual scoring adapters and the sample sizes shown below.
+
+| Model / route | Machine | Passed | Median ms | p95 ms | Action on fallback |
+| --- | --- | --- | --- | --- | --- |
+| Gemma E4B + Jev | RTX 3080 | 143/143 | 138 | 145 | 0 |
+| Gemma E4B + Jev | Steam Deck Vulkan | 143/143 | 1,662 | 1,702 | 0 |
+| Golem / Laya Typed Decisions | Steam Deck Vulkan | 58/143 | 1,639 | 1,721 | 44 |
+| Golem / Laya Multilingual | Steam Deck Vulkan | 3/24 | 615 | 637 | 7 |
+| LiteRT-LM / Gemma E4B | Mac GPU | 19/24 | 18,051.5 | 21,517 | 0 |
+| MNN / Gemma E4B | Mac Metal | 0/8 | 13,504 | 13,821 | 3 |
+| Word/character n-gram student | Mac CPU | 56/75 | 0.61 | 0.69 | 4 |
+| Word/character n-gram student | 4090 desktop CPU | 56/75 | 3.71 | 16.02 | 4 |
+| Gemma E4B + Jev, CPU probe | Steam Deck CPU | 5/5 | 4,090 | 4,722 | 0 |
+
+The n-gram latency rows summarize 300 local calls. The Deck E4B GPU run reached 2,141 MiB available
+RAM after the test, with Compose running. Laya Typed Decisions and Multilingual stayed above 4,451 MiB
+and 4,945 MiB available respectively. The Linux MNN wheel lacked OpenCL support, so a second probe used
+the published native runtime. The incomplete Deck runs were:
+
+| Model / runtime | Outcome |
+| --- | --- |
+| LiteRT-LM / Gemma E2B, Vulkan | 160 s limit reached. Host swap use grew about 1.6 GiB. |
+| Golem / Gemma E2B QAT UD-Q4_K_XL, Vulkan | Stopped when host memory stalls rose during startup. |
+| MNN / Gemma E2B, native Rusticl OpenCL | Reached ready. Stopped at the sustained memory-stall limit. |
+
+## Voice chat and transcript cleanup
+
+These are generation-based voice checks on the RTX 4090. They differ from the fixed-choice decision runs.
+Rambler samples were timed without a numeric accuracy label. The speech rows used prerecorded test transcripts
+from an audio check, so the reported time measures model decision generation.
+
+| Model | Workload | Passed or timed | Median s | p95 s |
+| --- | --- | --- | --- | --- |
+| Qwen4 35B-A3B | saved commands | 40/41 | 0.53 | 0.55 |
+| Qwen4 35B-A3B | guard commands | 6/8 | 0.54 | 0.64 |
+| Qwen4 35B-A3B | rambler | 8 timed | 0.27 | 0.33 |
+| Qwen4 35B-A3B | speech to command | 3/3 | 0.53 | 0.62 |
+| Swift Flash-Next IQ3_S | saved commands | 41/41 | 1.47 | 1.58 |
+| Swift Flash-Next IQ3_S | guard commands | 5/8 | 1.48 | 1.53 |
+| Swift Flash-Next IQ3_S | rambler | 8 timed | 0.55 | 0.84 |
+| Swift Flash-Next IQ3_S | speech to command | 3/3 | 1.58 | 2.03 |
+
+## Qwen4 and Swift on Basalt
+
+The RTX 4090 ran these tests. Swift uses the IQ3_S pack. Prompt and decode throughput are reported by
+the server and measured in tokens per second. The Qwen4 MTP config advertises 1,048,576 positions with
+int8 KV. The recall tests below give the input size actually submitted.
+
+| Model | Workload | Input tokens | Prompt tok/s | Decode tok/s | Result |
+| --- | --- | --- | --- | --- | --- |
+| Qwen4 35B-A3B UD-Q4_K_XL MTP | divisibility | 60 | 401.1 | 223.8 | Strict format mismatch |
+| Qwen4 35B-A3B UD-Q4_K_XL MTP | palindromes | 63 | 562.5 | 219.8 | Strict format mismatch |
+| Qwen4 35B-A3B UD-Q4_K_XL MTP | number puzzle | 65 | 566.2 | 239 | Strict format mismatch |
+| Qwen4 35B-A3B UD-Q4_K_XL MTP | coding trace | 88 | 456.2 | 228.5 | Strict format mismatch |
+| Qwen4 35B-A3B UD-Q4_K_XL MTP | tool call | 182 | 1,151.9 | 194.7 | Pass |
+| Qwen4 35B-A3B UD-Q4_K_XL MTP | long recall | 129577 | 11,074.7 | 173 | 3/3 recall items |
+| Qwen4 35B-A3B UD-Q4_K_XL MTP | long recall | 522805 | 9,256.5 | 121.6 | 3/3 recall items |
+| Swift Flash-Next IQ3_S | divisibility | 78 | 79.9 | 107.1 | Pass |
+| Swift Flash-Next IQ3_S | palindromes | 81 | 285 | 135.9 | Pass |
+| Swift Flash-Next IQ3_S | number puzzle | 83 | 299.2 | 131.8 | Pass |
+| Swift Flash-Next IQ3_S | coding trace | 106 | 306.4 | 130.4 | Pass |
+| Swift Flash-Next IQ3_S | tool call | 301 | 446.9 | 88.6 | Pass |
+| Swift Flash-Next IQ3_S | Daily serving profile | 8204 | 4,368.2 | 82.1 | — |
+| Swift Flash-Next IQ3_S | Daily serving profile | 524 | 672.7 | 97.3 | — |
+
+## Recurrent looping and speculative decoding
+
+All rows ran on the RTX 4090. These are experimental Flash-Next adapter and Swift checkpoints.
+The first three sets used the Flash-Next reference pack. Started runs with no recorded output are
+excluded from throughput calculations. “Drafts” is accepted/proposed for MTP where recorded.
+
+### Reference pack, 512-token smoke
+
+| Mode | Case or input tokens | Prompt tok/s | Decode tok/s | Thinking tokens | Drafts | Reasoning result |
+| --- | --- | --- | --- | --- | --- | --- |
+| stock | 512 | 350.44 | 38.58 | — | — | — |
+| one-pass | 512 | 26.36 | 27.04 | — | — | — |
+| two-pass | 512 | 17.92 | 17.43 | — | — | — |
+| stock, higher cache | 512 | 557.92 | 54.46 | — | — | — |
+| one-pass, higher cache | 512 | 31.85 | 35.38 | — | — | — |
+| two-pass, higher cache | 512 | 21.08 | 21.09 | — | — | — |
+| stock, optimized | 512 | 823.55 | 55.21 | — | — | — |
+| one-pass, optimized | 512 | 857.19 | 50.98 | — | — | — |
+| two-pass, optimized | 512 | 661.16 | 29.14 | — | — | — |
+
+### Reference pack, long input
+
+| Mode | Case or input tokens | Prompt tok/s | Decode tok/s | Thinking tokens | Drafts | Reasoning result |
+| --- | --- | --- | --- | --- | --- | --- |
+| stock | 8192 | 968.52 | 68.25 | — | — | — |
+| stock | 32768 | 947.29 | 61.2 | — | — | — |
+| stock | 130936 | 859.91 | 44.52 | — | — | — |
+| two-pass | 8192 | 19.89 | 24.2 | — | — | — |
+| two-pass | 32768 | 20.08 | 20.65 | — | — | — |
+| two-pass, optimized | 8192 | 774.92 | 38.01 | — | — | — |
+| two-pass, optimized | 32768 | 706.29 | 30.05 | — | — | — |
+| two-pass, optimized | 130936 | 633.87 | 29.08 | — | — | — |
+
+### Reference pack, reasoning
+
+| Mode | Case or input tokens | Prompt tok/s | Decode tok/s | Thinking tokens | Drafts | Reasoning result |
+| --- | --- | --- | --- | --- | --- | --- |
+| stock | divisibility | 170.58 | 46.51 | 241 | — | Pass |
+| two-pass | divisibility | 20.14 | 20.6 | 435 | — | Pass |
+| stock | palindromes | 175.5 | 47.78 | 206 | — | Pass |
+| two-pass | palindromes | 21.71 | 20.86 | 212 | — | Pass |
+| stock | number-puzzle | 177.38 | 45.68 | 381 | — | Pass |
+| two-pass | number-puzzle | 21.75 | 20.63 | 218 | — | Pass |
+| two-pass, optimized | divisibility | 123.65 | 30.61 | 424 | — | Pass |
+| two-pass, optimized | palindromes | 123.7 | 28.92 | 169 | — | Pass |
+| two-pass, optimized | number-puzzle | 138.93 | 30.11 | 247 | — | Pass |
+
+### Swift IQ3_S, loop off, MTP, and two-pass
+
+| Mode | Case or input tokens | Prompt tok/s | Decode tok/s | Thinking tokens | Drafts | Reasoning result |
+| --- | --- | --- | --- | --- | --- | --- |
+| off | 512 input tokens | 599.53 | 42.39 | — | — | — |
+| off | 8192 input tokens | 755.51 | 58.8 | — | — | — |
+| off | 32768 input tokens | 729.45 | 42.03 | — | — | — |
+| off | 130936 input tokens | 659.69 | 38.87 | — | — | — |
+| off | divisibility | 238.1 | 44.15 | 203 | — | Pass |
+| off | palindromes | 246.5 | 45.45 | 344 | — | Pass |
+| off | number-puzzle | 251.66 | 42.86 | 356 | — | Pass |
+| mtp | 512 input tokens | 664.42 | 60.45 | — | 101/111 | — |
+| mtp | 8192 input tokens | 750.75 | 70 | — | 86/140 | — |
+| mtp | 32768 input tokens | 720.92 | 60.47 | — | 92/131 | — |
+| mtp | 130936 input tokens | 650.6 | 50.61 | — | 93/105 | — |
+| mtp | divisibility | 236.1 | 63.99 | 404 | 521/643 | Pass |
+| mtp | palindromes | 246.14 | 66.95 | 344 | 424/536 | Pass |
+| mtp | number-puzzle | 234.82 | 65.44 | 343 | 588/706 | Pass |
+| two-pass | 512 input tokens | 633.9 | 30.85 | — | — | — |
+| two-pass | 8192 input tokens | 731.53 | 35.29 | — | — | — |
+| two-pass | 32768 input tokens | 668.03 | 27.59 | — | — | — |
+| two-pass | 130936 input tokens | 603.71 | 25.97 | — | — | — |
+| two-pass | divisibility | 179.51 | 28.24 | 352 | — | Pass |
+| two-pass | palindromes | 209.1 | 29.57 | 335 | — | Pass |
+| two-pass | number-puzzle | 190.99 | 27.81 | 299 | — | Pass |
+
+The long reference run completed 130,936 input tokens in stock and optimized two-pass modes.
+Before optimization the long two-pass artifact completed the 8,192 and 32,768 token rows. The video smoke
+fixture was used to verify video input wiring separately from the timed decision and generation workloads.
+
+The older Strata Swift 1.5 IQ3_XXS deployment on the 4090 peaked at 23.7 GB VRAM, loaded in 23 s and
+measured 115–140 decode tok/s and 2,800–5,400 prompt tok/s across roughly 7K–109K input tokens.
+The earlier Gemma 12B IT and QAT Q4_0 41-command Jev runs on the 3080 both passed 41/41. The IT
+profile at 24 decision sequences took about 190 ms per decision and used about 9.4 GB with Whisper.
+
+### Earlier Basalt Ada builds on the 4090
+
+The Swift 1.5 IQ3_S build with direct NVMe parking and 64 GiB RAM measured 146 tok/s near empty context.
+It measured 133, 128 and 125 tok/s at 125K, 195K and 244K context respectively. Prompt reading at
+57K–98K was about 6,600 tok/s and the 244K cold read took 38 seconds. The NVFP4 trial left about 18%
+of experts on disk and decoded at 47 tok/s. The lower resident-expert budget trial dropped decode
+at 244K from 125 to 118 tok/s and still failed to park the large conversation.
+[Details and settings](engines/basalt-ada.md).

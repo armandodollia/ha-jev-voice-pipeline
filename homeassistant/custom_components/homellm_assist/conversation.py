@@ -53,6 +53,11 @@ from .const import (
 _LOGGER = logging.getLogger(__name__)
 
 INSTRUCTIONS = (
+    "Fast-path decisions apply only to an immediate, supported action. Return action 'other' and device 'none' "
+    'for delayed or scheduled commands, conditions, reminders, cancellations, instructions to leave a device as'
+    ' it is, and requests with multiple separate actions. Never extract one immediate action from those '
+    'requests. A correction can replace an earlier command when the final wording clearly requests one '
+    'immediate action. One action targeting a supported group, room, or the whole house is still one action.\n\n'
     "You are the voice assistant of a home. Read what the user said and answer each question. "
     "If the user asks to switch, open, close, lock or unlock exactly one device from the list, or to set the brightness, colour "
     "or white temperature of exactly one light from the list, pick that action and device, and the value they asked "

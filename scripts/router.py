@@ -26,10 +26,14 @@ import asyncio
 import json
 import socket
 import sys
+from contextlib import ExitStack
+from threading import Thread
 import time
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
+
+from decision_profile import create_server as create_decision_profile
 
 CFG = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8-sig"))
 if "listen" not in CFG:
@@ -43,6 +47,7 @@ if "listen" not in CFG:
                   **({"tts": f"127.0.0.1:{cl['localPorts']['tts']}"} if cl["localPorts"].get("tts") else {})},
         "workers": [{"name": w["name"], "mac": w.get("mac"), "llm": f"{w['host']}:{w.get('llmPort', public_llm)}",
                      "stt": f"{w['host']}:{w.get('sttPort', public_stt)}",
+                     **{k: w[k] for k in ("decision", "decisionProfile") if k in w},
                      **({"tts": f"{w['host']}:{w.get('ttsPort', kit['voice']['ports']['wyomingTts'])}"}
                         if cl["localPorts"].get("tts") else {})} for w in cl.get("workers", [])],
         "statusFile": str(root / "state" / "status.json"), "stateFile": str(root / "state" / "router.json"),
@@ -54,11 +59,16 @@ if "listen" not in CFG:
     }
 if CFG.get("decisionPort"):
     CFG["listen"]["decision"] = CFG["decisionPort"]
+DECISION_PROFILES = []
 if "decision" in CFG["listen"]:
     CFG["local"].setdefault("decision", CFG["local"]["llm"])
     for w in CFG.get("workers", []):
         if w.get("llm"):
             w.setdefault("decision", w["llm"])
+        if profile := w.get("decisionProfile"):
+            port = int(profile["port"])
+            DECISION_PROFILES.append((port, f"http://{w['decision']}", int(profile["modelParams"])))
+            w["decision"] = f"127.0.0.1:{port}"
 LOG = Path(CFG["logFile"])
 STATUS_FILE = Path(CFG["statusFile"])
 STATE_FILE = Path(CFG["stateFile"])
@@ -329,4 +339,9 @@ async def main():
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    with ExitStack() as profiles:
+        for port, backend, model_params in DECISION_PROFILES:
+            server = profiles.enter_context(create_decision_profile(port, backend, model_params))
+            Thread(target=server.serve_forever, daemon=True).start()
+            profiles.callback(server.shutdown)
+        asyncio.run(main())

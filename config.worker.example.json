@@ -58,11 +58,12 @@
         "whisper": false
       }
     ],
-    "_jevTier": "A worker that mostly answers Jev decisions (README > Jev decisions on a worker) can put a tier like this first. Measured on an RTX 3080 10 GB next to Whisper: 41/41 on the eval at 0.19 s, ~9.4 GB. model.estMiB plans with the measured footprint (the file-size guess is too high for a 10 GB card).",
+    "_jevTier": "Put this tier first in llm.tiers when using the tuned Gemma E4B profile (see README > Jev decisions on a worker).",
     "_exampleJevTier": {
       "name": "gemma", "maxOthersMiB": 896, "whisper": true,
-      "model": { "repo": "unsloth/gemma-4-12b-it-GGUF", "file": "gemma-4-12b-it-UD-Q4_K_XL.gguf", "ctx": 4096,
-        "decisionSeqs": 24, "estMiB": 8200, "chatTemplateKwargs": { "enable_thinking": false } }
+      "model": { "repo": "unsloth/gemma-4-E4B-it-qat-GGUF", "file": "gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf",
+        "ctx": 4096, "decisionSeqs": 24, "estMiB": 3300, "chatTemplateKwargs": { "enable_thinking": false },
+        "extraArgs": ["-ctk", "f16", "-ctv", "f16", "--threads", "4", "--threads-batch", "4"] }
     }
   },
   "vram": {
@@ -84,7 +85,8 @@
       "haRelay": 10320
     },
     "services": [
-      "whisper"
+      "whisper",
+      "piper"
     ]
   },
   "homeAssistant": {
