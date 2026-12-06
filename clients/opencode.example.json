@@ -12,6 +12,21 @@
         "apiKey": "{file:~/.config/opencode/home-gateway.key}"
       },
       "models": {
+        "qwen4-35b-a3b": {
+          "name": "Qwen4 35B-A3B (4090, 1M context)",
+          "tool_call": true,
+          "reasoning": true,
+          "attachment": true,
+          "limit": { "context": 1048576, "output": 32768 },
+          "options": { "reasoningEffort": "high" }
+        },
+        "qwen3.8-flash-next": {
+          "name": "Swift Flash-Next IQ3_S (4090, 128K context)",
+          "tool_call": true,
+          "reasoning": true,
+          "attachment": true,
+          "limit": { "context": 131072, "output": 32768 }
+        },
         "swift-1.5-125b-strata": {
           "name": "Swift 1.5 125B (4090, 256K)",
           "tool_call": true,
@@ -27,13 +42,13 @@
           }
         },
         "gemma-worker": {
-          "name": "Gemma 4 12B (worker) - chat only, no thinking",
+          "name": "Gemma 4 (worker) - chat only, no thinking",
           "tool_call": false,
           "reasoning": false,
           "limit": { "context": 4096, "output": 1024 }
         },
         "gemma-worker-think": {
-          "name": "Gemma 4 12B (worker) - chat only, thinking",
+          "name": "Gemma 4 (worker) - chat only, thinking",
           "tool_call": false,
           "reasoning": true,
           "limit": { "context": 4096, "output": 1024 }
@@ -48,6 +63,6 @@
     }
   },
   "enabled_providers": ["home"],
-  "model": "home/swift-1.5-125b-strata",
+  "model": "home/qwen4-35b-a3b",
   "small_model": "home/gemma-worker"
 }

@@ -3,7 +3,7 @@
 # runtime DLLs), models\<the tier models>, voice\data\<Whisper model cache, optional>, requirements-stt.txt, and
 # optionally python312\ (a copy of the orchestrator's base Python, used for the venv instead of an installed one).
 # It creates the Whisper venv, lets only the orchestrator reach the LLM and Whisper ports, and registers the SYSTEM
-# tasks HomeLLM (supervisor in worker mode) and HomeVoice (Whisper only). Re-running it is safe.
+# tasks HomeLLM (supervisor in worker mode) and HomeVoice (Whisper and optionally Piper). Re-running it is safe.
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\common.ps1"
 $cfg   = Read-KitConfig
@@ -28,11 +28,26 @@ if (-not (Test-Path $venvPy)) {
 & $venvPy -m pip install --disable-pip-version-check -q -r (Join-Path $paths.Root 'requirements-stt.txt')
 if ($LASTEXITCODE -ne 0) { throw 'pip install failed' }
 
-# Firewall: LLM and Whisper reachable from the orchestrator only
+$ports = @($cfg.llm.port, $cfg.voice.ports.wyomingStt)
+if ('piper' -in $cfg.voice.services) {
+    $tts = Join-Path $paths.Voice 'tts'
+    $ttsPy = Join-Path $tts 'Scripts\python.exe'
+    if (-not (Test-Path $ttsPy)) {
+        & $venvPy -m venv $tts
+        if ($LASTEXITCODE -ne 0) { throw 'Could not create Piper venv' }
+    }
+    & $ttsPy -m pip install --disable-pip-version-check -q wyoming-piper
+    if ($LASTEXITCODE -ne 0) { throw 'Piper installation failed' }
+    & $ttsPy (Join-Path $paths.Scripts 'patch_piper.py')
+    if ($LASTEXITCODE -ne 0) { throw 'Piper patch failed' }
+    $ports += $cfg.voice.ports.wyomingTts
+}
+
+# Allow configured voice services and the LLM from the orchestrator.
 $orch = ([uri]$cfg.cluster.orchestrator).Host
 Get-NetFirewallRule -DisplayName 'HomeLLM worker*' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
 New-NetFirewallRule -DisplayName 'HomeLLM worker (from orchestrator)' -Direction Inbound -Protocol TCP `
-    -LocalPort $cfg.llm.port, $cfg.voice.ports.wyomingStt -RemoteAddress $orch -Action Allow | Out-Null
+    -LocalPort $ports -RemoteAddress $orch -Action Allow | Out-Null
 New-NetFirewallRule -DisplayName 'HomeLLM worker llama-server program' -Direction Inbound -Program $paths.Server `
     -RemoteAddress $orch -Action Allow | Out-Null
 New-NetFirewallRule -DisplayName 'HomeLLM worker Whisper program' -Direction Inbound -Program $venvPy `

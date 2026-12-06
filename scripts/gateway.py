@@ -65,7 +65,8 @@ _cl = CFG.get("cluster") or {}
 DECISION = (GW.get("decisionUrl") or
             f"http://127.0.0.1:{_cl.get('decisionPort') or CFG['llm']['port']}").rstrip("/")
 REWARM = {"enabled": True, "delaySec": 1.5, "rebuildEverySec": 900, **(GW.get("rewarm") or {})}
-MODELS = {m["id"]: m for m in GW.get("models", [])}
+ENGINE = (CFG.get("strata") or {}).get("engine", "strata").lower()
+MODELS = {m["id"]: m for m in GW.get("models", []) if m.get("requireEngine", ENGINE) == ENGINE}
 SHORT_SYSTEM = ("You are a helpful assistant running locally on the user's home GPU. You cannot use tools or see "
                 "files in this mode; answer from the conversation. Be concise.")
 
@@ -239,12 +240,21 @@ def prepare(body, m):
         chat_only(body, m)
 
 
+def fits_fallback(body, model):
+    messages = body.get("messages", [])
+    return (
+        not body.get("tools")
+        and all(message.get("role") in {"user", "system", "assistant"} and not message.get("tool_calls")
+                and isinstance(message.get("content"), str) for message in messages)
+        and est_tokens(messages) <= int(model.get("promptBudget", 2600))
+    )
+
+
 async def chat_model(request, body, m):
     up, why = await is_up(request, m)
     if not up:
         fb = MODELS.get(m.get("fallback") or "")
-        if (fb and not body.get("tools") and est_tokens(body.get("messages", [])) <= int(fb.get("promptBudget", 2600))
-                and (await is_up(request, fb))[0]):
+        if fb and fits_fallback(body, fb) and (await is_up(request, fb))[0]:
             log(f"[{request.get('client')}] {m['id']} down ({why}): small request without tools -> {fb['id']}")
             m = fb
         elif m.get("whenDown") == "hold":

@@ -52,6 +52,10 @@ it has to stay on the SSD, which drops decode to 47 tok/s. Worth revisiting with
 
 ## 4. Basalt config
 
+For the Qwen4 build, see the [Qwen4 and Swift profile](../../basalt/qwen4-swift.example.json) and the
+[Basalt tier setup](../../README.md#basalt-tier-qwen4-and-swift-flash-next). This guide's original 256K
+numbers refer to the Swift-only build. Both are recorded on the [benchmark page](../BENCHMARKS.md).
+
 Start from [`basalt/basalt_home.example.json`](../../basalt/basalt_home.example.json): alias `home`, int8 KV,
 `kv-resident` 32768, `reasoning-effort` none, 262144 context, resident experts, direct parking to a 50 GB NVMe cache.
 Replace the `<you>` paths. `server.port` must be the tier's LLM port (8081 on an orchestrator).

@@ -1,5 +1,7 @@
 # Home LLM GPU kit
 
+[Benchmark results by model, runtime, and machine](docs/BENCHMARKS.md).
+
 Run a local LLM and voice stack for Home Assistant on a Windows gaming PC with an NVIDIA GPU, and use it from
 Home Assistant's Assist and from a Pebble watch, at home or away (over Tailscale). The model steps down
 automatically as games, streams or other GPU jobs need video memory, so the GPU stays usable. Optionally a second
@@ -542,47 +544,57 @@ Example worker tiers for a 10 GB card: `small` (Qwen3.5 4B + Whisper) while othe
    `llama.cpp\build\bin\` (llama-server built for the worker's GPU, e.g. `cudaArch` 86 for an RTX 30-series card, plus
    `cudart64_12.dll`, `cublas64_12.dll`, `cublasLt64_12.dll`), `models\` and `requirements-stt.txt`
    (`pip freeze` of the orchestrator's `voice\stt` venv). Copy `voice\data\models--*` too to skip the Whisper download.
-3. On the worker, run `scripts\install-worker.ps1` as administrator. It creates the Whisper venv, allows the LLM and
-   Whisper ports from the orchestrator only, and registers `HomeLLM` and `HomeVoice`.
+3. On the worker, run `scripts\install-worker.ps1` as administrator. It creates the Whisper venv, allows the LLM and configured
+   Wyoming ports from the orchestrator only, and registers `HomeLLM` and `HomeVoice`.
 
 ### Jev decisions on a worker
 
-Decisions don't need a big model: on our 41-command test a Gemma 4 12B on an RTX 3080 scored 41/41, the same as the
-27B. Giving decisions their own router port lets them prefer the worker while chat stays on the main GPU, and frees
-the main GPU for a model that has no `/v1/decision` at all (Strata or Basalt, below).
+The reference setup uses Gemma 4 E4B on an RTX 3080 for Home Assistant decisions. The RTX 4090 can run Basalt for chat while the worker also supplies Whisper and Piper.
 
-**Where Assist requests go** (with the worker and the big MoE tier):
-- **Fast path:** `homellm_assist` asks the decision port, so simple device commands are answered by Gemma on the
-  worker in 0.2–0.6 s. They never reach the big model.
-- **Everything else** (questions, low-confidence or multi-device requests) goes to the fallback LLM agent → router
-  (:8080) → the big model on the main GPU, about 1–1.5 s for a short answer. While the main PC games, the router
-  sends it to Gemma on the worker instead.
+1. On the worker, put `llm._exampleJevTier` from [config.worker.example.json](config.worker.example.json) first in
+   `llm.tiers`. It uses E4B QAT UD-Q4_K_XL, a 4K context, f16 KV cache and 24 decision sequences. Stage the GGUF in
+   `models` and run the worker installer. The worker config enables CUDA Whisper large-v3-turbo and CPU Piper.
+2. On the orchestrator, set `cluster.decisionPort` to 8082 and include `decision` in `cluster.preferWorkers`.
+   Copy the `decisionProfile` object from `cluster._exampleDecisionWorker` into the real worker entry.
+   To route speech to the worker as well, add `stt` and `tts` to `preferWorkers` and set `cluster.localPorts.tts`
+   to the local Piper fallback (10201 in this setup).
+3. Run `install.ps1` to restart the router. Point Home LLM Assist at
+   `http://<orchestrator>:8082/v1/decision`. Upgrade the Home LLM Assist custom integration to pick up the
+   immediate-action instructions used in the replay.
 
-**Not done: Jev decisions on Basalt.** A Basalt `/v1/decision` exists in a contributor branch
-([jesdga95/basalt#206](https://github.com/jesdga95/basalt/pull/206), closed unmerged: upstream doesn't want a decision
-API). We didn't port it. On a hybrid MoE every decision branch needs its own recurrent state (~112 MiB per lane) and
-pulls different experts from RAM, so it would likely be 2–5× slower than the worker's 0.19 s, decisions would queue
-behind long agent replies, and the 12B already scores 41/41.
+The router starts a loopback decision profile for that worker. It checks the loaded model and applies the tuned
+action/scope descriptions and the transcript normalizer to the nine-field Home LLM Assist schema. It preserves the
+request's device choices, room choices and aliases. The normalizer handles explicit trailing cancellations and
+common “pull down/up” shade phrases. Other decision schemas and requests served by a different model keep their
+original payloads. Chat, Whisper and Piper use their own router ports.
 
-**Assist through Hermes?** Possible (Hermes' API is OpenAI-compatible), but measured at 3–12 s per answer against
-1–1.5 s for the HA agent: every request carries ~16K tokens of Hermes system prompt and tools. Hermes also holds
-requests while the main PC games, keeps everything said to it in its memory (bad for a shared house speaker) and its
-denylist refuses locks and garage doors. If you want it, point only your own watch's Ask Agent at Hermes and keep the
-house pipeline as is.
+Tuned E4B passed 143/143 through the live decision endpoint at 167 ms p95, with 5.5 GiB of VRAM free on the worker.
+The same model with the old prompt profile passed 122/143. See the [benchmark page](docs/BENCHMARKS.md#live-decision-route)
+for the comparison. Home Assistant still checks confidence and routes uncertain requests to its fallback agent.
 
-- **Orchestrator:** `cluster.decisionPort` (e.g. 8082) opens a second public LLM port for decisions; add
-  `"decision"` to `cluster.preferWorkers`. Decisions then go to a healthy worker first and to the local server
-  otherwise; workers are kept asked to load their model. Re-run `install.ps1` (it opens the port to the LAN and
-  tailnet). Point `homellm_assist`'s decision URL at `http://<pc>:<decisionPort>/v1/decision`.
-- **Main GPU tiers** with `"remoteDecision": true` are allowed only while a worker answers decisions; if it's gone for
-  8 s the supervisor drops to the next tier.
-- **Worker tier tuned for decisions** (`config.worker.example.json`, `_exampleJevTier`): Gemma 4 12B UD-Q4_K_XL,
-  4K context, q8_0 KV, 24 decision sequences, `estMiB` 8200. Measured on the 3080 next to Whisper: 41/41, 0.19 s per
-  decision, ~9.4 GB. A/B notes: 24 sequences were faster than 12 (0.23 s) and as fast as 32; Google's QAT Q4_0 also
-  scored 41/41 but with lower confidence on the right answers (min 0.93 vs 0.97); q8_0 KV at 8K overflowed into shared
-  memory and doubled latency. Chat on such a tier is limited to short prompts.
-- **Prompt cache:** a cached Home Assistant decision takes ~0.2 s, an uncached one 0.6–0.9 s. Other callers'
-  decisions with different instructions evict the cache; the model gateway re-warms it (below).
+A main GPU tier with `remoteDecision: true` depends on a healthy worker decision backend. To roll back the worker,
+restore its previous model tier and restart its supervisor. Remove `decisionProfile` from the router config and restart
+the router to restore direct decision forwarding.
+
+### Basalt tier (Qwen4 and Swift Flash-Next)
+
+The reference RTX 4090 serves **Qwen4 35B-A3B** by default and **Swift Flash-Next IQ3_S** on request. This setup needs
+a [Basalt Ada](https://github.com/armandodollia/basalt_ada) build that can serve the chosen packs, the matching CUDA
+runtime, and Basalt's Python environment.
+
+1. Copy [basalt/qwen4-swift.example.json](basalt/qwen4-swift.example.json) to your own profile and set the paths to the packed models and cache.
+   Its server binds to `127.0.0.1:8081`, the example orchestrator's `cluster.localPorts.llm`. Match those ports if
+   you customize them. The default alias is `home`, and the alternate alias is `qwen3.8-flash-next`.
+2. Set `strata.engine` to `basalt`. Under `strata.basalt`, set `root`, `config`, `venvScripts` and `cudaPath`
+   to your installation. For a build that needs an explicit Python path, put `--python` and the path to that Python
+   in `strata.basalt.args`. Enable the external tier as described below.
+3. Enable the `qwen4-35b-a3b` and `qwen3.8-flash-next` gateway models. Their `backendModel` values select the Basalt
+   aliases while clients can set reasoning effort per request. Short text-only requests can use the Gemma fallback
+   while Basalt is down. Requests with tools or larger prompts can wait for Basalt to return.
+
+The Qwen4 profile configures 1,048,576 positions with int8 KV and MTP. The longest measured recall run was 522,805
+prompt tokens. Check the [benchmark page](docs/BENCHMARKS.md#qwen4-and-swift-on-basalt) for the measured runs and the
+looping experiments.
 
 ### Big MoE tier: Strata, Basalt or HotRod
 
@@ -805,6 +817,7 @@ games.txt, ignore.txt      game detection lists
 scripts\homellm.ps1        VRAM tier supervisor (task HomeLLM)
 scripts\voice.ps1          voice supervisor (task HomeVoice)
 scripts\router.py          multi-PC router + Wake-on-LAN + decision port (task HomeRouter, orchestrator only)
+scripts\decision_profile.py scoped Gemma E4B prompt and transcript normalization
 scripts\gateway.py         model gateway: every model/mode behind one API key (task HomeLLM Gateway)
 scripts\ha_payload.py      rebuilds homellm_assist's decision payload from live HA (gateway re-warm, eval)
 scripts\strata-serve.ps1   serves the big MoE model with Strata or Basalt (strata.engine) for an external tier

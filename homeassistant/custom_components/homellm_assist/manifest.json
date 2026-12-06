@@ -1,7 +1,7 @@
 {
   "domain": "homellm_assist",
   "name": "Home LLM Assist (Jev decisions)",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "config_flow": true,
   "dependencies": [
     "conversation",
