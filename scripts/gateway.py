@@ -22,11 +22,12 @@ Everything comes from config.json "gateway":
                       variables are expanded. Re-read on every call. For a backend started with --api-key
     backendModel      optional model name sent to the backend instead of llm.alias (e.g. when the backend has no
                       "home" alias)
-    effort            thinking level forced on the request: none|low|medium|high (Strata / Qwen-style templates).
+    effort            thinking level forced on the request: none|low|medium|high|xhigh (Strata / Basalt / Qwen templates).
                       Leave it out to pass the client's own reasoning_effort / chat_template_kwargs through (one model
                       id with an effort selector in the client, e.g. OpenCode variants or Hermes' reasoning_effort)
     think             true/false: chat_template_kwargs.enable_thinking (Gemma / llama.cpp templates)
     reasoningBudget   hard cap on thinking tokens (Strata's reasoning_budget_tokens)
+    minMaxTokens      optional floor on max_tokens so thinking tokens do not truncate short dictation-cleanup replies
     chatOnly          drop tools, replace a long agent system prompt and trim old turns (small-context models)
     promptBudget, maxReply   with chatOnly: estimated prompt tokens to keep, and the reply cap
     requireTier       answer 503 unless state\\status.json says this tier is loaded (e.g. "strata": idle-only models)
@@ -236,6 +237,12 @@ def prepare(body, m):
         body.pop("reasoning", None)
     if m.get("reasoningBudget"):
         body["reasoning_budget_tokens"] = int(m["reasoningBudget"])
+    if m.get("minMaxTokens"):
+        floor = int(m["minMaxTokens"])
+        if "max_completion_tokens" in body and int(body["max_completion_tokens"] or 0) < floor:
+            body["max_completion_tokens"] = floor
+        elif "max_tokens" in body and int(body["max_tokens"] or 0) < floor:
+            body["max_tokens"] = floor
     if m.get("chatOnly"):
         chat_only(body, m)
 

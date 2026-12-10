@@ -33,7 +33,8 @@ KEY_FILE = os.path.expanduser(_arg("--key-file", os.environ.get(
     "HERMES_KEY_FILE", f"~/.config/hermes-remote/{PROFILE}.key" if PROFILE else "~/.config/hermes-remote/key")))
 LABEL = f"Hermes {PROFILE.capitalize()}" if PROFILE else "Hermes"
 # First entry is the default: the local model. ChatGPT only when picked explicitly.
-MODELS = [("custom:home-4090:swift-1.5-125b-strata", f"{LABEL} · Local Swift 1.5 125B (Strata)"),
+MODELS = [("custom:home-4090:qwen4-35b-a3b", f"{LABEL} · ThinkingCap Qwen4 35B-A3B (Basalt, 4090)"),
+          ("custom:home-4090:swift-1.5-125b-strata", f"{LABEL} · Local Swift 1.5 125B (Strata)"),
           ("openai-codex:gpt-6.1-sol", f"{LABEL} · GPT-6.1 Sol (ChatGPT, cloud)")]
 DEFAULT_MODEL = os.environ.get("HERMES_MODEL", MODELS[0][0])
 HOST = socket.gethostname()
@@ -65,7 +66,9 @@ def session(sid):
 
 
 def default_effort(model):
-    # mirrors the Hermes server defaults: per-model override for the local Strata model, else medium
+    # mirrors the Hermes server defaults: xhigh for ThinkingCap Qwen4, low for Strata Swift, else medium
+    if "qwen4-35b-a3b" in model:
+        return "xhigh"
     return "low" if "swift-1.5-125b-strata" in model else "medium"
 
 

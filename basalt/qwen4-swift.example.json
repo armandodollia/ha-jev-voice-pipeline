@@ -4,7 +4,7 @@
     {
       "resident-experts": true,
       "vram-reserve-mib": 1536,
-      "model": "C:/Models/Basalt/models/Qwen4-35B-A3B-UD-Q4_K_XL-MTP.basalt",
+      "model": "C:/Models/Basalt/models/ThinkingCap-Qwen4-35B-A3B-IQ4_XS-MTP.basalt",
       "alias": "home",
       "gpu": "0",
       "max-context": 1048576,

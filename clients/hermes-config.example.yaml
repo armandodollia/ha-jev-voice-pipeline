@@ -8,7 +8,7 @@ model:
 
 providers:
   home-4090:
-    name: "Qwen4 35B-A3B (4090, 1M context) via the home gateway; held while the 4090 games"
+    name: "ThinkingCap Qwen4 35B-A3B (4090, 1M context) via the home gateway; held while the 4090 games"
     api: "http://127.0.0.1:8090/v1"            # on the gaming PC; elsewhere https://<pc>.<your-tailnet>.ts.net:8446/v1
     api_key: "<gateway key for this machine>"
     discover_models: false
@@ -17,8 +17,6 @@ providers:
     models:
       qwen4-35b-a3b:
         context_length: 1048576
-      qwen3.8-flash-next:
-        context_length: 131072
     default_model: qwen4-35b-a3b
     # No extra_body.chat_template_kwargs here: a reasoning_effort in it outranks the request's own and silently
     # overrides the effort selector.
@@ -36,6 +34,6 @@ agent:
   gateway_timeout: 15300
   reasoning_effort: medium                     # cloud and other models
   reasoning_overrides:
-    qwen4-35b-a3b: high                 # home model default; T3 Code's selector overrides it per session
+    qwen4-35b-a3b: xhigh                # home model default; T3 Code's selector overrides it per session
 
 fallback_providers: []                         # local-first: no silent cloud fallback

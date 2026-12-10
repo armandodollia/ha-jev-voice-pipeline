@@ -215,6 +215,19 @@ Same 8-case suite on the RTX 4090 using `llama.cpp` build `13146` (`ade310008`, 
 | LeanQwen (Q4_K_M, 36.1 GB) | `high` | 26.46 (17.97 / 8.48) | 165.4 | 7,358 | 3,500 / 1,672 | 7/7 (6/7*) | 5/5 | 31.1 / 21.9 |
 | LeanQwen (Q4_K_M, 36.1 GB) | `xhigh` | 22.86 (15.02 / 7.84) | 168.2 | 7,394 | 3,057 / 1,342 | 7/7 (7/7) | 5/5 | 30.8 / 21.9 |
 
+### ThinkingCap Qwen4 dictation cleanup (Rambler + Light, thinking effort sweep)
+
+Tested through the live Tailscale model gateway against `ThinkingCap-Qwen4-35B-A3B-IQ4_XS-MTP.basalt` on the RTX 4090 using the exact FUTO Keyboard `RemoteCleanupBackend` system prompts (11 Rambler + 5 Light multilingual cases across English, Albanian, and Greek: self-corrections, negation, swear retention, prompt-injection resistance, and rambling tangent trimming; `temperature=0.2`, `max_tokens=1024`).
+
+| Effort | Total pass | Rambler | Light | Median ms | p95 ms | Max ms | Mean tokens | Would hit keyboard `max_tokens` cap |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `none` | 13/16 | 9/11 | 4/5 | 264 | 321 | 429 | 24.4 | 0/16 |
+| `low` | **14/16** | **9/11** | **5/5** | **341** | 1,242 | 1,468 | 93.4 | 2/16 |
+| `medium` | 13/16 | 8/11 | 5/5 | 666 | 1,299 | 1,963 | 156.5 | 2/16 |
+| `high` | 13/16 | 9/11 | 4/5 | 588 | 1,512 | 1,975 | 147.3 | 3/16 |
+
+`low` won on accuracy (14/16, 5/5 Light) at roughly half the latency of `medium`/`high` (341 ms vs 588–666 ms median). Qwen4's native template only has four levels (`none`, `low`, `high`, `xhigh`), so `medium` maps to `high`. Because FUTO Keyboard's `RemoteCleanupBackend` caps `max_tokens` at `text.length * 2` (~160–190 tokens on short transcripts), the dedicated `qwen4-cleanup` gateway alias sets `effort: "low"` with `minMaxTokens: 512` so thinking tokens never truncate non-English self-corrections.
+
 ## Recurrent looping and speculative decoding
 
 All rows ran on the RTX 4090. These are experimental Flash-Next adapter and Swift checkpoints.

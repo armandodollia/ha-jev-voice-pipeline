@@ -13,12 +13,19 @@
       },
       "models": {
         "qwen4-35b-a3b": {
-          "name": "Qwen4 35B-A3B (4090, 1M context)",
+          "name": "ThinkingCap Qwen4 35B-A3B (4090, 1M context)",
           "tool_call": true,
           "reasoning": true,
           "attachment": true,
           "limit": { "context": 1048576, "output": 32768 },
-          "options": { "reasoningEffort": "high" }
+          "options": { "reasoningEffort": "high" },
+          "variants": {
+            "none":   { "reasoningEffort": "none" },
+            "low":    { "reasoningEffort": "low", "reasoning_budget_tokens": 4096 },
+            "medium": { "reasoningEffort": "medium" },
+            "high":   { "reasoningEffort": "high" },
+            "xhigh":  { "reasoningEffort": "xhigh" }
+          }
         },
         "qwen3.8-flash-next": {
           "name": "Swift Flash-Next IQ3_S (4090, 128K context)",
