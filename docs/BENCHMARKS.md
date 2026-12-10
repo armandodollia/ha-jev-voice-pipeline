@@ -156,6 +156,65 @@ int8 KV. The recall tests below give the input size actually submitted.
 | Swift Flash-Next IQ3_S | Daily serving profile | 8204 | 4,368.2 | 82.1 | — |
 | Swift Flash-Next IQ3_S | Daily serving profile | 524 | 672.7 | 97.3 | — |
 
+### Qwen4 cold 1M-context recall on Basalt 0.5.7
+
+All runs ran on the RTX 4090 against Basalt 0.5.7 (`1,048,576` max context, `kv=int8`, `spec=8` MTP, `temperature=0`, `seed=1234`, `max_tokens=1536`, `cached_tokens=0`). Each prompt placed five unique hex markers at 1%, 25%, 50%, 75%, and 99% depth.
+
+| Pack | Effort | Prompt tokens | Output tokens | Wall s | TTFT s | Prefill tok/s | Decode tok/s | MTP accepted | Hits |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Stock UD-Q4_K_XL-MTP (cold #1) | `xhigh` | 1,046,934 | 733 | 149.80 | 143.97 | 7,308.3 | 125.3 | 461/573 (80.5%) | 5/5 |
+| Stock UD-Q4_K_XL-MTP (cold #2) | `xhigh` | 1,046,930 | 503 | 145.23 | 141.33 | 7,446.1 | 128.0 | 318/396 (80.3%) | 5/5 |
+| ThinkingCap IQ4_XS-MTP | `xhigh` | 1,046,931 | 236 | 142.86 | 140.11 | 7,512.0 | 84.5 | 156/189 (82.5%) | 5/5 |
+
+### Qwen4 4-way Basalt Ada A/B (`high` vs `xhigh` + 128K cold recall)
+
+All four packs ran on the RTX 4090 with Basalt 0.5.7 (`spec=8` MTP, `kv=int8`, `1,048,576` context, vision enabled, template-aware `high` vs `xhigh` effort fix active). The 8-case suite covers seven short tasks (scheduling reply, divisibility, palindromes, number puzzle, coding trace, dummy tool call, and a dependency bug fix) plus a 29K-token five-marker recall (`temperature=0`, `seed=1234`, `max_tokens=4096`, `cached_tokens=0`). Thinking tokens are retokenized `reasoning_content`.
+
+| Basalt pack (disk size) | Effort | Wall s (short / 29K) | Decode tok/s | 29K prefill tok/s | MTP accepted | Gen / Think tok | Short pass (manual / strict) | 29K recall | Min free RAM / Peak VRAM (GiB) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Stock UD-Q4_K_XL-MTP (35.5 GiB) | `high` | 18.91 (13.99 / 4.92) | 227.7 | 11,167 | 77.9% | 3,427 / 1,489 | 7/7 (6/7*) | 5/5 | 22.3 / 22.5 |
+| Stock UD-Q4_K_XL-MTP (35.5 GiB) | `xhigh` | 19.22 (13.73 / 5.49) | 228.9 | 11,405 | 77.2% | 3,606 / 1,859 | 7/7 (7/7) | 5/5 | 19.7 / 22.3 |
+| GSQ-RCO IQ3_XXS (27.9 GiB) | `high` | 13.97 (10.33 / 3.64) | 324.5 | 11,954 | 80.2% | 3,338 / 1,418 | 7/7† (6/7*) | 5/5 | 34.8 / 15.7 |
+| GSQ-RCO IQ3_XXS (27.9 GiB) | `xhigh` | 15.02 (10.16 / 4.86) | 325.6 | 12,105 | 79.8% | 3,804 / 1,716 | 7/7† (5/7*) | 5/5 | 35.0 / 15.7 |
+| ThinkingCap IQ4_XS-MTP (31.5 GiB) | `high` | 14.25 (10.00 / 4.25) | 246.3 | 11,082 | 77.9% | 2,517 / 953 | 7/7 (7/7) | 5/5 | 30.9 / 20.9 |
+| ThinkingCap IQ4_XS-MTP (31.5 GiB) | `xhigh` | 14.53 (10.24 / 4.30) | 246.5 | 11,742 | 76.7% | 2,740 / 1,012 | 7/7 (7/7) | 5/5 | 31.0 / 20.9 |
+| Sparkle 2.1 IQ4_XS-MTP (31.9 GiB) | `high` | 15.53 (11.23 / 4.30) | 234.5 | 11,177 | 77.4% | 2,718 / 871 | 7/7 (6/7*) | 5/5 | 31.2 / 21.0 |
+| Sparkle 2.1 IQ4_XS-MTP (31.9 GiB) | `xhigh` | 16.14 (12.13 / 4.02) | 234.6 | 11,793 | 76.7% | 3,003 / 1,071 | 7/7 (6/7*) | 5/5 | 31.2 / 21.0 |
+
+`*` Formatting-only strict misses where the model wrapped the exact complete edited `requirements.txt` in explanation prose (or omitted `pm` on `GSQ-RCO xhigh` scheduling reply). `†` Manual inspection of `GSQ-RCO IQ3_XXS` also noted two minor 3-bit prose slips not seen on the 4-bit packs (misattributing who could meet Thursday on `high`, and an incorrect side note about `aiofiles` spooling on `xhigh` even though the actual file fix was right).
+
+Cold 128K-token five-marker recall (`xhigh`, `cached_tokens=0`, ~129,400 prompt tokens):
+
+| Basalt pack | Wall s | TTFT s | Prefill tok/s | Decode tok/s | Output tok | MTP accepted | Hits | Min free RAM / Peak VRAM (GiB) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Stock UD-Q4_K_XL-MTP | 15.03 | 11.44 | 11,413.5 | 211.3 | 762 | 76.7% | 5/5 | 15.6 / 22.3 |
+| GSQ-RCO IQ3_XXS | 13.20 | 11.11 | 11,749.9 | 302.7 | 636 | 81.7% | 5/5 | 35.0 / 17.0 |
+| ThinkingCap IQ4_XS-MTP | 13.56 | 11.06 | 11,793.7 | 223.3 | 562 | 79.6% | 5/5 | 30.9 / 22.2 |
+| Sparkle 2.1 IQ4_XS-MTP | 12.05 | 11.02 | 11,874.2 | 209.5 | 222 | 82.4% | 5/5 | 31.1 / 22.1 |
+
+An earlier matched Dec 8 Basalt A/B (`spec=4`, `int8` KV) also measured `GSQ-RCO IQ3_XXS` vs `Stock UD-Q4_K_XL-MTP` up to 523K tokens:
+
+| Context tier (input tokens) | Stock prefill / decode (tok/s) | GSQ-RCO prefill / decode (tok/s) | Recall hits (both) |
+| --- | --- | --- | --- |
+| 32K tier (30,271) | 11,225 / 215.7 | 11,873 / 304.5 | 3/3 |
+| 524K tier (129,577) | 11,603 / 190.3 | 11,860 / 271.6 | 3/3 |
+| 524K tier (522,805) | 9,784 / 148.2 | 9,938 / 235.7 | 3/3 |
+
+### Qwen4 fine-tunes on `llama.cpp` b13146 (no MTP)
+
+Same 8-case suite on the RTX 4090 using `llama.cpp` build `13146` (`ade310008`, `--ctx-size 36864 --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 --fit on --fit-target 1536`, no MTP speculative decoding).
+
+| Model (GGUF quant / size) | Effort | Wall s (short / 29K) | Decode tok/s | 29K prefill tok/s | Gen / Think tok | Short pass (manual / strict) | 29K recall | Min free RAM / Peak VRAM (GiB) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Stock Qwen4 (UD-Q4_K_XL, 36.2 GB) | `high` | 36.63 (24.88 / 11.75) | 122.8 | 3,467 | 3,224 / 1,320 | 7/7 (6/7*) | 5/5 | 27.7 / 22.3 |
+| Stock Qwen4 (UD-Q4_K_XL, 36.2 GB) | `xhigh` | 36.70 (23.00 / 13.70) | 122.8 | 3,466 | 3,320 / 1,704 | 6/7 (6/7) | 5/5 | 27.9 / 22.3 |
+| Kvark Sparkle 2.1 (IQ4_XS, 32.4 GB) | `high` | 23.69 (18.48 / 5.20) | 140.9 | 7,816 | 2,581 / 830 | 7/7 (6/7*) | 5/5 | 32.1 / 20.7 |
+| Kvark Sparkle 2.1 (IQ4_XS, 32.4 GB) | `xhigh` | 24.03 (17.20 / 6.83) | 143.3 | 7,969 | 2,813 / 899 | 7/7 (6/7*) | 5/5 | 31.9 / 20.7 |
+| ThinkingCap Qwen4 (IQ4_XS, 32.0 GB) | `high` | 26.56 (19.77 / 6.80) | 142.4 | 7,636 | 2,996 / 1,254 | 7/7 (7/7) | 5/5 | 31.5 / 20.5 |
+| ThinkingCap Qwen4 (IQ4_XS, 32.0 GB) | `xhigh` | 22.11 (14.24 / 7.88) | 151.4 | 7,723 | 2,647 / 1,031 | 7/7 (7/7) | 5/5 | 31.8 / 20.5 |
+| LeanQwen (Q4_K_M, 36.1 GB) | `high` | 26.46 (17.97 / 8.48) | 165.4 | 7,358 | 3,500 / 1,672 | 7/7 (6/7*) | 5/5 | 31.1 / 21.9 |
+| LeanQwen (Q4_K_M, 36.1 GB) | `xhigh` | 22.86 (15.02 / 7.84) | 168.2 | 7,394 | 3,057 / 1,342 | 7/7 (7/7) | 5/5 | 30.8 / 21.9 |
+
 ## Recurrent looping and speculative decoding
 
 All rows ran on the RTX 4090. These are experimental Flash-Next adapter and Swift checkpoints.

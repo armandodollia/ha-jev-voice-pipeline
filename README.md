@@ -578,7 +578,7 @@ the router to restore direct decision forwarding.
 
 ### Basalt tier (Qwen4 and Swift Flash-Next)
 
-The reference RTX 4090 serves **Qwen4 35B-A3B** by default and **Swift Flash-Next IQ3_S** on request. This setup needs
+The reference RTX 4090 serves **ThinkingCap Qwen4 35B-A3B (`IQ4_XS-MTP.basalt`)** by default (with stock `UD-Q4_K_XL-MTP.basalt` kept as rollback) and **Swift Flash-Next IQ3_S** on request. This setup needs
 a [Basalt Ada](https://github.com/armandodollia/basalt_ada) build that can serve the chosen packs, the matching CUDA
 runtime, and Basalt's Python environment. The public fork lists the Ada build, disk-parking work and experimental
 decision and looping branches. [Basalt Ada source branches](https://github.com/armandodollia/basalt_ada#basalt-ada-fork-and-home-assistant)
@@ -593,9 +593,12 @@ decision and looping branches. [Basalt Ada source branches](https://github.com/a
    aliases while clients can set reasoning effort per request. Short text-only requests can use the Gemma fallback
    while Basalt is down. Requests with tools or larger prompts can wait for Basalt to return.
 
-The Qwen4 profile configures 1,048,576 positions with int8 KV and MTP. The longest measured recall run was 522,805
-prompt tokens. Check the [benchmark page](docs/BENCHMARKS.md#qwen4-and-swift-on-basalt) for the measured runs and the
-looping experiments.
+The Qwen4 profile configures 1,048,576 positions with int8 KV and MTP (`spec=8`). Both stock `UD-Q4_K_XL-MTP` and
+`ThinkingCap IQ4_XS-MTP` passed cold 5/5 recall at 1,046,930+ prompt tokens (zero cached tokens). Upstream `fork_4090`
+(Basalt 0.7.0+) maps Qwen4's distinct `high` and `xhigh` reasoning levels in `serve/models/qwen4.py`. Earlier 0.5.7
+snapshots mapped both `high` and `xhigh` to `xhigh` until `serve/models/qwen.py` was patched to probe the loaded chat
+template. Check the [benchmark page](docs/BENCHMARKS.md#qwen4-and-swift-on-basalt) for the 4-way Basalt A/B,
+`llama.cpp` fine-tune runs, 1M recall numbers, and looping experiments.
 
 ### Big MoE tier: Strata, Basalt or HotRod
 
