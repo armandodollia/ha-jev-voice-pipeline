@@ -12,7 +12,7 @@ or named workload. Each row gives its own case count because the suites changed 
 | 4090 desktop | AMD Ryzen 7 7800X3D | NVIDIA RTX 4090, 24 GiB | 64 GiB RAM | Windows, CUDA. Basalt, Strata and llama.cpp Jev |
 | 3080 worker | AMD Ryzen 7 5800X | NVIDIA RTX 3080, 10 GiB | 32 GiB RAM | Windows, CUDA. llama.cpp Jev, Whisper and Piper |
 | Steam Deck | AMD Custom APU 0405 | AMD RDNA 2 iGPU, shared memory | 16 GiB unified | Linux. RADV Vulkan and Rusticl OpenCL |
-| Mac | Apple M5 Pro | 20-core Apple GPU | 24 GiB unified | macOS. Metal, LiteRT GPU, MNN Metal and MLX |
+| Mac | Apple M5 Pro | 20-core Apple GPU | 24 GiB unified | macOS. Splash 1.8.0 (Metal + DFlash2), LiteRT GPU, MNN Metal and MLX |
 
 ## Live decision route
 
@@ -318,3 +318,56 @@ It measured 133, 128 and 125 tok/s at 125K, 195K and 244K context respectively. 
 of experts on disk and decoded at 47 tok/s. The lower resident-expert budget trial dropped decode
 at 244K from 125 to 118 tok/s and still failed to park the large conversation.
 [Details and settings](engines/basalt-ada.md).
+
+## Apple Silicon M5 Pro (Splash 1.8.0, 24 GiB unified RAM)
+
+Four `Qwen4-35B-A3B` candidates ran on the M5 Pro MacBook Pro (20-core GPU, 24 GiB unified RAM, macOS 26.5.2) with Splash 1.8.0, `incoai/Qwen4-35B-A3B-DFlash2` speculative draft, `--max-memory 14G`, `--max-context 256K`, `--kv-format nvfp4`, and `--idle-release 10m` (PLE table streams from SSD, auto-unwires memory after 10 min idle). The 6-task suite (`eval/bench_splash_m5.py`) covers strict `response_format: json_schema`, a thread-safe TTL cache coding bugfix (`max_tokens=900`), 2-tool typed function calling, `high` effort math reasoning, 20,132-token 5-marker needle recall, and sustained streaming decode.
+
+| Candidate (disk size) | Experts in RAM (14G cap) | Avg decode | Sustained decode | 20K decode | 20K prefill | JSON schema | Coding (900 cap) | Tool calls | High reason | 20K recall |
+| --- | :---: | ---: | ---: | ---: | ---: | --- | --- | :---: | --- | :---: |
+| **`ThinkingCap-Qwen4-35B-A3B:IQ3_XXS`** (26.0 GiB) | **49%** | **116.2/s** | **120.8/s** | **109.4/s** | 2,322/s | Pass (97/s) | **Clean stop (716 tok)** | **2/2 (80/s)** | **Pass (563 tok)** | **5/5** |
+| `Duckets/Qwen4-35B-A3B-Splash-4bit` MXFP4 (28.4 GiB) | 45% | 106.7/s | 109.8/s | 84.2/s | 2,452/s | Pass (92/s) | Overthought (hit 900) | 2/2 (69/s) | Pass (650 tok) | 5/5 |
+| `ThinkingCap-Qwen4-35B-A3B:IQ4_XS` (30.0 GiB) | 36% | 83.8/s | 82.0/s | 86.8/s | 2,256/s | Pass (88/s) | Truncated (hit 900) | 2/2 (51/s) | Pass (669 tok) | 5/5 |
+| `mlx-community/Qwen4-35B-A3B-3bit` Affine (23.5 GiB) | 57% | 110.9/s | 87.7/s | 112.9/s | 2,434/s | Fail (wrong risk) | 0 content (hit 900) | 0/2 | Pass (760 tok) | 5/5 |
+
+`ThinkingCap-Qwen4-35B-A3B-GGUF:IQ3_XXS` won on both speed and accuracy (5/5 real pass, only candidate to finish the coding task cleanly under the 900-token cap, +30% faster decode at 20K context than MXFP4). It runs persistently via `clients/splash-m5-serve.example.sh` behind the `qwen4-m5-pro` gateway alias so it executes concurrently with both the RTX 4090 and RTX 3080.
+
+## Multi-Machine Swarm & 6-Slot 4090 Batching
+
+Measured across the 3-machine home cluster (RTX 4090 Basalt + M5 Pro Splash + RTX 3080 llama.cpp Jev) through `scripts/gateway.py` over Tailscale (`TCPConnector(limit=100, limit_per_host=0)`, `handler_cancellation=True`, `BASALT_SESSION_HEADERS` forwarding, and `router.py` `TCP_NODELAY` + `FIRST_COMPLETED` cancellation).
+
+### 1. Controlled 4-Model / 3-Machine Concurrency Probe
+
+| Execution mode | Models | Wall ms | Sequential sum ms | Speedup |
+| --- | --- | ---: | ---: | ---: |
+| 2-way parallel (4090 + M5 Pro) | `qwen3.8-flash-next@high` + `qwen4-m5-pro@low` | 4,170 | 7,617 | **1.83x** |
+| 4-way parallel (4090 + M5 Pro + 3080) | `qwen3.8-flash-next@high` + `qwen4-m5-pro@low` + `gemma-3080` + `jev-decision` | 4,105 | 9,004 | **2.19x** |
+
+### 2. Basalt 0.5.7 `G=8` Batched Decode Fix (`qwen4-35b-a3b-swarm`, 6-Slot 4090)
+
+Patching `qsa_decode_attn_batch<8, true>` in `armandodollia/basalt_ada` enabled true 6-slot parallel batching on the RTX 4090 (`qwen4-swarm`, 256K ctx, all 10,240 experts VRAM-resident, `306–328 tok/s` local aggregate decode). Over Tailscale on a controlled 6-way parallel probe:
+
+| Configuration | 6-way wall s | Aggregate throughput | Req/s | Speedup |
+| --- | ---: | ---: | ---: | ---: |
+| Pre-patch serial 4090 (`qwen4-35b-a3b`) | 5.71 | 87.5 tok/s | 1.05 | 1.00x |
+| Patched 6-slot 4090 (`qwen4-35b-a3b-swarm`) | **2.94** | **218.3 tok/s** | **2.04** | **1.75x** |
+
+### 3. Multi-Tier Swarm Cascades (Synthetic JobCraft SPA & Real App Mapping)
+
+JobCraft SPA full-gamut comparison (raw JSONs tracked in `nxy9043/ux-evaluator` under `artifacts/swarm-benchmark*.json`):
+
+| Cascade lineup | Safe wall s | Safe flows | YOLO+Test wall s | Screens | Flows | Local unstuck | Cloud tokens vs flat |
+| --- | ---: | :---: | ---: | ---: | :---: | :---: | --- |
+| **4-Tier Qwen4-Swarm Cascade (x6):** Gemini 4 Neon + `qwen4-35b-a3b-swarm@low` + `qwen4-m5-pro@low` + `gemma-3080` + `jev-decision` | **38.0** | 4/4 | **130.2** | **46** | 10/10 | 9/10 local | **-66%** |
+| 3-Tier Swift 1.5 Cascade (x4): Gemini 4 Neon + `qwen3.8-flash-next` + `qwen4-m5-pro` + `jev-decision` | 47.8 | 4/4 | 191.1 | 38 | 10/10 | 6/6 (0 Frontier) | -69% |
+| 4-Tier Swift 1.5 Cascade (x4) | 84.6 | 4/4 | 202.6 | 39 | 10/10 | 7/8 (0 Frontier) | — |
+| Flat 4090 Qwen4-Swarm Max6 (no local recovery) | 69.3 | 4/4 | 238.2 | 36 | 8/8 | 0 (8 Frontier) | baseline |
+
+Real multi-page web app mapping progression (YOLO + Test mode):
+
+| Run | Lineup | Wall s | Screens | Edges | Flows (steps) | Insertion points | Cloud calls / tokens |
+| --- | --- | ---: | ---: | ---: | :---: | :---: | --- |
+| Run 1 | 100% Local: Swift 1.5 (4090) + `qwen4-m5-pro` (x3) + `jev-decision` | 646.1 | 41 | 40 | 6 (108) | 8/10 | 0 / 0 |
+| Run 2 | Gemini 4 Neon + Dual-Qwen4 (`qwen4-35b-a3b` 4090 + `qwen4-m5-pro`, x4) + `jev-decision` | 895.1 | 63 | 56 | 9 (112) | 6/10 | 17 / 176,216 |
+| **Run 3** | **4-Tier Cascade (x6):** Gemini 4 Neon + `qwen4-35b-a3b-swarm` (4090) + `qwen4-m5-pro` + `gemma-3080` + `jev-decision` | **578.3** | **77** | **70** | **9 (99)** | **10/10 (100%)** | **3 / 18,541 (-89.5%)** |
+

@@ -1,0 +1,714 @@
+[
+  {
+    "label": "mlx-3bit",
+    "model": "mlx-community/Qwen4-35B-A3B-3bit",
+    "extra_args": [
+      "--max-memory",
+      "14G",
+      "--max-context",
+      "256K",
+      "--kv-format",
+      "nvfp4"
+    ],
+    "load_s": 7.06,
+    "summary": {
+      "passed": 2,
+      "total": 5,
+      "avg_decode_tps": 110.9,
+      "sustained_decode_tps": 87.7,
+      "long_16k_prefill_tps": 2434.0,
+      "long_16k_decode_tps": 112.9,
+      "long_16k_hits": 5,
+      "rss_load_gib": 1.99,
+      "rss_bench_gib": 1.97,
+      "swap_after": "total = 7168.00M  used = 5614.81M  free = 1553.19M  (encrypted)",
+      "mem_free_after": "System-wide memory free percentage: 18%"
+    },
+    "tests": {
+      "json_schema": {
+        "pass": false,
+        "finish_reason": "stop",
+        "ttft_s": 0.502,
+        "elapsed_s": 2.793,
+        "prefill_tps": 259.0,
+        "decode_tps": 98.6,
+        "usage": {
+          "prompt_tokens": 130,
+          "completion_tokens": 226,
+          "total_tokens": 356,
+          "prompt_tokens_details": {
+            "cached_tokens": 0,
+            "prefix_tokens": 0,
+            "state_source": null,
+            "lost_state": false,
+            "reuse_end": "nothing_matched",
+            "reuse_end_tokens": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 94
+          }
+        },
+        "hits": null
+      },
+      "coding": {
+        "pass": false,
+        "finish_reason": "length",
+        "ttft_s": 0.538,
+        "elapsed_s": 10.589,
+        "prefill_tps": 362.5,
+        "decode_tps": 89.5,
+        "usage": {
+          "prompt_tokens": 195,
+          "completion_tokens": 900,
+          "total_tokens": 1095,
+          "prompt_tokens_details": {
+            "cached_tokens": 0,
+            "prefix_tokens": 0,
+            "state_source": null,
+            "lost_state": false,
+            "reuse_end": "nothing_matched",
+            "reuse_end_tokens": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 900
+          }
+        },
+        "hits": null
+      },
+      "tool_calls": {
+        "pass": false,
+        "finish_reason": "stop",
+        "ttft_s": 0.656,
+        "elapsed_s": 3.475,
+        "prefill_tps": 516.9,
+        "decode_tps": 100.0,
+        "usage": {
+          "prompt_tokens": 339,
+          "completion_tokens": 282,
+          "total_tokens": 621,
+          "prompt_tokens_details": {
+            "cached_tokens": 0,
+            "prefix_tokens": 0,
+            "state_source": null,
+            "lost_state": false,
+            "reuse_end": "nothing_matched",
+            "reuse_end_tokens": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 65
+          }
+        },
+        "hits": null
+      },
+      "reasoning_high": {
+        "pass": true,
+        "finish_reason": "stop",
+        "ttft_s": 0.364,
+        "elapsed_s": 4.623,
+        "prefill_tps": 266.6,
+        "decode_tps": 178.5,
+        "usage": {
+          "prompt_tokens": 97,
+          "completion_tokens": 760,
+          "total_tokens": 857,
+          "prompt_tokens_details": {
+            "cached_tokens": 0,
+            "prefix_tokens": 0,
+            "state_source": null,
+            "lost_state": false,
+            "reuse_end": "nothing_matched",
+            "reuse_end_tokens": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 426
+          }
+        },
+        "hits": null
+      },
+      "long_16k_recall": {
+        "pass": true,
+        "finish_reason": "stop",
+        "ttft_s": 8.271,
+        "elapsed_s": 11.61,
+        "prefill_tps": 2434.0,
+        "decode_tps": 112.9,
+        "usage": {
+          "prompt_tokens": 20132,
+          "completion_tokens": 377,
+          "total_tokens": 20509,
+          "prompt_tokens_details": {
+            "cached_tokens": 0,
+            "prefix_tokens": 0,
+            "state_source": null,
+            "lost_state": false,
+            "reuse_end": "nothing_matched",
+            "reuse_end_tokens": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 283
+          }
+        },
+        "hits": 5
+      },
+      "sustained_decode": {
+        "pass": true,
+        "finish_reason": "length",
+        "ttft_s": 0.371,
+        "elapsed_s": 6.212,
+        "prefill_tps": 169.6,
+        "decode_tps": 87.7,
+        "usage": {
+          "prompt_tokens": 63,
+          "completion_tokens": 512,
+          "total_tokens": 575,
+          "prompt_tokens_details": {
+            "cached_tokens": 0,
+            "prefix_tokens": 0,
+            "state_source": null,
+            "lost_state": false,
+            "reuse_end": "nothing_matched",
+            "reuse_end_tokens": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 0
+          }
+        },
+        "hits": null
+      }
+    }
+  },
+  {
+    "label": "splash-mxfp4",
+    "model": "Duckets/Qwen4-35B-A3B-Splash-4bit",
+    "extra_args": [
+      "--max-memory",
+      "14G",
+      "--max-context",
+      "256K",
+      "--kv-format",
+      "nvfp4"
+    ],
+    "load_s": 18.08,
+    "summary": {
+      "passed": 4,
+      "total": 5,
+      "avg_decode_tps": 106.7,
+      "sustained_decode_tps": 109.8,
+      "long_16k_prefill_tps": 2451.6,
+      "long_16k_decode_tps": 84.2,
+      "long_16k_hits": 5,
+      "rss_load_gib": 2.21,
+      "rss_bench_gib": 2.06,
+      "swap_after": "total = 7168.00M  used = 5988.12M  free = 1179.88M  (encrypted)",
+      "mem_free_after": "System-wide memory free percentage: 19%"
+    },
+    "tests": {
+      "json_schema": {
+        "pass": true,
+        "finish_reason": "stop",
+        "ttft_s": 0.604,
+        "elapsed_s": 2.313,
+        "prefill_tps": 215.2,
+        "decode_tps": 91.9,
+        "usage": {
+          "prompt_tokens": 130,
+          "completion_tokens": 157,
+          "total_tokens": 287,
+          "prompt_tokens_details": {
+            "cached_tokens": 0,
+            "prefix_tokens": 0,
+            "state_source": null,
+            "lost_state": false,
+            "reuse_end": "nothing_matched",
+            "reuse_end_tokens": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 28
+          }
+        },
+        "hits": null
+      },
+      "coding": {
+        "pass": false,
+        "finish_reason": "length",
+        "ttft_s": 0.634,
+        "elapsed_s": 9.734,
+        "prefill_tps": 307.7,
+        "decode_tps": 98.9,
+        "usage": {
+          "prompt_tokens": 195,
+          "completion_tokens": 900,
+          "total_tokens": 1095,
+          "prompt_tokens_details": {
+            "cached_tokens": 0,
+            "prefix_tokens": 0,
+            "state_source": null,
+            "lost_state": false,
+            "reuse_end": "nothing_matched",
+            "reuse_end_tokens": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 747
+          }
+        },
+        "hits": null
+      },
+      "tool_calls": {
+        "pass": true,
+        "finish_reason": "tool_calls",
+        "ttft_s": 0.762,
+        "elapsed_s": 2.557,
+        "prefill_tps": 444.7,
+        "decode_tps": 68.5,
+        "usage": {
+          "prompt_tokens": 339,
+          "completion_tokens": 123,
+          "total_tokens": 462,
+          "prompt_tokens_details": {
+            "cached_tokens": 0,
+            "prefix_tokens": 0,
+            "state_source": null,
+            "lost_state": false,
+            "reuse_end": "nothing_matched",
+            "reuse_end_tokens": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 8
+          }
+        },
+        "hits": null
+      },
+      "reasoning_high": {
+        "pass": true,
+        "finish_reason": "stop",
+        "ttft_s": 0.491,
+        "elapsed_s": 4.449,
+        "prefill_tps": 197.6,
+        "decode_tps": 164.2,
+        "usage": {
+          "prompt_tokens": 97,
+          "completion_tokens": 650,
+          "total_tokens": 747,
+          "prompt_tokens_details": {
+            "cached_tokens": 0,
+            "prefix_tokens": 0,
+            "state_source": null,
+            "lost_state": false,
+            "reuse_end": "nothing_matched",
+            "reuse_end_tokens": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 182
+          }
+        },
+        "hits": null
+      },
+      "long_16k_recall": {
+        "pass": true,
+        "finish_reason": "stop",
+        "ttft_s": 8.212,
+        "elapsed_s": 10.077,
+        "prefill_tps": 2451.6,
+        "decode_tps": 84.2,
+        "usage": {
+          "prompt_tokens": 20132,
+          "completion_tokens": 157,
+          "total_tokens": 20289,
+          "prompt_tokens_details": {
+            "cached_tokens": 0,
+            "prefix_tokens": 0,
+            "state_source": null,
+            "lost_state": false,
+            "reuse_end": "nothing_matched",
+            "reuse_end_tokens": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 81
+          }
+        },
+        "hits": 5
+      },
+      "sustained_decode": {
+        "pass": true,
+        "finish_reason": "length",
+        "ttft_s": 0.508,
+        "elapsed_s": 5.17,
+        "prefill_tps": 124.0,
+        "decode_tps": 109.8,
+        "usage": {
+          "prompt_tokens": 63,
+          "completion_tokens": 512,
+          "total_tokens": 575,
+          "prompt_tokens_details": {
+            "cached_tokens": 0,
+            "prefix_tokens": 0,
+            "state_source": null,
+            "lost_state": false,
+            "reuse_end": "nothing_matched",
+            "reuse_end_tokens": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 0
+          }
+        },
+        "hits": null
+      }
+    }
+  },
+  {
+    "label": "thinkingcap-iq3xxs",
+    "model": "bartowski/bottlecapai_ThinkingCap-Qwen4-35B-A3B-GGUF:IQ3_XXS",
+    "extra_args": [
+      "--max-memory",
+      "14G",
+      "--max-context",
+      "256K",
+      "--kv-format",
+      "nvfp4"
+    ],
+    "load_s": 16.1,
+    "summary": {
+      "passed": 4,
+      "total": 5,
+      "avg_decode_tps": 116.2,
+      "sustained_decode_tps": 120.8,
+      "long_16k_prefill_tps": 2321.8,
+      "long_16k_decode_tps": 109.4,
+      "long_16k_hits": 5,
+      "rss_load_gib": 2.52,
+      "rss_bench_gib": 2.33,
+      "swap_after": "total = 7168.00M  used = 5914.81M  free = 1253.19M  (encrypted)",
+      "mem_free_after": "System-wide memory free percentage: 13%"
+    },
+    "tests": {
+      "json_schema": {
+        "pass": true,
+        "finish_reason": "stop",
+        "ttft_s": 0.454,
+        "elapsed_s": 3.113,
+        "prefill_tps": 286.3,
+        "decode_tps": 97.0,
+        "usage": {
+          "prompt_tokens": 130,
+          "completion_tokens": 258,
+          "total_tokens": 388,
+          "prompt_tokens_details": {
+            "cached_tokens": 0,
+            "prefix_tokens": 0,
+            "state_source": null,
+            "lost_state": false,
+            "reuse_end": "nothing_matched",
+            "reuse_end_tokens": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 126
+          }
+        },
+        "hits": null
+      },
+      "coding": {
+        "pass": false,
+        "finish_reason": "stop",
+        "ttft_s": 0.482,
+        "elapsed_s": 6.967,
+        "prefill_tps": 404.5,
+        "decode_tps": 110.4,
+        "usage": {
+          "prompt_tokens": 195,
+          "completion_tokens": 716,
+          "total_tokens": 911,
+          "prompt_tokens_details": {
+            "cached_tokens": 0,
+            "prefix_tokens": 0,
+            "state_source": null,
+            "lost_state": false,
+            "reuse_end": "nothing_matched",
+            "reuse_end_tokens": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 333
+          }
+        },
+        "hits": null
+      },
+      "tool_calls": {
+        "pass": true,
+        "finish_reason": "tool_calls",
+        "ttft_s": 0.604,
+        "elapsed_s": 2.085,
+        "prefill_tps": 560.9,
+        "decode_tps": 80.4,
+        "usage": {
+          "prompt_tokens": 339,
+          "completion_tokens": 119,
+          "total_tokens": 458,
+          "prompt_tokens_details": {
+            "cached_tokens": 0,
+            "prefix_tokens": 0,
+            "state_source": null,
+            "lost_state": false,
+            "reuse_end": "nothing_matched",
+            "reuse_end_tokens": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 4
+          }
+        },
+        "hits": null
+      },
+      "reasoning_high": {
+        "pass": true,
+        "finish_reason": "stop",
+        "ttft_s": 0.374,
+        "elapsed_s": 3.638,
+        "prefill_tps": 259.4,
+        "decode_tps": 172.5,
+        "usage": {
+          "prompt_tokens": 97,
+          "completion_tokens": 563,
+          "total_tokens": 660,
+          "prompt_tokens_details": {
+            "cached_tokens": 0,
+            "prefix_tokens": 0,
+            "state_source": null,
+            "lost_state": false,
+            "reuse_end": "nothing_matched",
+            "reuse_end_tokens": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 207
+          }
+        },
+        "hits": null
+      },
+      "long_16k_recall": {
+        "pass": true,
+        "finish_reason": "stop",
+        "ttft_s": 8.671,
+        "elapsed_s": 9.905,
+        "prefill_tps": 2321.8,
+        "decode_tps": 109.4,
+        "usage": {
+          "prompt_tokens": 20132,
+          "completion_tokens": 135,
+          "total_tokens": 20267,
+          "prompt_tokens_details": {
+            "cached_tokens": 0,
+            "prefix_tokens": 0,
+            "state_source": null,
+            "lost_state": false,
+            "reuse_end": "nothing_matched",
+            "reuse_end_tokens": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 59
+          }
+        },
+        "hits": 5
+      },
+      "sustained_decode": {
+        "pass": true,
+        "finish_reason": "length",
+        "ttft_s": 0.341,
+        "elapsed_s": 4.581,
+        "prefill_tps": 184.6,
+        "decode_tps": 120.8,
+        "usage": {
+          "prompt_tokens": 63,
+          "completion_tokens": 512,
+          "total_tokens": 575,
+          "prompt_tokens_details": {
+            "cached_tokens": 0,
+            "prefix_tokens": 0,
+            "state_source": null,
+            "lost_state": false,
+            "reuse_end": "nothing_matched",
+            "reuse_end_tokens": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 0
+          }
+        },
+        "hits": null
+      }
+    }
+  },
+  {
+    "label": "thinkingcap-iq4xs",
+    "model": "bartowski/bottlecapai_ThinkingCap-Qwen4-35B-A3B-GGUF:IQ4_XS",
+    "extra_args": [
+      "--max-memory",
+      "14G",
+      "--max-context",
+      "256K",
+      "--kv-format",
+      "nvfp4"
+    ],
+    "load_s": 10.04,
+    "summary": {
+      "passed": 4,
+      "total": 5,
+      "avg_decode_tps": 83.8,
+      "sustained_decode_tps": 82.0,
+      "long_16k_prefill_tps": 2255.5,
+      "long_16k_decode_tps": 86.8,
+      "long_16k_hits": 5,
+      "rss_load_gib": 2.36,
+      "rss_bench_gib": 2.37,
+      "swap_after": "total = 7168.00M  used = 5855.62M  free = 1312.38M  (encrypted)",
+      "mem_free_after": "System-wide memory free percentage: 17%"
+    },
+    "tests": {
+      "json_schema": {
+        "pass": true,
+        "finish_reason": "stop",
+        "ttft_s": 0.713,
+        "elapsed_s": 2.233,
+        "prefill_tps": 182.4,
+        "decode_tps": 87.5,
+        "usage": {
+          "prompt_tokens": 130,
+          "completion_tokens": 133,
+          "total_tokens": 263,
+          "prompt_tokens_details": {
+            "cached_tokens": 0,
+            "prefix_tokens": 0,
+            "state_source": null,
+            "lost_state": false,
+            "reuse_end": "nothing_matched",
+            "reuse_end_tokens": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 0
+          }
+        },
+        "hits": null
+      },
+      "coding": {
+        "pass": false,
+        "finish_reason": "length",
+        "ttft_s": 0.719,
+        "elapsed_s": 11.446,
+        "prefill_tps": 271.2,
+        "decode_tps": 83.9,
+        "usage": {
+          "prompt_tokens": 195,
+          "completion_tokens": 900,
+          "total_tokens": 1095,
+          "prompt_tokens_details": {
+            "cached_tokens": 0,
+            "prefix_tokens": 0,
+            "state_source": null,
+            "lost_state": false,
+            "reuse_end": "nothing_matched",
+            "reuse_end_tokens": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 493
+          }
+        },
+        "hits": null
+      },
+      "tool_calls": {
+        "pass": true,
+        "finish_reason": "tool_calls",
+        "ttft_s": 0.882,
+        "elapsed_s": 3.239,
+        "prefill_tps": 384.5,
+        "decode_tps": 50.9,
+        "usage": {
+          "prompt_tokens": 339,
+          "completion_tokens": 120,
+          "total_tokens": 459,
+          "prompt_tokens_details": {
+            "cached_tokens": 0,
+            "prefix_tokens": 0,
+            "state_source": null,
+            "lost_state": false,
+            "reuse_end": "nothing_matched",
+            "reuse_end_tokens": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 5
+          }
+        },
+        "hits": null
+      },
+      "reasoning_high": {
+        "pass": true,
+        "finish_reason": "stop",
+        "ttft_s": 0.541,
+        "elapsed_s": 6.378,
+        "prefill_tps": 179.5,
+        "decode_tps": 114.6,
+        "usage": {
+          "prompt_tokens": 97,
+          "completion_tokens": 669,
+          "total_tokens": 766,
+          "prompt_tokens_details": {
+            "cached_tokens": 0,
+            "prefix_tokens": 0,
+            "state_source": null,
+            "lost_state": false,
+            "reuse_end": "nothing_matched",
+            "reuse_end_tokens": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 185
+          }
+        },
+        "hits": null
+      },
+      "long_16k_recall": {
+        "pass": true,
+        "finish_reason": "stop",
+        "ttft_s": 8.926,
+        "elapsed_s": 10.458,
+        "prefill_tps": 2255.5,
+        "decode_tps": 86.8,
+        "usage": {
+          "prompt_tokens": 20132,
+          "completion_tokens": 133,
+          "total_tokens": 20265,
+          "prompt_tokens_details": {
+            "cached_tokens": 0,
+            "prefix_tokens": 0,
+            "state_source": null,
+            "lost_state": false,
+            "reuse_end": "nothing_matched",
+            "reuse_end_tokens": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 57
+          }
+        },
+        "hits": 5
+      },
+      "sustained_decode": {
+        "pass": true,
+        "finish_reason": "length",
+        "ttft_s": 0.514,
+        "elapsed_s": 6.76,
+        "prefill_tps": 122.6,
+        "decode_tps": 82.0,
+        "usage": {
+          "prompt_tokens": 63,
+          "completion_tokens": 512,
+          "total_tokens": 575,
+          "prompt_tokens_details": {
+            "cached_tokens": 0,
+            "prefix_tokens": 0,
+            "state_source": null,
+            "lost_state": false,
+            "reuse_end": "nothing_matched",
+            "reuse_end_tokens": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 0
+          }
+        },
+        "hits": null
+      }
+    }
+  }
+]
