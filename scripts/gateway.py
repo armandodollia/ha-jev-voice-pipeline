@@ -273,10 +273,14 @@ def prepare(body, m):
         body["reasoning_budget_tokens"] = int(m["reasoningBudget"])
     if m.get("minMaxTokens"):
         floor = int(m["minMaxTokens"])
-        if "max_completion_tokens" in body and int(body["max_completion_tokens"] or 0) < floor:
-            body["max_completion_tokens"] = floor
-        elif "max_tokens" in body and int(body["max_tokens"] or 0) < floor:
-            body["max_tokens"] = floor
+        for key in ("max_completion_tokens", "max_tokens"):
+            val = body.get(key)
+            if val is not None:
+                try:
+                    if int(val) < floor:
+                        body[key] = floor
+                except (TypeError, ValueError):
+                    pass
     if m.get("experimentalSpeedProjection") or m.get("experimental_speed_projection"):
         body["experimental_speed_projection"] = True
     if m.get("chatOnly"):
@@ -465,9 +469,12 @@ async def ha_payload_loop(app):
                                         timeout=120)
             if r.returncode != 0:
                 log(f"payload rebuild failed: {r.stderr.decode(errors='replace')[-300:]}")
-            app["ha_payload"] = json.loads(HA_PAYLOAD.read_text(encoding="utf-8"))
         except Exception as e:
             log(f"payload rebuild error: {e!r}")
+        try:
+            app["ha_payload"] = json.loads(HA_PAYLOAD.read_text(encoding="utf-8"))
+        except Exception as e:
+            log(f"payload load error: {e!r}")
         await asyncio.sleep(float(REWARM["rebuildEverySec"]))
 
 
@@ -490,6 +497,10 @@ async def chat(request):
     except Exception:
         return err(400, "body must be JSON", "invalid_request_error")
     mid = str(body.get("model", "")).split("/", 1)[-1]     # tolerate "<provider>/<model>"
+    if mid not in MODELS and mid in ("", "home"):
+        fallback_mid = GW.get("defaultModel") or ("qwen4-35b-a3b" if "qwen4-35b-a3b" in MODELS else next(iter(MODELS), ""))
+        if fallback_mid in MODELS:
+            mid = fallback_mid
     m = MODELS.get(mid)
     if not m:
         return err(404, f"unknown model {mid!r}; choose one of: {', '.join(MODELS)}", "invalid_request_error")
