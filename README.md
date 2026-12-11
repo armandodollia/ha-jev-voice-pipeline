@@ -1,843 +1,648 @@
-# Home LLM GPU kit
+# Home LLM GPU Kit
 
-[Benchmark results by model, runtime, and machine](docs/BENCHMARKS.md).
+[Benchmarks](docs/BENCHMARKS.md) · [Choose an Engine](#choose-an-engine) · [Quick Start](#1-install-on-the-pc) · [Multi-Machine Cluster](#5-multi-machine-cluster) · [Model Gateway](#6-model-gateway) · [Clients](#7-clients-opencode-t3-code-hermes)
 
-Run a local LLM and voice stack for Home Assistant on a Windows gaming PC with an NVIDIA GPU, and use it from
-Home Assistant's Assist and from a Pebble watch, at home or away (over Tailscale). The model steps down
-automatically as games, streams or other GPU jobs need video memory, so the GPU stays usable. Optionally a second
-GPU PC takes over the LLM and Whisper while you game (see [Multiple PCs](#multiple-pcs-worker-takes-over-while-you-game)).
+Run a local AI and voice stack across a Windows gaming PC, an optional second GPU worker, and an Apple Silicon Mac, wired into Home Assistant Assist, a Pebble watch, and coding agents (OpenCode, T3 Code, Hermes) over Tailscale. On the gaming PC, the VRAM supervisor unloads models automatically when a game or Apollo stream starts so the GPU stays responsive without driver resets.
+
+## Current 3-Machine Stack (December 2026)
+
+```mermaid
+flowchart LR
+    subgraph Clients["Clients (LAN and Tailscale)"]
+        HA["Home Assistant (homellm_assist + Wyoming)"]
+        Watch["Pebble Watch (Wristotle)"]
+        Agents["OpenCode and T3 Code"]
+        Hermes["Hermes (Desktop and Remote ACP)"]
+    end
+
+    subgraph Entry["Entry Points (RTX 4090 Desktop)"]
+        Router["router.py (8080 LLM, 8082 Jev, 10300 STT, 10200 TTS)"]
+        Relay["ha_relay.py and speech_api.py (Tailscale 443 and 8443)"]
+        GW["gateway.py (8090 / Tailscale 8446, per-machine keys)"]
+    end
+
+    subgraph Compute["3-Machine Compute Cluster"]
+        PC4090["RTX 4090 Desktop (basalt_ada 0.5.7: Qwen4 1M, Qwen4 Swarm 6x, Swift 128K)"]
+        MacM5["Apple M5 Pro MacBook Pro (Splash 1.8.0: Qwen4 IQ3_XXS + DFlash2, 256K)"]
+        PC3080["RTX 3080 Worker (llama.cpp Jev: Gemma 4 E4B/12B, Whisper STT, Piper TTS)"]
+    end
+
+    HA --> Router
+    Watch --> Relay
+    Relay --> Router
+    Agents --> GW
+    Hermes --> GW
+
+    Router --> PC4090
+    Router --> PC3080
+    GW --> PC4090
+    GW --> MacM5
+    GW --> PC3080
+```
+
+| Machine | Engine & Active Models | Role & Availability |
+|---|---|---|
+| **RTX 4090 Desktop** (24 GB VRAM, 64 GB RAM, Windows) | [`basalt_ada` 0.5.7](docs/engines/basalt-ada.md): `ThinkingCap-Qwen4-35B-A3B-IQ4_XS-MTP` at 1M context (`qwen4-35b-a3b`), 6-slot 256K parallel batching (`qwen4-35b-a3b-swarm`, `G=8` decode fix), on-demand `Swift-FN-IQ3_S` (`qwen3.8-flash-next`, 128K), and `qwen4-cleanup` (`low` effort, `minMaxTokens: 512`) for keyboard dictation cleanup | Primary coding, agent, swarm, and cleanup node. Unloads automatically when a game or Apollo stream starts |
+| **Apple M5 Pro MacBook Pro** (20-core GPU, 24 GB unified RAM, macOS) | [`Splash 1.8.0`](docs/engines/splash.md): `ThinkingCap-Qwen4-35B-A3B-GGUF:IQ3_XXS` + `incoai/Qwen4-35B-A3B-DFlash2` (`qwen4-m5-pro`, 256K context, `--max-memory 14G`, `--kv-format nvfp4`, `--idle-release 10m`) | Independent external backend behind `gateway.py`. Runs in parallel with the 4090 and 3080, releases RAM after 10 min idle, and wakes in ~1 to 8 s on demand |
+| **RTX 3080 Worker** (10 GB VRAM, 32 GB RAM, Windows) | `llama.cpp` Jev: `Gemma 4 E4B QAT` decisions (`143/143`, 144 ms median / 167 ms p95 live), `Gemma 4 12B` chat (`gemma-3080` / `gemma-worker`), Wyoming Whisper STT, and Piper TTS | Dedicated Home Assistant decision and voice node, plus short-chat fallback while the 4090 games |
+
+### Core Services
 
 | Piece | What it does | Port |
 |---|---|---|
-| **llama-server** ([thecodacus/llama.cpp `parallel-decision`](https://github.com/thecodacus/llama.cpp/tree/parallel-decision)) | OpenAI-compatible chat API with tool calling for Assist, plus Jev-mode `POST /v1/decision` (answers enum/boolean questions in one forward pass, with probabilities) | 8080 |
-| **VRAM tier supervisor** | Keeps one model loaded under a fixed name (`home`) and steps it down, or unloads it and Whisper, as other programs need GPU memory | – |
-| **Whisper** (Wyoming, GPU) | Speech-to-text for Assist, biased toward your Home Assistant device names | 10300 |
-| **Piper** (Wyoming, CPU) | Text-to-speech for Assist | 10200 |
-| **Speech API** | OpenAI-style `/v1/audio/transcriptions` + `/v1/audio/speech` in front of Whisper/Piper, for the watch | 10310 |
-| **Router** (multi-PC only) | On the main PC, keeps the public LLM and Whisper ports and forwards each connection to the main PC or a worker PC; wakes workers with Wake-on-LAN | 8080, 10300 (public), 8079 (workers) |
-| **Assist relay** | Runs Home Assistant `/api/conversation/process` calls and OpenAI `/v1/chat/completions` calls through your **Assist pipeline**, for apps that can't choose an agent (Wristotle's HA commands and Ask Agent) | 10320 (localhost) |
-
-Default VRAM tiers (edit `llm.tiers` in `config.json`). "Other programs" means everything on the GPU except
-the kit's own llama-server and Whisper: games, the stream encoder, the desktop, training jobs.
-
-| Tier | Other programs use | Runs | VRAM (measured, RTX 4090) |
-|---|---|---|---|
-| `full` | under 10 GB | Gemma 4 12B UD-Q4_K_XL + Whisper | ~10 GB + ~1.4 GB |
-| `small` | 10–14.5 GB | Qwen3.5 4B UD-Q4_K_XL + Whisper | ~5 GB + ~1.4 GB |
-| `voice` | 14.5–19 GB | Whisper only (no LLM) | ~1.4 GB |
-| `none` | 19 GB or more | nothing | 0 |
-
-The supervisor reads each process's GPU memory from Windows' performance counters every 5 s. It steps down at
-once, and steps up only after other programs have stayed 1.5 GB under the tier's limit for 90 s and the bigger
-tier fits. A swap interrupts the LLM for ~2–6 s. Whisper runs as `int8_float16` (`voice.computeType`).
-
-**No model loads while a game or stream runs.** During a game the supervisor only unloads. The smaller tier's
-model, upgrades and crash restarts of llama-server or Whisper all wait until the game or stream ends. On an
-RTX 4090, loading a model mid-game caused GPU driver resets (TDR) 9–16 s after the load started. Outside games, a
-downgrade unloads at once and loads the smaller model 60 s later (`llm.downgradeLoadDelaySec`). Turn this off with
-`llm.noLoadsDuringActivity: false`.
-
-**Picking the limits.** A tier's limit = card VRAM − what that tier uses − a safety margin. The margin is free memory
-a game can grow into in the seconds before the supervisor notices and unloads. Running out doesn't crash the game:
-Windows pages the overflow to system RAM, which shows up as stutter and low-detail textures. The defaults leave
-about 3 GB at each limit on a 24 GB card (full: 24 − 11.4 − 10 ≈ 2.6 GB; small: 24 − 6.4 − 14.5 ≈ 3 GB;
-voice: 24 − 1.4 − 19 ≈ 3.6 GB). Scale them down for smaller cards.
-
-**Game start.** Many games size their texture pool from the VRAM free *at launch* and don't grow it later. So when
-a game or stream starts, the supervisor drops at once to `llm.activityMaxTier` (default `small`). With
-`noLoadsDuringActivity` on, that means Gemma unloads and nothing loads until the game ends, so the game launches
-with the memory free. While it runs, VRAM is checked every `llm.activityPollSec` (2 s) instead of every 5 s.
-
-**Bigger setups.** The same supervisor scales up to the setup we run now (November 2026):
-
-| Machine | Runs | Used by |
-|---|---|---|
-| Main PC: RTX 4090 24 GB, 64 GB RAM | Swift 1.5 Flash-Next 125B MoE at 256K context while idle ([Big MoE tier](#big-moe-tier-strata-basalt-or-hotrod)); the 4B fallback and local Whisper while gaming | coding agents (OpenCode / T3 Code), Hermes, Assist questions |
-| Worker PC: RTX 3080 10 GB | Gemma 4 12B with Jev decisions, Whisper and Piper ([Multiple PCs](#multiple-pcs-worker-takes-over-while-you-game)) | Assist's fast path, voice, small chats while the 4090 games |
-| Model gateway on the main PC | one API key per machine, holds requests while the 4090 games ([Model gateway](#model-gateway-one-key-for-every-model-and-mode)) | laptops, Hermes, OpenCode ([Client templates](#client-templates-opencode-hermes-t3-code)) |
-
-## Choose an engine
-
-The big model (Swift 1.5 / Qwen3.8-Flash-Next, a 125B mixture-of-experts model, or a model of that class) needs an engine
-that keeps the experts outside VRAM. The kit supports four. Pick by GPU generation and RAM, then follow that engine's page.
-
-| Your GPU | RAM | Engine | Decode speed | Max context | OS | Kit support |
-|---|---|---|---|---|---|---|
-| **RTX 50 / Blackwell** (sm_120) | enough for the experts (≈ 64 GB with a 16 GB card for IQ3_S) | [**Basalt**](docs/engines/basalt.md) | IQ3_S 137–187 tok/s on an RTX 5060 Ti / 5080 16 GB, ~375 on an RTX 5090 (*their hardware*, Basalt community runs) | 262K | Windows, Linux (Basalt tests on Linux) | `strata.engine` `basalt`, **untested** (no Blackwell card here) |
-| **RTX 40** (sm_89), 24 GB | 64 GB | [**basalt_ada**](docs/engines/basalt-ada.md) (fastest; you build it) | 146 tok/s IQ3_S near empty, 125 at 244K (*ours*, RTX 4090) | **256K** (direct NVMe parking) | Windows (tested), Linux untested | `basalt`, tested |
-| **RTX 40** (or any card Strata supports) | 64 GB | [**Strata**](docs/engines/strata.md) (easiest; prebuilt) | 105–140 tok/s IQ3_XXS (*ours*, RTX 4090) | 128K | Windows, Linux, macOS | `strata` (default), tested |
-| **≤ 12–16 GB VRAM, or < 64 GB RAM** | 30 GB+ and an NVMe with ~137 GB free | [**Strata-HotRod**](docs/engines/hotrod.md) | IQ3_S 50–70 tok/s on short answers, 34–45 on long conversations (*their hardware*: RTX 3060 12 GB, 30 GB RAM) | 131K; 262K fits | **Linux only** | `hotrod`: a remote backend through the gateway, **untested** |
-| **Anything else** (RTX 20/30, AMD Radeon, Intel Arc, Apple Silicon) | see Strata's model table | [**Strata**](docs/engines/strata.md) | Strata's [community benchmarks](https://github.com/Niko1221/Strata/blob/main/docs/COMMUNITY_BENCHMARKS.md) | per model | Windows, Linux, macOS | `strata` on Windows NVIDIA; the kit's scripts are Windows-only |
-
-- *Ours* = measured on this kit's RTX 4090 + 64 GB PC. *Theirs* = the engine's own README or community results, not
-  re-measured here.
-- An RTX 40 card with 16 GB or less: basalt_ada is untested there; use Strata, or HotRod on Linux if RAM is short.
-- Every engine needs [Jev decisions on a worker](#jev-decisions-on-a-worker): none has `/v1/decision`.
-- Setup for all of them: [Big MoE tier](#big-moe-tier-strata-basalt-or-hotrod).
-
-Inspired by Codacus' video [*Can You Run Any LLM in Jev Mode Using llama.cpp?*](https://www.youtube.com/watch?v=bcGO7xre46o).
+| **Big-model engine** (`basalt_ada`, Basalt, Strata, or Splash) | Serves Qwen4 35B-A3B (1M / 6-slot 256K) and Swift Flash-Next 125B MoE for agents and chat | 8081 (local) / 8095 (remote) |
+| **llama-server** ([thecodacus/llama.cpp `parallel-decision`](https://github.com/thecodacus/llama.cpp/tree/parallel-decision)) | OpenAI-compatible chat API plus Jev-mode `POST /v1/decision` (enum/boolean answers with probabilities in one forward pass) | 8080 |
+| **VRAM tier supervisor** (`scripts/homellm.ps1`) | Keeps the best fitting model loaded under `home` and steps down or unloads as games or GPU jobs need VRAM | - |
+| **Router** (`scripts/router.py`, multi-PC) | Owns the public LLM, Jev decision, Whisper, and Piper ports, forwards connections to the 4090 or 3080, applies the E4B decision profile, and wakes workers with Wake-on-LAN | 8080, 8082, 10300, 10200 (public), 8079 (control) |
+| **Model gateway** (`scripts/gateway.py`) | Single authenticated OpenAI-compatible endpoint routing across the 4090, M5 Pro, and 3080 with per-machine keys, gaming request hold, and HA decision cache re-warm | 8090 (Tailscale HTTPS 8446) |
+| **Whisper & Piper** (Wyoming) | GPU speech-to-text (biased with HA entity names) and CPU text-to-speech for Assist | 10300 (STT), 10200 (TTS) |
+| **Speech API & Assist relay** | OpenAI `/v1/audio/*` wrapper for Whisper/Piper and Assist pipeline relay for Wristotle on Pebble | 10310 (HTTPS 443), 10320 (HTTPS 8443) |
 
 ---
 
-## What you need
+## Choose an Engine
 
-**On the GPU PC (Windows 10/11):**
+Pick the big-model engine that matches your hardware and OS, then follow its dedicated guide. Full side-by-side numbers live in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
-| | |
-|---|---|
-| NVIDIA GPU + driver | default build targets RTX 40 (`cudaArch` `89`); use `86` for RTX 30, `120` for RTX 50 |
-| [Visual Studio 2022](https://visualstudio.microsoft.com/downloads/) | workload *Desktop development with C++* (to build llama-server) |
-| [CUDA Toolkit 12.x](https://developer.nvidia.com/cuda-downloads) | |
-| [Python 3.12](https://www.python.org/downloads/) (3.10–3.13 work) | for the voice services; found via `py`, pyenv-win or a standard install |
-| [Tailscale](https://tailscale.com/download/windows) | optional: remote access and HTTPS for the watch (`winget install Tailscale.Tailscale`) |
-| [Apollo](https://github.com/ClassicOldSong/Apollo) or [Sunshine](https://github.com/LizardByte/Sunshine) | optional: stream detection |
-| ~25 GB free disk | models, build, Python environments |
+| Hardware | RAM | Engine | Measured / Reported Speed | Max Context | OS | Kit Integration |
+|---|---|---|---|---|---|---|
+| **RTX 40 (sm_89), 24 GB** | 64 GB | [**basalt_ada**](docs/engines/basalt-ada.md) (our 4090 default, source build) | **246.5 tok/s** Qwen4 1M (7/7 strict), **306-328 tok/s** local 6-slot swarm, **146 tok/s** Swift IQ3_S (*ours*, RTX 4090) | **1M** (Qwen4), **256K** (6x swarm / Swift NVMe park) | Windows (tested), Linux untested | `strata.engine = "basalt"`, tested |
+| **Apple Silicon (24 GB+ unified)** | 24 GB+ unified | [**Splash 1.8.0**](docs/engines/splash.md) (our M5 Pro node, Homebrew) | **120.8 tok/s** sustained, **109.4 tok/s** at 20K, **5/5** pass on Qwen4 `IQ3_XXS` + DFlash2 (*ours*, M5 Pro 20-core) | **256K** (`nvfp4` KV, 14G cap, 10m idle release) | macOS 26+ (arm64) | External backend via `gateway.py` (`qwen4-m5-pro`), tested |
+| **RTX 50 / Blackwell (sm_120)** | ~64 GB+ for experts | [**Basalt**](docs/engines/basalt.md) (prebuilt or source) | IQ3_S 137-187 tok/s on RTX 5060 Ti / 5080 16 GB, ~375 on RTX 5090 (*their hardware*, Basalt community) | 262K | Windows, Linux | `strata.engine = "basalt"`, **untested** (no Blackwell card here) |
+| **RTX 20/30/40/50, AMD, Intel, Mac** | see Strata table | [**Strata**](docs/engines/strata.md) (prebuilt default) | 105-140 tok/s Swift IQ3_XXS (*ours*, RTX 4090), see [community benchmarks](https://github.com/Niko1221/Strata/blob/main/docs/COMMUNITY_BENCHMARKS.md) | 128K (Swift) | Windows, Linux, macOS | `strata.engine = "strata"`, tested on Windows NVIDIA |
+| **<= 12-16 GB VRAM or < 64 GB RAM** | 30 GB+ and ~137 GB free NVMe | [**Strata-HotRod**](docs/engines/hotrod.md) (3-tier VRAM/RAM/NVMe) | IQ3_S 50-70 tok/s short, 34-45 tok/s long (*their hardware*, RTX 3060 12 GB, 30 GB RAM) | 131K (262K fits) | **Linux only** | External backend via `gateway.py` (`hotrod`), **untested** |
 
-**Home Assistant:** 2025.x or newer with [HACS](https://hacs.xyz/).
+- *Ours* means measured directly on this repo's RTX 4090, RTX 3080, or M5 Pro hardware. *Theirs* means reported by the upstream project or community.
+- None of the five big-model engines implements `/v1/decision`. Keep [Jev decisions on a worker](#jev-decisions-on-a-worker) (or on a local `llama-server` tier in a single-PC setup).
 
-**For the Pebble watch (Android phone):**
+---
 
-| App | Where | Why |
-|---|---|---|
-| **Pebble app** (Core Devices) or **microPebble** | Google Play / their site | pairs the watch with the phone |
-| **Wristotle Companion** | [F-Droid](https://f-droid.org/en/packages/com.lazydevs.wristotle/) or [Codeberg releases](https://codeberg.org/wristotle/wristotle-companion/releases) | turns the watch's dictation button into voice commands |
-| **Wristotle watch app** | [rePebble store](https://apps.repebble.com/wristotle_6a0e71faced0bb000943bc90) or [Rebble store](https://apps.rebble.io/en_US/application/6a0e71faced0bb000943bc90) | the watch side of Wristotle |
-| **Tailscale** | Google Play | reach the PC from anywhere |
+## VRAM Tiering, TDR Protection, and Gaming
 
-Spoken replies on the watch need a watch with a speaker (Pebble Time 2, Pebble Round 2).
+On a single Windows PC (before adding a big-model tier or a second worker), `scripts/homellm.ps1` manages `llama-server` and Whisper across four default VRAM tiers (`llm.tiers` in `config.json`). "Other programs" means everything on the GPU except the kit's own services (games, stream encoders, desktop apps, training runs).
+
+| Tier | Other programs use | Runs | Measured VRAM (RTX 4090) |
+|---|---|---|---|
+| `full` | under 10 GB | Gemma 4 12B UD-Q4_K_XL + Whisper | ~10 GB + ~1.4 GB |
+| `small` | 10 to 14.5 GB | Qwen3.5 4B UD-Q4_K_XL + Whisper | ~5 GB + ~1.4 GB |
+| `voice` | 14.5 to 19 GB | Whisper only (no LLM) | ~1.4 GB |
+| `none` | 19 GB or more | nothing | 0 |
+
+The supervisor polls per-process GPU memory from Windows performance counters every 5 s. It downgrades immediately when other programs cross a limit, and only upgrades after usage stays 1.5 GB under the limit for 90 s (`llm.upgradeDelaySec`). Whisper uses `int8_float16` (`voice.computeType`).
+
+**Picking limits:** set each tier's `maxOthersMiB` to `card VRAM - tier footprint - safety margin`. Leaving ~3 GB of margin on a 24 GB card gives games room to allocate memory before the supervisor steps down without paging textures to system RAM. Scale these limits down for smaller cards.
+
+### Gaming and Unloading
+
+- **No model loads while a game or stream runs (`llm.noLoadsDuringActivity: true`):** loading a model mid-game on an RTX 4090 caused Windows GPU driver resets (TDR) 9 to 16 s into the load. While a game or Apollo/Sunshine stream is active, the supervisor only unloads. Smaller fallback loads, upgrades, and crash restarts wait until the game ends. Outside games, a downgrade unloads immediately and waits `llm.downgradeLoadDelaySec` (60 s) before loading the smaller tier.
+- **Game-start drop (`llm.activityMaxTier`):** many games size their texture pool from free VRAM at launch. The moment a game or stream starts, the supervisor drops straight to `activityMaxTier` (default `small`) and polls every `llm.activityPollSec` (2 s). With `noLoadsDuringActivity` enabled, the active model unloads immediately (measured: Strata 23.7 GB -> 0.95 GB in 6 s, Basalt gone within 12 s) and nothing loads until the game closes.
+- **What happens to requests mid-game:** Home Assistant voice and decisions continue on the RTX 3080 worker through `router.py`. Through `gateway.py`, short non-tool chats fall back to Gemma on the 3080, agent/tool requests for the 4090 wait cleanly in the hold queue (`whenDown: "hold"`), and `qwen4-m5-pro` on the MacBook Pro keeps serving normally. If the worker's Whisper disappears mid-game, local Whisper (~1.4 GB) starts on the 4090 so voice keeps working.
+
+### Long GPU Jobs
+
+The supervisor treats training runs like games and steps the LLM down as training allocates VRAM. If a training script calls `home` as a teacher model, a silent step-down from a big model to a 4B model will degrade generated data. Pin the tier while the job runs:
+
+```powershell
+.\status.ps1 -Mode full    # pin Gemma + Whisper (VRAM checks paused)
+.\status.ps1 -Mode auto    # return to automatic tiers
+```
+
+While pinned on a 24 GB card, Gemma (~10 GB) + Whisper (~1.4 GB) + desktop (~1 to 2 GB) leaves ~11 GB free. Data generators can also read `state\status.json` before each batch and pause whenever `tier` changes.
 
 ---
 
 ## 1. Install on the PC
 
+### Prerequisites
+
+**GPU PC (Windows 10/11):**
+
+| Requirement | Notes |
+|---|---|
+| NVIDIA GPU + driver | Default build targets RTX 40 (`cudaArch` `89`). Use `86` for RTX 30 or `120` for RTX 50 |
+| [Visual Studio 2022](https://visualstudio.microsoft.com/downloads/) | Workload *Desktop development with C++* (builds `llama-server`) |
+| [CUDA Toolkit 12.x](https://developer.nvidia.com/cuda-downloads) | CUDA 13 is also required for Basalt / `basalt_ada` |
+| [Python 3.12](https://www.python.org/downloads/) (3.10 to 3.13) | Used by voice services, router, and gateway |
+| [Tailscale](https://tailscale.com/download/windows) | Optional: remote access and HTTPS certificates for watch and clients (`winget install Tailscale.Tailscale`) |
+| [Apollo](https://github.com/ClassicOldSong/Apollo) or [Sunshine](https://github.com/LizardByte/Sunshine) | Optional: stream detection hooks |
+| ~25 GB free disk | Base build, Python venvs, and starter models (add ~31.5 to 120 GB for Basalt/Swift packs) |
+
+**Home Assistant:** 2025.x or newer with [HACS](https://hacs.xyz/).
+
+**Pebble watch (Android phone):**
+
+| App | Source | Role |
+|---|---|---|
+| **Pebble app** (Core Devices) or **microPebble** | Google Play / vendor site | Pairs the watch with the phone |
+| **Wristotle Companion** | [F-Droid](https://f-droid.org/en/packages/com.lazydevs.wristotle/) or [Codeberg releases](https://codeberg.org/wristotle/wristotle-companion/releases) | Turns watch dictation into voice commands |
+| **Wristotle watch app** | [rePebble store](https://apps.repebble.com/wristotle_6a0e71faced0bb000943bc90) or [Rebble store](https://apps.rebble.io/en_US/application/6a0e71faced0bb000943bc90) | Watch client |
+| **Tailscale** | Google Play | Connects phone to the tailnet |
+
+Spoken replies on the watch require a model with a speaker (Pebble Time 2, Pebble Round 2).
+
+### Run the Installer
+
 ```powershell
-# in an elevated PowerShell, inside this folder
+# In an elevated PowerShell inside this folder
 Set-ExecutionPolicy -Scope Process Bypass
 .\install.ps1 -CheckOnly      # creates config.json, checks prerequisites, changes nothing
-notepad config.json           # set homeAssistant.url; review the tailscale section
-.\install.ps1                 # build (15-30 min), models, voice, startup tasks, firewall, Tailscale
+notepad config.json           # set homeAssistant.url and review tailscale settings
+.\install.ps1                 # builds llama-server (15-30 min), downloads models, sets up voice, tasks, firewall, Tailscale
 ```
 
-Safe to re-run. Switches: `-SkipVoice`, `-SkipBuild`, `-Rebuild`, `-SkipModels`, `-SkipApollo`, `-SkipTailscale`,
-`-SkipTasks`, `-NoTokenPrompt`.
+`install.ps1` is safe to re-run. Useful switches: `-SkipVoice`, `-SkipBuild`, `-Rebuild`, `-SkipModels`, `-SkipApollo`, `-SkipTailscale`, `-SkipTasks`, `-NoTokenPrompt`.
 
-The installer asks (optionally) for a Home Assistant **long-lived access token**; create it as in step 2.1 below.
-It's saved to `hass_token.txt`, readable only by you, Administrators and SYSTEM, and lets Whisper learn your
-entity/area names, which fixes most misheard device names.
+During setup, you can paste a Home Assistant long-lived access token (see step 3.1). It is saved to `hass_token.txt` (restricted to your user, Administrators, and SYSTEM) so Whisper biases recognition toward your Home Assistant entity and area names.
 
-Day to day:
+Day-to-day commands:
 
 ```powershell
-.\status.ps1              # tier, VRAM, service health, tailnet URLs, recent switches
-.\status.ps1 -Mode full   # pin a tier (full|small|voice|none); -Mode auto returns to automatic tiers
-.\uninstall.ps1           # remove tasks, firewall rules, hooks, tailnet publishing (keeps files)
+.\status.ps1              # current tier, VRAM, service health, tailnet URLs, recent switches
+.\status.ps1 -Mode full   # pin a tier (full|small|voice|none), or -Mode auto to resume automatic control
+.\uninstall.ps1           # removes tasks, firewall rules, hooks, and tailnet routes (keeps files)
 ```
 
-Give the PC a **DHCP reservation** in your router so its LAN address doesn't change.
+Give the PC a **DHCP reservation** in your router so its LAN IP never changes.
 
-### Main settings (`config.json`)
+### Main Settings (`config.json`)
 
 | Setting | Default | Notes |
 |---|---|---|
-| `homeAssistant.url` | `http://homeassistant.local:8123` | LAN address of HA (used by Whisper name hints and the Assist relay) |
-| `llm.tiers[]` | full / small / voice / none | best first: `name`, `maxOthersMiB` (tier allowed while other programs use less), `whisper`, optional `model` |
-| `llm.tiers[].model.repo/file` | Gemma 4 12B / Qwen3.5 4B | any GGUF on Hugging Face; `ctx`, `decisionSeqs`, `chatTemplateKwargs`, `extraArgs` per model |
-| `llm.tiers[].model.chatTemplateKwargs` | `{"enable_thinking": false}` | keep thinking off for voice (thinking makes replies ~4x slower) |
-| `llm.tiers[].remoteStt` | false | tier has no room for local Whisper: allowed only while a worker's Whisper is healthy (see [Bigger model with a worker doing speech](#bigger-model-with-a-worker-doing-speech)) |
-| `llm.tiers[].upgradeMarginMiB` | `vram.upgradeMarginMiB` | per-tier upgrade margin (a tight top tier needs a smaller one) |
-| `llm.upgradeDelaySec` | 90 | how long other programs' usage must stay low before a bigger tier loads |
-| `llm.downgradeLoadDelaySec` | 60 | outside games: wait this long after a downgrade's unload before loading the smaller model |
-| `llm.noLoadsDuringActivity` | true | while a game/stream runs, only unload; loads, upgrades and crash restarts wait until it ends |
-| `llm.activityMaxTier` | `small` | best tier allowed while a game/stream runs, applied as it starts (`""` = no cap) |
-| `llm.activityPollSec` | 2 | VRAM check interval while a game/stream runs |
-| `vram.upgradeMarginMiB` / `headroomMiB` | 1536 / 1024 | upgrade only this far under a tier's limit / keep this much free |
-| `voice.computeType` | `int8_float16` | Whisper precision (`float16` uses about twice the VRAM) |
-| `llm.cudaArch` | 89 | GPU generation for the build |
-| `voice.whisperModel` / `language` | `large-v3-turbo` / `en` | |
-| `voice.piperVoice` | `en_US-hfc_female-medium` | any [Piper voice](https://huggingface.co/rhasspy/piper-voices) |
-| `voice.endpointingSec` | 0.8 | send the transcript after this much silence |
-| `tailscale.*` | see below | |
+| `homeAssistant.url` | `http://homeassistant.local:8123` | LAN address of HA (Whisper hints and Assist relay) |
+| `llm.tiers[]` | full / small / voice / none | Best first: `name`, `maxOthersMiB`, `whisper`, optional `model` or `external` |
+| `llm.tiers[].model.*` | Gemma 4 12B / Qwen3.5 4B | Hugging Face GGUF `repo`/`file`, `ctx`, `decisionSeqs`, `chatTemplateKwargs`, `extraArgs` |
+| `llm.tiers[].model.chatTemplateKwargs` | `{"enable_thinking": false}` | Keep thinking off for voice (thinking slows replies ~4x) |
+| `llm.tiers[].remoteStt` / `remoteDecision` | `false` | Require a healthy worker Whisper or Jev decision backend before loading this tier |
+| `llm.tiers[].upgradeMarginMiB` | `vram.upgradeMarginMiB` | Per-tier hysteresis margin (tight top tiers use a smaller margin) |
+| `llm.upgradeDelaySec` | `90` | Idle time under the VRAM limit before upgrading (300 s recommended for big MoE tiers) |
+| `llm.downgradeLoadDelaySec` | `60` | Outside games, wait time after unloading before loading the smaller tier |
+| `llm.noLoadsDuringActivity` | `true` | Only unload during games/streams to prevent driver TDR resets |
+| `llm.activityMaxTier` | `small` | Immediate cap when a game or stream starts (`""` disables the cap) |
+| `llm.activityPollSec` | `2` | VRAM check interval during games/streams (5 s otherwise) |
+| `vram.upgradeMarginMiB` / `headroomMiB` | `1536` / `1024` | Global upgrade margin and free headroom |
+| `voice.computeType` | `int8_float16` | Whisper precision (`float16` uses roughly double the VRAM) |
+| `llm.cudaArch` | `89` | CUDA compute capability for `llama-server` build |
+| `voice.whisperModel` / `language` | `large-v3-turbo` / `en` | Faster-Whisper model and language |
+| `voice.piperVoice` | `en_US-hfc_female-medium` | Any [Piper voice](https://huggingface.co/rhasspy/piper-voices) |
+| `voice.endpointingSec` | `0.8` | Silence window before finalizing a transcript |
 
 ---
 
-## 2. Tailscale (remote access)
+## 2. Tailscale (Remote Access)
 
-With Tailscale the watch (and any of your devices) reaches the PC from anywhere, and the phone gets real HTTPS
-certificates, which Android apps need. Nothing is exposed to the public internet: the kit uses
-`tailscale serve` (tailnet only), never `funnel`.
+Tailscale gives the watch, laptop, and remote clients valid HTTPS certificates over your private tailnet. Nothing is exposed to the public internet (the kit uses `tailscale serve`, never `funnel`).
 
 ```json
 "tailscale": {
-  "enabled": true,              // false = LAN only; everything below is ignored
-  "login": true,                // log in during install if logged out (prints a login link)
-  "authKeyFile": "",            // or: file containing a Tailscale auth key, for unattended/headless installs
-  "hostname": "",               // optional machine name on the tailnet (default: Windows computer name)
-  "unattended": true,           // stay connected when nobody is signed in to Windows (reboots, headless streaming)
-  "allowTailnetFirewall": true, // allow tailnet addresses (100.64.0.0/10) through the Windows firewall
-  "serve": {                    // HTTPS ports published inside the tailnet (0 = don't publish)
-    "speechApi": 443,           //   https://<pc>.<tailnet>.ts.net/v1        -> watch speech-to-text / text-to-speech
-    "haRelay": 8443,            //   https://<pc>.<tailnet>.ts.net:8443      -> watch Home Assistant commands
-    "llm": 0                    //   e.g. 8444 -> OpenAI-compatible LLM API for other apps
+  "enabled": true,
+  "login": true,
+  "authKeyFile": "",
+  "hostname": "",
+  "unattended": true,
+  "allowTailnetFirewall": true,
+  "serve": {
+    "speechApi": 443,
+    "haRelay": 8443,
+    "llm": 0,
+    "gateway": 8446
   },
-  "advertiseLanRoute": false    // true = make this PC a subnet router for your home LAN (see below)
+  "advertiseLanRoute": false
 }
 ```
 
-What the installer does with it:
+What `install.ps1` configures:
 
-1. Logs the PC in (`tailscale up --unattended`, or with your auth key), sets unattended mode and the hostname.
-2. Adds the tailnet ranges to the kit's firewall rules (`allowTailnetFirewall`).
-3. Publishes the `serve` ports with `tailscale serve --bg --https=<port>`. **HTTPS certificates must be enabled** in
-   the Tailscale admin console (DNS page → *HTTPS Certificates*), with MagicDNS on.
-4. With `advertiseLanRoute`, advertises your LAN (e.g. `192.168.1.0/24`) so tailnet devices can reach Home
-   Assistant and anything else at home. Approve the route in the admin console (Machines → this PC → *Edit route
-   settings*). You don't need this for the watch: the Assist relay already reaches Home Assistant on the LAN.
+1. Runs `tailscale up --unattended` (or uses `authKeyFile`) so the PC stays connected across reboots without interactive login.
+2. Allows `100.64.0.0/10` through the Windows firewall when `allowTailnetFirewall` is enabled.
+3. Publishes each non-zero port in `serve` with `tailscale serve --bg --https=<port>`. Enable **MagicDNS** and **HTTPS Certificates** in the Tailscale admin console (DNS page) first.
+4. Optionally advertises your LAN subnet when `advertiseLanRoute` is true (not required for the watch because the Assist relay reaches HA on the LAN).
 
-`.\status.ps1` prints the tailnet URLs.
+Run `.\status.ps1` to print the live tailnet URLs.
 
-**Phone side:** install Tailscale, sign in to the same tailnet, and set it as **Always-on VPN**
-(Android Settings → Network/Connections → VPN → Tailscale ⚙ → *Always-on VPN*), so the watch works without
-opening the app. If the phone can't resolve `*.ts.net`, set Android **Private DNS** to *Off/Automatic*, or enable
-*Use Tailscale DNS* in the Tailscale app.
+**Phone setup:** install Tailscale, sign into your tailnet, and enable **Always-on VPN** in Android VPN settings. If `*.ts.net` fails to resolve, set Android **Private DNS** to *Off* or *Automatic*, or enable *Use Tailscale DNS* in the Tailscale app.
 
-**Shared tailnet?** Everyone on the tailnet can reach the published services by default. Limit it with a grant in
-the Tailscale policy file, for example (tag the PC `tag:homellm` first; adapt to your policy):
+**Shared tailnets:** restrict published ports with a Tailscale ACL grant (tag the PC `tag:homellm` first):
 
 ```json
 "grants": [
-  { "src": ["you@example.com"], "dst": ["tag:homellm"], "ip": ["443", "8443", "8080", "10200", "10300", "10310"] }
+  { "src": ["you@example.com"], "dst": ["tag:homellm"], "ip": ["443", "8443", "8446", "8080", "10200", "10300", "10310"] }
 ]
 ```
 
 ---
 
-## 3. Home Assistant setup
+## 3. Home Assistant Setup
 
-### 3.1 A user and token for the kit
-1. **Settings → People → Users → Add user**, e.g. `homellm`, *not* an administrator.
-2. Log in as that user → **Profile → Security → Long-lived access tokens → Create token**. Copy it.
-3. Use it for the installer prompt (Whisper name hints) and in Wristotle (step 4.4). One token for both is fine.
+### 3.1 User and Token
 
-### 3.2 Conversation agent (the LLM)
-1. **HACS → ⋮ → Custom repositories** → `https://github.com/skye-harris/hass_local_openai_llm`, type *Integration*.
-   Install **Local OpenAI LLM**, restart Home Assistant.
-2. **Settings → Devices & services → Add integration → Local OpenAI LLM**:
-   server type **llama.cpp**, URL `http://<PC-LAN-IP>:8080/v1`, API key empty.
-3. **Add conversation agent**: model `home`, LLM API **Assist**, *Enable thinking* **off**, *Use loaded model* off,
-   temperature **0.1–0.3**, date/time injection on (keeps the prompt cacheable), history ~5 turns.
-4. Instructions (prompt), a good start for voice with 4–12B models:
+1. **Settings -> People -> Users -> Add user**, e.g. `homellm` (non-administrator).
+2. Sign in as that user -> **Profile -> Security -> Long-lived access tokens -> Create token**.
+3. Use this token during `install.ps1` (Whisper name hints) and in Wristotle (step 4.4).
 
-   ```
-   You are a voice assistant for Home Assistant. Replies are spoken aloud.
-   Answer in one short sentence. Confirm actions directly without explaining how.
-   Plain text only: no markdown, lists, asterisks or emoji.
-   Only say an action happened if the tool call succeeded; if it failed, say "Sorry, I couldn't do that."
-   Never guess a device state.
-   The request comes from speech recognition and may contain misheard words; use the closest matching device or area name.
-   Don't end with a question unless the request is truly ambiguous.
-   Never control: <locks, alarm, garage door>
-   ```
-   HA already adds the tool rules, entity list and live-state instructions; don't repeat them.
+### 3.2 Conversation Agent
 
-> Don't use *Local LLMs* (acon96/home-llm) v0.4.11 on HA 2026.9+: it crashes with
-> `module 'probatio._vol_shim.validators' has no attribute '_WithSubValidators'` before reaching the server.
+1. In HACS (**HACS -> Custom repositories**), add `https://github.com/skye-harris/hass_local_openai_llm` as type *Integration*, install **Local OpenAI LLM**, and restart Home Assistant.
+2. Add integration **Local OpenAI LLM**: server type **llama.cpp**, URL `http://<PC-LAN-IP>:8080/v1`, empty API key.
+3. Add a conversation agent: model `home`, LLM API **Assist**, *Enable thinking* **off**, *Use loaded model* off, temperature **0.1 to 0.3**, date/time injection on (keeps the prompt cacheable), history ~5 turns.
+4. Starter system prompt for 4B to 12B voice models:
 
-### 3.3 Speech-to-text and text-to-speech
-1. **Add integration → Wyoming Protocol** → host `<PC-LAN-IP>`, port `10300` (Whisper).
-2. **Add integration → Wyoming Protocol** again → port `10200` (Piper).
-   Don't run the HA Whisper/Piper add-ons at the same time.
+```text
+You are a voice assistant for Home Assistant. Replies are spoken aloud.
+Answer in one short sentence. Confirm actions directly without explaining how.
+Plain text only: no markdown, lists, asterisks or emoji.
+Only say an action happened if the tool call succeeded; if it failed, say "Sorry, I couldn't do that."
+Never guess a device state.
+The request comes from speech recognition and may contain misheard words; use the closest matching device or area name.
+Don't end with a question unless the request is truly ambiguous.
+Never control: <locks, alarm, garage door>
+```
 
-### 3.4 The voice assistant (pipeline)
-**Settings → Voice assistants → Add assistant** (or edit yours):
-- Conversation agent: the Local OpenAI LLM agent
-- *Prefer handling commands locally*: **on** (simple commands run instantly; the rest go to the LLM)
-- Speech-to-text: faster-whisper, English
-- Text-to-speech: piper, voice `hfc_female` (or any installed)
-- Make it the **preferred** assistant: the watch's commands go to the preferred pipeline.
+Home Assistant already injects tool rules, exposed entities, and live-state guidance, so keep those out of your custom prompt.
 
-### 3.5 Exposed entities
-**Settings → Voice assistants → Expose**: expose only what you control by voice (**under ~30** entities) and give
-tricky ones **aliases** (entity → settings → Aliases). This matters more than the prompt: every exposed entity is
-sent to the model, and Whisper's name hints come from the same list.
+> Do not use *Local LLMs* (`acon96/home-llm`) v0.4.11 on HA 2026.9+: it crashes with `module 'probatio._vol_shim.validators' has no attribute '_WithSubValidators'` before calling the server.
 
-### 3.6 Jev-mode decisions (optional)
-Copy `homeassistant\homellm.yaml` (generated by the installer with your PC's address) to `/config/packages/`, and
-enable packages in `configuration.yaml`:
+### 3.3 Speech-to-Text and Text-to-Speech
+
+1. **Add integration -> Wyoming Protocol** -> host `<PC-LAN-IP>`, port `10300` (Whisper).
+2. **Add integration -> Wyoming Protocol** -> host `<PC-LAN-IP>`, port `10200` (Piper).
+
+Stop the built-in HA Whisper/Piper add-ons so they do not conflict.
+
+### 3.4 Voice Assistant Pipeline
+
+Under **Settings -> Voice assistants**, create or edit your pipeline:
+
+- Conversation agent: your Local OpenAI LLM agent (or `homellm_assist` from step 3.7)
+- *Prefer handling commands locally*: **on**
+- Speech-to-text: `faster-whisper`, English
+- Text-to-speech: `piper`, voice `hfc_female` (or your configured voice)
+- Set it as the **preferred** assistant (the watch relay targets the preferred pipeline)
+
+### 3.5 Exposed Entities
+
+Under **Settings -> Voice assistants -> Expose**, keep exposed entities **under ~30** and add **aliases** for hard-to-hear names. Every exposed entity goes into both the LLM context and Whisper's name hints.
+
+### 3.6 Jev-Mode Decisions
+
+Copy the installer-generated `homeassistant\homellm.yaml` to `/config/packages/` and enable packages in `configuration.yaml`:
 
 ```yaml
 homeassistant:
   packages: !include_dir_named packages
 ```
 
-It adds `script.homellm_decide` (ask multiple-choice questions, get answers + probabilities) and a disabled
-example automation.
+This adds `script.homellm_decide` for multiple-choice automations with probabilities.
 
----
+### 3.7 Decision-First Assist Agent (`homellm_assist`)
 
-### 3.7 Decision-first Assist agent (optional): no hallucinated devices
-`homeassistant\custom_components\homellm_assist` is a conversation agent for your Assist pipeline. For every request
-it first asks the local model a Jev-mode decision with two fixed-choice questions:
-- **action:** turn_on, turn_off, open, close, set_brightness, brighten, dim, set_color, set_temperature, warmer,
-  cooler or other
-- **device:** one of the devices exposed to Assist, or none. Each device is offered once, by its main name; its
-  aliases are listed in the instructions ("Other names: Car = Driveway Car Lock"), so the model's confidence isn't
-  split between names of the same device (that split once left "lock the car" at 0.72, under the 0.9 lock threshold)
-- **values:** colour (red, orange, yellow, green, cyan, blue, purple, magenta, pink, white), white temperature
-  (warm/soft 2700 K, neutral 4000, cool 5000, daylight 6500, or 2000–6500 K), and brightness
+`homeassistant\custom_components\homellm_assist` runs as a conversation agent in front of your fallback LLM agent. For every utterance, it queries `/v1/decision` with fixed-choice schemas so the model cannot hallucinate a device name:
 
-**Brightness:**
-- **A spoken percentage is read straight from the text** ("5%", "5 percent", "twenty five percent"), so any value
-  from 0 to 100 is exact. Scoring digit strings confuses 5 with 50 and 1 with 100. The model's own guess (1% steps to
-  20, then steps of 5) is only used when no number was said.
-- **brighten / dim** change brightness by the amount said:
-  - "by 30 percent": 30 points
-  - "a little": 10
-  - "a lot": 40
-  - nothing: 20 (in practice the model usually picks "a little")
-- **Limits:** dimming stops at 1%, never off. Brightening an off light turns it on at that amount. "Dim ... to 12
-  percent" sets 12%.
-- With a spoken percentage, the action threshold drops to 0.5, because set, dim and brighten all reach the same level.
+- **action:** `turn_on`, `turn_off`, `open`, `close`, `set_brightness`, `brighten`, `dim`, `set_color`, `set_temperature`, `warmer`, `cooler`, or `other`
+- **device:** each exposed device appears once by primary name, with aliases documented in instructions (`Other names: Car = Driveway Car Lock`) so confidence does not split across aliases
+- **values:** color (red, orange, yellow, green, cyan, blue, purple, magenta, pink, white), white temperature (warm/soft 2700 K, neutral 4000 K, cool 5000 K, daylight 6500 K, or 2000 to 6500 K), and brightness
 
-The model can only answer with those values, so it can't invent a device. The agent runs the action and replies (e.g.
-"Set Office Lights to 40%.") in 0.1–0.6 s when all of these hold:
-- the action and device are confident (defaults 0.7 / 0.6), and so is the value (0.5);
-- they fit together: lights, switches, fans and scripts turn on/off; covers open/close;
-- the light supports the setting (brightness, colour, or colour temperature, clamped to the light's range).
+**Brightness rules:**
 
-**Warmer / cooler:** "make the office lights warmer" lowers the colour temperature by the configured step (Configure
-→ warmer/cooler step, default 500 K); "a little" is 0.6× the step, "a lot" 2×, clamped to the light's range.
+- Spoken percentages (`5%`, `twenty five percent`) are parsed directly from text for exact 0 to 100 values (avoiding digit scoring confusion between 5 and 50). The model's bucketed guess is used only when no number is spoken.
+- Relative `brighten` / `dim` steps: explicit `"by 30 percent"` uses 30 points, `"a little"` uses 10, `"a lot"` uses 40, and unspecified uses 20.
+- Dimming floors at 1% (never turns off). Brightening an off light turns it on at that level. `"Dim ... to 12 percent"` sets 12%.
+- With a spoken percentage, the action confidence threshold drops to 0.5 because `set`, `dim`, and `brighten` all converge to the same target.
 
-Everything else goes unchanged to a fallback agent (your LLM agent): questions, several devices, unknown devices and low-confidence answers.
+**Warmer / cooler:** shifts color temperature by the configured step (default 500 K, `0.6x` for "a little", `2x` for "a lot"), clamped to the light's supported range.
 
-**Doors and locks** (locks, garage/gate/door covers):
-- **Allowed actions:** open/close or lock/unlock, one device at a time.
-- **Stricter confidence:** the action and the device must both be at least 0.9 sure (Configure → security
-  threshold).
-- **No-op check:** a command is only sent when it would change the state ("Main Garage Door is already closed"), because
-  many garage openers use one toggle pulse for both open and close.
-- **Excluded from room and house commands.** Alarms are never on the fast path.
+When action (default 0.7), device (0.6), and value (0.5) pass confidence checks and match the entity's capabilities, `homellm_assist` executes and replies in 0.1 to 0.6 s. Everything else (general questions, multi-device requests, unknown devices, low confidence) passes unchanged to your fallback LLM agent.
 
-**Rooms:** the same decision call also asks for a **scope**, a **device kind** and a **room**:
+**Doors and locks (locks, garage/gate/door covers):**
+
+- Only `open`/`close` or `lock`/`unlock`, one device at a time.
+- Stricter 0.9 confidence gate on both action and device (Configure -> security threshold).
+- No-op check skips commands that would not change state (protecting single-pulse toggle garage openers).
+- Excluded from room and whole-house commands. Alarms never run on the fast path.
+
+**Room and house scopes:**
 
 | Scope | Example | Targets |
 |---|---|---|
-| one device | "close the master bedroom shades" | that device, as before |
-| this room | "close the shades", "turn off the lights" | every exposed device of that kind in the area of the voice device that heard it |
-| named room | "turn off the TV room lights" | that kind in the named area |
-| whole house | "close all the shades" | that kind everywhere |
+| One device | "close the master bedroom shades" | That single device |
+| This room | "close the shades", "turn off the lights" | Every exposed device of that kind in the voice satellite's area |
+| Named room | "turn off the TV room lights" | That kind in the named area |
+| Whole house | "close all the shades" | That kind everywhere |
 
-- **Device kinds:** lights, shades, switches and fans.
-- **Brightness, colour and temperature work too.** Lights that can't do the requested setting are skipped.
-- **"This room" needs a voice device assigned to an area.** Requests from phones, the watch or the web UI have no room,
-  so they go to the fallback agent, which can ask which room.
-- **Group or individuals:** the prompt lists your groups with their members.
-  - Naming a group controls it as one device: "close the TV room shades" when TV Room Shades is a group.
-  - "Each", "every", "all", "both" or "individually" mean every device of that kind in the room: "close each of the
-    TV room shades".
-- **Groups in room or house commands:** a group is used when some of its members aren't exposed themselves; its
-  members are then skipped. Groups whose members are all exposed are skipped.
-- **Entity areas** come from the entity, else its device. A YAML entity needs a `unique_id` before it can get an area.
+- Supported device kinds: lights, shades, switches, and fans (brightness, color, and color temperature skip unsupported lights).
+- `"This room"` requires a voice satellite assigned to an area. Requests from phones, the watch, or the web UI go to the fallback agent.
+- Naming a group controls it as one device, while `"each"`, `"every"`, `"all"`, `"both"`, or `"individually"` targets individual exposed devices. In room/house commands, groups with unexposed members are used while groups whose members are all exposed are skipped.
+- YAML entities need a `unique_id` to receive an area assignment.
 
-Setup:
-1. Copy the folder to `/config/custom_components/` and restart Home Assistant.
-2. Add **Home LLM Assist** under Settings → Devices & services. Set the decision URL
-   (`http://<pc>:8080/v1/decision`, or the router's decision port, see *Jev decisions on a worker*) and the fallback
-   agent.
-3. Set it as the conversation agent of your Assist pipeline.
+**Install `homellm_assist`:**
 
-Decisions are logged at INFO level under `custom_components.homellm_assist`.
+1. Copy `homeassistant\custom_components\homellm_assist` to `/config/custom_components/` and restart HA.
+2. Add **Home LLM Assist** under Settings -> Devices & services. Set the decision URL (`http://<pc>:8082/v1/decision` when using the worker decision port, or `:8080/v1/decision` on a single PC) and pick your fallback conversation agent.
+3. Select **Home LLM Assist** as the conversation agent in your Assist pipeline. Decisions log at `INFO` under `custom_components.homellm_assist`.
 
-## 4. Pebble watch (Wristotle)
+---
 
-The watch records your voice → the phone sends it to **Whisper on the PC** → the transcript goes through your
-**Assist pipeline** via the relay → the reply is spoken by **Piper on the PC** through the watch speaker.
-Everything travels over Tailscale; Home Assistant doesn't need to be reachable from the internet.
+## 4. Pebble Watch (Wristotle)
 
-### 4.1 Pair the watch
-Install the **Pebble app** (Core Devices) or **microPebble** on the phone and pair the watch.
+Voice flows from the watch -> phone -> **Whisper on the PC** -> **Assist pipeline via `ha_relay.py`** -> **Piper on the PC** -> watch speaker, all over Tailscale. Home Assistant stays private on your LAN.
+
+### 4.1 Pair the Watch
+
+Install the **Pebble app** (Core Devices) or **microPebble** on Android and pair the watch.
 
 ### 4.2 Install Wristotle
-1. Install **Wristotle Companion** from F-Droid (or the APK from Codeberg).
-2. Install the **Wristotle watch app** from the rePebble or Rebble store (links above) to the watch.
-3. Open Wristotle Companion and grant the permissions its setup screen asks for.
-4. In Wristotle **Settings**, turn on **Show advanced settings** (Home Assistant and Speech are hidden otherwise).
 
-### 4.3 Speech recognition on the PC's GPU
-**Settings → Voice & AI → Models & learning → Speech-to-text**
+1. Install **Wristotle Companion** from F-Droid or Codeberg.
+2. Install the **Wristotle watch app** from the rePebble or Rebble store.
+3. Grant the setup permissions in Wristotle Companion.
+4. Enable **Show advanced settings** in Wristotle **Settings**.
+
+### 4.3 Speech-to-Text on the PC
+
+**Settings -> Voice & AI -> Models & learning -> Speech-to-text:**
 
 | Field | Value |
 |---|---|
 | Mode | **Cloud primary, local fallback** |
-| Base URL | `https://<pc>.<tailnet>.ts.net/v1` (the *Speech API* URL from `.\status.ps1`) |
+| Base URL | `https://<pc>.<your-tailnet>.ts.net/v1` (from `.\status.ps1`) |
 | API key | empty |
 | Model | `whisper` (any value works) |
 
-Tap **Test connection**. A silent test clip may come back as "empty transcript"; that's expected (silence is
-filtered). Keep the phone's local Whisper model downloaded as the offline fallback.
+Tap **Test connection** (an empty transcript on silence is expected because VAD filters silence). Keep the phone's local Whisper model downloaded as offline fallback.
 
-### 4.4 Commands through your Assist pipeline
-**Settings → Voice & AI → Home Assistant**
+### 4.4 Home Assistant Commands
+
+**Settings -> Voice & AI -> Home Assistant:**
 
 | Field | Value |
 |---|---|
-| Base URL | `https://<pc>.<tailnet>.ts.net:8443` (the *Assist relay* URL; no trailing path) |
-| Long-lived access token | the token from step 3.1 |
-| Response timeout | **20** seconds (LLM replies, and model swaps when a game starts) |
-| Custom trigger words | optional, e.g. `jarvis` (built-in: "hey home assistant", "home assistant", "hass") |
+| Base URL | `https://<pc>.<your-tailnet>.ts.net:8443` (no trailing path) |
+| Long-lived access token | Token from step 3.1 |
+| Response timeout | **20** seconds |
+| Custom trigger words | Optional, e.g. `jarvis` (built-in: "hey home assistant", "home assistant", "hass") |
 
-Wristotle calls Home Assistant's conversation API without choosing an agent, which would skip your pipeline and use
-HA's built-in agent. The relay runs the command through your **preferred Assist pipeline** instead (LLM agent,
-local handling), passes your token through to Home Assistant, and keeps follow-ups in the same conversation for
-5 minutes.
+`ha_relay.py` routes calls through your **preferred Assist pipeline**, forwards your token to HA, and preserves follow-up conversation context for 5 minutes.
 
-### 4.5 Spoken replies from Piper
-**Settings → Voice & AI → Speech** (marked *Experimental*)
+### 4.5 Spoken Replies from Piper
 
-1. **Speak on watch**: on.
-2. **Speak which replies?**: select **Home Assistant** (and anything else you want read aloud).
-3. **Mode**: **Cloud primary — HTTP first, Android fallback**.
-4. **HTTP endpoint**: Base URL `https://<pc>.<tailnet>.ts.net/v1`, Model `tts-1` (ignored), Voice `alloy`
-   (= the PC's default Piper voice; or a Piper voice name such as `en_US-amy-medium`).
-5. Under **Test**, tap **Speak on watch (primary only)**.
+**Settings -> Voice & AI -> Speech:**
 
-### 4.6 Ask Agent through the same pipeline (optional)
-The Assist relay also speaks the OpenAI chat API, so Wristotle's **Ask Agent** can use your Assist pipeline too:
-device control, questions about the house and general questions, with no MCP setup.
-**Settings → Voice & AI → Ask Agent**
+1. Enable **Speak on watch**.
+2. Under **Speak which replies?**, select **Home Assistant** (plus any others you want spoken).
+3. Mode: **Cloud primary - HTTP first, Android fallback**.
+4. HTTP endpoint: Base URL `https://<pc>.<your-tailnet>.ts.net/v1`, Model `tts-1`, Voice `alloy` (uses the PC's default Piper voice, or pass an explicit Piper voice name).
+5. Verify with **Test -> Speak on watch (primary only)**.
+
+### 4.6 Ask Agent Through the Assist Pipeline (Optional)
+
+`ha_relay.py` also exposes `/v1/chat/completions`, so Wristotle's **Ask Agent** can run through your Assist pipeline without MCP setup.
+
+**Settings -> Voice & AI -> Ask Agent:**
 
 | Field | Value |
 |---|---|
 | Provider | **OpenAI-compatible** |
-| Endpoint URL (full /chat/completions) | `https://<pc>.<tailnet>.ts.net:8443/v1/chat/completions` |
-| API key | the Home Assistant token from step 3.1 |
-| Model | `assist` (any value works) |
-| Routing | **Send unrecognised speech to Ask Agent**: phone commands (calls, texts, timers) stay on the phone, everything else goes to Assist without a wake word. Or **Ask Agent only**. |
+| Endpoint URL | `https://<pc>.<your-tailnet>.ts.net:8443/v1/chat/completions` |
+| API key | Home Assistant token from step 3.1 |
+| Model | `assist` |
+| Routing | **Send unrecognised speech to Ask Agent** (recommended) |
 | Response timeout | **20** seconds |
-| Turns to remember | **0**: Home Assistant keeps the conversation itself for 5 minutes |
+| Turns to remember | **0** (HA tracks 5 minutes of follow-up context itself) |
 
-Leave the MCP servers empty. The relay ignores Wristotle's system prompt, history and tools: the newest request
-is run through your preferred Assist pipeline, and its spoken reply comes back as the agent's answer. Follow-ups
-("what about the near one?") keep their context.
-
-**Which routing?** Wristotle first checks speech against its own on-phone commands (calls, texts, reminders,
-alarms/timers, music, notes, tasks, weather, calculator); Home Assistant commands ("home assistant, …") go to the
-relay; Ask Agent gets the rest:
-
-| Routing | Behaviour | Calls / texts |
+| Routing mode | Behavior | Phone calls / texts |
 |---|---|---|
-| Off (default) | Ask Agent only with its trigger words ("ask agent …", custom words) | unaffected |
-| **Send unrecognised speech to Ask Agent** | phone commands first, anything unmatched goes to Assist | unaffected (recommended) |
-| Ask Agent only | every command goes to Assist, skipping phone commands | **lost**: Assist can't place calls or send texts |
+| Off (default) | Ask Agent only on trigger words | Unaffected |
+| **Send unrecognised speech to Ask Agent** | On-phone commands first, unmatched speech goes to Assist | Unaffected (recommended) |
+| Ask Agent only | Every utterance goes to Assist | Lost (Assist cannot place calls/texts) |
 
-Phrasings Wristotle's recognizer misses go to Assist, which will say it can't do them; the optional sentence model
-under *Models & learning* helps it match loosely phrased phone commands.
+### 4.7 Weather Questions
 
-### 4.7 Weather questions
-"What's the weather" is one of Wristotle's **own** commands, so it never reaches Ask Agent, and:
-- it only knows **current** conditions ("tomorrow" is ignored);
-- without a city it needs a recent phone location, but Wristotle only has *while in use* location access
-  (no background access, no default-city setting), so from the watch it usually answers *"No recent location"*.
+`"What's the weather"` is intercepted locally by Wristotle (current conditions only, requires recent phone location). Say **"weather in `<city>`"** or route through Home Assistant with *"home assistant, what's the weather?"* / *"ask agent, what's the weather tomorrow?"* (expose a weather entity and a small `weather.get_forecasts` script for multi-day forecasts).
 
-Instead say **"weather in <city>"**, or ask Home Assistant, which knows your home location:
-*"home assistant, what's the weather?"* / *"ask agent, what's the weather tomorrow?"*. Expose a weather entity to
-Assist for current conditions; forecasts need a small script around `weather.get_forecasts` exposed as a tool,
-because HA doesn't give forecasts to the model by default.
+### 4.8 Try It
 
-### 4.8 Try it
-Press the watch's dictation button and say *"Home assistant, turn on the kitchen light."*
-On the PC, `logs\speechApi.err.log` shows what Whisper heard and `logs\haRelay.err.log` shows the command and
-Home Assistant's reply.
+Press dictation on the watch and say *"Home assistant, turn on the kitchen light."* Check `logs\speechApi.err.log` and `logs\haRelay.err.log` on the PC to see the transcript and reply.
 
 ---
 
-## Long GPU jobs (training, teacher models)
+## 5. Multi-Machine Cluster
 
-The tiers treat **any** other GPU program as a game, including your own training runs. The supervisor never stops
-those; it only steps its own model down. That matters when a job uses the LLM itself, for example as a **teacher**
-that writes training data through `home`:
+### Router and Worker Takeover
 
-| The job uses | What happens to `home` |
-|---|---|
-| over ~10 GB | Gemma is swapped for the 4B model. Requests keep working but get 4B answers, which can silently lower the quality of generated data |
-| over ~16 GB | no LLM: teacher requests fail |
-| over ~19 GB | Whisper stops too |
+In a multi-PC setup, the 4090 desktop runs as the **orchestrator** with `scripts/router.py` (`HomeRouter` task) owning the public ports (LLM `8080`, Jev decisions `8082`, Whisper `10300`, Piper `10200`). Its own local services move to `cluster.localPorts` (`127.0.0.1:8081`, `10301`, `10201`). Clients keep talking to the orchestrator and never notice backend transitions.
 
-Pin the tier while such a job runs, and unpin it afterwards:
-
-```powershell
-.\status.ps1 -Mode full    # pin Gemma + Whisper; VRAM is ignored until you unpin
-.\status.ps1 -Mode auto    # back to automatic tiers
-```
-
-While pinned, fitting everything in VRAM is up to you. On a 24 GB card: Gemma ~10 GB + Whisper ~1.4 GB +
-desktop/encoder ~1–2 GB leaves **~11 GB for the job**. A job that needs more runs out of memory instead of the
-LLM stepping aside; generate the data first, then train. Data generators can also watch `state\status.json` and
-pause while `tier` isn't `full` (for example before each batch), so they never mix answers from a smaller model
-into a dataset.
-
-## Multiple PCs (worker takes over while you game)
-
-A second PC with an NVIDIA GPU can serve the LLM and Whisper while the main PC is gaming or streaming. Home
-Assistant and the apps keep pointing at the main PC (the **orchestrator**) and never notice the switch.
-
-- **Router:** on the orchestrator, `scripts\router.py` (task `HomeRouter`) owns the public ports (LLM 8080, Whisper
-  10300). The kit's own llama-server and Whisper move to localhost-only `cluster.localPorts` (8081, 10301). The router
-  forwards each new connection over TCP, so streaming, Jev-mode `/v1/decision` and Wyoming all pass through unchanged.
-- **Routing:** while a game or stream runs on the orchestrator and a worker is healthy, the worker serves (inference
-  then doesn't compete with the game for the GPU). The worker also serves while the orchestrator is about to swap
-  its model, and for 30 s after, so nobody hits a server mid-swap. Otherwise the orchestrator serves if it can,
-  else a worker. While nothing is up yet (a worker still loading right after a game starts), new connections wait up
-  to 30 s (`cluster.waitForBackendSec`) instead of failing, but only if a worker has checked in recently.
-- **Measured** (4090 orchestrator, 3080 worker, request every 2 s through a stream start, the stream end and the
-  Gemma swap): 103 requests, 0 failed; the one request at the moment the stream started waited 14 s.
-- **Asking workers to load:** workers poll `GET http://<orchestrator>:8079/assignment`. The orchestrator asks as soon
-  as a game/stream starts, or once its own backend has been down for 15 s (`cluster.requestAfterSec`). It releases
-  them once nothing runs and its own backend has been healthy for 60 s (`releaseAfterSec`).
-- **Worker rules:** the worker runs the same supervisor with its own tiers, sized for its VRAM. Its own games cap it
-  (`llm.activityMaxTier`), it never loads a model while its own game runs, and it unloads after 60 s without the
-  orchestrator. Whisper only runs while asked (`voice.services: ["whisper"]` skips Piper and the relays).
-- **Wake-on-LAN:** give a worker its `mac` and the orchestrator wakes it when it's needed (a game starts) but hasn't
-  checked in for 20 s, resending every minute up to 5 times. The worker needs Wake-on-LAN enabled in its BIOS and on
-  its network adapter. It can't revive a PC that has frozen.
-- **Check it:** `.\status.ps1` on either PC shows the routing and worker state; `http://<orchestrator>:8079/status` shows routes, backend health, what's wanted, and the workers'
-  last poll; `logs\router.log` logs every switch.
-
-### Bigger model with a worker doing speech
-
-With a worker serving Whisper and Piper (`cluster.preferWorkers: ["stt", "tts"]`), the main GPU can hold a 27B model
-with a context long enough for coding agents. Put a `remoteStt` tier first; it is allowed only while a worker's
-Whisper is healthy (the router's `state\router.json`). If the worker's Whisper is gone for 8 s, the supervisor drops
-to the next tier, starts local Whisper at once and loads that tier's model 20 s later, so voice keeps working.
-
-Ran on our RTX 4090 (24 GB) from 2026-11-11 until the [Big MoE tier](#big-moe-tier-strata-basalt-or-hotrod)
-replaced it (2026-11-18), and still the simplest big tier when you don't have ~64 GB of RAM for the MoE:
-[Swift 1.5](https://huggingface.co/ukisai/Swift-1.5-Qwen3.8-27b)
-(UkisAI's reasoning-efficient Qwen3.8 27B: fewer thinking tokens, better agentic coding scores) at a 96K context:
-
-```json
-{ "name": "max", "maxOthersMiB": 2304, "upgradeMarginMiB": 768, "whisper": false, "remoteStt": true,
-  "model": { "repo": "ukisai/Swift-1.5-Qwen3.8-27B-GGUF", "file": "Swift-1.5-Qwen3.8-27B-Q4_K_M.gguf",
-    "ctx": 98304, "decisionSeqs": 12, "chatTemplateKwargs": { "enable_thinking": false } } },
-```
-
-- **Context size.** Coding agents need 64K at the very least (system prompt and tool definitions alone are 15–25K
-  tokens); 96K is the largest that fits beside a normal desktop. Qwen3.8 27B only has full attention on every 4th
-  layer, so the q8_0 KV cache costs ~33 KB per token: 64K ≈ 20.7 GB in total, 96K ≈ 21.7 GB, 128K ≈ 22.9 GB
-  (too tight; `-ctk q4_0 -ctv q4_0` would fit it at some cost to long-context recall).
-- **Limits.** 24.5 GB − 21.7 GB leaves ~2.8 GB, so the tier is allowed while other programs use under 2.3 GB, and
-  loads only below 1.5 GB (idle desktop: 0.2–0.9 GB). A browser video or a game drops it to the next tier.
-- **Thinking per caller.** Keep `enable_thinking: false` as the server default so Home Assistant voice and Jev
-  decisions stay fast. An agent that wants reasoning turns it on per request with
-  `"chat_template_kwargs": {"enable_thinking": true, "reasoning_effort": "medium"}` (the Qwen3.8 template accepts
-  `low`, `medium` and `xhigh`); llama-server merges it over the default for that request only.
-- **License.** Swift 1.5 is under the Swift Open License v1.0: free for personal use and for organisations under
-  US$1M revenue; read it before using it commercially.
-
-Example worker tiers for a 10 GB card: `small` (Qwen3.5 4B + Whisper) while other programs use < 2.5 GB, `voice`
-(Whisper only) < 7.5 GB, then `none`; `activityMaxTier: "voice"`; margins 512 MiB. Gemma 12B doesn't fit in 10 GB.
+- **Routing rules:** while a game or stream runs on the 4090 (or during a local model swap plus a 30 s grace window), traffic shifts to a healthy worker. Kinds in `cluster.preferWorkers` (for example `["decision", "stt", "tts"]`) always route to the worker first so the 4090 keeps 100% of its VRAM for Basalt. If no backend is ready yet, new connections wait up to `cluster.waitForBackendSec` (30 s) rather than failing immediately.
+- **Router concurrency and cancellation hardening:** `router.py` enables `TCP_NODELAY` on both client and backend sockets, listens with `backlog=256`, and relays bidirectional streams with `asyncio.wait(..., return_when=asyncio.FIRST_COMPLETED)` so the peer task cancels and both sockets close immediately when either side disconnects.
+- **Worker lifecycle and Wake-on-LAN:** workers poll `GET http://<orchestrator>:8079/assignment`, load models when asked (immediately on game start or after 15 s of local downtime), and release after 60 s of idle healthy orchestrator operation. If a worker with a configured `mac` has not polled for 20 s while needed, the router sends Wake-on-LAN packets every minute (up to 5 retries).
+- **Measured handoff:** 103 requests across a stream start, stream end, and Gemma swap produced 0 failures (the single request landing right at stream start waited 14 s while the worker spun up).
 
 **Setup:**
-1. **Orchestrator:** in `config.json` set `cluster.role` to `"orchestrator"` and list the workers
-   (`name`, `host`). Re-run `install.ps1`; it registers `HomeRouter` and opens the control port to the workers only.
-2. **Worker:** copy a folder to it with `config.json` (start from `config.worker.example.json`: `cluster.role: "worker"`, `cluster.name`,
-   `cluster.orchestrator: "http://<orchestrator-ip>:8079"`, the worker's tiers), `scripts\`,
-   `llama.cpp\build\bin\` (llama-server built for the worker's GPU, e.g. `cudaArch` 86 for an RTX 30-series card, plus
-   `cudart64_12.dll`, `cublas64_12.dll`, `cublasLt64_12.dll`), `models\` and `requirements-stt.txt`
-   (`pip freeze` of the orchestrator's `voice\stt` venv). Copy `voice\data\models--*` too to skip the Whisper download.
-3. On the worker, run `scripts\install-worker.ps1` as administrator. It creates the Whisper venv, allows the LLM and configured
-   Wyoming ports from the orchestrator only, and registers `HomeLLM` and `HomeVoice`.
 
-### Jev decisions on a worker
+1. **Orchestrator:** set `cluster.role` to `"orchestrator"` and add your worker under `cluster.workers` (`name`, `host`, optional `mac`). Re-run `install.ps1`.
+2. **Worker:** copy `config.worker.example.json` to `config.json` (set `cluster.role: "worker"`, `cluster.name`, `cluster.orchestrator: "http://<orchestrator-ip>:8079"`, and tiers sized for its VRAM), plus `scripts\`, `llama.cpp\build\bin\` (built for the worker's `cudaArch`, e.g. `86` for RTX 30-series), `models\`, and `requirements-stt.txt`.
+3. Run `scripts\install-worker.ps1` as Administrator on the worker. Check state anytime with `.\status.ps1` or `GET http://<orchestrator>:8079/status`.
 
-The reference setup uses Gemma 4 E4B on an RTX 3080 for Home Assistant decisions. The RTX 4090 can run Basalt for chat while the worker also supplies Whisper and Piper.
+### Jev Decisions on a Worker
 
-1. On the worker, put `llm._exampleJevTier` from [config.worker.example.json](config.worker.example.json) first in
-   `llm.tiers`. It uses E4B QAT UD-Q4_K_XL, a 4K context, f16 KV cache and 24 decision sequences. Stage the GGUF in
-   `models` and run the worker installer. The worker config enables CUDA Whisper large-v3-turbo and CPU Piper.
-2. On the orchestrator, set `cluster.decisionPort` to 8082 and include `decision` in `cluster.preferWorkers`.
-   Copy the `decisionProfile` object from `cluster._exampleDecisionWorker` into the real worker entry.
-   To route speech to the worker as well, add `stt` and `tts` to `preferWorkers` and set `cluster.localPorts.tts`
-   to the local Piper fallback (10201 in this setup).
-3. Run `install.ps1` to restart the router. Point Home LLM Assist at
-   `http://<orchestrator>:8082/v1/decision`. Upgrade the Home LLM Assist custom integration to pick up the
-   immediate-action instructions used in the replay.
+Our reference RTX 3080 worker runs **Gemma 4 E4B QAT UD-Q4_K_XL** (4K context, f16 KV, 24 decision sequences) alongside CUDA Whisper `large-v3-turbo` and CPU Piper, freeing the RTX 4090 for Basalt while leaving ~5.5 GiB of VRAM free on the 3080.
 
-The router starts a loopback decision profile for that worker. It checks the loaded model and applies the tuned
-action/scope descriptions and the transcript normalizer to the nine-field Home LLM Assist schema. It preserves the
-request's device choices, room choices and aliases. The normalizer handles explicit trailing cancellations and
-common “pull down/up” shade phrases. Other decision schemas and requests served by a different model keep their
-original payloads. Chat, Whisper and Piper use their own router ports.
+1. On the worker, put `llm._exampleJevTier` from [config.worker.example.json](config.worker.example.json) first in `llm.tiers`, stage the GGUF in `models\`, and run `scripts\install-worker.ps1`.
+2. On the orchestrator, set `cluster.decisionPort` to `8082`, add `"decision"` (plus `"stt"` and `"tts"`) to `cluster.preferWorkers`, and copy `decisionProfile` from `cluster._exampleDecisionWorker` onto your worker entry.
+3. Re-run `install.ps1` and point `homellm_assist` at `http://<orchestrator>:8082/v1/decision`.
 
-Tuned E4B passed 143/143 through the live decision endpoint at 167 ms p95, with 5.5 GiB of VRAM free on the worker.
-The same model with the old prompt profile passed 122/143. See the [benchmark page](docs/BENCHMARKS.md#live-decision-route)
-for the comparison. Home Assistant still checks confidence and routes uncertain requests to its fallback agent.
+`router.py` spawns a loopback `scripts/decision_profile.py` proxy for the worker that checks the loaded model and applies the tuned 9-field Home LLM Assist prompt profile and transcript normalizer (handling trailing cancellations and `"pull down/up"` shade phrasing) without touching non-HA decision payloads.
 
-A main GPU tier with `remoteDecision: true` depends on a healthy worker decision backend. To roll back the worker,
-restore its previous model tier and restart its supervisor. Remove `decisionProfile` from the router config and restart
-the router to restore direct decision forwarding.
+**Measured live accuracy:** tuned Gemma 4 E4B passed **143/143** live through the router at **144 ms median / 167 ms p95** with **0 fallback actions** (up from 122/143 bare). See [docs/BENCHMARKS.md#live-decision-route](docs/BENCHMARKS.md#live-decision-route).
 
-### Basalt tier (Qwen4 and Swift Flash-Next)
+### Local Big-Model Tier (Basalt or Strata)
 
-The reference RTX 4090 serves **ThinkingCap Qwen4 35B-A3B (`IQ4_XS-MTP.basalt`)** by default (with stock `UD-Q4_K_XL-MTP.basalt` kept as rollback) and **Swift Flash-Next IQ3_S** on request. This setup needs
-a [Basalt Ada](https://github.com/armandodollia/basalt_ada) build that can serve the chosen packs, the matching CUDA
-runtime, and Basalt's Python environment. The public fork lists the Ada build, disk-parking work and experimental
-decision and looping branches. [Basalt Ada source branches](https://github.com/armandodollia/basalt_ada#basalt-ada-fork-and-home-assistant)
+On the RTX 4090 desktop (24 GB VRAM, 64 GB RAM), the top external tier (`llm._exampleStrataTier`, `strata.engine = "basalt"`) launches `armandodollia/basalt_ada` `v0.5.7` via `scripts/strata-serve.ps1` (`HomeLLM Strata` user task) bound to `127.0.0.1:8081`:
 
-1. Copy [basalt/qwen4-swift.example.json](basalt/qwen4-swift.example.json) to your own profile and set the paths to the packed models and cache.
-   Its server binds to `127.0.0.1:8081`, the example orchestrator's `cluster.localPorts.llm`. Match those ports if
-   you customize them. The default alias is `home`, and the alternate alias is `qwen3.8-flash-next`.
-2. Set `strata.engine` to `basalt`. Under `strata.basalt`, set `root`, `config`, `venvScripts` and `cudaPath`
-   to your installation. For a build that needs an explicit Python path, put `--python` and the path to that Python
-   in `strata.basalt.args`. Enable the external tier as described below.
-3. Enable the `qwen4-35b-a3b` and `qwen3.8-flash-next` gateway models. Their `backendModel` values select the Basalt
-   aliases while clients can set reasoning effort per request. Short text-only requests can use the Gemma fallback
-   while Basalt is down. Requests with tools or larger prompts can wait for Basalt to return.
+- **Default (`home` -> `qwen4-35b-a3b`):** `ThinkingCap-Qwen4-35B-A3B-IQ4_XS-MTP.basalt` at **1M context** (`1,048,576` tokens, `int8` KV, `spec=8` MTP, `vision=dynamic`). Passed 7/7 strict at 246.5 tok/s and 5/5 cold recall at 1,046,931 prompt tokens.
+- **6-slot parallel batching (`qwen4-swarm` -> `qwen4-35b-a3b-swarm`):** 256K context with `parallel: 6` enabled by the `G=8` segmented decode attention fix (`306 to 328 tok/s` local aggregate, `2.94 s` / `218.3 tok/s` 6-way over Tailscale).
+- **On-demand 125B MoE (`qwen3.8-flash-next`):** `Swift-FN-IQ3_S.basalt` at 128K context in the multi-model config (or 256K standalone with direct NVMe conversation parking).
 
-The Qwen4 profile configures 1,048,576 positions with int8 KV and MTP (`spec=8`). Both stock `UD-Q4_K_XL-MTP` and
-`ThinkingCap IQ4_XS-MTP` passed cold 5/5 recall at 1,046,930+ prompt tokens (zero cached tokens). Upstream `fork_4090`
-(Basalt 0.7.0+) maps Qwen4's distinct `high` and `xhigh` reasoning levels in `serve/models/qwen4.py`. Earlier 0.5.7
-snapshots mapped both `high` and `xhigh` to `xhigh` until `serve/models/qwen.py` was patched to probe the loaded chat
-template. Check the [benchmark page](docs/BENCHMARKS.md#qwen4-and-swift-on-basalt) for the 4-way Basalt A/B,
-`llama.cpp` fine-tune runs, 1M recall numbers, and looping experiments.
+Follow [docs/engines/basalt-ada.md](docs/engines/basalt-ada.md) for the RTX 4090 setup, [docs/engines/basalt.md](docs/engines/basalt.md) for RTX 50 Blackwell, or [docs/engines/strata.md](docs/engines/strata.md) for prebuilt Strata.
 
-### Big MoE tier: Strata, Basalt or HotRod
+**Switching local engines:** change `strata.engine` (`"basalt"` or `"strata"`), then bounce the tier with `.\status.ps1 -Mode none` followed by `.\status.ps1 -Mode auto`. Both installs stay on disk.
 
-Swift 1.5 Flash-Next (the Swift 1.5 fine-tune of Qwen3.8-Flash-Next, a 125B mixture-of-experts model) runs on one 24 GB card
-plus ~45 GB of RAM: the GPU keeps the attention layers and the most-used experts, the rest are read from RAM. The
-engine is picked with `strata.engine` in `config.json` ([Choose an engine](#choose-an-engine)):
+### External Backends (M5 Pro Splash and Remote HotRod)
 
-| `strata.engine` | Engine | How the kit runs it | Setup |
+External machines run their own inference servers and plug straight into `gateway.py` with `healthCheck: true`, `backendKeyFile`, and **no `requireTier`**:
+
+- **Apple M5 Pro MacBook Pro ([docs/engines/splash.md](docs/engines/splash.md)):** runs **Splash 1.8.0** persistently via `clients/splash-m5-serve.example.sh` and `clients/com.user.splash-m5.example.plist` on port `8095`. Serves `ThinkingCap-Qwen4-35B-A3B-GGUF:IQ3_XXS` + `DFlash2` (`qwen4-m5-pro`, 256K context, `--max-memory 14G`, `--kv-format nvfp4`, `--idle-release 10m`) at **120.8 tok/s sustained / 109.4 tok/s at 20K (5/5 pass)**. Executes concurrently alongside both the RTX 4090 and RTX 3080 (2.19x speedup on 4-way 3-machine probes) and stays up while the 4090 games.
+- **Remote Linux low-VRAM box ([docs/engines/hotrod.md](docs/engines/hotrod.md)):** runs **Strata-HotRod** on a Linux machine and routes through `gateway.py` (`swift-hotrod-remote`).
+
+### Single-GPU 27B Fallback (Without 64 GB RAM)
+
+If your 24 GB card does not have 64 GB of system RAM for a big MoE tier, you can still run a dense 27B coding model (`Swift 1.5 Qwen3.8 27B Q4_K_M`) at 96K context in a `remoteStt: true` tier while the worker handles Whisper and Piper (~21.7 GB VRAM total, leaving ~2.8 GB headroom). Keep `enable_thinking: false` as the server default and pass `"chat_template_kwargs": {"enable_thinking": true, "reasoning_effort": "medium"}` per agent request.
+
+---
+
+## 6. Model Gateway
+
+`scripts/gateway.py` (`HomeLLM Gateway` task, `gateway.enabled: true`) exposes one OpenAI-compatible API (`127.0.0.1:8090`, published over Tailscale HTTPS on port `8446`) in front of all three machines.
+
+### Current Gateway Model Aliases
+
+| Gateway Model ID | Target Machine & Backend | Context | Notes |
 |---|---|---|---|
-| `"strata"` (default) | [Strata](https://github.com/Niko1221/Strata) | local tier, started by `scripts\strata-serve.ps1` | [docs/engines/strata.md](docs/engines/strata.md) |
-| `"basalt"` | [Basalt](https://github.com/jesdga95/basalt) (RTX 50) or [basalt_ada](https://github.com/armandodollia/basalt_ada/tree/conv-cache-disk-direct) (RTX 40) | local tier, same launcher; `strata.basalt.root` / `exe` / `args` / `config` pick the build | [basalt.md](docs/engines/basalt.md), [basalt-ada.md](docs/engines/basalt-ada.md) |
-| `"hotrod"` | [Strata-HotRod](https://github.com/sangharshadhyeta/Strata-HotRod) | **remote**: runs on a Linux machine; a gateway model points at it (`url`, `backendKeyFile`). No local tier or task | [docs/engines/hotrod.md](docs/engines/hotrod.md) |
+| `qwen4-35b-a3b` | RTX 4090 (`basalt_ada` -> `home`) | 1,048,576 | Default chat/coding model. Falls back to `gemma-worker` for small non-tool chats while gaming, holds tool/long requests |
+| `qwen4-35b-a3b-swarm` | RTX 4090 (`basalt_ada` -> `qwen4-swarm`) | 262,144 | 6-slot true parallel batching for multi-agent swarms |
+| `qwen4-m5-pro` | Apple M5 Pro (`Splash 1.8.0` -> `qwen4-m5-pro`) | 262,144 | Independent external node, runs concurrently with 4090 and 3080 (`whenDown: "fail"`) |
+| `qwen3.8-flash-next` | RTX 4090 (`basalt_ada` -> `qwen3.8-flash-next`) | 131,072 | On-demand Swift 1.5 Flash-Next 125B MoE |
+| `qwen4-cleanup` | RTX 4090 (`basalt_ada` -> `home`) | 1,048,576 | Keyboard dictation cleanup (`effort: "low"`, `minMaxTokens: 512`, 14/16 pass at 341 ms median) |
+| `gemma-worker` / `gemma-worker-think` | RTX 3080 (`llama.cpp` -> `home`) | 4,096 | Chat-only worker fallback (`chatOnly: true`, strips tools and trims history) |
+| `jev-decision` | RTX 3080 (`router.py` -> `/v1/decision`) | 4,096 | Turns chat messages (`options: a \| b`, `[a\|b]`, bullets, or yes/no) into fixed-choice Jev calls |
 
-For the local engines the tier, the supervisor, the router and the gateway are the same; only
-`scripts\strata-serve.ps1` changes what it starts. Our two local engines on the RTX 4090 + 64 GB:
-
-| | **Strata** | **basalt_ada** |
-|---|---|---|
-| Model file | Swift 1.5 IQ3_XXS (Strata pack) | Swift 1.5 IQ3_S (`.basalt`, converted from the GGUF): about 40% less error than IQ3_XXS (KLD 0.145 vs 0.240, from the model card) |
-| Decode | 105–140 tok/s | **146 tok/s** near an empty context; 133 / 128 / 125 at 125K / 195K / 244K |
-| Prompt reading | ~4.5K tok/s at 57–98K | ~6.6K tok/s at 57–98K; 244K cold in 38 s |
-| Context on 64 GB RAM | 128K | **256K** (direct parking, [basalt-ada.md](docs/engines/basalt-ada.md#256k-context-on-64-gb)) |
-| Switching back to a long conversation | re-read from scratch | parked on the NVMe: a 59K chat returns in 0.9 s (vs 8.9 s), a 244K chat in 1.2–1.4 s (vs 38 s) |
-| Free RAM at the lowest | ~7 GB | 5.9–6.9 GB at 256K |
-
-**Local engine, the short version:** install the engine and model (its page), set `strata.engine` and its settings,
-put a tier like `llm._exampleStrataTier` first in `llm.tiers`, and re-run `install.ps1`. It registers the
-`HomeLLM Strata` task for your user (the engines live in your profile); the supervisor starts and stops it. Without a
-session, or if it crashes, the tier is skipped for `external.blockMinutes` and the next tier loads.
-
-**Switching engines:** change `strata.engine` (or pass `-Engine` to `scripts\strata-serve.ps1`), then let the
-supervisor restart the tier (`.\status.ps1 -Mode none`, then `-Mode auto`). The other engine's files stay installed, so
-going back is the same one-line change. For `hotrod`, also remove the external tier (there's nothing to load locally)
-and re-run `install.ps1`, which then skips the task.
-
-#### Gaming
-
-These apply to the local engines (Strata, Basalt, basalt_ada). **The supervisor can't unload a remote HotRod box**; it
-doesn't need to, since that box's GPU isn't the one you game on ([hotrod.md](docs/engines/hotrod.md#gaming-and-unloading)).
-
-- **A game or stream start unloads the big model within seconds** (tested: 23.7 → 0.95 GB in 6 s with Strata,
-  Basalt gone within 12 s, 4090 at 1.1 GB used). Chat falls back to the worker through the router.
-- **No large model loads during a game.** With `llm.noLoadsDuringActivity` nothing at all loads on the main GPU while
-  the game runs; the 4B fallback tier loads only after the game ends, for the ~5 idle minutes (`upgradeDelaySec` 300)
-  before the big model comes back.
-- **Local Whisper resumes on the main GPU mid-game** (~1.4 GB) when the worker's Whisper is gone, so voice keeps
-  working.
-- **Requests for the big model during a game** are handled by the gateway: small ones go to the worker's Gemma, the
-  rest wait (below). Nothing is loaded on the 4090 for them.
-
-**Thinking:** the engines default to `reasoning_effort` none (set in their configs) so Home Assistant and mail answer
-at once; callers ask for none/low/medium/high per request. Community 4090 reports and our tests suggest `low`
-(optionally with `reasoning_budget_tokens` 4096) for agent work and `none` for voice. A request's
-`chat_template_kwargs.reasoning_effort` beats its top-level `reasoning_effort`, so a client that hard-codes the former
-overrides any effort selector.
-
-## Model gateway (one key for every model and mode)
-
-`scripts\gateway.py` (task `HomeLLM Gateway`, `gateway.enabled`) is one OpenAI-compatible endpoint for coding agents
-(OpenCode, T3 Code), Hermes and other machines. Each entry in `gateway.models` is a selectable model id that pins a
-backend and, optionally, a mode:
+### Gateway Model Config Fields (`config.json`)
 
 | Field | Meaning |
 |---|---|
-| `url`, `kind` | backend (`chat`; may be another machine, e.g. a [HotRod](docs/engines/hotrod.md) box), or `jev`: the last user message becomes a decision (choices from `options: a \| b \| c`, a `[a\|b]` bracket or `- a` bullets, else yes/no; a pasted JSON decision body is sent as is) |
-| `backendKeyFile`, `backendModel` | the backend's own API key (a file whose first line is the key, sent as `Authorization: Bearer`; relative to the kit folder, re-read each call) and the model name to send instead of `llm.alias` |
-| `effort` / `think` | thinking forced per model: `reasoning_effort` none/low/medium/high (Strata/Basalt/Qwen) or `enable_thinking` (Gemma). **Leave both out** to pass the client's own `reasoning_effort` / `chat_template_kwargs` through |
-| `reasoningBudget` | hard cap on thinking tokens (`reasoning_budget_tokens`) |
-| `chatOnly`, `promptBudget`, `maxReply` | for small-context models: drop tools, replace a long agent system prompt, trim old turns |
-| `requireTier`, `requireModel`, `healthCheck` | the model is "up" only while that tier (`state\status.json`) / model (`/props`) is loaded and, with `healthCheck`, `<url>/health` answers |
-| `fallback` | while down: send requests **without tools** whose estimated prompt fits the fallback model's `promptBudget` (default 2600 tokens) to that model, e.g. Gemma on the worker |
-| `whenDown` | `"fail"` (default: 503 with a clear message) or `"hold"`: wait for the model (below) |
+| `url`, `kind` | Backend base URL (`chat`) or `jev` fixed-choice adapter |
+| `backendKeyFile`, `backendModel` | Git-ignored file containing the backend's bearer token (re-read per call, used by Splash and HotRod) and backend model alias |
+| `effort` / `think` | Forces `reasoning_effort` (`none`/`low`/`medium`/`high`/`xhigh`) or `enable_thinking`. Omit both to pass client effort selectors straight through |
+| `reasoningBudget` | Hard cap on thinking tokens (`reasoning_budget_tokens`) |
+| `minMaxTokens` | Minimum floor enforced on `max_tokens` and `max_completion_tokens` (used by `qwen4-cleanup` so keyboard clients with short caps never truncate thinking + output) |
+| `chatOnly`, `promptBudget`, `maxReply` | Strips tools, shortens long system prompts, and trims old turns for small-context models |
+| `requireTier`, `requireModel`, `healthCheck` | Availability gates checking `state\status.json`, `/props`, and `GET <url>/health` |
+| `fallback`, `whenDown` | While unavailable: route short non-tool prompts to `fallback`, otherwise `"fail"` (503) or `"hold"` |
 
-- **Routing:** the model id picks the backend (`<provider>/<model>` ids are accepted); the gateway renames the model
-  to the backend's alias (`llm.alias`). Recommended layout: **one** big-model id with no `effort`
-  (`swift-1.5-125b-strata`), so clients choose the level with their own effort selector, plus the worker's Gemma
-  (chat-only, 4K) and `jev-decision`. Fixed-effort aliases (`strata-swift-none`, `strata-swift-low`) still work for
-  tools that can't send an effort.
-- **Hold queue (`whenDown: "hold"`):** while the big model is down (a game or stream runs, or the supervisor is
-  between tiers), a request that the fallback can't take is **held, not failed**. The connection stays open with a
-  keepalive every `hold.keepaliveSec` (15 s): an SSE comment line (`: queued, waiting for …`) for streaming requests,
-  a leading space before the JSON body otherwise; clients ignore both. Every `hold.pollSec` it checks the model again;
-  once it's back the request runs as if it had just arrived. After `hold.maxHours` (4 h) it gives up with a 503 error
-  in the same response. Nothing is loaded on the main GPU for a held request: the supervisor brings the tier back on
-  its own schedule. Tested with a fake game: a 20K-token request and a Hermes request with 21 tools were each held
-  ~7 minutes and finished correctly. Clients need a request timeout above 4 h (templates below use 15,300 s).
-- **Fallback while gaming:** a request with no tools and under ~2,600 estimated tokens goes to Gemma on the worker
-  (tested: ~1 s). It loses the requested thinking level and gets a short system prompt if its own is long.
-- **Keys, one per machine:** every request needs `Authorization: Bearer <key>`. `gateway.keyFile` (created by
-  `install.ps1`) is the `default` key; each `gateway.keyDir\<label>.txt` adds a key for one machine (e.g.
-  `work-laptop.txt`), and `gateway.log` names the label on every line. Keys are re-read on every request, so
-  deleting a file cuts that machine off at once. Make a key with
-  `[Convert]::ToBase64String([Security.Cryptography.RandomNumberGenerator]::GetBytes(32))` (PowerShell 7) (or any long random string) and copy it to
-  the machine out of band (we used Taildrop), never in a chat or a prompt. Publish the gateway tailnet-only with
-  `tailscale.serve.gateway` (e.g. 8446).
-- **`POST /v1/decision`** passes any decision through to `gateway.decisionUrl` (default: the router's decision port).
-- **Re-warm:** after a decision from anyone but Home Assistant, the gateway re-sends Home Assistant's exact payload
-  (`scripts\ha_payload.py` rebuilds it from live HA every 15 min) so the next voice command is a cache hit. Measured:
-  a voice command right after an unrelated decision took 1.0 s without it, 0.3 s with it. Your own decisions are
-  unaffected, apart from occupying the decision GPU for ~0.7 s afterwards.
+### Hardening and Operational Features
 
-## Client templates (OpenCode, Hermes, T3 Code)
+- **Parallel connection pool & instant disconnect cleanup:** `gateway.py` runs `aiohttp` with `handler_cancellation=True`, `TCPConnector(limit=100, limit_per_host=0)` (so 6-way parallel `qwen4-35b-a3b-swarm` requests to `127.0.0.1:8081` are never throttled per host), and immediate upstream `up.close()` inside `except BaseException` when a client drops mid-stream or mid-hold.
+- **Session affinity headers:** forwards `BASALT_SESSION_HEADERS` (`x-llm-flow-id`, `x-claude-code-session-id`, `x-session-id`, `x-session-affinity`, `x-grok-conv-id`, `x-grok-session-id`) to both Basalt and Splash so multi-turn conversations hit warm prompt caches.
+- **Gaming hold queue (`whenDown: "hold"`):** while the 4090 is gaming or swapping tiers, tool requests and long prompts stay open with keepalives every 15 s (SSE comment lines for streams, leading spaces for JSON) up to `hold.maxHours` (4 h). Once the tier returns, the request executes normally without forcing any GPU load during the game. Set client timeouts above 4 h (`15300` s in the templates below).
+- **Per-machine API keys:** every request requires `Authorization: Bearer <key>`. `gateway.keyFile` is the `default` key, and each `<label>.txt` in `gateway.keyDir` grants a revocable key for one machine (logged as `[<label>]` in `logs\gateway.log`). Generate keys with `[Convert]::ToBase64String([Security.Cryptography.RandomNumberGenerator]::GetBytes(32))` in PowerShell 7 and copy them out of band (for example via Taildrop).
+- **`POST /v1/decision` and HA cache re-warm:** proxies raw Jev decisions for external tools and then re-sends Home Assistant's live decision payload (`scripts/ha_payload.py`, rebuilt every 15 min) so the next voice command stays a cache hit (0.3 s vs 1.0 s cold).
 
-Templates in `clients\`. Replace `<pc>.<your-tailnet>.ts.net` with your PC's MagicDNS name and keep keys in files.
+---
 
-**OpenCode** (`clients\opencode.example.json` → `~/.config/opencode/opencode.json`; also what T3 Code's OpenCode
-provider reads):
-- One provider `home` (`@ai-sdk/openai-compatible`), `baseURL` = the gateway, `apiKey` =
-  `{file:~/.config/opencode/home-gateway.key}`, `options.timeout` **15300000** ms (longer than the 4 h hold).
-- **One** big model, `swift-1.5-125b-strata`: `limit.context` **262144** (131072 with Strata), output 32768,
-  `tool_call`/`reasoning`/`attachment` true, `options.reasoningEffort` medium (used when no variant is picked) and
-  `variants` none / low / medium / high. `low` also sends `reasoning_budget_tokens: 4096`, the 4K thinking cap.
-  T3 Code builds its **Reasoning** selector from these variants.
-- Gemma (chat only, `tool_call` false) and `jev-decision` at `limit.context` **4096**.
+## 7. Clients (OpenCode, T3 Code, Hermes)
 
-**Hermes** (`clients\hermes-config.example.yaml`, the relevant parts of `config.yaml`):
-- Provider `home-4090` → the gateway (`http://127.0.0.1:8090/v1` on the PC itself, the tailnet URL elsewhere),
-  model `swift-1.5-125b-strata` with `context_length` **262144**, `request_timeout_seconds` and
-  `stale_timeout_seconds` **15300**, and `agent.gateway_timeout` **15300**, so held requests survive a long game.
-- Thinking: `agent.reasoning_effort: medium` for everything, `agent.reasoning_overrides` sets **low** as the
-  default for the home model; T3 Code's effort selector on a Hermes thread overrides it per session.
-- **Don't** add `extra_body.chat_template_kwargs` with a `reasoning_effort` to the provider: the engine ranks it above
-  the request's top-level `reasoning_effort`, so it silently overrides the effort selector (that was our bug).
+Templates live in `clients\`. Replace `<pc>.<your-tailnet>.ts.net` with your orchestrator's Tailscale MagicDNS name and keep bearer keys in `chmod 600` files.
 
-**MacBook / other machines: Hermes in T3 Code over ACP** (`clients\hermes_acp_bridge.py`, stdlib Python 3.9+):
-T3 Code runs it as an ACP agent over stdio; it talks HTTPS to the Hermes API server on the PC (tailnet only). Each
-ACP session is a Hermes API session; prompts stream through `/api/sessions/{id}/chat/stream`; dangerous-command
-approvals become ACP permission prompts. It offers a **model** option and a **reasoning_effort** option (none,
-minimal, low, medium, high, xhigh, max, ultra; shown as low for the home model until picked) and forwards the chosen
-level as `"model_options": {"reasoning_effort": …}`. Setup on the Mac:
-1. Copy it to `~/.local/share/hermes-remote/`, put the Hermes API key in `~/.config/hermes-remote/key` (`chmod 600`),
-   set `HERMES_URL=https://<pc>.<your-tailnet>.ts.net:8445` (or edit the default in the file). `--check` tests it.
-2. T3 settings → provider instance `hermes`, driver ACP registry, command `/usr/bin/python3` with the bridge path.
-   `--profile <name>` reaches a separate Hermes profile (`/p/<name>`, key `~/.config/hermes-remote/<name>.key`).
-3. Known limitation: Hermes' session chat stream sends no thinking events, so the Mac shows answers but not the
-   thinking (the level still applies).
+### OpenCode and T3 Code (`clients/opencode.example.json`)
 
-**T3 Code notes:**
-- T3 caches provider model lists. After changing `opencode.json`, toggle that provider instance off and on (Settings,
-  or `enabled` in `~/.t3/userdata/settings.json`, which T3 watches) instead of restarting T3. A thread running on
-  that provider at that moment is interrupted. Hermes' list refreshes when a new Hermes session starts.
-- Threads created on a removed model id complain the model is missing: switch them to the new one.
-- If T3's remote access is served at `https://<pc>.<tailnet>.ts.net/` (port 443) it takes over the speech API's
-  address. Give the speech paths their own route, e.g. `tailscale serve --bg --https=443 --set-path=/v1/audio http://127.0.0.1:10310/v1/audio`,
-  and re-add it if T3 resets the serve config (we run a small scheduled check every 10 minutes and at logon).
+Copy to `~/.config/opencode/opencode.json` (also read by T3 Code's OpenCode provider):
 
-## Measuring decision accuracy (eval)
+- One provider `home` (`@ai-sdk/openai-compatible`) pointing at `https://<pc>.<your-tailnet>.ts.net:8446/v1`, `apiKey` set to `{file:~/.config/opencode/home-gateway.key}`, and `timeout: 15300000` ms (> 4 h hold queue).
+- Default model `home/qwen4-35b-a3b` (1M context), plus `qwen4-35b-a3b-swarm` (256K, 6x parallel), `qwen4-m5-pro` (256K on the MacBook Pro), `qwen3.8-flash-next` (128K), `gemma-worker` (4K chat-only), and `jev-decision` (4K).
+- Models expose `none`, `low` (with `reasoning_budget_tokens: 4096`), `medium`, `high`, and `xhigh` variants so T3 Code builds its **Reasoning** selector automatically.
 
+### Hermes (`clients/hermes-config.example.yaml`)
+
+Merge into your Hermes `config.yaml`:
+
+- Provider `home-4090` pointing at `http://127.0.0.1:8090/v1` on the gaming PC (or the tailnet gateway URL elsewhere), with `qwen4-35b-a3b` as default and `qwen4-35b-a3b-swarm` and `qwen4-m5-pro` listed alongside it.
+- Set `request_timeout_seconds`, `stale_timeout_seconds`, and `agent.gateway_timeout` to `15300` so held requests survive long gaming sessions.
+- Set per-model defaults under `agent.reasoning_overrides` (for example `qwen4-35b-a3b: xhigh`). Never hard-code `extra_body.chat_template_kwargs.reasoning_effort` on the provider because it outranks per-request `reasoning_effort` and breaks the UI effort selector.
+
+### Remote Hermes ACP Bridge with Multi-Profile Routing (`clients/hermes_acp_bridge.py`)
+
+Stdlib-only Python 3.9+ ACP stdio bridge that lets T3 Code on your Mac or laptop drive Hermes on the gaming PC over tailnet HTTPS (`:8445`). Streams `/api/sessions/{id}/chat/stream`, turns dangerous-command approvals into native ACP permission prompts, and exposes both **Model** and **Reasoning effort** selectors.
+
+1. Copy `clients/hermes_acp_bridge.py` to `~/.local/share/hermes-remote/` and save your Hermes API key in `~/.config/hermes-remote/key` (`chmod 600`).
+2. Set `HERMES_URL=https://<pc>.<your-tailnet>.ts.net:8445` and verify with `python3 ~/.local/share/hermes-remote/hermes_acp_bridge.py --check`.
+3. Register it in T3 Code settings as an ACP provider running `/usr/bin/python3` with the bridge path.
+4. **Isolated profiles:** pass `--profile <name>` (or set `HERMES_PROFILE=<name>`) to target a separate Hermes instance at `/p/<name>` with its own key file `~/.config/hermes-remote/<name>.key` and isolated memory.
+5. Known limitation: Hermes' session stream does not emit thinking-token chunks yet, so remote T3 Code displays final answers while the selected `reasoning_effort` still takes effect server-side.
+
+### T3 Code Notes
+
+- **Refreshing cached model lists:** after editing `opencode.json`, toggle the provider instance off and back on in T3 Settings (or flip `enabled` in `~/.t3/userdata/settings.json`) instead of restarting T3.
+- **Sharing Tailscale port 443 with T3 remote access:** if T3 remote access claims `https://<pc>.<your-tailnet>.ts.net/`, add a dedicated path route for the watch Speech API:
+
+```powershell
+tailscale serve --bg --https=443 --set-path=/v1/audio http://127.0.0.1:10310/v1/audio
 ```
+
+---
+
+## 8. Operations and Reference
+
+### Measuring Accuracy (Eval)
+
+```powershell
+# Rebuild live HA decision payload and score a Jev server
 voice\stt\Scripts\python.exe scripts\ha_payload.py
 voice\stt\Scripts\python.exe eval\run_eval.py http://<server>:<port> <label> [eval\cases.json]
 ```
 
-`ha_payload.py` rebuilds the exact payload `homellm_assist` sends (needs an admin token in `homeAssistant.tokenFile`
-to read the registries). `run_eval.py` scores a llama-server on your commands the way the integration would act:
-aliases count as their device, a spoken percentage overrides the scored number, room/house commands need confident
-scope/kind/room, locks and garage doors need 0.9. Start `eval\cases.json` from `eval\cases.example.json` with your own
-device and room names; results go to `eval\results_<label>.json`.
+`ha_payload.py` requires an admin HA token to read registries. Start `eval\cases.json` from `eval\cases.example.json` using your own devices and areas. On Apple Silicon, run `python3 eval/bench_splash_m5.py` to benchmark Splash 1.8.0 candidates.
 
-## Activity detection
+### Activity Detection
 
-Games and streams no longer pick the model (VRAM does). They're detected to hold back model loads while they run
-(see above), and they're shown in `status.ps1` and `supervisor.log`. A game counts as running when Steam reports a running app, or when a process runs from a Steam
-library, `C:\Program Files\Epic Games`, `C:\Program Files\EA Games`, Ubisoft's `games` folder or `C:\XboxGames`.
-Add other games (e.g. Battle.net) by exe name to `games.txt`; exclude false positives (Wallpaper Engine is already
-excluded) in `ignore.txt`. Streams come from an Apollo/Sunshine prep command the installer adds (existing prep
-commands are kept; a backup is written next to the config).
+Games and streams hold back model loads (`noLoadsDuringActivity`) and trigger immediate unloading (`activityMaxTier`). A game counts as running when Steam reports an active app or a process launches from a Steam library, `C:\Program Files\Epic Games`, `C:\Program Files\EA Games`, Ubisoft's `games` directory, or `C:\XboxGames`. Add extra executables (such as Battle.net titles) to `games.txt` and exclude false positives (Wallpaper Engine is excluded by default) in `ignore.txt`. Apollo/Sunshine stream state is hooked by `install.ps1` via `scripts\apollo-stream.ps1`.
 
-## Security notes
+### Security Notes
 
-- Ports are open to the **local subnet** and, with `tailscale.allowTailnetFirewall`, the **tailnet**, never the
-  internet. Anyone on those networks can use the LLM and voice services; restrict tailnet access with a grant
-  (see section 2) if you share your tailnet.
-- The gateway is published tailnet-only and every request needs a key. Give each machine its own key file in
-  `gateway.keyDir` so you can revoke one machine by deleting its file. Keep key files out of the repo and out of
-  chats and prompts.
-- The token in `hass_token.txt` acts as that Home Assistant user; use a non-admin user. The Assist relay
-  doesn't store tokens; it forwards the caller's token to Home Assistant.
+- Firewall rules open service ports only to your **local subnet** and, when enabled, your **tailnet** (`100.64.0.0/10`), never the public internet.
+- `gateway.py`, Splash (`SPLASH_API_KEY`), and HotRod (`STRATA_API_KEY`) require bearer keys stored in git-ignored files (`gateway-keys\`, `backend-keys\`, `~/.config/splash/api.key`). Delete a machine's key file to revoke access immediately.
+- Use a non-admin Home Assistant user for `hass_token.txt`. `ha_relay.py` never stores tokens and passes each caller's token directly to HA.
 
-## Troubleshooting
+### Troubleshooting
 
-| Symptom | Cause / fix |
+| Symptom | Cause / Fix |
 |---|---|
-| HA's Wyoming setup spins, or Assist hangs at speech-to-text | Windows created **Block** firewall rules for Python (an unanswered prompt). Re-run `install.ps1 -SkipBuild -SkipModels`; it removes them and adds an allow rule. |
-| Every LLM request fails with "API server returned an error" after ~16 s, nothing in `server-*.err.log` | Home Assistant can't connect: Windows created **Block** rules for `llama-server.exe` (e.g. after it was started by hand and a firewall prompt went unanswered). Re-run `install.ps1 -SkipBuild -SkipModels`. The integration shows this same message for connection failures. |
-| "Unexpected error during intent recognition" | Check HA's log. With *Local LLMs* on HA 2026.9+, switch to *Local OpenAI LLM* (3.2). |
-| Chat replies take >1 s | Thinking is on. Keep `enable_thinking=false` in config and *Enable thinking* off in the agent. |
-| Whisper hears "We'll be right back." from silence | Old config; the kit runs Whisper with `--vad-filter`. |
-| Device names misheard | Set a token (3.1) so Whisper gets name hints; add aliases; the first command after a restart may miss the hints. |
-| Piper exits right after "Ready" | An upgrade undid the Windows patch: `voice\tts\Scripts\python.exe scripts\patch_piper.py`. |
-| Stuck on a small tier | `.\status.ps1` shows how much VRAM other programs use; close what holds it, or pin with `-Mode full`. A leftover `state\override.txt` also pins a tier. |
-| A training job's teacher got worse or failed | The job's VRAM pushed the tier down; pin it during the job (see *Long GPU jobs*). |
-| Wristotle "network failure" | Use the `https://….ts.net` URLs, check Tailscale is connected on the phone, turn off Private DNS. |
-| Wristotle "access token rejected" | Wrong token, or created by a different user. |
-| `tailscale serve` failed | Enable MagicDNS and HTTPS certificates in the Tailscale admin console, then re-run the installer. |
-| Supervisor stopped logging while you watched the log | Fixed: a reader holding `supervisor.log` open made a log write fail inside the error handler. Log writes now retry and never stop the supervisor. |
-| Strata/Basalt tier never loads / "skipped for 15 min" | The `HomeLLM Strata` task couldn't start (you weren't logged on) or the engine exited; see `logs\strata-serve.log` (it names the engine). The tier also needs a worker's Whisper and decisions (`remoteStt`, `remoteDecision`). |
-| Basalt starts, then the supervisor unloads it again and again | The supervisor counts Basalt's VRAM as another program: make the tier's `external.processMatch` match Basalt's processes (the example matches `basalt_home.json`, `basalt_blackwell.json` and `\basalt...\bin\basalt`). |
-| `strata-serve.log`: "strata.engine is hotrod" | HotRod runs on another machine: remove the external tier from `llm.tiers` and use a gateway model pointing at it ([hotrod.md](docs/engines/hotrod.md)). |
-| Gateway: a HotRod model is always down / 401 | Check `url` and that the box's `/health` answers from this PC; `backendKeyFile`'s first line must be the key HotRod was started with. |
-| Basalt: "unknown model" for a client name | Apply `basalt\patches\0001-any-model-name.patch` and keep `strata.basalt.anyModelName` on; re-apply after every `git pull` of the fork. |
-| Basalt at 256K: switching back to a long chat is slow (~38 s), log says "skip parking" | Direct parking is off or the build lacks it: use the `conv-cache-disk-direct` branch and `"conversation-cache-disk-direct": true`. Don't lower `conversation-cache-min-free-mib` instead ([basalt-ada.md](docs/engines/basalt-ada.md#256k-context-on-64-gb)). |
-| Gateway answers 503 "isn't loaded" | The model's `requireTier`/`requireModel`/`healthCheck` isn't met (PC gaming, worker off) and it has no `whenDown: "hold"`. Pick another model. |
-| An agent request hangs for minutes while you game | Expected with `whenDown: "hold"`: `gateway.log` shows `HOLD`. It runs once the big model is back (at most `hold.maxHours`). Small requests without tools go to the fallback instead. |
-| A client times out during a hold | Raise its request timeout above `hold.maxHours`: OpenCode `options.timeout`, Hermes `request_timeout_seconds` / `stale_timeout_seconds` / `agent.gateway_timeout` (Client templates). |
-| T3 Code's effort selector has no effect on Hermes | Something forces the level: remove `extra_body.chat_template_kwargs` from Hermes' provider; on a Mac, update the ACP bridge (`clients\hermes_acp_bridge.py`). |
-| T3 Code still lists old model ids | Toggle the provider instance off and on (Client templates > T3 Code notes). |
-| Watch speech gets 404 after enabling T3 remote access | T3's `tailscale serve` took over port 443: re-add the `/v1/audio` route (Client templates > T3 Code notes). |
+| HA Wyoming spins or Assist hangs at STT | Windows created a **Block** firewall rule for Python. Re-run `install.ps1 -SkipBuild -SkipModels` |
+| Every LLM call fails after ~16 s with empty server logs | Windows created a **Block** rule for `llama-server.exe`. Re-run `install.ps1 -SkipBuild -SkipModels` |
+| "Unexpected error during intent recognition" | On HA 2026.9+, switch from *Local LLMs* to *Local OpenAI LLM* (step 3.2) |
+| Voice replies take > 1 s | Thinking is enabled. Keep `enable_thinking: false` in config and *Enable thinking* off in HA |
+| Device names misheard | Configure `hass_token.txt` (step 3.1) for Whisper hints and add HA entity aliases |
+| Piper exits right after "Ready" | Re-apply the Windows patch: `voice\tts\Scripts\python.exe scripts\patch_piper.py` |
+| Stuck on a small tier | Check `.\status.ps1` for VRAM used by other apps or a leftover `state\override.txt` |
+| Strata/Basalt tier skips for 15 min | `HomeLLM Strata` needs an active logged-on user session plus healthy worker STT/decisions (`remoteStt`, `remoteDecision`). Check `logs\strata-serve.log` |
+| Basalt loads then immediately unloads | Supervisor is counting Basalt's VRAM as another app. Ensure `external.processMatch` matches your Basalt path and config filename |
+| Basalt returns "unknown model" | Apply `basalt\patches\0001-any-model-name.patch` (re-apply after `git pull`) or set `backendModel` in `gateway.models` |
+| Basalt 256K Swift slow on chat switch (~38 s) | Enable `conversation-cache-disk-direct: true` on the direct-parking build ([basalt-ada.md](docs/engines/basalt-ada.md#6-256k-swift-context-on-64-gb-ram-direct-nvme-parking)) |
+| `qwen4-m5-pro` returns 503 or Host error | Check the MacBook is awake, `launchctl print gui/$(id -u)/com.user.splash-m5` is running, and `--allowed-host` matches the URL host in `config.json` |
+| Gateway answers 503 "isn't loaded" | `requireTier`/`requireModel`/`healthCheck` failed and `whenDown` is `"fail"`. Pick another model or enable `"hold"` |
+| Agent request hangs while gaming | Expected with `whenDown: "hold"` (`HOLD` in `logs\gateway.log`). Raise client timeout above `hold.maxHours` (`15300` s) |
+| T3 Code effort selector has no effect on Hermes | Remove `extra_body.chat_template_kwargs` from Hermes' provider config and update `clients/hermes_acp_bridge.py` |
+| Watch speech returns 404 after T3 remote access | Re-add the `/v1/audio` Tailscale serve path route (see T3 Code Notes) |
 
-Logs (`logs\`): `supervisor.log` (tier switches, activity), `server-<tier>.err.log` (llama-server), `voice.log`,
-`whisper.err.log`, `piper.err.log`, `speechApi.err.log`, `haRelay.err.log`, `gateway.log`, `strata-serve.log`.
+Logs live in `logs\`: `supervisor.log`, `server-<tier>.err.log`, `voice.log`, `whisper.err.log`, `piper.err.log`, `speechApi.err.log`, `haRelay.err.log`, `router.log`, `gateway.log`, `strata-serve.log`.
 
-## Layout
+### Layout
 
-```
+```text
 install.ps1 / uninstall.ps1 / status.ps1
-config.example.json        -> config.json (your settings)
-config.worker.example.json -> config.json on a worker PC (multi-PC)
-games.txt, ignore.txt      game detection lists
-scripts\homellm.ps1        VRAM tier supervisor (task HomeLLM)
-scripts\voice.ps1          voice supervisor (task HomeVoice)
-scripts\router.py          multi-PC router + Wake-on-LAN + decision port (task HomeRouter, orchestrator only)
-scripts\decision_profile.py scoped Gemma E4B prompt and transcript normalization
-scripts\gateway.py         model gateway: every model/mode behind one API key (task HomeLLM Gateway)
-scripts\ha_payload.py      rebuilds homellm_assist's decision payload from live HA (gateway re-warm, eval)
-scripts\strata-serve.ps1   serves the big MoE model with Strata or Basalt (strata.engine) for an external tier
-                           (task HomeLLM Strata, runs as you); engine hotrod is remote and not started here
-docs\engines\              one setup page per big-model engine: strata, basalt, basalt-ada, hotrod
-basalt\                    Basalt: basalt_home.example.json (RTX 40, basalt_ada), basalt_blackwell.example.json
-                           (RTX 50), build_ada_local.bat, patches\0001-any-model-name.patch
-engines\hotrod\            Strata-HotRod (Linux box): run-hotrod.example.sh, config-additions.example.json
-clients\                   opencode.example.json, hermes-config.example.yaml, hermes_acp_bridge.py (T3 Code on
-                           other machines -> Hermes over ACP)
-eval\run_eval.py           decision accuracy/latency test; cases.example.json to start from
-scripts\install-worker.ps1 sets up a worker PC
-scripts\speech_api.py      OpenAI-style speech API (watch STT/TTS)
-scripts\ha_relay.py        Assist pipeline relay (watch commands)
-scripts\patch_piper.py     Windows fix for wyoming-piper
-scripts\apollo-stream.ps1  stream start/stop flag
-scripts\common.ps1         shared helpers
-homeassistant\             HA package template (Jev-mode decisions)
+config.example.json               -> config.json (orchestrator / single PC)
+config.worker.example.json        -> config.json (worker PC)
+games.txt, ignore.txt             game detection allow/ignore lists
+scripts/
+  homellm.ps1                     VRAM tier supervisor (task HomeLLM)
+  voice.ps1                       voice supervisor (task HomeVoice)
+  router.py                       multi-PC TCP router, Wake-on-LAN, decision port (task HomeRouter)
+  decision_profile.py             tuned Gemma E4B prompt profile and transcript normalizer
+  gateway.py                      authenticated multi-machine model gateway (task HomeLLM Gateway)
+  ha_payload.py                   rebuilds live HA decision payload (gateway re-warm and eval)
+  strata-serve.ps1                launches local Basalt or Strata external tier (task HomeLLM Strata)
+  install-worker.ps1              worker PC installer
+  speech_api.py / ha_relay.py     OpenAI speech wrapper and Assist pipeline relay for Wristotle
+  patch_piper.py                  Windows fix for wyoming-piper
+  apollo-stream.ps1               Apollo/Sunshine stream flag hook
+  common.ps1                      shared PowerShell helpers
+docs/
+  BENCHMARKS.md                   full recorded benchmark tables across all machines
+  engines/
+    basalt-ada.md                 RTX 4090 / sm_89 setup (basalt_ada 0.5.7: Qwen4 1M, 6x swarm, Swift)
+    splash.md                     Apple Silicon M5 Pro setup (Splash 1.8.0 + DFlash2)
+    basalt.md                     RTX 50 / Blackwell setup
+    strata.md                     prebuilt multi-GPU Strata setup
+    hotrod.md                     remote Linux low-VRAM Strata-HotRod setup
+basalt/                           basalt_home.example.json, qwen4-swift.example.json,
+                                  basalt_blackwell.example.json, build_ada_local.bat, patches/
+engines/hotrod/                   run-hotrod.example.sh, config-additions.example.json
+clients/                          opencode.example.json, hermes-config.example.yaml,
+                                  hermes_acp_bridge.py, splash-m5-serve.example.sh,
+                                  com.user.splash-m5.example.plist
+eval/                             run_eval.py, bench_splash_m5.py, cases.example.json, results/
+homeassistant/                    custom_components/homellm_assist/ and homellm.template.yaml
 ```
+
+### Credits
+
+- Inspired by Codacus' video [*Can You Run Any LLM in Jev Mode Using llama.cpp?*](https://www.youtube.com/watch?v=bcGO7xre46o) and [thecodacus/llama.cpp `parallel-decision`](https://github.com/thecodacus/llama.cpp/tree/parallel-decision).
+- Big-model engines: [armandodollia/basalt_ada](https://github.com/armandodollia/basalt_ada), [Ex3c4Def/basalt_ada](https://github.com/Ex3c4Def/basalt_ada), [jesdga95/basalt](https://github.com/jesdga95/basalt), [incoai/splash](https://github.com/incoai/splash), [Niko1221/Strata](https://github.com/Niko1221/Strata), and [sangharshadhyeta/Strata-HotRod](https://github.com/sangharshadhyeta/Strata-HotRod).
+- Model license note: Swift 1.5 models use the Swift Open License v1.0 (free for personal use and organizations under US$1M revenue). Check each model card before commercial use.

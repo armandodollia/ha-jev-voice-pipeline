@@ -1,66 +1,129 @@
 # basalt_ada (RTX 40-series, Ada / sm_89)
 
-[Basalt](https://github.com/jesdga95/basalt) is Blackwell-only upstream. [Ex3c4Def/basalt_ada](https://github.com/Ex3c4Def/basalt_ada)
-(branch `fork_4090`) ports it to the RTX 4090 (sm_89) with fallback kernels for what Ada lacks (TMA, clusters, FP4 MMAs).
-[armandodollia/basalt_ada](https://github.com/armandodollia/basalt_ada), branch
-[`conv-cache-disk-direct`](https://github.com/armandodollia/basalt_ada/tree/conv-cache-disk-direct), is one commit
-(`b20ab0b9`) on top of `fork_4090` that adds **direct-to-NVMe conversation parking**, which is what makes 256K context
-work on 64 GB of RAM. It's the fastest option this kit has measured on a 4090. Expect to build it yourself, and re-check
-after every upstream merge.
+[README](../../README.md) · [Benchmarks](../BENCHMARKS.md#qwen4-and-swift-on-basalt) · [Splash (Apple Silicon)](splash.md) · [Basalt (Blackwell)](basalt.md) · [Strata](strata.md) · [Strata-HotRod](hotrod.md)
 
-| | |
+[Basalt](https://github.com/jesdga95/basalt) is Blackwell-only upstream. [Ex3c4Def/basalt_ada](https://github.com/Ex3c4Def/basalt_ada) (branch `fork_4090`) ports it to the RTX 4090 (sm_89) with fallback kernels for what Ada lacks (TMA, clusters, FP4 MMAs). [armandodollia/basalt_ada](https://github.com/armandodollia/basalt_ada) builds on top of `fork_4090` with the December 2026 `v0.5.7` production fixes for Qwen4 1M context, 6-slot parallel batching, tool-call repair, template-aware effort probing, and direct-to-NVMe conversation parking for 256K Swift on 64 GB RAM.
+
+| Setting | Value |
 |---|---|
-| GPU | RTX 40 (sm_89). Tested on an RTX 4090 24 GB only |
-| OS | Windows (tested here). Upstream Basalt also builds on Linux; the Ada fork on Linux is untested by us |
-| RAM | 64 GB tested (256K with direct parking; 128K without it) |
-| Disk | ~85 GB for the IQ3_S pack, plus room for parked conversations (50 GB in our config), on an NVMe |
-| Toolchain | Visual Studio 2022 C++ tools, a CUDA 13 toolkit (the no-admin redistributable tree works), CMake 3.24+ and Ninja, Python 3.10+ with Basalt's `requirements.txt` |
-| Measured here (RTX 4090, 64 GB, Swift 1.5 IQ3_S) | **146 tok/s** decode near an empty context; 133 / 128 / 125 at 125K / 195K / 244K. ~6.6K tok/s prompt reading at 57–98K; 244K cold in 38 s. 256K context |
-| API | OpenAI and Anthropic; `bin\basalt.exe serve --config <json>`, host/port from the config's `server` block |
+| GPU | RTX 40 (sm_89). Tested on an RTX 4090 24 GB |
+| OS | Windows (tested here). Linux builds are untested by us |
+| RAM | 64 GB tested (Qwen4 1M + 6-slot 256K swarm, and 256K Swift with direct parking) |
+| Disk | ~31.5 GB for `ThinkingCap-Qwen4-35B-A3B-IQ4_XS-MTP.basalt`, ~85 GB for `Swift-FN-IQ3_S.basalt`, plus 50 GB NVMe cache |
+| Toolchain | Visual Studio 2022 C++ tools, CUDA 13 toolkit (no-admin redistributable tree works), CMake 3.24+, Ninja, Python 3.10+ with Basalt's `requirements.txt` |
+| Measured Qwen4 (`v0.5.7`) | **246.5 tok/s** decode (7/7 strict), **5/5 cold recall at 1,046,931 tokens**, **306 to 328 tok/s** local 6-slot aggregate (`2.94 s` / `218.3 tok/s` 6-way over Tailscale) |
+| Measured Swift IQ3_S | **146 tok/s** decode near empty, 133 / 128 / 125 at 125K / 195K / 244K, ~6.6K tok/s prefill at 57 to 98K, 244K cold in 38 s |
+| API | OpenAI and Anthropic, `bin\basalt.exe serve --config <json>`, host/port from the config's `server` block |
 
-## 1. Get the fork with the direct-parking patch
+## What `armandodollia/basalt_ada` `v0.5.7` Adds
+
+1. **ThinkingCap Qwen4 35B-A3B at 1M context (`home`):** default alias serves `ThinkingCap-Qwen4-35B-A3B-IQ4_XS-MTP.basalt` at `1,048,576` tokens (`kv=int8`, `spec=8` MTP, `mtp-window=32768`, `vision=dynamic`, `reasoning-effort=low`). Passed cold 5/5 recall at 1,046,931 prompt tokens (zero cached tokens) and 7/7 strict on the 4-way Basalt A/B suite at 246.3 to 246.5 tok/s decode.
+2. **6-slot true parallel batching (`qwen4-swarm`, `G=8` fix):** patching `qsa_decode_attn_batch<8, true>` fixed segmented decode attention for Qwen4's GQA group size (`G=8`), unlocking 6 concurrent slots at 256K context with all 10,240 experts resident in VRAM (`parallel: 6`). Measured `306 to 328 tok/s` local aggregate decode, and `2.94 s` / `218.3 tok/s` (2.04 req/s, 1.75x speedup over serial `5.71 s` / `87.5 tok/s`) on a 6-way parallel probe over Tailscale.
+3. **Qwen4 streaming and non-streaming JSON tool-call repair:** repairs malformed JSON argument payloads in both streaming SSE chunks and non-streaming completions so coding agents (OpenCode, T3 Code, Hermes) do not drop tool calls mid-turn.
+4. **Template-aware `reasoning_effort` probing:** `serve/models/qwen.py` inspects the loaded chat template to distinguish `high` from `xhigh` on `v0.5.7` (matching upstream `fork_4090` 0.7.0+'s `serve/models/qwen4.py`), instead of silently collapsing both to `xhigh`.
+5. **On-demand `Swift-FN-IQ3_S` switching (`qwen3.8-flash-next`):** multi-model config serves Qwen4 1M by default, `qwen4-swarm` for 6-way parallel work, and switches to `Swift-FN-IQ3_S` (128K in the multi-model profile, or 256K standalone with direct NVMe parking) when requested.
+6. **Direct-to-NVMe conversation parking (`conv-cache-disk-direct`):** streams KV snapshots directly to NVMe through an 8 MiB staging buffer so 256K Swift conversations park and restore on 64 GB RAM without a full RAM copy.
+
+## 1. Get the Fork
 
 ```powershell
-git clone https://github.com/Ex3c4Def/basalt_ada; cd basalt_ada
-git remote add fork https://github.com/armandodollia/basalt_ada; git fetch fork
-git checkout -b home fork/conv-cache-disk-direct
-git apply <kit>\basalt\patches\0001-any-model-name.patch   # optional: any model name reaches the one model
+git clone https://github.com/armandodollia/basalt_ada
+cd basalt_ada
+git apply <kit>\basalt\patches\0001-any-model-name.patch   # optional: any model name reaches the default alias
 ```
 
-The patch was not sent upstream: Ex3c4Def/basalt_ada only accepts PRs from collaborators. Compare view:
-`Ex3c4Def/basalt_ada/compare/fork_4090...armandodollia:basalt_ada:conv-cache-disk-direct`.
+Check [armandodollia/basalt_ada](https://github.com/armandodollia/basalt_ada#basalt-ada-fork-and-home-assistant) for the current production branch and release tag (`v0.5.7`). The earlier single-commit direct-parking branch is [`conv-cache-disk-direct`](https://github.com/armandodollia/basalt_ada/tree/conv-cache-disk-direct).
 
 ## 2. Build for sm_89
 
-Copy `basalt\build_ada_local.bat` into the checkout, set its `CUDA`, `VENV` and `VCVARS` paths, and run it. It configures
-with `-DCMAKE_CUDA_ARCHITECTURES=89 -DBASALT_MODELS=qwen4exp` into `build-ada` and ends with `BUILD OK` in
-`build_local.log`; the executables land in `bin\`.
+Copy [`basalt/build_ada_local.bat`](../../basalt/build_ada_local.bat) into the checkout, set its `CUDA`, `VENV`, and `VCVARS` paths, and run it. It configures CMake with `-DCMAKE_CUDA_ARCHITECTURES=89` into `build-ada` and ends with `BUILD OK` in `build_local.log`. Executables land in `bin\`.
 
-## 3. Model
+When building for both Qwen4 and Swift Flash-Next, make sure your `-DBASALT_MODELS` list includes Qwen4 as well as `qwen4exp` (or omit `-DBASALT_MODELS` to build all supported architectures).
 
-Download the Swift 1.5 Flash-Next IQ3_S GGUF (both shards) and its mmproj from
-[ukisai/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-GGUF](https://huggingface.co/ukisai/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-GGUF),
-then convert (the fork's `docs/model-file.md`):
+## 3. Models
+
+### Default: ThinkingCap Qwen4 35B-A3B (`IQ4_XS-MTP`)
+
+Convert the GGUF + mmproj into a `.basalt` pack with MTP weights enabled (`ThinkingCap-Qwen4-35B-A3B-IQ4_XS-MTP.basalt`, 31.5 GiB on disk). Keep stock `UD-Q4_K_XL-MTP.basalt` (35.5 GiB) around as a rollback option.
+
+For the 6-slot `qwen4-swarm` alias, point `basalt_home.json` at a separate pack path (or hardlink/copy such as `ThinkingCap-Qwen4-35B-A3B-IQ4_XS-MTP-swarm.basalt`) configured with `"max-context": 262144` and `"parallel": 6`.
+
+### On-demand: Swift 1.5 Flash-Next (`IQ3_S`)
+
+Download the Swift 1.5 Flash-Next IQ3_S GGUF (both shards) and its mmproj from [ukisai/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-GGUF](https://huggingface.co/ukisai/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-GGUF), then convert it:
 
 ```powershell
 python tools/convert/convert.py --gguf <IQ3_S-00001-of-0000N.gguf> --mmproj <mmproj.gguf> --out Swift-FN-IQ3_S.basalt
 ```
 
-IQ3_S has about 40% less error than IQ3_XXS (KLD 0.145 vs 0.240, from the model card). Converted packs are slower than
-official `.basalt` files where those exist. **4-bit (NVFP4) was rejected on 64 GB:** more accurate (KLD ~0.07) but 18% of
-it has to stay on the SSD, which drops decode to 47 tok/s. Worth revisiting with 96–128 GB of RAM.
+IQ3_S has about 40% less error than IQ3_XXS (KLD 0.145 vs 0.240, from the model card). **4-bit (NVFP4) was rejected on 64 GB:** more accurate (KLD ~0.07), but 18% of experts spill to SSD and decode drops to 47 tok/s. Worth revisiting on 96 to 128 GB RAM.
 
-## 4. Basalt config
+## 4. Basalt Config
 
-For the Qwen4 build, see the [Qwen4 and Swift profile](../../basalt/qwen4-swift.example.json) and the
-[Basalt tier setup](../../README.md#basalt-tier-qwen4-and-swift-flash-next). This guide's original 256K
-numbers refer to the Swift-only build. Both are recorded on the [benchmark page](../BENCHMARKS.md).
+Start from [`basalt/qwen4-swift.example.json`](../../basalt/qwen4-swift.example.json) (clean 2-model Qwen4 1M + Swift 128K profile) or [`basalt/basalt_home.example.json`](../../basalt/basalt_home.example.json) (adds the 6-slot `qwen4-swarm` entry).
 
-Start from [`basalt/basalt_home.example.json`](../../basalt/basalt_home.example.json): alias `home`, int8 KV,
-`kv-resident` 32768, `reasoning-effort` none, 262144 context, resident experts, direct parking to a 50 GB NVMe cache.
-Replace the `<you>` paths. `server.port` must be the tier's LLM port (8081 on an orchestrator).
+Core 3-alias serving layout (`server.port` must match `cluster.localPorts.llm`, 8081 on an orchestrator):
 
-## 5. Point the kit at it
+```json
+{
+  "version": 2,
+  "models": [
+    {
+      "resident-experts": true,
+      "vram-reserve-mib": 1536,
+      "model": "C:/Users/<you>/llm/basalt-models/ThinkingCap-Qwen4-35B-A3B-IQ4_XS-MTP.basalt",
+      "alias": "home",
+      "gpu": "0",
+      "max-context": 1048576,
+      "kv": "int8",
+      "vision": "dynamic",
+      "reasoning-effort": "low",
+      "spec": 8,
+      "mtp-window": 32768
+    },
+    {
+      "resident-experts": true,
+      "vram-reserve-mib": 1536,
+      "model": "C:/Users/<you>/llm/basalt-models/ThinkingCap-Qwen4-35B-A3B-IQ4_XS-MTP-swarm.basalt",
+      "alias": "qwen4-swarm",
+      "gpu": "0",
+      "max-context": 262144,
+      "parallel": 6,
+      "kv": "int8",
+      "vision": "dynamic",
+      "reasoning-effort": "low",
+      "spec": 8,
+      "mtp-window": 32768
+    },
+    {
+      "resident-experts": true,
+      "vram-reserve-mib": 800,
+      "expert-profile-save": "C:/Users/<you>/llm/basalt-models/swift-iq3s-learned.prof",
+      "conversation-cache-disk-mib": 51200,
+      "conversation-cache-dir": "C:/Users/<you>/llm/basalt-models/conv-cache",
+      "model": "C:/Users/<you>/llm/basalt-models/Swift-FN-IQ3_S.basalt",
+      "alias": "qwen3.8-flash-next",
+      "gpu": "0",
+      "kv": "int8",
+      "max-context": 131072,
+      "kv-resident": 32768,
+      "vision": "dynamic",
+      "reasoning-effort": "none"
+    }
+  ],
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8081,
+    "allowed-host": ["*"]
+  }
+}
+```
+
+Replace the `<you>` paths. The learned expert profile (`expert-profile-save`) improves which Swift experts stay in VRAM over the first few sessions. Vision image reads take 1.1 s for the first image and 0.11 s after.
+
+## 5. Point the Kit at It
+
+In `config.json`:
 
 ```json
 "strata": {
@@ -77,53 +140,28 @@ Replace the `<you>` paths. `server.port` must be the tier's LLM port (8081 on an
 }
 ```
 
-- Use the same tier as Strata (`llm._exampleStrataTier`, first in `llm.tiers`). Its `processMatch` already recognises
-  Basalt's processes, so the supervisor counts its VRAM as its own instead of treating it as a game.
-- Re-run `install.ps1` (registers the `HomeLLM Strata` task for your user).
-- **Gateway:** the `swift-1.5-125b-strata` entry works as is (`http://127.0.0.1:8081`); raise `ctx` to 262144.
-- Switching back to Strata is `strata.engine` = `"strata"`; both stay installed. Let the supervisor restart the tier
-  (`.\status.ps1 -Mode none`, then `-Mode auto`).
+- Put `llm._exampleStrataTier` first in `llm.tiers`. Its `processMatch` already recognizes Basalt's processes, so the supervisor counts Basalt's VRAM as its own instead of treating it like a game.
+- Re-run `install.ps1` to register the `HomeLLM Strata` task for your user.
+- **Gateway aliases:** `config.example.json` wires `qwen4-35b-a3b` -> `home`, `qwen4-35b-a3b-swarm` -> `qwen4-swarm`, `qwen3.8-flash-next` -> `qwen3.8-flash-next`, and `qwen4-cleanup` -> `home` (`effort: "low"`, `minMaxTokens: 512`).
+- **Switching back to Strata:** set `strata.engine` to `"strata"` and run `.\status.ps1 -Mode none` followed by `.\status.ps1 -Mode auto`. Both installs stay intact.
 
-The learned expert profile (`expert-profile-save`) improves which experts stay on the GPU over the first sessions.
-Images: first one read in 1.1 s, then 0.11 s.
+## 6. 256K Swift Context on 64 GB RAM (Direct NVMe Parking)
 
-## 256K context on 64 GB
+When running Swift 1.5 at full 256K context (`"max-context": 262144`) on 64 GB RAM, set `"kv": "int8"`, `"kv-resident": 32768`, and in `engine`: `"conversation-cache-disk-direct": true`, `"conversation-cache-disk-mib": 51200`, and `"conversation-cache-dir"` on an NVMe drive. Leave `conversation-cache-min-free-mib` at its default **2560 (2.5 GB)**. `conversation-cache-disk-chunk-mib` (default 8, range 1 to 1024) sets the direct write staging buffer.
 
-Settings: `"max-context": 262144`, `"kv": "int8"`, `"kv-resident": 32768`, and in `engine`:
-`"conversation-cache-disk-direct": true`, `"conversation-cache-disk-mib": 51200`, `"conversation-cache-dir"` on an
-NVMe. Leave `conversation-cache-min-free-mib` at its default **2560 (2.5 GB)**. `conversation-cache-disk-chunk-mib`
-(default 8, 1..1024) sizes the direct write's staging buffer.
-
-- **Why direct parking is needed.** Basalt parks idle conversations on disk so switching back doesn't re-read them.
-  Unpatched, it first copies the whole conversation state into RAM (about 17.8 MB per 1K tokens: 4.3 GB at 244K),
-  and only does so if that much RAM is free above the 2.5 GB floor. At 256K on 64 GB only 5–5.6 GB is free, so
-  nothing above ~110K tokens could park ("skip parking (snapshot 4345 MiB exceeds available budget)") and every switch
-  back to a long conversation cost a full re-read (38 s at 244K). `conversation-cache-disk-direct` streams the KV
-  between the session and the files through one 8 MiB buffer, so the admission only needs ~118 MB plus the buffer. The
-  files are byte for byte the same as the old path's. A write between requests yields to an arriving request. Off by
-  default.
-- **Measured** (RTX 4090, 64 GB, PCIe 4.0 NVMe): a 244K conversation parks in 2.1 s and comes back in 1.2–1.4 s (vs
-  38 s); a 59K chat in 0.9 s (vs 8.9 s). Recall 5/5 (code words at 10/50/90/98% plus a two-fact question) after
-  restores; lowest free RAM 6.9 GB in the test, 5.9 GB in daily use; decode unchanged (128 / 132 / 129 tok/s at 1.7K /
-  125K / 244K). Follow-ups in the same conversation take 0.2 s.
-- **Keep `conversation-cache-min-free-mib` ≥ 2560.** Lowering it would also let parking work without the patch, but
-  it eats the margin that keeps Windows from running out of physical RAM while Basalt maps the model file.
-- **Rejected: a smaller expert RAM budget** (`resident-budget-gib`, 39.5 → 36.7 → 34.9 GiB). It raises idle free RAM
-  (5.6 → 7.3 → 9.3 GB) but long prompts then read experts through a memory-mapped view of the model file that grows
-  back into the saved RAM, so free RAM under a long prompt went *down* (to 2.6–2.9 GB, where Basalt's guard fires),
-  parking still failed, and decode at 244K fell from 125 to 118 tok/s.
-- **Without the patch**, stay at 128K on 64 GB, or add RAM (96 GB+ removes the limit).
+- **Why direct parking matters:** Basalt parks idle conversations on disk so switching back skips a full prefill. Unpatched, it copies the entire conversation state into RAM first (~17.8 MB per 1K tokens, or 4.3 GB at 244K) and only parks if that much RAM is free above the 2.5 GB floor. At 256K on 64 GB only 5 to 5.6 GB is free, so chats above ~110K could not park (`skip parking (snapshot 4345 MiB exceeds available budget)`) and switching back cost a 38 s re-read. `conversation-cache-disk-direct` streams KV through one 8 MiB buffer (admission needs only ~118 MB plus the buffer), produces identical cache files, and yields to arriving requests.
+- **Measured (RTX 4090, 64 GB, PCIe 4.0 NVMe):** a 244K conversation parks in 2.1 s and restores in 1.2 to 1.4 s (vs 38 s). A 59K chat restores in 0.9 s (vs 8.9 s). Recall hit 5/5 after restore, lowest free RAM stayed at 6.9 GB in the test (5.9 GB in daily use), and decode stayed unchanged (128 / 132 / 129 tok/s at 1.7K / 125K / 244K). Follow-ups in the same conversation take 0.2 s.
+- **Keep `conversation-cache-min-free-mib` >= 2560:** lowering it eats the physical RAM margin Windows needs while Basalt memory-maps the model file.
+- **Rejected: smaller `resident-budget-gib` (39.5 -> 36.7 -> 34.9 GiB):** raised idle free RAM, but long prompts pulled experts through a memory-mapped view that grew back into RAM, driving free RAM under load down to 2.6 to 2.9 GB and cutting 244K decode from 125 to 118 tok/s.
+- **Without direct parking:** stay at 128K on 64 GB RAM (as in the multi-model Qwen4 + Swift profile), or upgrade to 96 GB+ RAM.
 
 ## Gaming
 
-Same as Strata: a game or stream start unloads it (tested: Basalt gone within 12 s, the 4090 back at 1.1 GB used), and
-it reloads after the game plus `upgradeDelaySec` ([README > Gaming](../../README.md#gaming)).
+A game or Apollo/Sunshine stream start unloads Basalt automatically (tested: Basalt gone within 12 s, 4090 back to 1.1 GB used). While the game runs, `gateway.py` sends small non-tool chats to the RTX 3080 worker and holds agent/tool requests until Basalt reloads after the game plus `upgradeDelaySec` ([README > Gaming and Unloading](../../README.md#gaming-and-unloading)).
 
 ## Caveats
 
-- A fork of a fork: every upstream merge can break the Ada fallbacks. Rebuild and re-test after `git pull`, and
-  re-apply the any-model-name patch.
-- Basalt's Windows notes apply: a display-attached GPU can hit the driver's TDR timeout (raise `TdrDelay`), and large
-  pages need "Lock pages in memory".
-- No `/v1/decision`: keep Jev decisions on a worker.
-- Free RAM sits at 5.9–6.9 GB at 256K on 64 GB. Keep other big RAM users off this PC while it's loaded.
+- A fork of a fork: upstream merges can break Ada fallbacks. Rebuild and re-test after `git pull`, and re-apply `0001-any-model-name.patch` if you use it.
+- Basalt's Windows notes apply: a display-attached GPU can hit Windows TDR timeout (raise `TdrDelay`), and large pages require the "Lock pages in memory" user right.
+- No `/v1/decision`: keep Jev decisions on the RTX 3080 worker ([README > Jev decisions on a worker](../../README.md#jev-decisions-on-a-worker)).
+- At 256K Swift on 64 GB RAM, free RAM sits around 5.9 to 6.9 GB. Keep other heavy RAM workloads off the desktop while Swift is loaded.
