@@ -50,7 +50,7 @@ import time
 import uuid
 from pathlib import Path
 
-from aiohttp import ClientSession, ClientTimeout, web
+from aiohttp import ClientConnectionResetError, ClientSession, ClientTimeout, ServerDisconnectedError, TCPConnector, web
 
 ROOT = Path(__file__).resolve().parent.parent
 CFG = json.loads((ROOT / "config.json").read_text(encoding="utf-8-sig"))
@@ -70,6 +70,14 @@ ENGINE = (CFG.get("strata") or {}).get("engine", "strata").lower()
 MODELS = {m["id"]: m for m in GW.get("models", []) if m.get("requireEngine", ENGINE) == ENGINE}
 SHORT_SYSTEM = ("You are a helpful assistant running locally on the user's home GPU. You cannot use tools or see "
                 "files in this mode; answer from the conversation. Be concise.")
+BASALT_SESSION_HEADERS = (
+    "x-llm-flow-id",
+    "x-claude-code-session-id",
+    "x-session-id",
+    "x-session-affinity",
+    "x-grok-conv-id",
+    "x-grok-session-id",
+)
 
 
 def load_keys():
@@ -156,18 +164,44 @@ async def list_models(_):
          "context_length": m.get("ctx")} for mid, m in MODELS.items()]})
 
 
+def basalt_session_headers(request):
+    return {h: v for h in BASALT_SESSION_HEADERS if (v := request.headers.get(h, "").strip())}
+
+
 async def proxy(request, url, body, headers=None):
-    """POST body to url and pass the reply through, streaming when the client asked for it."""
-    async with request.app["session"].post(url, json=body, headers=headers or {}) as up:
-        if not body.get("stream"):
-            return web.Response(body=await up.read(), status=up.status, content_type=up.content_type)
-        resp = web.StreamResponse(status=up.status, headers={
-            "Content-Type": up.headers.get("Content-Type", "text/event-stream"), "Cache-Control": "no-cache"})
-        await resp.prepare(request)
-        async for chunk in up.content.iter_any():
-            await resp.write(chunk)
-        await resp.write_eof()
-        return resp
+    """POST body to url and pass the reply through, streaming when the client asked for it.
+
+    Retries once on a connection reset before the reply starts (keep-alive pool race). Mid-stream
+    resets or downstream client disconnects are never retried; with handler_cancellation=True, a
+    client disconnect cancels this task and up.close() tears down the upstream TCP socket immediately.
+    """
+    session: ClientSession = request.app["session"]
+    for attempt in (1, 2):
+        upstream_replied = False
+        try:
+            async with session.post(url, json=body, headers=headers or None) as up:
+                upstream_replied = True
+                try:
+                    if not body.get("stream"):
+                        return web.Response(body=await up.read(), status=up.status, content_type=up.content_type)
+                    resp = web.StreamResponse(status=up.status, headers={
+                        "Content-Type": up.headers.get("Content-Type", "text/event-stream"), "Cache-Control": "no-cache"})
+                    await resp.prepare(request)
+                    async for chunk in up.content.iter_any():
+                        await resp.write(chunk)
+                    await resp.write_eof()
+                    return resp
+                except BaseException:
+                    up.close()
+                    raise
+        except asyncio.CancelledError:
+            raise
+        except (ClientConnectionResetError, ConnectionResetError, ServerDisconnectedError) as e:
+            downstream_gone = request.transport is None or request.transport.is_closing()
+            if not upstream_replied and not downstream_gone and attempt == 1:
+                log(f"proxy: upstream reset before reply ({e!r}); retrying once")
+                continue
+            raise
 
 
 async def backend_model(request, url, headers=None):
@@ -243,6 +277,8 @@ def prepare(body, m):
             body["max_completion_tokens"] = floor
         elif "max_tokens" in body and int(body["max_tokens"] or 0) < floor:
             body["max_tokens"] = floor
+    if m.get("experimentalSpeedProjection") or m.get("experimental_speed_projection"):
+        body["experimental_speed_projection"] = True
     if m.get("chatOnly"):
         chat_only(body, m)
 
@@ -270,7 +306,8 @@ async def chat_model(request, body, m):
             return err(503, f"{m.get('name', m['id'])} isn't loaded right now ({why}). Pick another model or try "
                             "again later.")
     prepare(body, m)
-    return await proxy(request, f"{m['url'].rstrip('/')}/v1/chat/completions", body, backend_headers(m))
+    hdrs = {**basalt_session_headers(request), **backend_headers(m)}
+    return await proxy(request, f"{m['url'].rstrip('/')}/v1/chat/completions", body, hdrs or None)
 
 
 async def hold(request, body, m, why):
@@ -307,12 +344,17 @@ async def hold(request, body, m, why):
         raise
     log(f"[{client}] HOLD {m['id']} over after {(time.monotonic() - t0) / 60:.1f} min: running the request")
     prepare(body, m)
+    hdrs = {**basalt_session_headers(request), **backend_headers(m)}
     async with request.app["session"].post(f"{m['url'].rstrip('/')}/v1/chat/completions", json=body,
-                                           headers=backend_headers(m)) as up:
-        if up.status != 200:
-            log(f"[{client}] after HOLD {m['id']} answered {up.status}")
-        async for chunk in up.content.iter_any():
-            await resp.write(chunk)
+                                           headers=hdrs or None) as up:
+        try:
+            if up.status != 200:
+                log(f"[{client}] after HOLD {m['id']} answered {up.status}")
+            async for chunk in up.content.iter_any():
+                await resp.write(chunk)
+        except BaseException:
+            up.close()
+            raise
     await resp.write_eof()
     return resp
 
@@ -454,16 +496,26 @@ async def chat(request):
     log(f"[{request.get('client')}] {mid} stream={bool(body.get('stream'))} msgs={len(body.get('messages', []))} tools={len(body.get('tools') or [])}")
     try:
         return await (jev_model if m.get("kind") == "jev" else chat_model)(request, body, m)
+    except asyncio.CancelledError:
+        log(f"[{request.get('client')}] {mid}: client disconnected; cancelled upstream")
+        raise
     except asyncio.TimeoutError:
         return err(504, "the home model took too long to answer")
+    except (ConnectionResetError, ClientConnectionResetError, ServerDisconnectedError) as e:
+        log(f"[{request.get('client')}] {mid}: connection lost ({type(e).__name__})")
+        return err(502, "connection lost")
     except Exception as e:
         log(f"{mid} error: {e!r}")
         return err(502, f"backend error: {e}")
 
 
 async def on_startup(app):
-    # no total limit: a held request and a long 256K prefill plus reply can take far longer than 30 min
-    app["session"] = ClientSession(timeout=ClientTimeout(total=None, sock_connect=5, sock_read=3600))
+    # no total limit: a held request and a long 256K prefill plus reply can take far longer than 30 min;
+    # limit_per_host=0 ensures parallel same-model requests (e.g. 6x qwen4-35b-a3b-swarm) are never throttled per host
+    app["session"] = ClientSession(
+        connector=TCPConnector(limit=100, limit_per_host=0),
+        timeout=ClientTimeout(total=None, sock_connect=5, sock_read=3600),
+    )
     if REWARM["enabled"]:
         app["payload_task"] = asyncio.create_task(ha_payload_loop(app))
 
@@ -484,7 +536,7 @@ def main():
     app.on_cleanup.append(on_cleanup)
     port = int(GW.get("port", 8090))
     log(f"gateway started on 127.0.0.1:{port} ({len(MODELS)} models, decisions -> {DECISION})")
-    web.run_app(app, host="127.0.0.1", port=port, print=None, access_log=None)
+    web.run_app(app, host="127.0.0.1", port=port, print=None, access_log=None, handler_cancellation=True)
 
 
 if __name__ == "__main__":

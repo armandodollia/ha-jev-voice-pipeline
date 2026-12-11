@@ -17,6 +17,16 @@ providers:
     models:
       qwen4-35b-a3b:
         context_length: 1048576
+      qwen4-35b-a3b-swarm:
+        context_length: 262144
+      qwen4-35b-a3b-swarm-uncensored:
+        context_length: 262144
+      qwen4-35b-a3b-uncensored:
+        context_length: 1048576
+      qwen4-m5-pro:
+        context_length: 262144
+      qwen3.8-flash-next-uncensored:
+        context_length: 131072
     default_model: qwen4-35b-a3b
     # No extra_body.chat_template_kwargs here: a reasoning_effort in it outranks the request's own and silently
     # overrides the effort selector.

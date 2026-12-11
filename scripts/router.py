@@ -271,8 +271,18 @@ async def pipe(src, dst, conn, direction):
             pass
 
 
+def _set_nodelay(writer):
+    try:
+        sock = writer.get_extra_info("socket")
+        if sock is not None:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except Exception:
+        pass
+
+
 def proxy_handler(kind):
     async def handle(cr, cw):
+        _set_nodelay(cw)
         # nothing up yet (e.g. the worker is still loading after a game started): wait instead of failing
         # and retry if every backend refuses (one was just stopped and the health check hasn't noticed yet)
         deadline = time.monotonic() + WAIT_FOR_BACKEND
@@ -285,6 +295,7 @@ def proxy_handler(kind):
             for x in order(kind):
                 try:
                     br, bw = await asyncio.wait_for(asyncio.open_connection(x.host, x.port), 2)
+                    _set_nodelay(bw)
                     b = x
                     break
                 except Exception:
@@ -296,10 +307,24 @@ def proxy_handler(kind):
                 await asyncio.sleep(0.5)
         conn = Conn(kind, b.name, cw)
         CONNS.add(conn)
+        t1 = asyncio.create_task(pipe(cr, bw, conn, "c2s"))
+        t2 = asyncio.create_task(pipe(br, cw, conn, "s2c"))
         try:
-            await asyncio.gather(pipe(cr, bw, conn, "c2s"), pipe(br, cw, conn, "s2c"))
+            done, pending = await asyncio.wait({t1, t2}, return_when=asyncio.FIRST_COMPLETED)
+            for t in pending:
+                t.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
         finally:
+            for t in (t1, t2):
+                if not t.done():
+                    t.cancel()
             CONNS.discard(conn)
+            for w in (bw, cw):
+                try:
+                    w.close()
+                except Exception:
+                    pass
     return handle
 
 
@@ -330,8 +355,8 @@ async def control(cr, cw):
 
 async def main():
     lst = CFG["listen"]
-    servers = [await asyncio.start_server(proxy_handler(k), "0.0.0.0", lst[k]) for k in KINDS]
-    servers.append(await asyncio.start_server(control, "0.0.0.0", lst["control"]))
+    servers = [await asyncio.start_server(proxy_handler(k), "0.0.0.0", lst[k], backlog=256) for k in KINDS]
+    servers.append(await asyncio.start_server(control, "0.0.0.0", lst["control"], backlog=256))
     log(f"router started: " + ", ".join(f"{k} :{lst[k]}" for k in KINDS) + f", control :{lst['control']}; "
         f"preferred on workers: {', '.join(sorted(PREFER)) or 'none'}; workers: "
         + ", ".join(w["name"] for w in CFG.get("workers", [])))

@@ -34,6 +34,11 @@ KEY_FILE = os.path.expanduser(_arg("--key-file", os.environ.get(
 LABEL = f"Hermes {PROFILE.capitalize()}" if PROFILE else "Hermes"
 # First entry is the default: the local model. ChatGPT only when picked explicitly.
 MODELS = [("custom:home-4090:qwen4-35b-a3b", f"{LABEL} · ThinkingCap Qwen4 35B-A3B (Basalt, 4090)"),
+          ("custom:home-4090:qwen4-35b-a3b-swarm", f"{LABEL} · ThinkingCap Qwen4 35B-A3B Swarm (Basalt, 4090, 6x)"),
+          ("custom:home-4090:qwen4-m5-pro", f"{LABEL} · ThinkingCap Qwen4 35B-A3B IQ3_XXS (Splash, M5 Pro)"),
+          ("custom:home-4090:qwen4-35b-a3b-uncensored", f"{LABEL} · ThinkingCap Qwen4 35B-A3B Uncensored (4090 cvec)"),
+          ("custom:home-4090:qwen4-35b-a3b-swarm-uncensored", f"{LABEL} · ThinkingCap Qwen4 35B-A3B Swarm Uncensored (4090 cvec, 6x)"),
+          ("custom:home-4090:qwen3.8-flash-next-uncensored", f"{LABEL} · Swift IQ3_S Uncensored (4090 cvec)"),
           ("custom:home-4090:swift-1.5-125b-strata", f"{LABEL} · Local Swift 1.5 125B (Strata)"),
           ("openai-codex:gpt-6.1-sol", f"{LABEL} · GPT-6.1 Sol (ChatGPT, cloud)")]
 DEFAULT_MODEL = os.environ.get("HERMES_MODEL", MODELS[0][0])
@@ -66,9 +71,11 @@ def session(sid):
 
 
 def default_effort(model):
-    # mirrors the Hermes server defaults: xhigh for ThinkingCap Qwen4, low for Strata Swift, else medium
+    # mirrors the Hermes server defaults: xhigh for ThinkingCap Qwen4, high for M5 Pro Splash, low for Strata Swift, else medium
     if "qwen4-35b-a3b" in model:
         return "xhigh"
+    if "qwen4-m5-pro" in model:
+        return "high"
     return "low" if "swift-1.5-125b-strata" in model else "medium"
 
 

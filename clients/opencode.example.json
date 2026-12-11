@@ -27,8 +27,75 @@
             "xhigh":  { "reasoningEffort": "xhigh" }
           }
         },
+        "qwen4-35b-a3b-swarm": {
+          "name": "ThinkingCap Qwen4 35B-A3B Swarm (4090, 256K, 6x parallel)",
+          "tool_call": true,
+          "reasoning": true,
+          "attachment": true,
+          "limit": { "context": 262144, "output": 32768 },
+          "options": { "reasoningEffort": "high" },
+          "variants": {
+            "none":   { "reasoningEffort": "none" },
+            "low":    { "reasoningEffort": "low", "reasoning_budget_tokens": 4096 },
+            "medium": { "reasoningEffort": "medium" },
+            "high":   { "reasoningEffort": "high" },
+            "xhigh":  { "reasoningEffort": "xhigh" }
+          }
+        },
+        "qwen4-35b-a3b-swarm-uncensored": {
+          "name": "ThinkingCap Qwen4 35B-A3B Swarm Uncensored (4090 cvec, 256K, 6x)",
+          "tool_call": true,
+          "reasoning": true,
+          "attachment": true,
+          "limit": { "context": 262144, "output": 32768 },
+          "options": { "reasoningEffort": "high" },
+          "variants": {
+            "none":   { "reasoningEffort": "none" },
+            "low":    { "reasoningEffort": "low", "reasoning_budget_tokens": 4096 },
+            "medium": { "reasoningEffort": "medium" },
+            "high":   { "reasoningEffort": "high" },
+            "xhigh":  { "reasoningEffort": "xhigh" }
+          }
+        },
+        "qwen4-35b-a3b-uncensored": {
+          "name": "ThinkingCap Qwen4 35B-A3B Uncensored (4090 cvec, 1M context)",
+          "tool_call": true,
+          "reasoning": true,
+          "attachment": true,
+          "limit": { "context": 1048576, "output": 32768 },
+          "options": { "reasoningEffort": "high" },
+          "variants": {
+            "none":   { "reasoningEffort": "none" },
+            "low":    { "reasoningEffort": "low", "reasoning_budget_tokens": 4096 },
+            "medium": { "reasoningEffort": "medium" },
+            "high":   { "reasoningEffort": "high" },
+            "xhigh":  { "reasoningEffort": "xhigh" }
+          }
+        },
+        "qwen4-m5-pro": {
+          "name": "ThinkingCap Qwen4 35B-A3B IQ3_XXS (Splash, M5 Pro, 256K)",
+          "tool_call": true,
+          "reasoning": true,
+          "attachment": true,
+          "limit": { "context": 262144, "output": 32768 },
+          "options": { "reasoningEffort": "high" },
+          "variants": {
+            "none":   { "reasoningEffort": "none" },
+            "low":    { "reasoningEffort": "low" },
+            "medium": { "reasoningEffort": "medium" },
+            "high":   { "reasoningEffort": "high" },
+            "xhigh":  { "reasoningEffort": "xhigh" }
+          }
+        },
         "qwen3.8-flash-next": {
           "name": "Swift Flash-Next IQ3_S (4090, 128K context)",
+          "tool_call": true,
+          "reasoning": true,
+          "attachment": true,
+          "limit": { "context": 131072, "output": 32768 }
+        },
+        "qwen3.8-flash-next-uncensored": {
+          "name": "Swift Flash-Next IQ3_S Uncensored (4090 cvec, 128K context)",
           "tool_call": true,
           "reasoning": true,
           "attachment": true,
