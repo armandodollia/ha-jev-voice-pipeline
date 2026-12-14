@@ -1,0 +1,14 @@
+[Unit]
+Description=HomeLLM Router (:8079/:8082/:8088)
+After=network-online.target home-llm-decision.service
+Wants=home-llm-decision.service
+
+[Service]
+Type=simple
+WorkingDirectory=/home/<user>/home-llm/router
+ExecStart=/home/<user>/home-llm/.venv/bin/python -u /home/<user>/home-llm/router/router.py /home/<user>/home-llm/router/router.json
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target

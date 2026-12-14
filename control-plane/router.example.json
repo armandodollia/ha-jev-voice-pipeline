@@ -1,0 +1,36 @@
+{
+  "listen": {
+    "control": 8079,
+    "llm": 8088,
+    "decision": 8082,
+    "stt": 10302,
+    "tts": 10202
+  },
+  "requestAfterSec": 15,
+  "releaseAfterSec": 60,
+  "statusFile": "/home/<user>/home-llm/state/desktop-status.json",
+  "logFile": "/home/<user>/home-llm/logs/router.log",
+  "stateFile": "/home/<user>/home-llm/state/router.json",
+  "local": {
+    "llm": "192.168.1.10:8081",
+    "stt": "127.0.0.1:10300",
+    "tts": "127.0.0.1:10200"
+  },
+  "workers": [
+    {
+      "name": "ps5",
+      "decision": "127.0.0.1:18182"
+    },
+    {
+      "name": "control-plane",
+      "stt": "127.0.0.1:10300",
+      "tts": "127.0.0.1:10200"
+    }
+  ],
+  "wolBroadcast": "192.168.1.255",
+  "preferWorkers": [
+    "stt",
+    "tts",
+    "decision"
+  ]
+}

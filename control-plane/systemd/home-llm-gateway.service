@@ -1,0 +1,14 @@
+[Unit]
+Description=HomeLLM Gateway (:8090)
+After=network-online.target home-llm-router.service home-llm-stt-http.service
+Wants=home-llm-router.service home-llm-stt-http.service
+
+[Service]
+Type=simple
+WorkingDirectory=/home/<user>/home-llm/gateway
+ExecStart=/home/<user>/home-llm/.venv/bin/python -u /home/<user>/home-llm/gateway/gateway.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target

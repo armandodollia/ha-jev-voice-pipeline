@@ -1,0 +1,19 @@
+{
+  "desktop_status_url": "http://192.168.1.10:8089/status",
+  "strata_url": "http://192.168.1.10:8081",
+  "strata_3080_url": "http://192.168.1.20:8080",
+  "strata_3080_game_watch_url": "http://192.168.1.20:8089/status",
+  "strata_3080_ssh_host": "user@192.168.1.20",
+  "strata_3080_min_free_vram_mib": 8500,
+  "strata_3080_prompt_budget": 60000,
+  "m5_splash_url": "http://100.64.0.10:8095",
+  "m5_splash_prompt_budget": 240000,
+  "ps5_url": "http://192.168.1.30:8081",
+  "ps5_decision_stats_url": "http://127.0.0.1:18182/stats",
+  "decision_url": "http://127.0.0.1:8082",
+  "stt_http_url": "http://127.0.0.1:10310",
+  "hold_max_hours": 4,
+  "hold_keepalive_sec": 15,
+  "basalt_alt_cooldown_sec": 180,
+  "hermes_clients": ["hermes-pc"]
+}

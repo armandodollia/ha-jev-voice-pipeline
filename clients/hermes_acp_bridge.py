@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ACP (Agent Client Protocol) bridge: lets T3 Code on another machine talk to your Hermes
+"""ACP (Agent Client Protocol) bridge: lets T3 Code on another machine talk to your Hermes instance
 on the gaming PC over the tailnet (HTTPS, tailscale serve :8445 -> Hermes API server).
 
 T3 runs this as an ACP agent over stdio (JSON-RPC 2.0, one message per line). Each ACP session is
@@ -7,7 +7,7 @@ a Hermes API session (/api/sessions); prompts stream through /api/sessions/{id}/
 come back as session/update chunks. Dangerous-command approvals become ACP permission requests.
 
 Stdlib only, Python 3.9+. Config (env or defaults):
-  HERMES_URL       https://<pc>.<your-tailnet>.ts.net:8445
+  HERMES_URL       https://<pc>.your-tailnet.ts.net:8445
   HERMES_KEY_FILE  ~/.config/hermes-remote/key   (Hermes API_SERVER_KEY, chmod 600)
   HERMES_MODEL     openai-codex:gpt-6.1-sol
 """
@@ -27,56 +27,41 @@ def _arg(name, default=None):
 
 # --profile work -> https://.../p/work and ~/.config/hermes-remote/work.key (separate Hermes, separate memory)
 PROFILE = _arg("--profile", os.environ.get("HERMES_PROFILE", ""))
-BASE = os.environ.get("HERMES_URL", "https://<pc>.<your-tailnet>.ts.net:8445").rstrip("/")
+BASE = os.environ.get("HERMES_URL", "https://<pc>.your-tailnet.ts.net:8445").rstrip("/")
 URL = BASE + (f"/p/{PROFILE}" if PROFILE else "")
 KEY_FILE = os.path.expanduser(_arg("--key-file", os.environ.get(
     "HERMES_KEY_FILE", f"~/.config/hermes-remote/{PROFILE}.key" if PROFILE else "~/.config/hermes-remote/key")))
 LABEL = f"Hermes {PROFILE.capitalize()}" if PROFILE else "Hermes"
 # First entry is the default: the local model. ChatGPT only when picked explicitly.
-MODELS = [("custom:home-4090:qwen4-35b-a3b", f"{LABEL} · ThinkingCap Qwen4 35B-A3B (Basalt, 4090)"),
+MODELS = [("custom:home-4090:gvs5h-auto", f"{LABEL} · GVS5H Auto (PS5 smart cluster: 4090 / M5 Pro / 3080)"),
+          ("custom:home-4090:qwen4-35b-a3b", f"{LABEL} · ThinkingCap Qwen4 35B-A3B (Basalt, 4090)"),
           ("custom:home-4090:qwen4-35b-a3b-swarm", f"{LABEL} · ThinkingCap Qwen4 35B-A3B Swarm (Basalt, 4090, 6x)"),
           ("custom:home-4090:qwen4-m5-pro", f"{LABEL} · ThinkingCap Qwen4 35B-A3B IQ3_XXS (Splash, M5 Pro)"),
           ("custom:home-4090:qwen4-35b-a3b-uncensored", f"{LABEL} · ThinkingCap Qwen4 35B-A3B Uncensored (4090 cvec)"),
-          ("custom:home-4090:qwen4-35b-a3b-swarm-uncensored", f"{LABEL} · ThinkingCap Qwen4 35B-A3B Swarm Uncensored (4090 cvec, 6x)"),
           ("custom:home-4090:qwen3.8-flash-next-uncensored", f"{LABEL} · Swift IQ3_S Uncensored (4090 cvec)"),
-          ("custom:home-4090:swift-1.5-125b-strata", f"{LABEL} · Local Swift 1.5 125B (Strata)"),
+          ("custom:home-4090:swift-1.5-125b-strata", f"{LABEL} · Local Swift 1.5 125B (Basalt, 4090)"),
           ("openai-codex:gpt-6.1-sol", f"{LABEL} · GPT-6.1 Sol (ChatGPT, cloud)")]
-DEFAULT_MODEL = os.environ.get("HERMES_MODEL", MODELS[0][0])
+DEFAULT_MODEL = os.environ.get("HERMES_MODEL", "custom:home-4090:gvs5h-auto")
+
+
+def default_effort(model_spec):
+    model_id = (model_spec or "").rsplit(":", 1)[-1]
+    if model_id in ("qwen4-35b-a3b", "qwen4-35b-a3b-uncensored"):
+        return "xhigh"
+    if model_id == "qwen4-m5-pro":
+        return "high"
+    if model_id == "swift-1.5-125b-strata":
+        return "low"
+    return None
 HOST = socket.gethostname()
-SYSTEM = (f"This conversation comes from T3 Code on the user's machine '{HOST}' through a remote bridge. "
-          "Your tools run on the gaming PC, "
+SYSTEM = (f"This conversation comes from T3 Code on client machine '{HOST}' through a remote bridge. "
+          "Your tools run on the remote host (the gaming PC), "
           f"not on '{HOST}'; you cannot see or change files on '{HOST}'. Say so if asked to work on its files.")
 
 _out_lock = threading.Lock()
 _next_id = [1000]
 _pending = {}        # our request id -> [Event, result]
-_sessions = {}       # sessionId -> {"model":..., "effort": level or None, "run": run_id or None, "cancel": bool}
-# Hermes per-request reasoning levels (model_options.reasoning_effort); "none" disables thinking.
-EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
-
-
-class RpcError(Exception):
-    def __init__(self, code, message):
-        super().__init__(message)
-        self.code = code
-
-
-def session(sid):
-    s = _sessions.setdefault(sid, {})
-    s.setdefault("model", DEFAULT_MODEL)
-    s.setdefault("effort", None)
-    s.setdefault("run", None)
-    s.setdefault("cancel", False)
-    return s
-
-
-def default_effort(model):
-    # mirrors the Hermes server defaults: xhigh for ThinkingCap Qwen4, high for M5 Pro Splash, low for Strata Swift, else medium
-    if "qwen4-35b-a3b" in model:
-        return "xhigh"
-    if "qwen4-m5-pro" in model:
-        return "high"
-    return "low" if "swift-1.5-125b-strata" in model else "medium"
+_sessions = {}       # sessionId -> {"model":..., "run": run_id or None, "cancel": bool}
 
 
 def log(*a):
@@ -125,13 +110,9 @@ def http_json(method, path, body=None, timeout=60):
 
 
 def config_options(sid):
-    s = session(sid)
-    cur = s["model"]
+    cur = _sessions[sid]["model"]
     return [{"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": cur,
-             "options": [{"value": v, "name": n} for v, n in MODELS]},
-            {"id": "reasoning_effort", "name": "Reasoning effort", "category": "thought_level", "type": "select",
-             "currentValue": s["effort"] or default_effort(cur),
-             "options": [{"value": v, "name": v} for v in EFFORTS]}]
+             "options": [{"value": v, "name": n} for v, n in MODELS]}]
 
 
 def to_hermes_content(blocks):
@@ -202,12 +183,13 @@ def handle_approval(sid, ev):
 
 
 def prompt(sid, params):
-    s = session(sid)
+    s = _sessions.setdefault(sid, {"model": DEFAULT_MODEL, "run": None, "cancel": False})
     s["cancel"] = False
     body = {"message": to_hermes_content(params.get("prompt")), "system_message": SYSTEM,
             "model": s["model"].rsplit(":", 1)[1], "provider": s["model"].rsplit(":", 1)[0]}
-    if s["effort"]:
-        body["model_options"] = {"reasoning_effort": s["effort"]}
+    effort = s.get("effort") or default_effort(s["model"])
+    if effort:
+        body["reasoning_effort"] = effort
     tools = {}
     stop = "end_turn"
     streamed = False
@@ -284,38 +266,29 @@ def handle(msg):
         return
     try:
         if method == "initialize":
-            result = {"protocolVersion": 1, "agentInfo": {"name": "hermes-remote" + (f"-{PROFILE}" if PROFILE else ""), "version": "1.3"},
+            result = {"protocolVersion": 1, "agentInfo": {"name": "hermes-remote" + (f"-{PROFILE}" if PROFILE else ""), "version": "1.2"},
                       "agentCapabilities": {"loadSession": True, "promptCapabilities": {
                           "image": True, "embeddedContext": True}}, "authMethods": []}
         elif method == "session/new":
             s = http_json("POST", "/api/sessions", {"source": "api_server"})
             sid = (s.get("session") or s).get("id")
-            session(sid)
+            _sessions[sid] = {"model": DEFAULT_MODEL, "run": None, "cancel": False}
             result = {"sessionId": sid, "configOptions": config_options(sid)}
         elif method in ("session/load", "session/resume"):
             sid = params["sessionId"]
-            session(sid)
+            _sessions.setdefault(sid, {"model": DEFAULT_MODEL, "run": None, "cancel": False})
             if method == "session/load":
                 replay(sid)
             result = {"configOptions": config_options(sid)}
         elif method == "session/set_config_option":
             sid = params["sessionId"]
-            cid, val = params.get("configId"), params.get("value")
-            if cid == "model":
-                if val not in dict(MODELS):
-                    raise RpcError(-32602, f"Invalid model: {val}")
-                session(sid)["model"] = val          # effort is kept across model changes
-            elif cid == "reasoning_effort":
-                if val not in EFFORTS:
-                    raise RpcError(-32602, f"Invalid reasoning_effort: {val} (expected one of {', '.join(EFFORTS)})")
-                session(sid)["effort"] = val
-            else:
-                raise RpcError(-32602, f"Unknown configId: {cid}")
+            if params.get("configId") == "model" and params.get("value") in dict(MODELS):
+                _sessions.setdefault(sid, {"run": None, "cancel": False})["model"] = params["value"]
             result = {"configOptions": config_options(sid)}
         elif method == "session/set_model":
             sid = params["sessionId"]
             if params.get("modelId") in dict(MODELS):
-                session(sid)["model"] = params["modelId"]
+                _sessions.setdefault(sid, {"run": None, "cancel": False})["model"] = params["modelId"]
             result = {}
         elif method == "session/prompt":
             result = prompt(params["sessionId"], params)
@@ -336,10 +309,6 @@ def handle(msg):
             return
         if mid is not None:
             send({"id": mid, "result": result})
-    except RpcError as e:
-        log(method, "rejected:", e)
-        if mid is not None:
-            send({"id": mid, "error": {"code": e.code, "message": str(e)[:500]}})
     except Exception as e:  # noqa: BLE001
         log(method, "failed:", e)
         if mid is not None:

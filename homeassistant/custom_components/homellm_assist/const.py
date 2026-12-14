@@ -8,7 +8,7 @@ CONF_ACTION_THRESHOLD = "action_threshold"
 CONF_DEVICE_THRESHOLD = "device_threshold"
 CONF_SECURITY_THRESHOLD = "security_threshold"
 
-DEFAULT_DECISION_URL = "http://192.168.1.33:8080/v1/decision"
+DEFAULT_DECISION_URL = "http://192.168.1.10:8082/v1/decision"
 DEFAULT_FALLBACK_AGENT = "conversation.local_llm_server_home_ai_agent"
 DEFAULT_ACTION_THRESHOLD = 0.7
 DEFAULT_DEVICE_THRESHOLD = 0.6

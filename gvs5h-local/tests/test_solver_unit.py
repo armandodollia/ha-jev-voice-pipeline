@@ -1,0 +1,249 @@
+"""Unit tests for gvs5h_local (parser, path safety, verify loop, cascade gate, batch pool, MCP server)."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from gvs5h_local import presets, solver
+
+
+class TestParsingAndSafety(unittest.TestCase):
+    def test_parse_multi_file_blocks(self) -> None:
+        reply = """<think>planning...</think>
+### FILE: rebuild/module_b/gap.S
+```asm
+.syntax unified
+nop
+```
+### FILE: scripts/verify_gap.py
+```python
+print("ok")
+```
+### NOTES
+Matched stock bytes.
+### STATUS
+solved
+"""
+        files = solver.parse_file_blocks(reply, ["rebuild/module_b/gap.S", "scripts/verify_gap.py"])
+        self.assertEqual(sorted(files.keys()), ["rebuild/module_b/gap.S", "scripts/verify_gap.py"])
+        self.assertIn(".syntax unified", files["rebuild/module_b/gap.S"])
+        self.assertIn('print("ok")', files["scripts/verify_gap.py"])
+
+    def test_parse_single_file_code_fallback(self) -> None:
+        reply = "### CODE\n```python\ndef add(a, b):\n    return a + b\n```\n### STATUS\nsolved\n"
+        files = solver.parse_file_blocks(reply, ["math_util.py"])
+        self.assertEqual(list(files.keys()), ["math_util.py"])
+        self.assertIn("return a + b", files["math_util.py"])
+
+    def test_reject_path_traversal_and_git(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(ValueError):
+                solver.validate_target_path(td, "../escape.py")
+            with self.assertRaises(ValueError):
+                solver.validate_target_path(td, ".git/config")
+            ok = solver.validate_target_path(td, "sub/ok.py")
+            self.assertTrue(ok.as_posix().endswith("sub/ok.py"))
+
+
+class TestSolverLoops(unittest.TestCase):
+    def test_multiagent_retry_until_verify_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            responses = [
+                # primary_plan
+                "### PLAN\nWrite add(a,b).\n### TASKS\n- Write add.py",
+                # ideation
+                "### NOTES\nHandle negative numbers.\n### NEXT\n- Implement add",
+                # primary_manage iter 1
+                json.dumps({"status": "continue", "next": "Write add.py", "tasks": [{"status": "todo", "desc": "Write add.py"}]}),
+                # worker 1 (buggy on purpose)
+                "### FILE: add.py\n```python\ndef add(a, b):\n    return a - b\n```\n### NOTES\nFirst try\n### STATUS\nprogress",
+                # primary_manage iter 2
+                json.dumps({"status": "continue", "next": "Fix subtraction to addition", "tasks": [{"status": "todo", "desc": "Fix add.py"}]}),
+                # worker 2 (fixed)
+                "### FILE: add.py\n```python\ndef add(a, b):\n    return a + b\n```\n### NOTES\nFixed bug\n### STATUS\nsolved",
+            ]
+            call_iter = iter(responses)
+
+            def fake_chat(*args, **kwargs):
+                meta = kwargs.get("meta")
+                if meta is not None:
+                    meta.update({"completion_tokens": 50, "prompt_tokens": 100, "finish_reason": "stop", "elapsed_s": 0.1})
+                return next(call_iter)
+
+            with mock.patch.object(solver, "gateway_chat", side_effect=fake_chat), \
+                 mock.patch.object(solver, "gateway_decision", return_value={"tier": "multiagent_standard"}), \
+                 mock.patch.object(solver, "check_mac_resources", return_value=(True, {"free_pct": 60})):
+                res = solver.solve_task(
+                    task="Implement add(a, b) in add.py",
+                    workdir=td,
+                    preset="swarm-8",
+                    output_files=["add.py"],
+                    verify_cmd=f'{sys.executable} -c "import add; assert add.add(2, 3) == 5"',
+                    max_iters=3,
+                    task_id="ut_retry",
+                )
+            self.assertTrue(res["passed"])
+            self.assertEqual(res["files_written"], ["add.py"])
+            self.assertIn("a + b", (Path(td) / "add.py").read_text())
+
+    def test_failed_run_restores_original_file(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "mod.py"
+            p.write_text("ORIG = 1\n")
+
+            def fake_chat(*args, **kwargs):
+                meta = kwargs.get("meta")
+                if meta is not None:
+                    meta.update({"completion_tokens": 20, "prompt_tokens": 40, "finish_reason": "stop"})
+                return "### FILE: mod.py\n```python\nORIG = 999\n```\n### STATUS\nprogress"
+
+            with mock.patch.object(solver, "gateway_chat", side_effect=fake_chat), \
+                 mock.patch.object(solver, "gateway_decision", return_value={"tier": "multiagent_standard"}):
+                res = solver.solve_task(
+                    task="Set ORIG = 2",
+                    workdir=td,
+                    preset="apex-single",
+                    output_files=["mod.py"],
+                    verify_cmd=f'{sys.executable} -c "import mod; assert mod.ORIG == 2"',
+                    max_iters=1,
+                    apply_on_pass_only=True,
+                    task_id="ut_rollback",
+                )
+            self.assertFalse(res["passed"])
+            self.assertEqual(p.read_text(), "ORIG = 1\n")
+            self.assertEqual(res["files_written"], [])
+            # Best candidate still archived in artifact_dir
+            cand = Path(res["artifact_dir"]) / "best_candidate" / "mod.py"
+            self.assertTrue(cand.exists())
+
+    def test_cascade_batch_with_checkpoint(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ckpt = os.path.join(td, "batch.jsonl")
+
+            def fake_decision(*args, **kwargs):
+                return {"decisions": [{"tier": "fast_single"}]}
+
+            def fake_chat(model, messages, **kwargs):
+                user_msg = messages[-1]["content"]
+                val = "10" if "a.py" in user_msg else "20"
+                fname = "a.py" if "a.py" in user_msg else "b.py"
+                meta = kwargs.get("meta")
+                if meta is not None:
+                    meta.update({"completion_tokens": 30, "prompt_tokens": 60, "finish_reason": "stop"})
+                return f"### FILE: {fname}\n```python\nVAL = {val}\n```\n### STATUS\nsolved"
+
+            tasks = [
+                {
+                    "id": "t1",
+                    "task": "Write VAL=10 in a.py",
+                    "output_files": ["a.py"],
+                    "verify_cmd": f'{sys.executable} -c "import a; assert a.VAL == 10"',
+                },
+                {
+                    "id": "t2",
+                    "task": "Write VAL=20 in b.py",
+                    "output_files": ["b.py"],
+                    "verify_cmd": f'{sys.executable} -c "import b; assert b.VAL == 20"',
+                },
+            ]
+
+            with mock.patch.object(solver, "gateway_chat", side_effect=fake_chat), \
+                 mock.patch.object(solver, "gateway_decision", side_effect=fake_decision), \
+                 mock.patch.object(solver, "check_mac_resources", return_value=(True, {"free_pct": 60})):
+                res1 = solver.solve_batch(tasks=tasks, preset="cascade-8", default_workdir=td, checkpoint_file=ckpt)
+                self.assertEqual(res1["passed"], 2)
+                self.assertEqual(res1["resumed_from_checkpoint"], 0)
+                # Second run should resume both from checkpoint with zero LLM calls
+                res2 = solver.solve_batch(tasks=tasks, preset="cascade-8", default_workdir=td, checkpoint_file=ckpt)
+                self.assertEqual(res2["passed"], 2)
+                self.assertEqual(res2["resumed_from_checkpoint"], 2)
+
+    def test_all_presets_valid(self) -> None:
+        all_p = presets.list_presets()
+        for name in ("swarm-12", "cascade-12", "3080-only", "3080-swarm", "swarm-8", "cascade-8", "swarm-parallel", "apex-single", "apex-multi", "apex-cascade", "apex-het", "home-race", "home-split", "home-1m", "home-cascade", "mbp-only"):
+            self.assertIn(name, all_p)
+            self.assertEqual(all_p[name].get("gate_model"), "jev-decision", f"{name} missing gate_model")
+
+        # Dual-mode 3080 swarm presets: 12 concurrent arms (4x qwen4-3080-swarm) with matching cutoff_model
+        for name in ("swarm-12", "cascade-12"):
+            p = all_p[name]
+            self.assertEqual(p["max_parallel"], 12)
+            self.assertEqual(len(p["pool_models"]), 12)
+            self.assertEqual(p["pool_models"].count("qwen4-3080-swarm"), 4)
+            self.assertEqual(p["cutoff_model"], "qwen4-3080-swarm")
+        self.assertEqual(all_p["3080-only"]["max_parallel"], 2)
+        self.assertEqual(all_p["3080-only"]["pool_models"], ["qwen4-3080", "qwen4-3080"])
+        self.assertEqual(all_p["3080-swarm"]["max_parallel"], 4)
+        self.assertEqual(all_p["3080-swarm"]["pool_models"], ["qwen4-3080-swarm"] * 4)
+        self.assertEqual(all_p["3080-swarm"]["cutoff_model"], "qwen4-3080-swarm")
+
+    def test_filter_pool_for_prompt_3080_profiles(self) -> None:
+        models = ["qwen4-m5-pro", "qwen4-3080", "qwen4-3080-swarm"]
+        # 70K chars: exceeds 32K swarm threshold (56K), fits 64K default (115K)
+        mid = solver._filter_pool_for_prompt(models, "x" * 70000, {}, "qwen4-m5-pro")
+        self.assertEqual(mid, ["qwen4-m5-pro", "qwen4-3080"])
+        # 120K chars: exceeds both 3080 profiles
+        big = solver._filter_pool_for_prompt(models, "x" * 120000, {}, "qwen4-m5-pro")
+        self.assertEqual(big, ["qwen4-m5-pro"])
+        # 40K chars: fits both
+        small = solver._filter_pool_for_prompt(models, "x" * 40000, {}, "qwen4-m5-pro")
+        self.assertEqual(small, models)
+
+    def test_mcp_stdio_handshake_and_tools_list(self) -> None:
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "gvs5h_local.mcp_server"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert proc.stdin and proc.stdout
+        try:
+            init_req = {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": "unit-test", "version": "0.1"},
+                },
+            }
+            proc.stdin.write(json.dumps(init_req) + "\n")
+            proc.stdin.flush()
+            init_resp = json.loads(proc.stdout.readline())
+            self.assertEqual(init_resp["id"], 1)
+            self.assertIn("result", init_resp)
+
+            proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
+            proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}) + "\n")
+            proc.stdin.flush()
+            list_resp = json.loads(proc.stdout.readline())
+            names = [t["name"] for t in list_resp["result"]["tools"]]
+            self.assertEqual(sorted(names), ["gvs5h_batch", "gvs5h_presets", "gvs5h_solve"])
+
+            call_req = {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "gvs5h_presets", "arguments": {"check_health": False}},
+            }
+            proc.stdin.write(json.dumps(call_req) + "\n")
+            proc.stdin.flush()
+            call_resp = json.loads(proc.stdout.readline())
+            self.assertFalse(call_resp["result"].get("isError", False))
+            self.assertIn("swarm-8", json.dumps(call_resp["result"]))
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
+
+
+if __name__ == "__main__":
+    unittest.main()

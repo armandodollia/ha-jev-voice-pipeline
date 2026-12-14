@@ -1,0 +1,13 @@
+[Unit]
+Description=HomeLLM Wristotle Home Assistant Relay (:10320)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/<user>/home-llm/voice
+ExecStart=/home/<user>/home-llm/.venv/bin/python -u /home/<user>/home-llm/voice/ha_relay.py --bind 0.0.0.0 --port 10320 --ha ws://192.168.1.40:8123
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target

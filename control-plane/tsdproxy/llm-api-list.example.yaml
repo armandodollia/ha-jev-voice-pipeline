@@ -1,0 +1,12 @@
+# Home LLM API + Voice relays (2026-12-14): tailnet-only, no Funnel. https://llm-api.your-tailnet.ts.net
+llm-api:
+  ports:
+    443/https:
+      targets:
+        - http://host.docker.internal:8090
+    8443/https:
+      targets:
+        - http://host.docker.internal:10320
+    8447/https:
+      targets:
+        - http://host.docker.internal:10330

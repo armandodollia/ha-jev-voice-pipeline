@@ -1,0 +1,586 @@
+"""PS5 jev-decision smart cluster router for Auto and Daily modes with automatic GPU offload."""
+
+from __future__ import annotations
+
+import os
+import re
+from pathlib import Path
+from typing import Any
+
+from .gateway import fetch_cluster_availability, gateway_decision
+from .tooling import TOOLING_DOMAINS
+
+WORK_TYPES = ("quick_chat", "research", "single_code", "hard_reasoning", "bulk_batch")
+
+_TIER_RANK = {"home": 1, "swarm": 2, "apex": 3}
+
+_FORCE_125B_RE = re.compile(
+    r"\b(?:use\s+125b|125b|swift\s*1\.5|qwen3\.8[- ]flash[- ]next|apex[- ]cascade|apex[- ]single|apex[- ]multi)\b",
+    re.IGNORECASE,
+)
+_FORCE_BATCH_RE = re.compile(
+    r"\b(?:swarm[- ]?(?:12|16|20)|cascade[- ]?(?:12|16|20)|(?:12|16|20)[- ]?slot|bulk\s+batch|batch\s+of\s+\d+|gvs5h[_-]batch)\b",
+    re.IGNORECASE,
+)
+_SWARM_EXPLORE_RE = re.compile(r"\bswarm[_ ]explore\b", re.IGNORECASE)
+
+# Per-slot input char thresholds leaving comfortable headroom for thinking + output tokens:
+# - 16K micro tier (GVS5H_WORKER_TOOLS=0): <= 20K chars (~5K prompt tok + up to ~11K thinking/output)
+# - 32K swarm tier: <= 56K chars (~14K prompt tok + up to ~18K thinking/output)
+MICRO_16K_PROMPT_CHARS = 20000
+SWARM_32K_PROMPT_CHARS = 56000
+
+
+def _worker_tools_off_env() -> bool:
+    return os.environ.get("GVS5H_WORKER_TOOLS", "1").strip().lower() in ("0", "false", "no", "off")
+
+
+def is_4090_model(model: str | None) -> bool:
+    m = (model or "").strip()
+    return m in (
+        "qwen4-35b-a3b",
+        "qwen4-35b-a3b-uncensored",
+        "qwen4-35b-a3b-swarm",
+        "qwen4-35b-a3b-swarm-uncensored",
+        "qwen4-35b-a3b-swarm-32k",
+        "qwen4-35b-a3b-micro",
+        "qwen3.8-flash-next",
+        "qwen3.8-flash-next-uncensored",
+        "swift-1.5-125b-strata",
+    )
+
+
+def is_3080_model(model: str | None) -> bool:
+    m = (model or "").strip()
+    return m in ("qwen4-3080", "qwen4-3080-swarm", "qwen4-3080-micro", "gemma-3080")
+
+
+def is_m5_model(model: str | None) -> bool:
+    return (model or "").strip() in ("qwen4-m5-pro", "qwen4-m5-pro-swarm")
+
+
+def tier_for_4090_model(model: str | None) -> str | None:
+    m = (model or "").strip()
+    if m in ("qwen3.8-flash-next", "qwen3.8-flash-next-uncensored", "swift-1.5-125b-strata"):
+        return "apex"
+    if m in (
+        "qwen4-35b-a3b-swarm",
+        "qwen4-35b-a3b-swarm-uncensored",
+        "qwen4-35b-a3b-swarm-32k",
+        "qwen4-35b-a3b-micro",
+    ):
+        return "swarm"
+    if m in ("qwen4-35b-a3b", "qwen4-35b-a3b-uncensored"):
+        return "home"
+    return None
+
+
+def model_for_4090_tier(tier: str | None) -> str:
+    if tier == "apex":
+        return "qwen3.8-flash-next"
+    if tier == "swarm":
+        return "qwen4-35b-a3b-swarm"
+    return "qwen4-35b-a3b"
+
+
+def _coerce_bool(val: Any, default: bool = False) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("true", "1", "yes", "y"):
+            return True
+        if low in ("false", "0", "no", "n"):
+            return False
+    return default
+
+
+def _extract_decision_fields(out: Any) -> dict[str, Any]:
+    """Extract fields from either direct dict or PS5LM /v1/decision decisions[0].fields format."""
+    if not isinstance(out, dict):
+        return {}
+    if isinstance(out.get("work_type"), str):
+        return dict(out)
+    for key in ("decisions", "results", "rows", "outputs"):
+        arr = out.get(key)
+        if isinstance(arr, list) and arr and isinstance(arr[0], dict):
+            first = arr[0]
+            extracted: dict[str, Any] = {}
+            fields = first.get("fields")
+            if isinstance(fields, dict):
+                for fk, fv in fields.items():
+                    extracted[fk] = fv.get("value") if isinstance(fv, dict) else fv
+            for nested_key in ("output", "decision"):
+                nested = first.get(nested_key)
+                if isinstance(nested, dict):
+                    for nk, nv in nested.items():
+                        extracted.setdefault(nk, nv)
+            for k in ("work_type", "needs_125b", "needs_manager", "tooling_domain"):
+                if k in first and k not in extracted:
+                    extracted[k] = first[k]
+            if extracted:
+                return extracted
+    return {}
+
+
+def classify_work_ps5(
+    prompt_text: str,
+    *,
+    task_count: int = 1,
+    has_verify_cmd: bool = False,
+    prompt_chars: int = 0,
+    gate_model: str = "jev-decision",
+    decision_fn: Any = None,
+) -> dict[str, Any]:
+    """Classify a prompt/task via PS5 jev-decision (~100ms) into work_type + flags."""
+    clean = (prompt_text or "").strip()
+    eff_chars = prompt_chars or len(clean)
+    fallback_type = "bulk_batch" if task_count >= 3 else ("single_code" if has_verify_cmd else "quick_chat")
+    fallback = {
+        "work_type": fallback_type,
+        "needs_125b": False,
+        "needs_manager": (not has_verify_cmd) or (eff_chars > 64000),
+        "tooling_domain": "none",
+        "elapsed_s": None,
+        "source": "fallback",
+    }
+
+    if not clean:
+        return fallback
+
+    schema = {
+        "type": "object",
+        "properties": {
+            "work_type": {
+                "type": "string",
+                "enum": list(WORK_TYPES),
+            },
+            "needs_125b": {"type": "boolean"},
+            "needs_manager": {"type": "boolean"},
+            "tooling_domain": {
+                "type": "string",
+                "enum": list(TOOLING_DOMAINS),
+            },
+        },
+        "required": ["work_type", "needs_125b", "needs_manager", "tooling_domain"],
+    }
+    instructions = (
+        "Classify this user engineering request for a 4-machine local AI cluster: "
+        "work_type='quick_chat' for short Q&A, status checks, or one quick command; "
+        "'research' for open-ended codebase/repo/web exploration, swarm_explore, checking leads in parallel, log analysis, or planning; "
+        "'single_code' for writing/editing/fixing one focused script, feature, or bug; "
+        "'hard_reasoning' for deep cryptography, reverse engineering, complex algorithms, tricky multi-file debugging, or architecture design; "
+        "'bulk_batch' ONLY for generating, editing, or testing 3+ independent code files or repetitive items via batch tool. "
+        "Set needs_125b=true ONLY when the stronger 125B model is genuinely needed (hard reasoning, tough crypto/RE, subtle bugs, or explicit user request). "
+        "Set needs_manager=true when iterative multi-step planning/coordination is needed rather than a direct parallel race. "
+        "Set tooling_domain to the primary native-library domain so workers reuse OS/installed tools instead of hand-rolling primitives: "
+        "'crypto_hash' (AES/SHA/HMAC/TLS/encryption/decryption), 'binary_re' (firmware/ELF/disassembly/hex/flash dumps), "
+        "'data_parse' (JSON/CSV/SQL/XML/plist/YAML), 'media_image' (video/audio/images/RAW/LUT), "
+        "'web_api' (HTTP/GitHub API/scraping), 'system_build' (compilers/CMake/packaging), or 'none'."
+    )
+
+    meta: dict[str, Any] = {}
+    extracted: dict[str, Any] = {}
+    source = "ps5"
+    call_decision = decision_fn or gateway_decision
+    try:
+        out = call_decision(instructions, [clean[:3000]], schema, model=gate_model, meta=meta)
+        extracted = _extract_decision_fields(out)
+    except Exception:
+        source = "fallback"
+
+    wt = str(extracted.get("work_type") or "").strip().lower()
+    if wt not in WORK_TYPES:
+        wt = fallback_type
+        source = "fallback"
+
+    needs_125b = _coerce_bool(extracted.get("needs_125b"), wt == "hard_reasoning")
+    needs_manager = _coerce_bool(extracted.get("needs_manager"), fallback["needs_manager"])
+    tooling_domain = str(extracted.get("tooling_domain") or "none").strip().lower()
+    if tooling_domain not in TOOLING_DOMAINS:
+        tooling_domain = "none"
+
+    # Explicit user steering overrides
+    if _FORCE_125B_RE.search(clean):
+        needs_125b = True
+        if wt in ("quick_chat", "single_code"):
+            wt = "hard_reasoning"
+    if task_count >= 3 or _FORCE_BATCH_RE.search(clean):
+        wt = "bulk_batch"
+    elif wt == "bulk_batch" and task_count == 1 and _SWARM_EXPLORE_RE.search(clean):
+        wt = "research"
+
+    return {
+        "work_type": wt,
+        "needs_125b": needs_125b,
+        "needs_manager": needs_manager,
+        "tooling_domain": tooling_domain,
+        "elapsed_s": meta.get("elapsed_s"),
+        "source": source,
+    }
+
+
+def _excluded_nodes(cluster: dict[str, Any]) -> list[str]:
+    excluded: list[str] = []
+    r4 = cluster.get("rtx4090") or {}
+    r3 = cluster.get("rtx3080") or {}
+    m5 = cluster.get("m5_pro") or {}
+    if not r4.get("available", True):
+        excluded.append(f"4090({r4.get('state') or 'unavailable'})")
+    if not r3.get("available", True):
+        excluded.append(f"3080({r3.get('state') or 'unavailable'})")
+    if not m5.get("available", True):
+        reason = f"low_ram:{m5.get('free_pct')}%" if m5.get("state") == "low_ram" else (m5.get("state") or "unavailable")
+        excluded.append(f"M5({reason})")
+    return excluded
+
+
+def _offload_route(
+    mode: str,
+    classification: dict[str, Any],
+    cluster: dict[str, Any],
+    *,
+    prompt_chars: int = 0,
+    excluded: list[str],
+    worker_tools_off: bool = False,
+) -> dict[str, Any]:
+    """Route when RTX 4090 is gaming/vram_blocked/offline (automatic offload)."""
+    has_3080 = bool((cluster.get("rtx3080") or {}).get("available", True))
+    has_m5 = bool((cluster.get("m5_pro") or {}).get("available", True))
+    wt = classification.get("work_type", "single_code")
+
+    if has_m5 and has_3080:
+        orch = "qwen4-m5-pro"
+        solve_preset = "daily-race" if not classification.get("needs_manager") and prompt_chars <= 115000 else "daily-split"
+        if mode == "auto" and wt == "bulk_batch" and worker_tools_off and prompt_chars <= MICRO_16K_PROMPT_CHARS:
+            batch_preset = "cascade-20"
+            pool_desc = "4x M5 Pro 32K + 8x 3080 16K"
+        elif mode == "auto" and wt == "bulk_batch" and prompt_chars <= SWARM_32K_PROMPT_CHARS:
+            batch_preset = "cascade-16"
+            pool_desc = "4x M5 Pro 32K + 4x 3080 32K"
+        else:
+            batch_preset = "daily"
+            pool_desc = "2x M5 Pro + 2x 3080 64K"
+    elif has_m5:
+        if mode == "auto" and wt == "bulk_batch" and prompt_chars <= SWARM_32K_PROMPT_CHARS:
+            orch = "qwen4-m5-pro-swarm"
+            solve_preset = "mbp-swarm"
+            batch_preset = "mbp-swarm"
+            pool_desc = "4x M5 Pro 32K"
+        else:
+            orch = "qwen4-m5-pro"
+            solve_preset = "mbp-only"
+            batch_preset = "mbp-only"
+            pool_desc = "2x M5 Pro"
+    elif has_3080:
+        if mode == "auto" and wt == "bulk_batch" and worker_tools_off and prompt_chars <= MICRO_16K_PROMPT_CHARS:
+            orch = "qwen4-3080-micro"
+            solve_preset = "3080-micro"
+            batch_preset = "3080-micro"
+            pool_desc = "8x 3080-micro 16K"
+        elif mode == "auto" and wt == "bulk_batch" and prompt_chars <= SWARM_32K_PROMPT_CHARS:
+            orch = "qwen4-3080-swarm"
+            solve_preset = "3080-swarm"
+            batch_preset = "3080-swarm"
+            pool_desc = "4x 3080-swarm 32K"
+        else:
+            orch = "qwen4-3080"
+            solve_preset = "3080-only"
+            batch_preset = "3080-only"
+            pool_desc = "2x 3080 64K"
+    else:
+        # Everything reported down; fail safe to M5 Pro so caller gets a clear error rather than crashing
+        orch = "qwen4-m5-pro"
+        solve_preset = "mbp-only"
+        batch_preset = "mbp-only"
+        pool_desc = "M5 Pro (fallback)"
+
+    el = classification.get("elapsed_s")
+    el_s = f" {el}s" if el is not None else ""
+    dom = str(classification.get("tooling_domain") or "none")
+    dom_s = f" tools={dom}" if dom != "none" else ""
+    excl_s = f" skip=[{', '.join(excluded)}]" if excluded else ""
+    tag = "ps5-daily" if mode == "daily" else "ps5-auto"
+    summary = f"[{tag}] work={wt}{dom_s}{el_s}{excl_s} -> {orch} / {solve_preset} ({pool_desc})"
+    return {
+        "mode": mode,
+        "orchestrator_model": orch,
+        "solve_preset": solve_preset,
+        "batch_preset": batch_preset,
+        "sticky_4090_tier": None,
+        "work_type": wt,
+        "needs_125b": bool(classification.get("needs_125b")),
+        "needs_manager": bool(classification.get("needs_manager")),
+        "tooling_domain": dom,
+        "excluded": excluded,
+        "cluster": cluster,
+        "summary": summary,
+    }
+
+
+def resolve_session_route(
+    mode: str,
+    classification: dict[str, Any],
+    cluster: dict[str, Any],
+    *,
+    sticky_4090_tier: str | None = None,
+    has_verify_cmd: bool = False,
+    prompt_chars: int = 0,
+    task_count: int = 1,
+    worker_tools_off: bool | None = None,
+) -> dict[str, Any]:
+    """Resolve concrete orchestrator model, solve_preset, and batch_preset for Auto or Daily."""
+    norm_mode = "daily" if (mode or "").strip().lower() == "daily" else "auto"
+    tools_off = _worker_tools_off_env() if worker_tools_off is None else bool(worker_tools_off)
+    r4 = cluster.get("rtx4090") or {}
+    r3 = cluster.get("rtx3080") or {}
+    m5 = cluster.get("m5_pro") or {}
+    has_4090 = bool(r4.get("available", True))
+    has_3080 = bool(r3.get("available", True))
+    has_m5 = bool(m5.get("available", True))
+    excluded = _excluded_nodes(cluster)
+
+    if not has_4090:
+        return _offload_route(
+            norm_mode,
+            classification,
+            cluster,
+            prompt_chars=prompt_chars,
+            excluded=excluded,
+            worker_tools_off=tools_off,
+        )
+
+    wt = str(classification.get("work_type") or "single_code")
+    needs_125b = bool(classification.get("needs_125b"))
+    needs_manager = bool(classification.get("needs_manager"))
+    warm_4090_model = r4.get("active_model")
+    warm_4090_tier = tier_for_4090_model(warm_4090_model)
+
+    # --- DAILY MODE: zero 4090 swap, always home, max 1 of 2 home slots (Hermes-safe) ---
+    if norm_mode == "daily":
+        orch = "qwen4-35b-a3b"
+        if has_verify_cmd and not needs_manager and prompt_chars <= 115000:
+            solve_preset = "daily-race"
+        else:
+            solve_preset = "daily-split"
+        batch_preset = "daily"
+        active_workers = ["1x 4090 home"]
+        if has_m5:
+            active_workers.append("2x M5")
+        if has_3080:
+            active_workers.append("2x 3080 64K")
+        el = classification.get("elapsed_s")
+        el_s = f" {el}s" if el is not None else ""
+        dom = str(classification.get("tooling_domain") or "none")
+        dom_s = f" tools={dom}" if dom != "none" else ""
+        excl_s = f" skip=[{', '.join(excluded)}]" if excluded else ""
+        summary = (
+            f"[ps5-daily] work={wt} mgr={int(needs_manager)}{dom_s}{el_s}{excl_s} "
+            f"-> {orch} / {solve_preset} ({' + '.join(active_workers)})"
+        )
+        return {
+            "mode": "daily",
+            "orchestrator_model": orch,
+            "solve_preset": solve_preset,
+            "batch_preset": batch_preset,
+            "sticky_4090_tier": "home",
+            "work_type": wt,
+            "needs_125b": False,
+            "needs_manager": needs_manager,
+            "tooling_domain": dom,
+            "excluded": excluded,
+            "cluster": cluster,
+            "summary": summary,
+        }
+
+    # --- AUTO MODE: smart cluster, swaps allowed, sticky upward-only 4090 tier ---
+    # Pick target 4090 tier without thrashing back and forth mid-chat.
+    chosen_tier: str
+    if wt == "hard_reasoning" or needs_125b:
+        chosen_tier = "apex"
+    elif task_count >= 3:
+        # Escalate 4090 to swarm only for actual multi-item batches (unless already sticky on apex)
+        chosen_tier = "apex" if sticky_4090_tier == "apex" else "swarm"
+    elif wt in ("single_code", "bulk_batch"):
+        if warm_4090_tier in _TIER_RANK and _TIER_RANK[warm_4090_tier] >= _TIER_RANK.get(sticky_4090_tier or "", 0):
+            chosen_tier = warm_4090_tier
+        elif sticky_4090_tier in _TIER_RANK:
+            chosen_tier = sticky_4090_tier
+        else:
+            chosen_tier = "home"
+    else:
+        # quick_chat / research: reuse whatever 4090 model is already warm (if >= sticky tier) or sticky tier,
+        # else default to lightest home (0.3 GiB RAM, 1M ctx).
+        if warm_4090_tier in _TIER_RANK and _TIER_RANK[warm_4090_tier] >= _TIER_RANK.get(sticky_4090_tier or "", 0):
+            chosen_tier = warm_4090_tier
+        elif sticky_4090_tier in _TIER_RANK:
+            chosen_tier = sticky_4090_tier
+        else:
+            chosen_tier = "home"
+
+    # Never downgrade sticky 4090 tier within the same chat session
+    if sticky_4090_tier in _TIER_RANK and _TIER_RANK[chosen_tier] < _TIER_RANK[sticky_4090_tier]:
+        chosen_tier = sticky_4090_tier
+
+    orch = model_for_4090_tier(chosen_tier)
+
+    # Pick concrete solve_preset + batch_preset
+    if chosen_tier == "apex":
+        solve_preset = "apex-cascade"
+    elif chosen_tier == "swarm":
+        solve_preset = "swarm-parallel"
+    else:
+        if has_verify_cmd and not needs_manager and prompt_chars <= 64000:
+            solve_preset = "home-race"
+        elif has_verify_cmd and not needs_manager and prompt_chars <= 115000:
+            solve_preset = "home-race"
+        else:
+            solve_preset = "home-split"
+
+    # Batch preset in Auto mode (3-tier context autoscaling):
+    # - <= 16K compact single-shot batches (GVS5H_WORKER_TOOLS=0, <= 20K prompt chars): cascade-20 (20 arms: 8x 4090 32K + 4x M5 32K + 8x 3080 16K)
+    # - <= 32K batches (<= 56K prompt chars): cascade-16 (16 arms: 8x 4090 32K + 4x M5 32K + 4x 3080 32K)
+    # - > 32K batches (up to 256K): cascade-8 (8 arms: 6x 4090 256K + 2x M5 256K)
+    # Note: solver._effective_pool automatically strips unavailable 3080/M5 slots, so cascade-20/cascade-16
+    # still maximize 4090 (8x) + M5 (4x) even when the 3080 is gaming!
+    if tools_off and prompt_chars <= MICRO_16K_PROMPT_CHARS:
+        batch_preset = "cascade-20"
+    elif prompt_chars <= SWARM_32K_PROMPT_CHARS:
+        batch_preset = "cascade-16"
+    else:
+        batch_preset = "cascade-8"
+
+    pool_note = {
+        "apex-cascade": "4090 125B + M5 + 3080",
+        "swarm-parallel": "4090 6x swarm + 3080",
+        "home-race": "2x 4090 home + M5 + 3080 race",
+        "home-split": "4090 512K split + M5 + 3080",
+    }.get(solve_preset, solve_preset)
+    if wt == "bulk_batch":
+        pool_note = f"batch={batch_preset}"
+
+    el = classification.get("elapsed_s")
+    el_s = f" {el}s" if el is not None else ""
+    dom = str(classification.get("tooling_domain") or "none")
+    dom_s = f" tools={dom}" if dom != "none" else ""
+    warm_s = f" warm={warm_4090_tier}" if warm_4090_tier else (" warm=idle" if r4.get("wakeable") else "")
+    excl_s = f" skip=[{', '.join(excluded)}]" if excluded else ""
+    summary = (
+        f"[ps5-auto] work={wt} 125b={int(needs_125b)} mgr={int(needs_manager)}{dom_s}{el_s}{warm_s}{excl_s} "
+        f"-> {orch} / {solve_preset} ({pool_note})"
+    )
+    return {
+        "mode": "auto",
+        "orchestrator_model": orch,
+        "solve_preset": solve_preset,
+        "batch_preset": batch_preset,
+        "sticky_4090_tier": chosen_tier,
+        "work_type": wt,
+        "needs_125b": needs_125b,
+        "needs_manager": needs_manager,
+        "tooling_domain": dom,
+        "excluded": excluded,
+        "cluster": cluster,
+        "summary": summary,
+    }
+
+
+def resolve_task_preset(
+    preset: str | None,
+    *,
+    task_text: str = "",
+    has_verify_cmd: bool = False,
+    prompt_chars: int = 0,
+    cluster: dict[str, Any] | None = None,
+    sticky_4090_tier: str | None = None,
+) -> tuple[str, dict[str, Any] | None]:
+    """Resolve 'auto' or 'daily' to a concrete solver preset; return (preset, route_info)."""
+    norm = (preset or "auto").strip()
+    if norm not in ("auto", "daily"):
+        return norm, None
+    eff_cluster = cluster if cluster is not None else fetch_cluster_availability()
+    cls = classify_work_ps5(
+        task_text,
+        task_count=1,
+        has_verify_cmd=has_verify_cmd,
+        prompt_chars=prompt_chars or len(task_text or ""),
+    )
+    route = resolve_session_route(
+        norm,
+        cls,
+        eff_cluster,
+        sticky_4090_tier=sticky_4090_tier,
+        has_verify_cmd=has_verify_cmd,
+        prompt_chars=prompt_chars or len(task_text or ""),
+        task_count=1,
+    )
+    return route["solve_preset"], route
+
+
+def _estimate_item_prompt_chars(item: dict[str, Any], default_workdir: str | None = None) -> int:
+    total = len(str(item.get("task") or ""))
+    ctx_files = item.get("context_files") or []
+    if not ctx_files:
+        return total
+    base_dir = Path(str(item.get("workdir") or default_workdir or os.getcwd()))
+    for rel in ctx_files:
+        try:
+            p = Path(str(rel))
+            if not p.is_absolute():
+                p = base_dir / p
+            if p.is_file():
+                total += p.stat().st_size
+        except OSError:
+            continue
+    return total
+
+
+def resolve_batch_preset(
+    preset: str | None,
+    *,
+    tasks: list[dict[str, Any]] | None = None,
+    cluster: dict[str, Any] | None = None,
+    default_workdir: str | None = None,
+    worker_tools_off: bool | None = None,
+) -> tuple[str, dict[str, Any] | None]:
+    """Resolve 'auto' or 'daily' for solve_batch to a concrete pool preset."""
+    norm = (preset or "auto").strip()
+    if norm not in ("auto", "daily"):
+        return norm, None
+    eff_cluster = cluster if cluster is not None else fetch_cluster_availability()
+    items = list(tasks or [])
+    max_chars = 0
+    sample_parts: list[str] = []
+    for it in items:
+        est = _estimate_item_prompt_chars(it, default_workdir=default_workdir)
+        if est > max_chars:
+            max_chars = est
+        txt = str(it.get("task") or "")
+        if len(sample_parts) < 3:
+            sample_parts.append(txt[:500])
+    cls = {
+        "work_type": "bulk_batch" if len(items) >= 2 else "single_code",
+        "needs_125b": False,
+        "needs_manager": False,
+        "elapsed_s": None,
+        "source": "batch",
+    }
+    if len(items) == 1 and sample_parts:
+        cls = classify_work_ps5(
+            sample_parts[0],
+            task_count=1,
+            has_verify_cmd=bool(items[0].get("verify_cmd")),
+            prompt_chars=max_chars,
+        )
+    route = resolve_session_route(
+        norm,
+        cls,
+        eff_cluster,
+        has_verify_cmd=any(bool(it.get("verify_cmd")) for it in items),
+        prompt_chars=max_chars,
+        task_count=max(1, len(items)),
+        worker_tools_off=worker_tools_off,
+    )
+    return route["batch_preset"], route

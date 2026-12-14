@@ -1,0 +1,13 @@
+[Unit]
+Description=HomeLLM PS5 Decision Profile Proxy (:18182)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/<user>/home-llm/decision-profile
+ExecStart=/home/<user>/home-llm/.venv/bin/python -u /home/<user>/home-llm/decision-profile/decision_profile.py 18182 http://192.168.1.30:8081 7463013674 ps5
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target

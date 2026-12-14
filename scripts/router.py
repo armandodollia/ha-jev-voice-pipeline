@@ -67,7 +67,7 @@ if "decision" in CFG["listen"]:
             w.setdefault("decision", w["llm"])
         if profile := w.get("decisionProfile"):
             port = int(profile["port"])
-            DECISION_PROFILES.append((port, f"http://{w['decision']}", int(profile["modelParams"])))
+            DECISION_PROFILES.append((port, f"http://{w['decision']}", int(profile["modelParams"]), w.get("name")))
             w["decision"] = f"127.0.0.1:{port}"
 LOG = Path(CFG["logFile"])
 STATUS_FILE = Path(CFG["statusFile"])
@@ -365,8 +365,8 @@ async def main():
 
 if __name__ == "__main__":
     with ExitStack() as profiles:
-        for port, backend, model_params in DECISION_PROFILES:
-            server = profiles.enter_context(create_decision_profile(port, backend, model_params))
+        for port, backend, model_params, name in DECISION_PROFILES:
+            server = profiles.enter_context(create_decision_profile(port, backend, model_params, name))
             Thread(target=server.serve_forever, daemon=True).start()
             profiles.callback(server.shutdown)
         asyncio.run(main())

@@ -1,62 +1,71 @@
 # Home LLM GPU Kit
 
-[Benchmarks](docs/BENCHMARKS.md) · [Choose an Engine](#choose-an-engine) · [Quick Start](#1-install-on-the-pc) · [Multi-Machine Cluster](#5-multi-machine-cluster) · [Model Gateway](#6-model-gateway) · [Clients](#7-clients-opencode-t3-code-hermes)
+[Benchmarks](docs/BENCHMARKS.md) · [Choose an Engine](#choose-an-engine) · [Quick Start](#1-install-on-the-pc) · [Multi-Machine Cluster](#5-multi-machine-cluster) · [Model Gateway](#6-model-gateway) · [GVS5H Local & Skills](#7-gvs5h-local-auto-orchestrator-and-skills) · [Clients](#8-clients-opencode-t3-code-hermes)
 
-Run a local AI and voice stack across a Windows gaming PC, an optional second GPU worker, and an Apple Silicon Mac, wired into Home Assistant Assist, a Pebble watch, and coding agents (OpenCode, T3 Code, Hermes) over Tailscale. On the gaming PC, the VRAM supervisor unloads models automatically when a game or Apollo stream starts so the GPU stays responsive without driver resets.
+Run a local AI, voice, and multi-agent batch stack across an always-on Linux/Steam Deck control plane, a thin RTX 4090 gaming PC, an RTX 3080 Strata worker, an Apple M5 Pro MacBook Pro, and a dedicated PlayStation 5 `PS5LM` decision node. Wire it into Home Assistant Assist, a Pebble watch (Wristotle + Rebble ASR), a live 4-node telemetry PWA (`monitor/`), and coding agents (OpenCode, T3 Code, Hermes, and `gvs5h-local`) over Tailscale. On both Windows gaming PCs, VRAM and game supervisors unload models automatically when a game or Apollo stream starts so GPUs stay responsive without driver resets.
 
-## Current 3-Machine Stack (December 2026)
+## Current 5-Node Stack (December 2026)
 
 ```mermaid
 flowchart LR
     subgraph Clients["Clients (LAN and Tailscale)"]
         HA["Home Assistant (homellm_assist + Wyoming)"]
-        Watch["Pebble Watch (Wristotle)"]
-        Agents["OpenCode and T3 Code"]
-        Hermes["Hermes (Desktop and Remote ACP)"]
+        Watch["Pebble Watch (Wristotle + Rebble ASR)"]
+        Agents["OpenCode, T3 Code, gvs5h-local (MCP/ACP)"]
+        Hermes["Hermes (default gvs5h-auto)"]
+        PWA["llm-monitor PWA (4-node telemetry + push)"]
     end
 
-    subgraph Entry["Entry Points (RTX 4090 Desktop)"]
-        Router["router.py (8080 LLM, 8082 Jev, 10300 STT, 10200 TTS)"]
-        Relay["ha_relay.py and speech_api.py (Tailscale 443 and 8443)"]
-        GW["gateway.py (8090 / Tailscale 8446, per-machine keys)"]
+    subgraph ControlPlane["Always-On Linux / Steam Deck Control Plane"]
+        GW["gateway.py (:8090 / tsdproxy HTTPS, gvs5h-auto, /monitor/state)"]
+        Router["router.py (:8079/:8082/:8088) + decision_profile.py (:18182)"]
+        Voice["Wyoming Whisper/Piper + stt_http (:10310) + ha_relay (:10320) + rebble_asr (:10330)"]
     end
 
-    subgraph Compute["3-Machine Compute Cluster"]
-        PC4090["RTX 4090 Desktop (basalt_ada 0.5.7: Qwen4 1M, Qwen4 Swarm 6x, Swift 128K)"]
-        MacM5["Apple M5 Pro MacBook Pro (Splash 1.8.0: Qwen4 IQ3_XXS + DFlash2, 256K)"]
-        PC3080["RTX 3080 Worker (llama.cpp Jev: Gemma 4 E4B/12B, Whisper STT, Piper TTS)"]
+    subgraph Compute["4-Node Inference Cluster"]
+        PC4090["RTX 4090 Desktop (basalt_ada 0.5.7 :8081 + status-server :8089)"]
+        MacM5["Apple M5 Pro (Splash 1.8.1 :8095 + :8096 control, 11G cap)"]
+        PC3080["RTX 3080 Worker (Strata 0.1.75.2 :8080 + game-watch :8089)"]
+        PS5["PlayStation 5 (PS5LM :8081 Gemma 4 E4B, decision_seqs=64)"]
     end
 
     HA --> Router
-    Watch --> Relay
-    Relay --> Router
+    HA --> Voice
+    Watch --> GW
+    Watch --> Voice
     Agents --> GW
     Hermes --> GW
+    PWA --> GW
 
+    Router --> PS5
     Router --> PC4090
-    Router --> PC3080
+    GW --> Router
+    GW --> Voice
     GW --> PC4090
     GW --> MacM5
     GW --> PC3080
+    GW --> PS5
 ```
 
-| Machine | Engine & Active Models | Role & Availability |
+| Node | Engine & Active Profiles | Role & Availability |
 |---|---|---|
-| **RTX 4090 Desktop** (24 GB VRAM, 64 GB RAM, Windows) | [`basalt_ada` 0.5.7](docs/engines/basalt-ada.md): `ThinkingCap-Qwen4-35B-A3B-IQ4_XS-MTP` at 1M context (`qwen4-35b-a3b`), 6-slot 256K parallel batching (`qwen4-35b-a3b-swarm`, `G=8` decode fix), on-demand `Swift-FN-IQ3_S` (`qwen3.8-flash-next`, 128K), and `qwen4-cleanup` (`low` effort, `minMaxTokens: 512`) for keyboard dictation cleanup | Primary coding, agent, swarm, and cleanup node. Unloads automatically when a game or Apollo stream starts |
-| **Apple M5 Pro MacBook Pro** (20-core GPU, 24 GB unified RAM, macOS) | [`Splash 1.8.0`](docs/engines/splash.md): `ThinkingCap-Qwen4-35B-A3B-GGUF:IQ3_XXS` + `incoai/Qwen4-35B-A3B-DFlash2` (`qwen4-m5-pro`, 256K context, `--max-memory 14G`, `--kv-format nvfp4`, `--idle-release 10m`) | Independent external backend behind `gateway.py`. Runs in parallel with the 4090 and 3080, releases RAM after 10 min idle, and wakes in ~1 to 8 s on demand |
-| **RTX 3080 Worker** (10 GB VRAM, 32 GB RAM, Windows) | `llama.cpp` Jev: `Gemma 4 E4B QAT` decisions (`143/143`, 144 ms median / 167 ms p95 live), `Gemma 4 12B` chat (`gemma-3080` / `gemma-worker`), Wyoming Whisper STT, and Piper TTS | Dedicated Home Assistant decision and voice node, plus short-chat fallback while the 4090 games |
+| **Linux / Steam Deck Control Plane** (always on) | `home-llm-gateway`, `home-llm-router`, `home-llm-decision`, Wyoming Whisper/Piper (**715 ms** E2E voice), `stt_http.py`, `ha_relay.py`, `rebble_asr_server.py`, `tsdproxy`, and `llm-monitor` PWA (`monitor/`) | Always-on API ingress, Tailscale publishing, voice stack, 4-node telemetry, and push alerts even when gaming PCs are off or busy |
+| **RTX 4090 Desktop** (thin GPU node, 24 GB VRAM, 64 GB RAM, Windows) | [`basalt_ada` 0.5.7](docs/engines/basalt-ada.md) on `:8081` + `status-server.py` on `:8089`: `home` (`2x 512K / 1M`, `idle-unload: 1200`), `qwen4-swarm` (`6x 256K`), `qwen4-swarm-32k` (`8x 32K`, **138 tok/s** at **100% hit**), `qwen4-micro` (`8x 16K`), `qwen3.8-flash-next` (`125B`, **256K**, **125.4 tok/s**), cyber cvec `project:12-29`, and `*-uncensored` twins (`idle-unload: 600` on swarm/micro/125B) | Primary coding, swarm, and 125B escalation node. Polls control-plane router `/status` and unloads automatically when a game or Apollo stream starts |
+| **RTX 3080 Worker** (10 GB VRAM, 32 GB RAM, Windows) | [`Strata 0.1.75.2`](docs/engines/strata.md) (`engines/strata-3080/`): `ThinkingCap-Qwen4-35B-A3B-IQ3_XXS` + DFlash2 + CPU vision + cyber cvec `project:12-29` with 3-profile auto-swap (`2x 64K` / `4x 32K` / `8x 16K`, **3.19 GiB** expert cache), `idle_unload_s: 600`, and `game-watch-3080.ps1` (`:8089/status`) | Parallel swarm worker, cutoff summarizer, and 4090 gaming fallback (prompts up to ~60K tokens) |
+| **Apple M5 Pro MacBook Pro** (20-core GPU, 24 GB unified RAM, macOS) | [`Splash 1.8.1`](docs/engines/splash.md): `ThinkingCap-Qwen4-35B-A3B:IQ3_XXS` + DFlash2 with **`11G` cap**, `--kv-format nvfp4`, `--idle-release 10m`, and 2-profile rapid auto-swap via `:8096` (`2x 256K` default `qwen4-m5-pro`, `4x 32K` `qwen4-m5-pro-swarm` fitting in **9.43 / 11 GiB**) | Independent external backend behind `gateway.py`. Runs concurrently with 4090 and 3080 and stays online while desktops game |
+| **PlayStation 5** (16 GB unified RAM) | `PS5LM` (`llama.cpp` Jev): `Gemma 4 E4B QAT UD-Q4_K_XL` (`decision_seqs=64`, f16 KV, **143/143** HA voice eval at **341 ms** median, 0 fallback actions) | Dedicated `/v1/decision` node for Home Assistant voice commands, `gvs5h-auto` smart routing, and `gvs5h-local` task/tooling triage |
 
 ### Core Services
 
 | Piece | What it does | Port |
 |---|---|---|
-| **Big-model engine** (`basalt_ada`, Basalt, Strata, or Splash) | Serves Qwen4 35B-A3B (1M / 6-slot 256K) and Swift Flash-Next 125B MoE for agents and chat | 8081 (local) / 8095 (remote) |
-| **llama-server** ([thecodacus/llama.cpp `parallel-decision`](https://github.com/thecodacus/llama.cpp/tree/parallel-decision)) | OpenAI-compatible chat API plus Jev-mode `POST /v1/decision` (enum/boolean answers with probabilities in one forward pass) | 8080 |
-| **VRAM tier supervisor** (`scripts/homellm.ps1`) | Keeps the best fitting model loaded under `home` and steps down or unloads as games or GPU jobs need VRAM | - |
-| **Router** (`scripts/router.py`, multi-PC) | Owns the public LLM, Jev decision, Whisper, and Piper ports, forwards connections to the 4090 or 3080, applies the E4B decision profile, and wakes workers with Wake-on-LAN | 8080, 8082, 10300, 10200 (public), 8079 (control) |
-| **Model gateway** (`scripts/gateway.py`) | Single authenticated OpenAI-compatible endpoint routing across the 4090, M5 Pro, and 3080 with per-machine keys, gaming request hold, and HA decision cache re-warm | 8090 (Tailscale HTTPS 8446) |
-| **Whisper & Piper** (Wyoming) | GPU speech-to-text (biased with HA entity names) and CPU text-to-speech for Assist | 10300 (STT), 10200 (TTS) |
-| **Speech API & Assist relay** | OpenAI `/v1/audio/*` wrapper for Whisper/Piper and Assist pipeline relay for Wristotle on Pebble | 10310 (HTTPS 443), 10320 (HTTPS 8443) |
+| **Model gateway** (`scripts/gateway.py`) | Authenticated OpenAI endpoint with virtual `gvs5h-auto` PS5 smart router, 3-tier `Strata3080Coordinator`, 2-tier `SplashM5Coordinator`, Desktop `:8089/status` polling, `/v1/audio/*` proxy, gaming hold queue, HA cache re-warm, and 4-node `/monitor/state` | 8090 (`tsdproxy` HTTPS 443) |
+| **Router & decision profile** (`scripts/router.py`, `scripts/decision_profile.py`) | Owns public LLM/decision/Wyoming ports, routes `/v1/decision` to PS5 first (4090 fallback), applies tuned E4B voice profile and transcript normalizer, exposes `/stats`, and sends Wake-on-LAN | 8079 (control), 8082 (decision), 8088 (LLM), 18182 (decision profile) |
+| **Monitoring PWA** (`monitor/`) | Dockerized live 4-node telemetry dashboard, SQLite usage history, responsive wide/foldable layout, and debounced Web Push alerts | 8080 (`tsdproxy` HTTPS 443) |
+| **Big-model engines** (`basalt_ada`, Strata, Splash) | Serve Qwen4 35B-A3B (`2x 512K/1M`, `6x 256K`, `8x 32K`, `8x 16K`, `4x 32K`, `2x 64K`) and Swift Flash-Next 125B (`256K`) | 8081 (4090), 8080 (3080), 8095/8096 (M5 Pro) |
+| **VRAM & game supervisors** (`scripts/homellm.ps1`, `scripts/status-server.py`, `engines/strata-3080/game-watch-3080.ps1`) | Unload models immediately on game/stream start, guard against idle-unload/swap counter straddles, and serve `:8089/status` to the control plane | 8089 |
+| **Voice & watch relays** (`scripts/stt_http.py`, `scripts/speech_api.py`, `scripts/ha_relay.py`, `scripts/rebble_asr_server.py`) | Wyoming Whisper/Piper on control plane, OpenAI `/v1/audio/*`, Wristotle Assist relay, and Rebble-ASR Speex dictation server for Pebble | 10300 (STT), 10200 (TTS), 10310 (HTTP audio), 10320 (HA relay, HTTPS 8443), 10330 (Rebble ASR, HTTPS 8447) |
+| **GVS5H local orchestrator & skills** (`gvs5h-local/`, `skills/`) | Multi-machine solver (MCP + CLI + native T3 Code ACP), 20/16/8-arm context autoscaling, COW tool-calling worker sandboxes, instant cancel/steering, PS5 `tooling_domain`, and 4 reusable agent skills | stdio (MCP / ACP) |
 
 ---
 
@@ -66,14 +75,14 @@ Pick the big-model engine that matches your hardware and OS, then follow its ded
 
 | Hardware | RAM | Engine | Measured / Reported Speed | Max Context | OS | Kit Integration |
 |---|---|---|---|---|---|---|
-| **RTX 40 (sm_89), 24 GB** | 64 GB | [**basalt_ada**](docs/engines/basalt-ada.md) (our 4090 default, source build) | **246.5 tok/s** Qwen4 1M (7/7 strict), **306-328 tok/s** local 6-slot swarm, **146 tok/s** Swift IQ3_S (*ours*, RTX 4090) | **1M** (Qwen4), **256K** (6x swarm / Swift NVMe park) | Windows (tested), Linux untested | `strata.engine = "basalt"`, tested |
-| **Apple Silicon (24 GB+ unified)** | 24 GB+ unified | [**Splash 1.8.0**](docs/engines/splash.md) (our M5 Pro node, Homebrew) | **120.8 tok/s** sustained, **109.4 tok/s** at 20K, **5/5** pass on Qwen4 `IQ3_XXS` + DFlash2 (*ours*, M5 Pro 20-core) | **256K** (`nvfp4` KV, 14G cap, 10m idle release) | macOS 26+ (arm64) | External backend via `gateway.py` (`qwen4-m5-pro`), tested |
+| **RTX 40 (sm_89), 24 GB** | 64 GB | [**basalt_ada**](docs/engines/basalt-ada.md) (our 4090 default, `v0.5.7`) | **246.5 tok/s** Qwen4 1M (7/7 strict), **306-328 tok/s** 6x 256K, **138 tok/s** 8x 32K (`100% hit`), **125.4 tok/s** Swift 125B 256K (*ours*, RTX 4090) | **1M** (`2x 512K`), **256K** (`6x` / 125B), **32K** (`8x`), **16K** (`8x`) | Windows (tested), Linux untested | `strata.engine = "basalt"`, tested |
+| **Apple Silicon (24 GB+ unified)** | 24 GB+ unified | [**Splash 1.8.1**](docs/engines/splash.md) (our M5 Pro node, Homebrew) | **120.8 tok/s** sustained, **109.4 tok/s** at 20K, **5/5** pass, `4x 32K` fits in **9.43 / 11 GiB** (*ours*, M5 Pro 20-core) | **256K** (`2x`) / **32K** (`4x` via `:8096` auto-swap), `11G` cap, `nvfp4` KV | macOS 26+ (arm64) | External backend via `gateway.py` (`qwen4-m5-pro`, `qwen4-m5-pro-swarm`), tested |
+| **RTX 3080 10 GB / multi-GPU** | 32 GB+ | [**Strata 0.1.75.2**](docs/engines/strata.md) (our 3080 worker + prebuilt default) | 3-profile Qwen4 `IQ3_XXS` + DFlash2 (`8x 16K` **3.19 GiB** expert cache, ~12.6 s auto-swap), 105-140 tok/s Swift on 4090 (*ours*) | **64K** (`2x`), **32K** (`4x`), **16K** (`8x`) on 3080 | Windows, Linux, macOS | `engines/strata-3080/` + `strata.engine = "strata"`, tested |
 | **RTX 50 / Blackwell (sm_120)** | ~64 GB+ for experts | [**Basalt**](docs/engines/basalt.md) (prebuilt or source) | IQ3_S 137-187 tok/s on RTX 5060 Ti / 5080 16 GB, ~375 on RTX 5090 (*their hardware*, Basalt community) | 262K | Windows, Linux | `strata.engine = "basalt"`, **untested** (no Blackwell card here) |
-| **RTX 20/30/40/50, AMD, Intel, Mac** | see Strata table | [**Strata**](docs/engines/strata.md) (prebuilt default) | 105-140 tok/s Swift IQ3_XXS (*ours*, RTX 4090), see [community benchmarks](https://github.com/Niko1221/Strata/blob/main/docs/COMMUNITY_BENCHMARKS.md) | 128K (Swift) | Windows, Linux, macOS | `strata.engine = "strata"`, tested on Windows NVIDIA |
 | **<= 12-16 GB VRAM or < 64 GB RAM** | 30 GB+ and ~137 GB free NVMe | [**Strata-HotRod**](docs/engines/hotrod.md) (3-tier VRAM/RAM/NVMe) | IQ3_S 50-70 tok/s short, 34-45 tok/s long (*their hardware*, RTX 3060 12 GB, 30 GB RAM) | 131K (262K fits) | **Linux only** | External backend via `gateway.py` (`hotrod`), **untested** |
 
-- *Ours* means measured directly on this repo's RTX 4090, RTX 3080, or M5 Pro hardware. *Theirs* means reported by the upstream project or community.
-- None of the five big-model engines implements `/v1/decision`. Keep [Jev decisions on a worker](#jev-decisions-on-a-worker) (or on a local `llama-server` tier in a single-PC setup).
+- *Ours* means measured directly on this repo's RTX 4090, RTX 3080, M5 Pro, PS5, or Steam Deck hardware. *Theirs* means reported by the upstream project or community.
+- None of the five big-model engines implements `/v1/decision`. Keep [Jev decisions on the PS5 or a `llama-server` worker](#jev-decisions-on-ps5-or-a-worker).
 
 ---
 
@@ -441,36 +450,36 @@ In a multi-PC setup, the 4090 desktop runs as the **orchestrator** with `scripts
 2. **Worker:** copy `config.worker.example.json` to `config.json` (set `cluster.role: "worker"`, `cluster.name`, `cluster.orchestrator: "http://<orchestrator-ip>:8079"`, and tiers sized for its VRAM), plus `scripts\`, `llama.cpp\build\bin\` (built for the worker's `cudaArch`, e.g. `86` for RTX 30-series), `models\`, and `requirements-stt.txt`.
 3. Run `scripts\install-worker.ps1` as Administrator on the worker. Check state anytime with `.\status.ps1` or `GET http://<orchestrator>:8079/status`.
 
-### Jev Decisions on a Worker
+### Always-On Linux Control Plane (`control-plane/` and `monitor/`)
 
-Our reference RTX 3080 worker runs **Gemma 4 E4B QAT UD-Q4_K_XL** (4K context, f16 KV, 24 decision sequences) alongside CUDA Whisper `large-v3-turbo` and CPU Piper, freeing the RTX 4090 for Basalt while leaving ~5.5 GiB of VRAM free on the 3080.
+Moving `gateway.py`, `router.py`, `decision_profile.py`, Wyoming Whisper/Piper (**715 ms** E2E voice), `stt_http.py`, `ha_relay.py`, `rebble_asr_server.py`, `tsdproxy`, and `llm-monitor` onto a low-power always-on Linux box (such as a docked Steam Deck) decouples home voice, API ingress, and monitoring from both gaming PCs:
 
-1. On the worker, put `llm._exampleJevTier` from [config.worker.example.json](config.worker.example.json) first in `llm.tiers`, stage the GGUF in `models\`, and run `scripts\install-worker.ps1`.
-2. On the orchestrator, set `cluster.decisionPort` to `8082`, add `"decision"` (plus `"stt"` and `"tts"`) to `cluster.preferWorkers`, and copy `decisionProfile` from `cluster._exampleDecisionWorker` onto your worker entry.
-3. Re-run `install.ps1` and point `homellm_assist` at `http://<orchestrator>:8082/v1/decision`.
+- **Systemd user units (`control-plane/systemd/*.service`):** run `home-llm-decision`, `home-llm-router`, `home-llm-gateway`, `home-llm-stt-http`, `home-llm-ha-relay`, and `home-llm-rebble-asr` with automatic restart.
+- **Tailscale ingress (`control-plane/tsdproxy/*.example.yaml`):** publishes `https://llm-api.your-tailnet.ts.net` (`443` -> gateway + `/v1/audio/*`, `8443` -> `ha_relay.py`, `8447` -> `rebble_asr_server.py`) and `https://llm.your-tailnet.ts.net` (`443` -> `llm-monitor` PWA), tailnet-only with no public Funnel.
+- **Thin RTX 4090 GPU node:** the desktop runs only `homellm.ps1` (polling `cluster.routerStatusUrl` on the control plane), `basalt_ada` on `:8081`, and `scripts/status-server.py` on `:8089/status`. `gateway.py` polls `:8089/status` every 2 s and mirrors it atomically to `state/desktop-status.json`.
+- **Live telemetry & Web Push PWA (`monitor/`):** Dockerized dashboard polling `/monitor/state` for all 4 inference nodes (RTX 4090, M5 Pro, RTX 3080, PS5), recording SQLite usage/throughput history, adapting to foldable and wide screens, and sending debounced Web Push alerts when nodes go offline, overheat, or spike errors.
 
-`router.py` spawns a loopback `scripts/decision_profile.py` proxy for the worker that checks the loaded model and applies the tuned 9-field Home LLM Assist prompt profile and transcript normalizer (handling trailing cancellations and `"pull down/up"` shade phrasing) without touching non-HA decision payloads.
+### Jev Decisions on PS5 or a Worker
 
-**Measured live accuracy:** tuned Gemma 4 E4B passed **143/143** live through the router at **144 ms median / 167 ms p95** with **0 fallback actions** (up from 122/143 bare). See [docs/BENCHMARKS.md#live-decision-route](docs/BENCHMARKS.md#live-decision-route).
+Home Assistant voice decisions run on a dedicated PlayStation 5 running **`PS5LM`** (`Gemma 4 E4B QAT UD-Q4_K_XL`, 4K context, f16 KV, `decision_seqs=64`), freeing the RTX 3080 to serve Strata Qwen4. `scripts/decision_profile.py` (using `scripts/normalize.py` and `scripts/specialize_payload.py`) wraps the decision backend on `127.0.0.1:18182`, applies the tuned 9-field Home LLM Assist prompt profile and transcript normalizer, and exposes `/stats` telemetry for `monitor/`.
 
-### Local Big-Model Tier (Basalt or Strata)
+**Measured live accuracy:**
+- **PS5 (`PS5LM`, `decision_seqs=64`):** **143/143** HA voice eval pass at **341 ms** median with **0 fallback actions**.
+- **RTX 3080 (`llama.cpp` Jev, `decision_seqs=24`):** **143/143** live through the router at **144 ms median / 167 ms p95** with **0 fallback actions** (up from 122/143 bare). See [docs/BENCHMARKS.md#live-decision-route](docs/BENCHMARKS.md#live-decision-route).
 
-On the RTX 4090 desktop (24 GB VRAM, 64 GB RAM), the top external tier (`llm._exampleStrataTier`, `strata.engine = "basalt"`) launches `armandodollia/basalt_ada` `v0.5.7` via `scripts/strata-serve.ps1` (`HomeLLM Strata` user task) bound to `127.0.0.1:8081`:
+### RTX 4090 Big-Model Tier (`basalt_ada 0.5.7`)
 
-- **Default (`home` -> `qwen4-35b-a3b`):** `ThinkingCap-Qwen4-35B-A3B-IQ4_XS-MTP.basalt` at **1M context** (`1,048,576` tokens, `int8` KV, `spec=8` MTP, `vision=dynamic`). Passed 7/7 strict at 246.5 tok/s and 5/5 cold recall at 1,046,931 prompt tokens.
-- **6-slot parallel batching (`qwen4-swarm` -> `qwen4-35b-a3b-swarm`):** 256K context with `parallel: 6` enabled by the `G=8` segmented decode attention fix (`306 to 328 tok/s` local aggregate, `2.94 s` / `218.3 tok/s` 6-way over Tailscale).
-- **On-demand 125B MoE (`qwen3.8-flash-next`):** `Swift-FN-IQ3_S.basalt` at 128K context in the multi-model config (or 256K standalone with direct NVMe conversation parking).
+On the RTX 4090 desktop (24 GB VRAM, 64 GB RAM), the top external tier (`strata.engine = "basalt"`) launches `armandodollia/basalt_ada` `v0.5.7` via `scripts/strata-serve.ps1` using [`basalt/basalt_home.example.json`](basalt/basalt_home.example.json):
 
-Follow [docs/engines/basalt-ada.md](docs/engines/basalt-ada.md) for the RTX 4090 setup, [docs/engines/basalt.md](docs/engines/basalt.md) for RTX 50 Blackwell, or [docs/engines/strata.md](docs/engines/strata.md) for prebuilt Strata.
+- **Default (`home` -> `qwen4-35b-a3b`):** `ThinkingCap-Qwen4-35B-A3B-IQ4_XS-MTP.basalt` at **2x 512K / 1M context**, `int8` KV, `spec=8` MTP, cyber cvec `project:12-29`, `idle-unload: 1200`. Passed 7/7 strict at 246.5 tok/s and 5/5 cold recall at 1,046,931 tokens.
+- **Parallel swarm profiles (`idle-unload: 600`):** `qwen4-swarm` (**6x 256K**, `306 to 328 tok/s` local aggregate), `qwen4-swarm-32k` (**8x 32K**, **138 tok/s** at **100% cache hit**, backing the 16-arm and 20-arm GVS5H pools), and `qwen4-micro` (**8x 16K**).
+- **On-demand 125B MoE (`qwen3.8-flash-next`):** `Swift-FN-IQ3_S.basalt` at **256K context** (**125.4 tok/s**, direct NVMe conversation parking, `idle-unload: 600`), plus `*-uncensored` twins for both Qwen4 and Swift.
 
-**Switching local engines:** change `strata.engine` (`"basalt"` or `"strata"`), then bounce the tier with `.\status.ps1 -Mode none` followed by `.\status.ps1 -Mode auto`. Both installs stay on disk.
+### RTX 3080 3-Profile Worker (`Strata 0.1.75.2`) and Apple M5 Pro (`Splash 1.8.1`)
 
-### External Backends (M5 Pro Splash and Remote HotRod)
-
-External machines run their own inference servers and plug straight into `gateway.py` with `healthCheck: true`, `backendKeyFile`, and **no `requireTier`**:
-
-- **Apple M5 Pro MacBook Pro ([docs/engines/splash.md](docs/engines/splash.md)):** runs **Splash 1.8.0** persistently via `clients/splash-m5-serve.example.sh` and `clients/com.user.splash-m5.example.plist` on port `8095`. Serves `ThinkingCap-Qwen4-35B-A3B-GGUF:IQ3_XXS` + `DFlash2` (`qwen4-m5-pro`, 256K context, `--max-memory 14G`, `--kv-format nvfp4`, `--idle-release 10m`) at **120.8 tok/s sustained / 109.4 tok/s at 20K (5/5 pass)**. Executes concurrently alongside both the RTX 4090 and RTX 3080 (2.19x speedup on 4-way 3-machine probes) and stays up while the 4090 games.
-- **Remote Linux low-VRAM box ([docs/engines/hotrod.md](docs/engines/hotrod.md)):** runs **Strata-HotRod** on a Linux machine and routes through `gateway.py` (`swift-hotrod-remote`).
+- **RTX 3080 Worker ([docs/engines/strata.md](docs/engines/strata.md)):** runs **Strata `0.1.75.2`** (`engines/strata-3080/`) serving `ThinkingCap-Qwen4-35B-A3B-IQ3_XXS` + DFlash2 + CPU vision + cyber cvec `project:12-29` across three gateway-swapped profiles (`2x 64K` `qwen4-3080`, `4x 32K` `qwen4-3080-swarm`, and `8x 16K` `qwen4-3080-micro` with **3.19 GiB** expert cache), with `idle_unload_s: 600` and `game-watch-3080.ps1` auto-offloading on game launch.
+- **Apple M5 Pro MacBook Pro ([docs/engines/splash.md](docs/engines/splash.md)):** runs **Splash `1.8.1`** (`11G` cap, `--kv-format nvfp4`, `--idle-release 10m`) with rapid 2-profile auto-swap via `clients/splash-m5-control.example.py` (`:8096`): `2x 256K` (`qwen4-m5-pro`) and `4x 32K` (`qwen4-m5-pro-swarm`, **9.43 / 11 GiB** under load).
+- **Remote Linux low-VRAM box ([docs/engines/hotrod.md](docs/engines/hotrod.md)):** runs **Strata-HotRod** on Linux behind `gateway.py`.
 
 ### Single-GPU 27B Fallback (Without 64 GB RAM)
 
@@ -480,72 +489,80 @@ If your 24 GB card does not have 64 GB of system RAM for a big MoE tier, you can
 
 ## 6. Model Gateway
 
-`scripts/gateway.py` (`HomeLLM Gateway` task, `gateway.enabled: true`) exposes one OpenAI-compatible API (`127.0.0.1:8090`, published over Tailscale HTTPS on port `8446`) in front of all three machines.
+`scripts/gateway.py` runs on the always-on Linux control plane (`0.0.0.0:8090`, published over Tailscale HTTPS at `https://llm-api.your-tailnet.ts.net` via `tsdproxy`) and exposes one authenticated OpenAI-compatible API in front of all four compute nodes plus `/v1/audio/*` and `/monitor/state`. Configure backend URLs via `control-plane/gateway.example.json` or `GATEWAY_*` environment variables.
 
 ### Current Gateway Model Aliases
 
 | Gateway Model ID | Target Machine & Backend | Context | Notes |
 |---|---|---|---|
-| `qwen4-35b-a3b` | RTX 4090 (`basalt_ada` -> `home`) | 1,048,576 | Default chat/coding model. Falls back to `gemma-worker` for small non-tool chats while gaming, holds tool/long requests |
-| `qwen4-35b-a3b-swarm` | RTX 4090 (`basalt_ada` -> `qwen4-swarm`) | 262,144 | 6-slot true parallel batching for multi-agent swarms |
-| `qwen4-m5-pro` | Apple M5 Pro (`Splash 1.8.0` -> `qwen4-m5-pro`) | 262,144 | Independent external node, runs concurrently with 4090 and 3080 (`whenDown: "fail"`) |
-| `qwen3.8-flash-next` | RTX 4090 (`basalt_ada` -> `qwen3.8-flash-next`) | 131,072 | On-demand Swift 1.5 Flash-Next 125B MoE |
+| **`gvs5h-auto`** | **PS5 smart cluster router** -> 4090 / M5 Pro / 3080 | 1,048,576 | Virtual default alias (used by Hermes and OpenCode). Classifies prompts via PS5 `/v1/decision`, escalates hard reasoning to 256K 125B, reuses warm 4090 models without swapping, and overflows/offloads cleanly to M5 Pro or 3080 when the 4090 is busy or gaming |
+| `qwen4-35b-a3b` | RTX 4090 (`basalt_ada` -> `home`) | 1,048,576 | 2x 512K / 1M default. Falls back to `qwen4-3080` up to ~60K tokens while gaming, holds larger requests |
+| `qwen4-35b-a3b-swarm` | RTX 4090 (`basalt_ada` -> `qwen4-swarm`) | 262,144 | 6-slot true parallel batching for 256K multi-agent swarms |
+| `qwen4-35b-a3b-swarm-32k` | RTX 4090 (`basalt_ada` -> `qwen4-swarm-32k`) | 32,768 | 8-slot 32K batching (**138 tok/s**, **100% cache hit**) for 16-arm and 20-arm GVS5H pools |
+| `qwen4-35b-a3b-micro` | RTX 4090 (`basalt_ada` -> `qwen4-micro`) | 16,384 | 8-slot 16K compact batch profile |
+| `qwen4-m5-pro` / `qwen4-m5-pro-swarm` | Apple M5 Pro (`Splash 1.8.1`, `:8096` coordinator) | 262,144 / 32,768 | `2x 256K` default and `4x 32K` swarm auto-swapped via `SplashM5Coordinator` after draining in-flight calls |
+| `qwen4-3080` / `-swarm` / `-micro` | RTX 3080 (`Strata 0.1.75.2`, SSH coordinator) | 65,536 / 32,768 / 16,384 | `2x 64K`, `4x 32K`, and `8x 16K` auto-swapped via `Strata3080Coordinator` with game-watch protection |
+| `qwen3.8-flash-next` (`-uncensored`) | RTX 4090 (`basalt_ada`) | 262,144 | On-demand Swift 1.5 Flash-Next 125B MoE (**125.4 tok/s** at 256K) |
 | `qwen4-cleanup` | RTX 4090 (`basalt_ada` -> `home`) | 1,048,576 | Keyboard dictation cleanup (`effort: "low"`, `minMaxTokens: 512`, 14/16 pass at 341 ms median) |
-| `gemma-worker` / `gemma-worker-think` | RTX 3080 (`llama.cpp` -> `home`) | 4,096 | Chat-only worker fallback (`chatOnly: true`, strips tools and trims history) |
-| `jev-decision` | RTX 3080 (`router.py` -> `/v1/decision`) | 4,096 | Turns chat messages (`options: a \| b`, `[a\|b]`, bullets, or yes/no) into fixed-choice Jev calls |
-
-### Gateway Model Config Fields (`config.json`)
-
-| Field | Meaning |
-|---|---|
-| `url`, `kind` | Backend base URL (`chat`) or `jev` fixed-choice adapter |
-| `backendKeyFile`, `backendModel` | Git-ignored file containing the backend's bearer token (re-read per call, used by Splash and HotRod) and backend model alias |
-| `effort` / `think` | Forces `reasoning_effort` (`none`/`low`/`medium`/`high`/`xhigh`) or `enable_thinking`. Omit both to pass client effort selectors straight through |
-| `reasoningBudget` | Hard cap on thinking tokens (`reasoning_budget_tokens`) |
-| `minMaxTokens` | Minimum floor enforced on `max_tokens` and `max_completion_tokens` (used by `qwen4-cleanup` so keyboard clients with short caps never truncate thinking + output) |
-| `chatOnly`, `promptBudget`, `maxReply` | Strips tools, shortens long system prompts, and trims old turns for small-context models |
-| `requireTier`, `requireModel`, `healthCheck` | Availability gates checking `state\status.json`, `/props`, and `GET <url>/health` |
-| `fallback`, `whenDown` | While unavailable: route short non-tool prompts to `fallback`, otherwise `"fail"` (503) or `"hold"` |
+| `jev-decision` | PS5 (`PS5LM` via `router.py` -> `/v1/decision`) | 4,096 | Fixed-choice Jev calls (`options: a \| b`, `[a\|b]`, bullets, or yes/no) with automatic HA cache re-warm |
 
 ### Hardening and Operational Features
 
-- **Parallel connection pool & instant disconnect cleanup:** `gateway.py` runs `aiohttp` with `handler_cancellation=True`, `TCPConnector(limit=100, limit_per_host=0)` (so 6-way parallel `qwen4-35b-a3b-swarm` requests to `127.0.0.1:8081` are never throttled per host), and immediate upstream `up.close()` inside `except BaseException` when a client drops mid-stream or mid-hold.
-- **Session affinity headers:** forwards `BASALT_SESSION_HEADERS` (`x-llm-flow-id`, `x-claude-code-session-id`, `x-session-id`, `x-session-affinity`, `x-grok-conv-id`, `x-grok-session-id`) to both Basalt and Splash so multi-turn conversations hit warm prompt caches.
-- **Gaming hold queue (`whenDown: "hold"`):** while the 4090 is gaming or swapping tiers, tool requests and long prompts stay open with keepalives every 15 s (SSE comment lines for streams, leading spaces for JSON) up to `hold.maxHours` (4 h). Once the tier returns, the request executes normally without forcing any GPU load during the game. Set client timeouts above 4 h (`15300` s in the templates below).
-- **Per-machine API keys:** every request requires `Authorization: Bearer <key>`. `gateway.keyFile` is the `default` key, and each `<label>.txt` in `gateway.keyDir` grants a revocable key for one machine (logged as `[<label>]` in `logs\gateway.log`). Generate keys with `[Convert]::ToBase64String([Security.Cryptography.RandomNumberGenerator]::GetBytes(32))` in PowerShell 7 and copy them out of band (for example via Taildrop).
-- **`POST /v1/decision` and HA cache re-warm:** proxies raw Jev decisions for external tools and then re-sends Home Assistant's live decision payload (`scripts/ha_payload.py`, rebuilt every 15 min) so the next voice command stays a cache hit (0.3 s vs 1.0 s cold).
+- **Parallel connection pool & instant disconnect cleanup:** `gateway.py` runs `aiohttp` with `handler_cancellation=True`, `TCPConnector(limit=100, limit_per_host=0)`, one pre-reply retry on stale keep-alive resets, and immediate upstream `up.close()` on client disconnect so Basalt, Strata, and Splash abort queued swaps and generation immediately.
+- **Drain-then-swap coordinators (`Strata3080Coordinator`, `SplashM5Coordinator`):** concurrent calls on the active profile never serialize. A request for another profile drains in-flight calls to zero before running a single swap (`switch-strata-3080.ps1` over SSH for 3080, `POST :8096/switch` for M5 Pro).
+- **Gaming hold queue (`HOLD_MAX_HOURS` = 4 h):** while the 4090 is gaming, prompts up to `STRATA_3080_PROMPT_BUDGET` (~60K tokens) offload to `qwen4-3080` if available. Larger requests stay open with keepalives every 15 s until Basalt returns without loading anything on the gaming GPU.
+- **Per-machine API keys & `/v1/audio/*` passthrough:** every LLM/decision/monitor call requires `Authorization: Bearer <key>` (`secrets/gateway-key.txt` + `secrets/keys/<label>.txt`, re-read per request). `/v1/audio/*` proxies directly to local `stt_http.py` (`127.0.0.1:10310`) for watch dictation.
+- **4-node `/monitor/state` & HA cache re-warm:** aggregates live telemetry across RTX 4090, M5 Pro, RTX 3080, and PS5 for `monitor/`, and re-warms Home Assistant's live `/v1/decision` prefix after non-HA decision calls.
 
 ---
 
-## 7. Clients (OpenCode, T3 Code, Hermes)
+## 7. `gvs5h-local` Auto Orchestrator and Skills
 
-Templates live in `clients\`. Replace `<pc>.<your-tailnet>.ts.net` with your orchestrator's Tailscale MagicDNS name and keep bearer keys in `chmod 600` files.
+[`gvs5h-local/`](gvs5h-local/README.md) is a standalone Python package (`pip install -e ./gvs5h-local`) that turns the 4-node cluster into a verified local coding and batch solver exposed simultaneously as:
 
-### OpenCode and T3 Code (`clients/opencode.example.json`)
+- **MCP server (`gvs5h-mcp`):** tools `gvs5h_presets`, `gvs5h_solve`, and `gvs5h_batch` for T3 Code, Claude, Codex, OpenCode, and Hermes.
+- **Native T3 Code ACP provider (`gvs5h-acp`):** exposes a 2-mode dropdown (**`auto`** and **`daily`**) with workspace tools, live progress streaming, persistent sessions, and zero cloud tokens. See [`clients/t3-code-gvs5h.example.json`](clients/t3-code-gvs5h.example.json).
+- **CLI (`gvs5h-solve`, `gvs5h-batch`, `gvs5h-presets`):** resumable JSONL wave execution with checkpoints and deterministic local `verify_cmd` gates.
 
-Copy to `~/.config/opencode/opencode.json` (also read by T3 Code's OpenCode provider):
+Key capabilities:
 
-- One provider `home` (`@ai-sdk/openai-compatible`) pointing at `https://<pc>.<your-tailnet>.ts.net:8446/v1`, `apiKey` set to `{file:~/.config/opencode/home-gateway.key}`, and `timeout: 15300000` ms (> 4 h hold queue).
-- Default model `home/qwen4-35b-a3b` (1M context), plus `qwen4-35b-a3b-swarm` (256K, 6x parallel), `qwen4-m5-pro` (256K on the MacBook Pro), `qwen3.8-flash-next` (128K), `gemma-worker` (4K chat-only), and `jev-decision` (4K).
-- Models expose `none`, `low` (with `reasoning_budget_tokens: 4096`), `medium`, `high`, and `xhigh` variants so T3 Code builds its **Reasoning** selector automatically.
+- **3-tier context autoscaling (20 / 16 / 8 arms):** in `auto` mode, `gvs5h_batch` inspects prompt + `context_files` sizes and scales automatically between **`cascade-20`** (20 arms: `8x 4090 32K + 4x M5 Pro 32K + 8x 3080 16K`, when `GVS5H_WORKER_TOOLS=0` and `<= 20K` chars), **`cascade-16`** (16 arms: `8x 4090 32K + 4x M5 Pro 32K + 4x 3080 32K`, `<= 56K` chars), and **`cascade-8`** (`6x 4090 256K + 2x M5 Pro 256K`, `> 56K` chars), automatically stripping any gaming GPU or low-RAM Mac (`< 15%` free).
+- **`daily` mode:** Hermes-safe daily driver that never swaps the 4090 off `home` and caps itself to at most 1 of the 2 `home` slots so Hermes always keeps a free slot while parallel exploration runs on M5 Pro and 3080.
+- **COW tool-calling worker sandboxes:** every worker runs a full tool-calling loop (`list_files`, `search_text`, `read_file`, `write_file`, `edit_file`, `run_command`) inside an isolated copy-on-write sandbox (`.git` hidden, binaries zero-copy linked, passing edits copied back cleanly).
+- **Instant steering and cancel (<500 ms):** cancels active solves, races, and verification subprocesses and force-closes upstream gateway sockets so GPU slots free immediately.
+- **PS5 `tooling_domain` discovery:** runs one ~120 ms PS5 `/v1/decision` pass per task or batch so workers reuse native host libraries and repo helper scripts instead of hand-rolling standard primitives.
+
+### Included Agent Skills (`skills/`)
+
+Four canonical, hardware-generalized skills ship in [`skills/`](skills/) for use in T3 Code, Claude, Codex, OpenCode, or Hermes:
+
+- [`skills/local-gvs5h/SKILL.md`](skills/local-gvs5h/SKILL.md): quick routing, mode, and slot-limit reference for `gvs5h-local`.
+- [`skills/local-gpu-batch/SKILL.md`](skills/local-gpu-batch/SKILL.md) (+ `references/patterns.md`): 4-stage local GPU wave playbook (deterministic pass first, fast-fail `--max-iters 2` to `3`, live execution probes, daemonized wave driver, batched `apex-single` hard-queue escalation).
+- [`skills/hybrid-gpu-cloud-batch/SKILL.md`](skills/hybrid-gpu-cloud-batch/SKILL.md) (+ `references/shard-patterns.md`): combine up to 20 local GPU arms with multi-provider cloud `delegate_task` shards with zero file/git collisions.
+- [`skills/rea-firmware-map/SKILL.md`](skills/rea-firmware-map/SKILL.md) (+ `references/bootstrap-and-ledgers.md`, `references/gpu-rebuild-and-verify.md`): end-to-end embedded firmware reverse engineering, byte-exact source rebuild, and Unicorn behavioral verification backed by `local-gpu-batch`.
+
+---
+
+## 8. Clients (OpenCode, T3 Code, Hermes)
+
+Templates live in `clients\`. Replace `llm-api.your-tailnet.ts.net` with your control-plane Tailscale MagicDNS hostname and keep bearer keys in `chmod 600` files.
+
+### OpenCode and T3 Code (`clients/opencode.example.json`, `clients/t3-code-gvs5h.example.json`)
+
+- Copy `clients/opencode.example.json` to `~/.config/opencode/opencode.json`: defaults to `home/gvs5h-auto` at `https://llm-api.your-tailnet.ts.net/v1` (`timeout: 15300000` ms) with all 4090, M5 Pro, 3080, 125B (256K), and PS5 `jev-decision` models and reasoning-effort variants.
+- Register `gvs5h-mcp` and `gvs5h-acp` in T3 Code using `clients/t3-code-gvs5h.example.json` for native `auto` / `daily` cluster orchestration.
 
 ### Hermes (`clients/hermes-config.example.yaml`)
 
 Merge into your Hermes `config.yaml`:
 
-- Provider `home-4090` pointing at `http://127.0.0.1:8090/v1` on the gaming PC (or the tailnet gateway URL elsewhere), with `qwen4-35b-a3b` as default and `qwen4-35b-a3b-swarm` and `qwen4-m5-pro` listed alongside it.
-- Set `request_timeout_seconds`, `stale_timeout_seconds`, and `agent.gateway_timeout` to `15300` so held requests survive long gaming sessions.
-- Set per-model defaults under `agent.reasoning_overrides` (for example `qwen4-35b-a3b: xhigh`). Never hard-code `extra_body.chat_template_kwargs.reasoning_effort` on the provider because it outranks per-request `reasoning_effort` and breaks the UI effort selector.
+- Defaults to **`gvs5h-auto`** (`provider: "custom:home-4090"`) pointing at the control-plane gateway (`http://<control-plane-ip>:8090/v1` on LAN or `https://llm-api.your-tailnet.ts.net/v1` over Tailscale), with all 4090, M5 Pro, and 3080 models listed alongside it.
+- Set `request_timeout_seconds`, `stale_timeout_seconds`, `agent.gateway_timeout`, and `agent.local_stream_stale_timeout` to `15300` so held requests survive long gaming sessions.
+- Set per-model defaults under `agent.reasoning_overrides`. Never hard-code `extra_body.chat_template_kwargs.reasoning_effort` on the provider because it overrides the UI effort selector.
 
 ### Remote Hermes ACP Bridge with Multi-Profile Routing (`clients/hermes_acp_bridge.py`)
 
-Stdlib-only Python 3.9+ ACP stdio bridge that lets T3 Code on your Mac or laptop drive Hermes on the gaming PC over tailnet HTTPS (`:8445`). Streams `/api/sessions/{id}/chat/stream`, turns dangerous-command approvals into native ACP permission prompts, and exposes both **Model** and **Reasoning effort** selectors.
-
-1. Copy `clients/hermes_acp_bridge.py` to `~/.local/share/hermes-remote/` and save your Hermes API key in `~/.config/hermes-remote/key` (`chmod 600`).
-2. Set `HERMES_URL=https://<pc>.<your-tailnet>.ts.net:8445` and verify with `python3 ~/.local/share/hermes-remote/hermes_acp_bridge.py --check`.
-3. Register it in T3 Code settings as an ACP provider running `/usr/bin/python3` with the bridge path.
-4. **Isolated profiles:** pass `--profile <name>` (or set `HERMES_PROFILE=<name>`) to target a separate Hermes instance at `/p/<name>` with its own key file `~/.config/hermes-remote/<name>.key` and isolated memory.
-5. Known limitation: Hermes' session stream does not emit thinking-token chunks yet, so remote T3 Code displays final answers while the selected `reasoning_effort` still takes effect server-side.
+Stdlib-only Python 3.9+ ACP stdio bridge that lets T3 Code on another machine drive Hermes over tailnet HTTPS (`:8445`). Defaults to `custom:home-4090:gvs5h-auto`, streams `/api/sessions/{id}/chat/stream`, turns dangerous-command approvals into native ACP permission prompts, and supports isolated profiles (`--profile <name>` or `HERMES_PROFILE`).
 
 ### T3 Code Notes
 
@@ -558,7 +575,7 @@ tailscale serve --bg --https=443 --set-path=/v1/audio http://127.0.0.1:10310/v1/
 
 ---
 
-## 8. Operations and Reference
+## 9. Operations and Reference
 
 ### Measuring Accuracy (Eval)
 
@@ -611,32 +628,45 @@ config.example.json               -> config.json (orchestrator / single PC)
 config.worker.example.json        -> config.json (worker PC)
 games.txt, ignore.txt             game detection allow/ignore lists
 scripts/
-  homellm.ps1                     VRAM tier supervisor (task HomeLLM)
+  homellm.ps1                     VRAM tier supervisor (polls control-plane router or local state)
+  status-server.py                read-only HTTP :8089/status mirror for Desktop state/status.json
   voice.ps1                       voice supervisor (task HomeVoice)
-  router.py                       multi-PC TCP router, Wake-on-LAN, decision port (task HomeRouter)
-  decision_profile.py             tuned Gemma E4B prompt profile and transcript normalizer
-  gateway.py                      authenticated multi-machine model gateway (task HomeLLM Gateway)
+  router.py                       multi-PC TCP router, Wake-on-LAN, decision port
+  decision_profile.py             tuned Gemma E4B prompt profile, normalizer, and /stats telemetry
+  normalize.py / specialize_payload.py  decision transcript normalizer and prompt profiles
+  gateway.py                      authenticated gateway (gvs5h-auto, 3080/M5 coordinators, /monitor/state, /v1/audio/*)
   ha_payload.py                   rebuilds live HA decision payload (gateway re-warm and eval)
-  strata-serve.ps1                launches local Basalt or Strata external tier (task HomeLLM Strata)
+  strata-serve.ps1                launches local Basalt or Strata external tier
   install-worker.ps1              worker PC installer
-  speech_api.py / ha_relay.py     OpenAI speech wrapper and Assist pipeline relay for Wristotle
+  speech_api.py / stt_http.py     OpenAI speech wrapper in front of Wyoming Whisper/Piper
+  ha_relay.py / rebble_asr_server.py  Wristotle Assist relay and Rebble-ASR Speex dictation server
   patch_piper.py                  Windows fix for wyoming-piper
   apollo-stream.ps1               Apollo/Sunshine stream flag hook
   common.ps1                      shared PowerShell helpers
+control-plane/
+  router.example.json             always-on Linux control-plane router config
+  gateway.example.json            control-plane gateway backend URL config
+  systemd/*.service               systemd user units for gateway, router, decision, voice relays
+  tsdproxy/*.example.yaml         Tailscale ingress templates (llm-api and llm-monitor)
+monitor/                          Dockerized 4-node telemetry and Web Push alert PWA
+gvs5h-local/                      multi-machine GVS5H auto orchestrator (MCP, CLI, T3 Code ACP, 41 unit tests)
+skills/                           local-gvs5h, local-gpu-batch, hybrid-gpu-cloud-batch, rea-firmware-map
 docs/
   BENCHMARKS.md                   full recorded benchmark tables across all machines
   engines/
-    basalt-ada.md                 RTX 4090 / sm_89 setup (basalt_ada 0.5.7: Qwen4 1M, 6x swarm, Swift)
-    splash.md                     Apple Silicon M5 Pro setup (Splash 1.8.0 + DFlash2)
+    basalt-ada.md                 RTX 4090 / sm_89 setup (basalt_ada 0.5.7: 2x 512K/1M, 6x 256K, 8x 32K, 8x 16K, 256K 125B)
+    splash.md                     Apple Silicon M5 Pro setup (Splash 1.8.1 + DFlash2, 11G cap, :8096 auto-swap)
     basalt.md                     RTX 50 / Blackwell setup
-    strata.md                     prebuilt multi-GPU Strata setup
+    strata.md                     prebuilt multi-GPU Strata and RTX 3080 3-profile worker setup
     hotrod.md                     remote Linux low-VRAM Strata-HotRod setup
 basalt/                           basalt_home.example.json, qwen4-swift.example.json,
                                   basalt_blackwell.example.json, build_ada_local.bat, patches/
-engines/hotrod/                   run-hotrod.example.sh, config-additions.example.json
+engines/
+  strata-3080/                    RTX 3080 3-profile configs (64k/swarm/micro) + switch/game-watch/launcher scripts
+  hotrod/                         run-hotrod.example.sh, config-additions.example.json
 clients/                          opencode.example.json, hermes-config.example.yaml,
-                                  hermes_acp_bridge.py, splash-m5-serve.example.sh,
-                                  com.user.splash-m5.example.plist
+                                  hermes_acp_bridge.py, t3-code-gvs5h.example.json,
+                                  splash-m5-serve/switch/control scripts and LaunchAgent plists
 eval/                             run_eval.py, bench_splash_m5.py, cases.example.json, results/
 homeassistant/                    custom_components/homellm_assist/ and homellm.template.yaml
 ```

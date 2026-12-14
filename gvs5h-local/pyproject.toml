@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gvs5h-local"
+version = "0.1.0"
+description = "Local multi-machine GVS5H solver MCP server and CLI for RTX 4090 + Apple M5 Pro + RTX 3080"
+requires-python = ">=3.11"
+dependencies = [
+    "mcp>=2.0.0",
+]
+
+[project.scripts]
+gvs5h-mcp = "gvs5h_local.mcp_server:main"
+gvs5h-acp = "gvs5h_local.acp_bridge:main"
+gvs5h-solve = "gvs5h_local.cli:main_solve"
+gvs5h-batch = "gvs5h_local.cli:main_batch"
+gvs5h-presets = "gvs5h_local.cli:main_presets"
+
+[tool.setuptools.packages.find]
+include = ["gvs5h_local*"]

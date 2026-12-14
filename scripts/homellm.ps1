@@ -50,6 +50,7 @@ $StatusFile   = Join-Path $paths.State 'status.json'
 $ExtraGames   = Join-Path $paths.Root 'games.txt'
 $IgnoreFile   = Join-Path $paths.Root 'ignore.txt'
 $RouterState  = Join-Path $paths.State 'router.json'   # router.py's view: is a worker's Whisper healthy?
+$RouterStatusUrl = "$($cfg.cluster.routerStatusUrl)"   # optional: control-plane router.py HTTP /status URL (thin GPU node mode)
 $RemoteSttDownSec = 8                                  # leave a remoteStt/remoteDecision tier after the worker side is down this long
 $Margin       = $(if ($cfg.vram.upgradeMarginMiB) { [int]$cfg.vram.upgradeMarginMiB } else { 1536 })
 $Headroom     = $(if ($cfg.vram.headroomMiB) { [int]$cfg.vram.headroomMiB } else { 1024 })
@@ -247,24 +248,52 @@ function Get-AllowedTier($vram, $current) {
     $TierNames[-1]
 }
 
-# True while some worker's Whisper is healthy per router.py (fresh state file, any non-local stt backend up).
+# Read router.py status from control-plane HTTP URL (if configured) or local state\router.json.
+function Get-RouterStatus {
+    if ($IsWorker) { return $null }
+    try {
+        if ($RouterStatusUrl) {
+            $r = Invoke-RestMethod -Uri $RouterStatusUrl -TimeoutSec 2 -ErrorAction Stop
+        } else {
+            $r = Get-Content $RouterState -Raw | ConvertFrom-Json
+        }
+        if (-not $r -or -not $r.time -or ((Get-Date) - [datetime]$r.time).TotalSeconds -gt 30) { return $null }
+        $r
+    } catch { $null }
+}
+
+# True while some worker's Whisper is healthy per router.py (fresh status, any non-local stt backend up).
 function Test-RemoteStt {
+    param($r)
     if ($IsWorker) { return $false }
     try {
-        $r = Get-Content $RouterState -Raw | ConvertFrom-Json
-        if (((Get-Date) - [datetime]$r.time).TotalSeconds -gt 30) { return $false }
-        foreach ($p in $r.backends.stt.PSObject.Properties) { if ($p.Name -ne 'local' -and $p.Value) { return $true } }
+        if (-not $PSBoundParameters.ContainsKey('r')) { $r = Get-RouterStatus }
+        if (-not $r) { return $false }
+        if ($r.route -and $r.route.stt -and $r.route.stt -ne 'local') {
+            $b = if ($r.backends -and $r.backends.stt) { $r.backends.stt.PSObject.Properties[$r.route.stt] } else { $null }
+            if ($null -eq $b -or $b.Value) { return $true }
+        }
+        if ($r.backends -and $r.backends.stt) {
+            foreach ($p in $r.backends.stt.PSObject.Properties) { if ($p.Name -ne 'local' -and $p.Value) { return $true } }
+        }
         $false
     } catch { $false }
 }
 
 # True while a worker answers Jev decisions per router.py (decision kind; any non-local decision backend up).
 function Test-RemoteDecision {
+    param($r)
     if ($IsWorker) { return $false }
     try {
-        $r = Get-Content $RouterState -Raw | ConvertFrom-Json
-        if (((Get-Date) - [datetime]$r.time).TotalSeconds -gt 30) { return $false }
-        foreach ($p in $r.backends.decision.PSObject.Properties) { if ($p.Name -ne 'local' -and $p.Value) { return $true } }
+        if (-not $PSBoundParameters.ContainsKey('r')) { $r = Get-RouterStatus }
+        if (-not $r) { return $false }
+        if ($r.route -and $r.route.decision -and $r.route.decision -ne 'local') {
+            $b = if ($r.backends -and $r.backends.decision) { $r.backends.decision.PSObject.Properties[$r.route.decision] } else { $null }
+            if ($null -eq $b -or $b.Value) { return $true }
+        }
+        if ($r.backends -and $r.backends.decision) {
+            foreach ($p in $r.backends.decision.PSObject.Properties) { if ($p.Name -ne 'local' -and $p.Value) { return $true } }
+        }
         $false
     } catch { $false }
 }
@@ -354,12 +383,13 @@ while ($true) {
         if ($newActivity -ne $activity) { Write-Log "activity: $newActivity"; $activity = $newActivity }
 
         $vram = Get-Vram
-        if (Test-RemoteStt) { $remoteDownAt = $null; $RemoteSttOk = $true }
+        $routerStatus = Get-RouterStatus
+        if (Test-RemoteStt $routerStatus) { $remoteDownAt = $null; $RemoteSttOk = $true }
         elseif ($RemoteSttOk) {
             if (-not $remoteDownAt) { $remoteDownAt = Get-Date }
             elseif (((Get-Date) - $remoteDownAt).TotalSeconds -ge $RemoteSttDownSec) { $RemoteSttOk = $false; Write-Log 'worker Whisper down: remoteStt tiers not allowed' }
         }
-        if (Test-RemoteDecision) { $decisionDownAt = $null; $RemoteDecisionOk = $true }
+        if (Test-RemoteDecision $routerStatus) { $decisionDownAt = $null; $RemoteDecisionOk = $true }
         elseif ($RemoteDecisionOk) {
             if (-not $decisionDownAt) { $decisionDownAt = Get-Date }
             elseif (((Get-Date) - $decisionDownAt).TotalSeconds -ge $RemoteSttDownSec) { $RemoteDecisionOk = $false; Write-Log 'worker decisions down: remoteDecision tiers not allowed' }
@@ -370,6 +400,26 @@ while ($true) {
         else { $desired = Get-AllowedTier $vram $current; $reason = "others $($vram.Others) MiB ($activity)" }
         if (-not $override -and $ActivityMax -and $activity -ne 'idle' -and $TierNames.IndexOf($desired) -lt $TierNames.IndexOf($ActivityMax)) {
             $desired = $ActivityMax; $reason = "$activity started (capped at $ActivityMax)"
+        }
+        if (-not $override -and $activity -eq 'idle' -and $current -and $Tiers[$current].External -and $desired -ne $current) {
+            try {
+                $basaltHealth = Invoke-RestMethod "http://127.0.0.1:$ServerPort/health" -TimeoutSec 2
+                if ($basaltHealth.swap) {
+                    # The GPU total and per-process counters can straddle the old engine's exit.
+                    $desired = $current
+                    $reason = 'Basalt is switching models'
+                }
+            } catch {}
+            if ($desired -ne $current -and $null -ne $vram) {
+                # Idle-unload can also straddle nvidia-smi and Get-Counter; re-sample once before downgrading.
+                Start-Sleep -Seconds 1
+                $vram2 = Get-Vram
+                if ($null -ne $vram2) {
+                    $vram = $vram2
+                    $desired = Get-AllowedTier $vram $current
+                    $reason = "others $($vram.Others) MiB ($activity)"
+                }
+            }
         }
         if ($IsWorker -and -not $override) {
             Update-Assignment $current $activity

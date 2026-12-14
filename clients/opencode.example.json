@@ -5,15 +5,30 @@
   "provider": {
     "home": {
       "npm": "@ai-sdk/openai-compatible",
-      "name": "Home GPUs (gateway over Tailscale)",
+      "name": "Home GPUs (control-plane gateway over Tailscale)",
       "options": {
-        "baseURL": "https://<pc>.<your-tailnet>.ts.net:8446/v1",
+        "baseURL": "https://llm-api.your-tailnet.ts.net/v1",
         "timeout": 15300000,
         "apiKey": "{file:~/.config/opencode/home-gateway.key}"
       },
       "models": {
+        "gvs5h-auto": {
+          "name": "GVS5H Auto (PS5 smart cluster router across 4090, M5 Pro, 3080)",
+          "tool_call": true,
+          "reasoning": true,
+          "attachment": true,
+          "limit": { "context": 1048576, "output": 32768 },
+          "options": { "reasoningEffort": "high" },
+          "variants": {
+            "none":   { "reasoningEffort": "none" },
+            "low":    { "reasoningEffort": "low", "reasoning_budget_tokens": 4096 },
+            "medium": { "reasoningEffort": "medium" },
+            "high":   { "reasoningEffort": "high" },
+            "xhigh":  { "reasoningEffort": "xhigh" }
+          }
+        },
         "qwen4-35b-a3b": {
-          "name": "ThinkingCap Qwen4 35B-A3B (4090, 1M context)",
+          "name": "ThinkingCap Qwen4 35B-A3B (Basalt, 4090, 2x 512K / 1M)",
           "tool_call": true,
           "reasoning": true,
           "attachment": true,
@@ -28,7 +43,7 @@
           }
         },
         "qwen4-35b-a3b-swarm": {
-          "name": "ThinkingCap Qwen4 35B-A3B Swarm (4090, 256K, 6x parallel)",
+          "name": "ThinkingCap Qwen4 35B-A3B Swarm (Basalt, 4090, 6x 256K)",
           "tool_call": true,
           "reasoning": true,
           "attachment": true,
@@ -42,23 +57,37 @@
             "xhigh":  { "reasoningEffort": "xhigh" }
           }
         },
-        "qwen4-35b-a3b-swarm-uncensored": {
-          "name": "ThinkingCap Qwen4 35B-A3B Swarm Uncensored (4090 cvec, 256K, 6x)",
+        "qwen4-35b-a3b-swarm-32k": {
+          "name": "ThinkingCap Qwen4 35B-A3B Swarm 32K (Basalt, 4090, 8x 32K)",
           "tool_call": true,
           "reasoning": true,
           "attachment": true,
-          "limit": { "context": 262144, "output": 32768 },
-          "options": { "reasoningEffort": "high" },
+          "limit": { "context": 32768, "output": 16384 },
+          "options": { "reasoningEffort": "low" },
           "variants": {
             "none":   { "reasoningEffort": "none" },
             "low":    { "reasoningEffort": "low", "reasoning_budget_tokens": 4096 },
             "medium": { "reasoningEffort": "medium" },
             "high":   { "reasoningEffort": "high" },
             "xhigh":  { "reasoningEffort": "xhigh" }
+          }
+        },
+        "qwen4-35b-a3b-micro": {
+          "name": "ThinkingCap Qwen4 35B-A3B Micro (Basalt, 4090, 8x 16K)",
+          "tool_call": true,
+          "reasoning": true,
+          "attachment": true,
+          "limit": { "context": 16384, "output": 8192 },
+          "options": { "reasoningEffort": "low" },
+          "variants": {
+            "none":   { "reasoningEffort": "none" },
+            "low":    { "reasoningEffort": "low", "reasoning_budget_tokens": 4096 },
+            "medium": { "reasoningEffort": "medium" },
+            "high":   { "reasoningEffort": "high" }
           }
         },
         "qwen4-35b-a3b-uncensored": {
-          "name": "ThinkingCap Qwen4 35B-A3B Uncensored (4090 cvec, 1M context)",
+          "name": "ThinkingCap Qwen4 35B-A3B Uncensored (Basalt cvec, 4090, 1M)",
           "tool_call": true,
           "reasoning": true,
           "attachment": true,
@@ -73,7 +102,7 @@
           }
         },
         "qwen4-m5-pro": {
-          "name": "ThinkingCap Qwen4 35B-A3B IQ3_XXS (Splash, M5 Pro, 256K)",
+          "name": "ThinkingCap Qwen4 35B-A3B IQ3_XXS (Splash, M5 Pro, 2x 256K)",
           "tool_call": true,
           "reasoning": true,
           "attachment": true,
@@ -81,28 +110,71 @@
           "options": { "reasoningEffort": "high" },
           "variants": {
             "none":   { "reasoningEffort": "none" },
-            "low":    { "reasoningEffort": "low" },
+            "low":    { "reasoningEffort": "low", "reasoning_budget_tokens": 4096 },
             "medium": { "reasoningEffort": "medium" },
             "high":   { "reasoningEffort": "high" },
             "xhigh":  { "reasoningEffort": "xhigh" }
           }
         },
+        "qwen4-m5-pro-swarm": {
+          "name": "ThinkingCap Qwen4 35B-A3B IQ3_XXS Swarm (Splash, M5 Pro, 4x 32K)",
+          "tool_call": true,
+          "reasoning": true,
+          "attachment": true,
+          "limit": { "context": 32768, "output": 16384 },
+          "options": { "reasoningEffort": "low" },
+          "variants": {
+            "none":   { "reasoningEffort": "none" },
+            "low":    { "reasoningEffort": "low", "reasoning_budget_tokens": 4096 },
+            "medium": { "reasoningEffort": "medium" },
+            "high":   { "reasoningEffort": "high" }
+          }
+        },
+        "qwen4-3080": {
+          "name": "ThinkingCap Qwen4 35B-A3B IQ3_XXS (Strata, 3080, 2x 64K, cyber cvec)",
+          "tool_call": true,
+          "reasoning": true,
+          "attachment": true,
+          "limit": { "context": 65536, "output": 16384 },
+          "options": { "reasoningEffort": "low" },
+          "variants": {
+            "none":   { "reasoningEffort": "none" },
+            "low":    { "reasoningEffort": "low", "reasoning_budget_tokens": 4096 },
+            "medium": { "reasoningEffort": "medium" },
+            "high":   { "reasoningEffort": "high" },
+            "xhigh":  { "reasoningEffort": "xhigh" }
+          }
+        },
+        "qwen4-3080-swarm": {
+          "name": "ThinkingCap Qwen4 35B-A3B IQ3_XXS Swarm (Strata, 3080, 4x 32K, cyber cvec)",
+          "tool_call": true,
+          "reasoning": true,
+          "attachment": true,
+          "limit": { "context": 32768, "output": 16384 },
+          "options": { "reasoningEffort": "low" },
+          "variants": {
+            "none":   { "reasoningEffort": "none" },
+            "low":    { "reasoningEffort": "low", "reasoning_budget_tokens": 4096 },
+            "medium": { "reasoningEffort": "medium" },
+            "high":   { "reasoningEffort": "high" }
+          }
+        },
+        "qwen4-3080-micro": {
+          "name": "ThinkingCap Qwen4 35B-A3B IQ3_XXS Micro (Strata, 3080, 8x 16K, cyber cvec)",
+          "tool_call": true,
+          "reasoning": true,
+          "attachment": true,
+          "limit": { "context": 16384, "output": 8192 },
+          "options": { "reasoningEffort": "low" },
+          "variants": {
+            "none":   { "reasoningEffort": "none" },
+            "low":    { "reasoningEffort": "low", "reasoning_budget_tokens": 4096 },
+            "medium": { "reasoningEffort": "medium" },
+            "high":   { "reasoningEffort": "high" }
+          }
+        },
         "qwen3.8-flash-next": {
-          "name": "Swift Flash-Next IQ3_S (4090, 128K context)",
-          "tool_call": true,
-          "reasoning": true,
-          "attachment": true,
-          "limit": { "context": 131072, "output": 32768 }
-        },
-        "qwen3.8-flash-next-uncensored": {
-          "name": "Swift Flash-Next IQ3_S Uncensored (4090 cvec, 128K context)",
-          "tool_call": true,
-          "reasoning": true,
-          "attachment": true,
-          "limit": { "context": 131072, "output": 32768 }
-        },
-        "swift-1.5-125b-strata": {
-          "name": "Swift 1.5 125B (4090, 256K)",
+          "name": "Qwen3.8 Flash-Next / Swift IQ3_S (Basalt, 4090, 256K)",
           "tool_call": true,
           "reasoning": true,
           "attachment": true,
@@ -115,20 +187,22 @@
             "high":   { "reasoningEffort": "high" }
           }
         },
-        "gemma-worker": {
-          "name": "Gemma 4 (worker) - chat only, no thinking",
-          "tool_call": false,
-          "reasoning": false,
-          "limit": { "context": 4096, "output": 1024 }
-        },
-        "gemma-worker-think": {
-          "name": "Gemma 4 (worker) - chat only, thinking",
-          "tool_call": false,
+        "qwen3.8-flash-next-uncensored": {
+          "name": "Qwen3.8 Flash-Next / Swift IQ3_S Uncensored (Basalt cvec, 4090, 256K)",
+          "tool_call": true,
           "reasoning": true,
-          "limit": { "context": 4096, "output": 1024 }
+          "attachment": true,
+          "limit": { "context": 262144, "output": 32768 },
+          "options": { "reasoningEffort": "medium" },
+          "variants": {
+            "none":   { "reasoningEffort": "none" },
+            "low":    { "reasoningEffort": "low", "reasoning_budget_tokens": 4096 },
+            "medium": { "reasoningEffort": "medium" },
+            "high":   { "reasoningEffort": "high" }
+          }
         },
         "jev-decision": {
-          "name": "Jev decision (worker) - fixed-choice answers",
+          "name": "Jev decision (PS5) - fixed-choice answers",
           "tool_call": false,
           "reasoning": false,
           "limit": { "context": 4096, "output": 512 }
@@ -137,6 +211,6 @@
     }
   },
   "enabled_providers": ["home"],
-  "model": "home/qwen4-35b-a3b",
-  "small_model": "home/gemma-worker"
+  "model": "home/gvs5h-auto",
+  "small_model": "home/qwen4-3080"
 }

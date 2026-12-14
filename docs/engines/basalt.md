@@ -80,7 +80,7 @@ Start from [`basalt/basalt_blackwell.example.json`](../../basalt/basalt_blackwel
 
 ## Gaming
 
-The supervisor unloads Basalt when a game or Apollo/Sunshine stream starts and reloads it afterward ([README > Gaming and Unloading](../../README.md#gaming-and-unloading)). Basalt also has `idle-unload`, which the kit does not need.
+The supervisor unloads Basalt when a game or Apollo/Sunshine stream starts and reloads it afterward ([README > Gaming and Unloading](../../README.md#gaming-and-unloading)). Per-model `idle-unload` (`1200 s` on `home*`, `600 s` on swarm and 125B profiles) is also supported and enabled in [`basalt/basalt_home.example.json`](../../basalt/basalt_home.example.json) so idle GPUs spin down automatically without waiting for a tier switch.
 
 ## Caveats
 

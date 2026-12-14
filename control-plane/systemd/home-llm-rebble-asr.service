@@ -1,0 +1,13 @@
+[Unit]
+Description=HomeLLM Rebble ASR Server for Pebble (:10330)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/<user>/home-llm/voice/rebble-asr
+ExecStart=/home/<user>/home-llm/.venv/bin/python -u /home/<user>/home-llm/voice/rebble-asr/rebble_asr_server.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target

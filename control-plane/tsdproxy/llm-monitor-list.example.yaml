@@ -1,0 +1,6 @@
+# Home LLM monitor (2026-12-12): tailnet-only, no Funnel. https://llm.your-tailnet.ts.net
+llm:
+  ports:
+    443/https:
+      targets:
+        - http://llm-monitor:8080

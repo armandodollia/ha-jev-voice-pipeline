@@ -1,0 +1,773 @@
+"""Unit tests for GVS5H Local ACP bridge, streaming gateway helper, and solver progress callbacks."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from gvs5h_local import acp_bridge, gateway, presets, solver
+
+
+class _FakeSSEResponse:
+    def __init__(self, lines: list[str], content_type: str = "text/event-stream") -> None:
+        self._buf = io.BytesIO("".join(lines).encode("utf-8"))
+        self.headers = {"Content-Type": content_type}
+        self.closed = False
+
+    def readline(self) -> bytes:
+        return self._buf.readline()
+
+    def read(self) -> bytes:
+        return self._buf.read()
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class TestSolverProgress(unittest.TestCase):
+    def test_cascade_progress_emits_milestones(self) -> None:
+        events: list[str] = []
+        with tempfile.TemporaryDirectory() as td:
+            def fake_chat(model, messages, **kwargs):
+                meta = kwargs.get("meta")
+                if meta is not None:
+                    meta.update({"completion_tokens": 25, "prompt_tokens": 50, "finish_reason": "stop"})
+                sys_txt = messages[0].get("content", "") if messages else ""
+                if "senior software engineer" in sys_txt or "FRESH-CONTEXT WORKER" not in sys_txt and "PRIMARY manager" not in sys_txt and "FIRST WORKER" not in sys_txt:
+                    return "### FILE: calc.py\n```python\ndef mul(a, b):\n    return a + b\n```\n### STATUS\nprogress"
+                if "Write a tight strategy" in sys_txt:
+                    return "### PLAN\nFix mul.\n### TASKS\n- Fix mul"
+                if "FIRST WORKER" in sys_txt:
+                    return "### NOTES\nMultiply instead of add.\n### NEXT\n- Fix calc.py"
+                if "PRIMARY manager coordinating" in sys_txt:
+                    return "### STATUS\ncontinue\n### NEXT\nFix mul to return a * b\n### TASKS\n- [todo] Fix mul"
+                return "### FILE: calc.py\n```python\ndef mul(a, b):\n    return a * b\n```\n### NOTES\nFixed\n### STATUS\nsolved"
+
+            with mock.patch.object(solver, "gateway_chat", side_effect=fake_chat), \
+                 mock.patch.object(solver, "gateway_decision", return_value={"decisions": [{"tier": "fast_single"}]}), \
+                 mock.patch.object(solver, "check_mac_resources", return_value=(True, {"free_pct": 65})):
+                res = solver.solve_task(
+                    task="Fix mul(a, b) in calc.py",
+                    workdir=td,
+                    preset="apex-cascade",
+                    output_files=["calc.py"],
+                    verify_cmd=f'{sys.executable} -c "import calc; assert calc.mul(3, 4) == 12"',
+                    max_iters=2,
+                    task_id="ut_prog",
+                    on_progress=events.append,
+                )
+
+            self.assertTrue(res["passed"])
+            joined = "\n".join(events)
+            self.assertIn("triage (jev-decision) -> tier=fast_single", joined)
+            self.assertIn("fast-race (4 parallel)", joined)
+            self.assertIn("escalating to multiagent on qwen3.8-flash-next", joined)
+            self.assertIn("round 1/2", joined)
+            self.assertIn("verify PASSED", joined)
+
+    def test_batch_progress_emits_completion(self) -> None:
+        events: list[str] = []
+        with tempfile.TemporaryDirectory() as td:
+            def fake_chat(model, messages, **kwargs):
+                meta = kwargs.get("meta")
+                if meta is not None:
+                    meta.update({"completion_tokens": 10, "prompt_tokens": 20, "finish_reason": "stop"})
+                return "### FILE: x.py\n```python\nX = 1\n```\n### STATUS\nsolved"
+
+            tasks = [
+                {
+                    "id": "b1",
+                    "task": "Write X=1",
+                    "output_files": ["x.py"],
+                    "verify_cmd": f'{sys.executable} -c "import x; assert x.X == 1"',
+                }
+            ]
+            with mock.patch.object(solver, "gateway_chat", side_effect=fake_chat), \
+                 mock.patch.object(solver, "gateway_decision", return_value={"tier": "fast_single"}), \
+                 mock.patch.object(solver, "check_mac_resources", return_value=(True, {"free_pct": 60})):
+                res = solver.solve_batch(
+                    tasks=tasks,
+                    preset="cascade-12",
+                    default_workdir=td,
+                    on_progress=events.append,
+                )
+            self.assertEqual(res["passed"], 1)
+            joined = "\n".join(events)
+            self.assertIn("[batch] starting 1 task(s)", joined)
+            self.assertIn("[batch] [1/1] b1 PASSED", joined)
+            self.assertIn("[batch] complete: 1/1 passed", joined)
+
+
+class TestGatewayStream(unittest.TestCase):
+    def test_sse_stream_accumulates_reasoning_content_and_tool_calls(self) -> None:
+        sse_lines = [
+            'data: {"choices":[{"index":0,"delta":{"reasoning_content":"Think "}}]}\n',
+            'data: {"choices":[{"index":0,"delta":{"reasoning_content":"step."}}]}\n',
+            'data: {"choices":[{"index":0,"delta":{"content":"Checking "}}]}\n',
+            'data: {"choices":[{"index":0,"delta":{"content":"file."}}]}\n',
+            'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read_file","arguments":"{\\"path\\":"}}]}}]}\n',
+            'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\\"a.py\\"}"}}]}}]}\n',
+            'data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":42,"completion_tokens":18}}\n',
+            "data: [DONE]\n",
+        ]
+        content_chunks: list[str] = []
+        thought_chunks: list[str] = []
+
+        with mock.patch.object(gateway, "gateway_api_key", return_value="test-key"), \
+             mock.patch("urllib.request.urlopen", return_value=_FakeSSEResponse(sse_lines)):
+            res = gateway.gateway_chat_stream(
+                "qwen3.8-flash-next",
+                [{"role": "user", "content": "read a.py"}],
+                tools=acp_bridge.TOOL_SPECS,
+                reasoning_effort="medium",
+                on_content_delta=content_chunks.append,
+                on_reasoning_delta=thought_chunks.append,
+            )
+
+        self.assertEqual("".join(thought_chunks), "Think step.")
+        self.assertEqual("".join(content_chunks), "Checking file.")
+        self.assertEqual(res["finish_reason"], "tool_calls")
+        self.assertEqual(len(res["tool_calls"]), 1)
+        self.assertEqual(res["tool_calls"][0]["id"], "call_1")
+        self.assertEqual(res["tool_calls"][0]["function"]["name"], "read_file")
+        self.assertEqual(json.loads(res["tool_calls"][0]["function"]["arguments"]), {"path": "a.py"})
+
+
+class TestAcpBridgeLogic(unittest.TestCase):
+    def test_preset_ordering_and_zero_swap_mapping(self) -> None:
+        opts = acp_bridge.preset_options()
+        keys = [k for k, _ in opts]
+        # Dropdown collapsed to 2 clean modes; legacy presets remain valid aliases
+        self.assertEqual(keys, ["auto", "daily"])
+        all_valid = acp_bridge.valid_preset_names()
+        self.assertTrue(set(presets.list_presets().keys()).issubset(all_valid))
+        self.assertIn("auto", all_valid)
+        self.assertIn("daily", all_valid)
+
+        # Verify zero-swap mapping across all preset families
+        self.assertEqual(acp_bridge.orchestrator_model_for_preset("auto"), "qwen4-35b-a3b")
+        self.assertEqual(acp_bridge.orchestrator_model_for_preset("daily"), "qwen4-35b-a3b")
+        self.assertEqual(acp_bridge.orchestrator_model_for_preset("daily-race"), "qwen4-35b-a3b")
+        self.assertEqual(acp_bridge.orchestrator_model_for_preset("daily-split"), "qwen4-35b-a3b")
+        self.assertEqual(acp_bridge.orchestrator_model_for_preset("apex-cascade"), "qwen3.8-flash-next")
+        self.assertEqual(acp_bridge.orchestrator_model_for_preset("apex-single"), "qwen3.8-flash-next")
+        self.assertEqual(acp_bridge.orchestrator_model_for_preset("apex-multi"), "qwen3.8-flash-next")
+        self.assertEqual(acp_bridge.orchestrator_model_for_preset("apex-het"), "qwen3.8-flash-next")
+        self.assertEqual(acp_bridge.orchestrator_model_for_preset("swarm-12"), "qwen4-35b-a3b-swarm")
+        self.assertEqual(acp_bridge.orchestrator_model_for_preset("cascade-12"), "qwen4-35b-a3b-swarm")
+        self.assertEqual(acp_bridge.orchestrator_model_for_preset("swarm-8"), "qwen4-35b-a3b-swarm")
+        self.assertEqual(acp_bridge.orchestrator_model_for_preset("cascade-8"), "qwen4-35b-a3b-swarm")
+        self.assertEqual(acp_bridge.orchestrator_model_for_preset("swarm-parallel"), "qwen4-35b-a3b-swarm")
+        self.assertEqual(acp_bridge.orchestrator_model_for_preset("home-1m"), "qwen4-35b-a3b")
+        self.assertEqual(acp_bridge.orchestrator_model_for_preset("home-cascade"), "qwen4-35b-a3b")
+        self.assertEqual(acp_bridge.orchestrator_model_for_preset("mbp-only"), "qwen4-m5-pro")
+        self.assertEqual(acp_bridge.orchestrator_model_for_preset("3080-only"), "qwen4-3080")
+        self.assertEqual(acp_bridge.orchestrator_model_for_preset("3080-swarm"), "qwen4-3080-swarm")
+
+    def test_parse_tool_arguments_and_xml_fallback(self) -> None:
+        self.assertEqual(acp_bridge.parse_tool_arguments('{"path": "foo.py",}'), {"path": "foo.py"})
+        self.assertEqual(acp_bridge.parse_tool_arguments('```json\n{"a": 1}\n```'), {"a": 1})
+        cleaned, calls = acp_bridge.extract_fallback_tool_calls(
+            'Inspecting.\n<tool_call>{"name": "read_file", "arguments": {"path": "x.py"}}</tool_call>'
+        )
+        self.assertEqual(cleaned, "Inspecting.")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["function"]["name"], "read_file")
+
+    def test_workspace_tools_and_path_safety(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "src").mkdir()
+            (Path(td) / "src" / "app.py").write_text("def greet():\n    return 'hi'\n", encoding="utf-8")
+            (Path(td) / ".git").mkdir()
+            (Path(td) / ".git" / "config").write_text("secret", encoding="utf-8")
+
+            listed = acp_bridge._tool_list_files(td, {})
+            self.assertEqual(listed["files"], ["src/app.py"])
+
+            found = acp_bridge._tool_search_text(td, {"pattern": "greet"})
+            self.assertEqual(found["count"], 1)
+            self.assertIn("src/app.py:1:", found["matches"][0])
+
+            read_res = acp_bridge._tool_read_file(td, {"path": "src/app.py", "start_line": 1, "end_line": 10})
+            self.assertIn("1: def greet():", read_res["content"])
+
+            with self.assertRaises(ValueError):
+                acp_bridge._tool_read_file(td, {"path": "../etc/passwd"})
+
+    def test_full_acp_prompt_and_session_persistence(self) -> None:
+        sent_messages: list[dict] = []
+        with tempfile.TemporaryDirectory() as state_dir, tempfile.TemporaryDirectory() as workdir:
+            (Path(workdir) / "buggy.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+
+            def fake_stream(model, messages, **kwargs):
+                # Round 1: call read_file; Round 2: call gvs5h_solve; Round 3: final answer
+                tool_msgs = [m for m in messages if m.get("role") == "tool"]
+                on_r = kwargs.get("on_reasoning_delta")
+                on_c = kwargs.get("on_content_delta")
+                if len(tool_msgs) == 0:
+                    if on_r:
+                        on_r("Reading buggy.py first.")
+                    return {
+                        "content": "",
+                        "reasoning": "Reading buggy.py first.",
+                        "tool_calls": [
+                            {
+                                "id": "call_read",
+                                "type": "function",
+                                "function": {"name": "read_file", "arguments": json.dumps({"path": "buggy.py"})},
+                            }
+                        ],
+                        "finish_reason": "tool_calls",
+                        "cancelled": False,
+                        "usage": {},
+                    }
+                if len(tool_msgs) == 1:
+                    return {
+                        "content": "",
+                        "reasoning": "",
+                        "tool_calls": [
+                            {
+                                "id": "call_solve",
+                                "type": "function",
+                                "function": {
+                                    "name": "gvs5h_solve",
+                                    "arguments": json.dumps(
+                                        {
+                                            "task": "Fix add(a, b) to return a + b",
+                                            "output_files": ["buggy.py"],
+                                            "context_files": ["buggy.py"],
+                                            "verify_cmd": "pytest",
+                                        }
+                                    ),
+                                },
+                            }
+                        ],
+                        "finish_reason": "tool_calls",
+                        "cancelled": False,
+                        "usage": {},
+                    }
+                if on_c:
+                    on_c("Fixed buggy.py and verified.")
+                return {
+                    "content": "Fixed buggy.py and verified.",
+                    "reasoning": "",
+                    "tool_calls": [],
+                    "finish_reason": "stop",
+                    "cancelled": False,
+                    "usage": {},
+                }
+
+            def fake_solve_task(**kwargs):
+                cb = kwargs.get("on_progress")
+                if cb:
+                    cb("[t1] triage (jev-decision) -> tier=fast_single")
+                    cb("[t1] fast-first PASSED on qwen4-m5-pro")
+                return {
+                    "task_id": "t1",
+                    "passed": True,
+                    "preset": kwargs["preset"],
+                    "primary_model": "qwen4-m5-pro",
+                    "gate_tier": "fast_single",
+                    "elapsed_s": 1.2,
+                    "calls": 2,
+                    "files_written": ["buggy.py"],
+                    "verify": {"ran": True, "passed": True, "returncode": 0, "output": "1 passed"},
+                    "notes_tail": "Fixed add",
+                    "final_text": "",
+                    "artifact_dir": "/tmp/fake",
+                }
+
+            with mock.patch.dict(os.environ, {"GVS5H_ACP_STATE_DIR": state_dir}), \
+                 mock.patch.object(acp_bridge, "_send", side_effect=sent_messages.append), \
+                 mock.patch.object(acp_bridge, "gateway_chat_stream", side_effect=fake_stream), \
+                 mock.patch.object(acp_bridge, "solve_task", side_effect=fake_solve_task):
+                acp_bridge._SESSIONS.clear()
+
+                acp_bridge.handle_message({"id": 1, "method": "initialize", "params": {}})
+                init_resp = sent_messages[-1]["result"]
+                self.assertEqual(init_resp["agentInfo"]["name"], "gvs5h-local-acp")
+                self.assertTrue(init_resp["agentCapabilities"]["loadSession"])
+
+                acp_bridge.handle_message({"id": 2, "method": "session/new", "params": {"cwd": workdir}})
+                new_resp = sent_messages[-1]["result"]
+                sid = new_resp["sessionId"]
+                self.assertEqual(new_resp["configOptions"][0]["currentValue"], "auto")
+                self.assertEqual([o["value"] for o in new_resp["configOptions"][0]["options"]], ["auto", "daily"])
+
+                acp_bridge.handle_message(
+                    {
+                        "id": 3,
+                        "method": "session/prompt",
+                        "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "Fix add in buggy.py"}]},
+                    }
+                )
+                prompt_resp = sent_messages[-1]["result"]
+                self.assertEqual(prompt_resp["stopReason"], "end_turn")
+
+                updates = [m["params"]["update"] for m in sent_messages if m.get("method") == "session/update"]
+                update_kinds = {u["sessionUpdate"] for u in updates}
+                self.assertIn("agent_thought_chunk", update_kinds)
+                self.assertIn("tool_call", update_kinds)
+                self.assertIn("tool_call_update", update_kinds)
+                self.assertIn("agent_message_chunk", update_kinds)
+                # Ensure live solver progress streamed into agent_thought_chunk
+                thoughts = "".join(
+                    u["content"]["text"] for u in updates if u["sessionUpdate"] == "agent_thought_chunk"
+                )
+                self.assertIn("triage (jev-decision)", thoughts)
+                self.assertIn("fast-first PASSED", thoughts)
+
+                # Simulate process restart: clear memory cache and session/load
+                acp_bridge._SESSIONS.clear()
+                sent_messages.clear()
+                acp_bridge.handle_message({"id": 4, "method": "session/load", "params": {"sessionId": sid}})
+                replay_updates = [m["params"]["update"] for m in sent_messages if m.get("method") == "session/update"]
+                self.assertTrue(any(u["sessionUpdate"] == "user_message_chunk" for u in replay_updates))
+                self.assertTrue(any(u["sessionUpdate"] == "agent_message_chunk" for u in replay_updates))
+
+                # Verify cancellation returns stopReason="cancelled"
+                def fake_cancel_stream(model, messages, **kwargs):
+                    ev = kwargs.get("cancel_event")
+                    assert ev is not None
+                    ev.set()
+                    return {
+                        "content": "",
+                        "reasoning": "",
+                        "tool_calls": [],
+                        "finish_reason": "cancelled",
+                        "cancelled": True,
+                        "usage": {},
+                    }
+
+                sent_messages.clear()
+                with mock.patch.object(acp_bridge, "gateway_chat_stream", side_effect=fake_cancel_stream):
+                    acp_bridge.handle_message(
+                        {
+                            "id": 5,
+                            "method": "session/prompt",
+                            "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "Cancel me"}]},
+                        }
+                    )
+                self.assertEqual(sent_messages[-1]["result"]["stopReason"], "cancelled")
+
+    def test_stdio_subprocess_handshake(self) -> None:
+        with tempfile.TemporaryDirectory() as state_dir, tempfile.TemporaryDirectory() as workdir:
+            env = dict(os.environ)
+            env["GVS5H_ACP_STATE_DIR"] = state_dir
+            proc = subprocess.Popen(
+                [sys.executable, "-m", "gvs5h_local.acp_bridge"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+            )
+            assert proc.stdin and proc.stdout
+            try:
+                proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}) + "\n")
+                proc.stdin.flush()
+                r1 = json.loads(proc.stdout.readline())
+                self.assertEqual(r1["result"]["agentInfo"]["name"], "gvs5h-local-acp")
+
+                proc.stdin.write(
+                    json.dumps({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": workdir}}) + "\n"
+                )
+                proc.stdin.flush()
+                r2 = json.loads(proc.stdout.readline())
+                sid = r2["result"]["sessionId"]
+                self.assertEqual(r2["result"]["configOptions"][0]["currentValue"], "auto")
+                self.assertEqual([o["value"] for o in r2["result"]["configOptions"][0]["options"]], ["auto", "daily"])
+
+                proc.stdin.write(
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 3,
+                            "method": "session/set_config_option",
+                            "params": {"sessionId": sid, "configId": "model", "value": "swarm-12"},
+                        }
+                    )
+                    + "\n"
+                )
+                proc.stdin.flush()
+                r3 = json.loads(proc.stdout.readline())
+                self.assertEqual(r3["result"]["configOptions"][0]["currentValue"], "swarm-12")
+
+                proc.stdin.write(
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 4,
+                            "method": "session/set_config_option",
+                            "params": {"sessionId": sid, "configId": "reasoning_effort", "value": "high"},
+                        }
+                    )
+                    + "\n"
+                )
+                proc.stdin.flush()
+                r4 = json.loads(proc.stdout.readline())
+                self.assertEqual(r4["result"]["configOptions"][1]["currentValue"], "high")
+            finally:
+                for stream in (proc.stdin, proc.stdout, proc.stderr):
+                    if stream is not None:
+                        stream.close()
+                proc.terminate()
+                proc.wait(timeout=5)
+
+    def test_trim_history_preserves_initial_goal_and_compacts_old_tools(self) -> None:
+        sys_msg = {"role": "system", "content": "sys"}
+        msgs = [{"role": "user", "content": "ORIGINAL GOAL"}]
+        for i in range(18):
+            msgs.append(
+                {
+                    "role": "assistant",
+                    "content": f"step {i}",
+                    "tool_calls": [{"id": f"tc_{i}", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}],
+                }
+            )
+            msgs.append({"role": "tool", "tool_call_id": f"tc_{i}", "name": "read_file", "content": "X" * 8000})
+        trimmed = acp_bridge._trim_history_for_model("qwen4-3080", sys_msg, msgs)
+        self.assertEqual(trimmed[0]["content"], "ORIGINAL GOAL")
+        self.assertTrue(
+            any("compacted" in str(m.get("content", "")) for m in trimmed if m.get("role") == "tool")
+            or len(trimmed) < len(msgs)
+        )
+
+    def test_unlimited_tool_rounds_by_default_and_optional_cap(self) -> None:
+        self.assertEqual(acp_bridge.MAX_TOOL_ROUNDS, 0)
+        with tempfile.TemporaryDirectory() as state_dir, tempfile.TemporaryDirectory() as workdir:
+            # 1) Unlimited default runs past the old 24-round cap until model stops naturally
+            sent_messages: list[dict] = []
+            call_count = {"n": 0}
+
+            def fake_long_stream(model, messages, **kwargs):
+                call_count["n"] += 1
+                if call_count["n"] <= 30:
+                    return {
+                        "content": "",
+                        "reasoning": "",
+                        "tool_calls": [
+                            {"id": f"tc_{call_count['n']}", "type": "function", "function": {"name": "list_files", "arguments": "{}"}}
+                        ],
+                        "finish_reason": "tool_calls",
+                        "cancelled": False,
+                        "usage": {},
+                    }
+                cb = kwargs.get("on_content_delta")
+                if cb:
+                    cb("Finished after 30 tool rounds.")
+                return {
+                    "content": "Finished after 30 tool rounds.",
+                    "reasoning": "",
+                    "tool_calls": [],
+                    "finish_reason": "stop",
+                    "cancelled": False,
+                    "usage": {},
+                }
+
+            with mock.patch.dict(os.environ, {"GVS5H_ACP_STATE_DIR": state_dir}), \
+                 mock.patch.object(acp_bridge, "_send", side_effect=sent_messages.append), \
+                 mock.patch.object(acp_bridge, "gateway_chat_stream", side_effect=fake_long_stream):
+                acp_bridge._SESSIONS.clear()
+                acp_bridge.handle_message({"id": 1, "method": "session/new", "params": {"cwd": workdir}})
+                sid = sent_messages[-1]["result"]["sessionId"]
+                acp_bridge.handle_message(
+                    {
+                        "id": 2,
+                        "method": "session/prompt",
+                        "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "Keep going"}]},
+                    }
+                )
+                self.assertEqual(call_count["n"], 31)
+                self.assertEqual(sent_messages[-1]["result"]["stopReason"], "end_turn")
+
+            # 2) If user explicitly sets MAX_TOOL_ROUNDS > 0, it emits a clean wrap-up summary
+            sent_messages.clear()
+            call_count["n"] = 0
+
+            def fake_capped_stream(model, messages, **kwargs):
+                call_count["n"] += 1
+                if kwargs.get("tools") is None:
+                    cb = kwargs.get("on_content_delta")
+                    if cb:
+                        cb("Summary of findings so far.")
+                    return {"content": "Summary of findings so far.", "reasoning": "", "tool_calls": [], "cancelled": False, "usage": {}}
+                return {
+                    "content": "",
+                    "reasoning": "",
+                    "tool_calls": [
+                        {"id": f"tc_{call_count['n']}", "type": "function", "function": {"name": "list_files", "arguments": "{}"}}
+                    ],
+                    "finish_reason": "tool_calls",
+                    "cancelled": False,
+                    "usage": {},
+                }
+
+            with mock.patch.dict(os.environ, {"GVS5H_ACP_STATE_DIR": state_dir}), \
+                 mock.patch.object(acp_bridge, "MAX_TOOL_ROUNDS", 2), \
+                 mock.patch.object(acp_bridge, "_send", side_effect=sent_messages.append), \
+                 mock.patch.object(acp_bridge, "gateway_chat_stream", side_effect=fake_capped_stream):
+                acp_bridge._SESSIONS.clear()
+                acp_bridge.handle_message({"id": 1, "method": "session/new", "params": {"cwd": workdir}})
+                sid = sent_messages[-1]["result"]["sessionId"]
+                acp_bridge.handle_message(
+                    {
+                        "id": 2,
+                        "method": "session/prompt",
+                        "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "Explore"}]},
+                    }
+                )
+                self.assertEqual(call_count["n"], 3)
+                self.assertEqual(sent_messages[-1]["result"]["stopReason"], "end_turn")
+                chunks = [
+                    m["params"]["update"]["content"]["text"]
+                    for m in sent_messages
+                    if m.get("method") == "session/update"
+                    and m["params"]["update"].get("sessionUpdate") == "agent_message_chunk"
+                ]
+                self.assertTrue(any("Summary of findings so far." in c for c in chunks))
+
+    def test_run_command_blocks_large_inline_script_write(self) -> None:
+        with tempfile.TemporaryDirectory() as workdir:
+            s = {"cwd": workdir, "cancel_event": threading.Event(), "active_proc": None}
+            short_res = acp_bridge._tool_run_command(s, {"command": f'"{sys.executable}" -c "print(123)"'})
+            self.assertEqual(short_res.get("returncode"), 0)
+            self.assertEqual(short_res.get("output"), "123")
+
+            big_heredoc = "cat << 'EOF' > solve.py\n" + ("x = 1\n" * 200) + "EOF\n"
+            blocked = acp_bridge._tool_run_command(s, {"command": big_heredoc})
+            self.assertIn("error", blocked)
+            self.assertIn("gvs5h_solve", blocked["error"])
+
+    def test_swarm_explore_fans_out_across_m5_and_3080(self) -> None:
+        with tempfile.TemporaryDirectory() as workdir:
+            Path(workdir, "info.txt").write_text("SECRET_TOKEN=42\n", encoding="utf-8")
+            seen_models: list[str] = []
+            notified: list[dict] = []
+            per_call: dict[str, int] = {}
+
+            def fake_stream(model, messages, **kwargs):
+                seen_models.append(model)
+                fid = (kwargs.get("headers") or {}).get("x-session-id", model)
+                per_call[fid] = per_call.get(fid, 0) + 1
+                if per_call[fid] == 1 and kwargs.get("tools"):
+                    return {
+                        "content": "",
+                        "reasoning": "",
+                        "tool_calls": [
+                            {
+                                "id": f"tc_{fid}",
+                                "type": "function",
+                                "function": {"name": "read_file", "arguments": '{"path":"info.txt"}'},
+                            }
+                        ],
+                        "finish_reason": "tool_calls",
+                        "cancelled": False,
+                        "usage": {},
+                    }
+                return {
+                    "content": f"Finding from {model}: saw SECRET_TOKEN=42",
+                    "reasoning": "",
+                    "tool_calls": [],
+                    "finish_reason": "stop",
+                    "cancelled": False,
+                    "usage": {},
+                }
+
+            s = {"id": "sess-1", "cwd": workdir, "preset": "apex-cascade", "cancel_event": threading.Event()}
+            with mock.patch.object(acp_bridge, "check_mac_resources", return_value=(True, {"free_pct": 40})), \
+                 mock.patch.object(acp_bridge, "gateway_chat_stream", side_effect=fake_stream), \
+                 mock.patch.object(acp_bridge, "_notify", side_effect=lambda sid, u: notified.append(u)):
+                res = acp_bridge._tool_swarm_explore(
+                    "sess-1",
+                    s,
+                    "tc-exp",
+                    {
+                        "tasks": [
+                            {"id": "h1", "prompt": "Check info.txt angle 1"},
+                            {"id": "h2", "prompt": "Check info.txt angle 2"},
+                            {"id": "h3", "prompt": "Check info.txt angle 3"},
+                            {"id": "h4", "prompt": "Check info.txt angle 4"},
+                        ]
+                    },
+                )
+            self.assertEqual(res["total"], 4)
+            self.assertEqual(res["succeeded"], 4)
+            self.assertIn("qwen4-m5-pro", seen_models)
+            self.assertIn("qwen4-3080", seen_models)
+            self.assertTrue(all(r.get("tool_calls") == 1 for r in res["results"]))
+            self.assertGreaterEqual(len(notified), 4)
+
+    def test_solve_allows_tmp_scratch_paths_and_blocks_etc(self) -> None:
+        with tempfile.TemporaryDirectory() as workdir:
+            tmp_dir = Path(tempfile.gettempdir()) / f"gvs5h_ut_scratch_{os.getpid()}"
+            try:
+                w, outs = acp_bridge._normalize_solve_paths(workdir, None, [str(tmp_dir / "bench.swift")])
+                self.assertEqual(os.path.realpath(w), os.path.realpath(str(tmp_dir)))
+                self.assertEqual(outs, ["bench.swift"])
+                self.assertTrue(tmp_dir.is_dir())
+                with self.assertRaises(ValueError):
+                    acp_bridge._resolve_solve_workdir(workdir, "/etc")
+            finally:
+                if tmp_dir.exists():
+                    tmp_dir.rmdir()
+
+    def test_auto_compaction_and_t3_instructions_dedup(self) -> None:
+        with tempfile.TemporaryDirectory() as state_dir, tempfile.TemporaryDirectory() as workdir:
+            msgs: list[dict] = [
+                {"role": "user", "content": "<t3_code_instructions>OLD_DUP</t3_code_instructions>\nOriginal task"},
+            ]
+            for i in range(26):
+                msgs.append(
+                    {
+                        "role": "assistant",
+                        "content": f"Step {i} " + ("detail " * 800),
+                        "tool_calls": [{"id": f"tc_{i}", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}],
+                    }
+                )
+                msgs.append({"role": "tool", "tool_call_id": f"tc_{i}", "name": "read_file", "content": "R" * 4000})
+            msgs.append({"role": "user", "content": "<t3_code_instructions>NEW_ONE</t3_code_instructions>\nContinue"})
+
+            s = {
+                "id": "compact-ut",
+                "cwd": workdir,
+                "preset": "apex-cascade",
+                "effort": "low",
+                "messages": msgs,
+                "lock": threading.Lock(),
+                "cancel_event": threading.Event(),
+                "active_proc": None,
+            }
+            comp_models: list[str] = []
+
+            def fake_compact(model, messages, **kwargs):
+                comp_models.append(model)
+                return "- Verified key finding A\n- Ruled out dead end B"
+
+            with mock.patch.dict(os.environ, {"GVS5H_ACP_STATE_DIR": state_dir}), \
+                 mock.patch.object(acp_bridge, "check_mac_resources", return_value=(True, {"free_pct": 50})), \
+                 mock.patch.object(acp_bridge, "gateway_chat", side_effect=fake_compact), \
+                 mock.patch.object(acp_bridge, "_notify"):
+                acp_bridge._maybe_compact_session("compact-ut", s, "qwen3.8-flash-next", {"role": "system", "content": "sys"})
+
+            self.assertEqual(comp_models, ["qwen4-m5-pro"])
+            self.assertNotIn("OLD_DUP", s["messages"][0]["content"])
+            self.assertIn("Original task", s["messages"][0]["content"])
+            self.assertIn("NEW_ONE", s["messages"][-1]["content"])
+            self.assertLess(len(s["messages"]), 25)
+            self.assertIn("Compacted", s["messages"][1]["content"])
+
+    def test_apex_cascade_fast_race_and_4gpu_escalation(self) -> None:
+        from gvs5h_local import solver
+
+        with tempfile.TemporaryDirectory() as workdir:
+            Path(workdir, "ok.py").write_text("VAL = 0\n", encoding="utf-8")
+            models_called: list[str] = []
+            progress_lines: list[str] = []
+
+            def fake_chat(model, messages, **kwargs):
+                models_called.append(model)
+                # Fast-race branches emit broken code so we exercise 4-machine escalation too
+                if len(models_called) <= 4:
+                    return "### FILE: ok.py\n```python\nVAL = 1\n```\n### NOTES\ntried\n"
+                if any("PRIMARY manager" in m.get("content", "") for m in messages):
+                    return "### PLAN\nFix VAL\n### TASKS\n- [todo] Set VAL=42\n### STATUS\ncontinue\n### NEXT\nSet VAL=42\n"
+                if any("FIRST WORKER" in m.get("content", "") for m in messages):
+                    return "### NOTES\nNeed VAL=42\n### NEXT\n- update ok.py\n"
+                # One of the escalation workers returns the passing fix
+                return "### FILE: ok.py\n```python\nVAL = 42\n```\n### STATUS\nsolved\n### NOTES\nfixed\n"
+
+            with mock.patch.object(solver, "check_mac_resources", return_value=(True, {"free_pct": 40})), \
+                 mock.patch.object(solver, "gateway_decision", return_value={"tier": "fast_single"}), \
+                 mock.patch.object(solver, "gateway_chat", side_effect=fake_chat):
+                res = solver.solve_task(
+                    task="Set VAL to 42 in ok.py",
+                    workdir=workdir,
+                    preset="apex-cascade",
+                    output_files=["ok.py"],
+                    verify_cmd='python3 -c "import ok; assert ok.VAL == 42"',
+                    max_iters=2,
+                    on_progress=progress_lines.append,
+                )
+            self.assertTrue(res["passed"])
+            self.assertIn("qwen4-m5-pro", models_called)
+            self.assertIn("qwen4-3080", models_called)
+            self.assertIn("qwen3.8-flash-next", models_called)
+            self.assertTrue(any("fast-race" in p for p in progress_lines))
+            self.assertTrue(any("heavy single-shot" in p for p in progress_lines))
+
+    def test_home_race_managerless_and_home_split_pinned_sessions(self) -> None:
+        from gvs5h_local import solver
+
+        with tempfile.TemporaryDirectory() as workdir:
+            Path(workdir, "x.py").write_text("X = 0\n", encoding="utf-8")
+            seen_models: list[str] = []
+            progress: list[str] = []
+
+            def fake_race_chat(model, messages, **kwargs):
+                seen_models.append(model)
+                # First round (mini-race on fast_single) fails; second round (6-slot race) passes
+                if len(seen_models) <= 2:
+                    return "### FILE: x.py\n```python\nX = 1\n```\n### NOTES\nwrong\n"
+                return "### FILE: x.py\n```python\nX = 7\n```\n### NOTES\nfixed\n"
+
+            with mock.patch.object(solver, "check_mac_resources", return_value=(True, {"free_pct": 50})), \
+                 mock.patch.object(solver, "gateway_decision", return_value={"tier": "fast_single"}), \
+                 mock.patch.object(solver, "gateway_chat", side_effect=fake_race_chat):
+                res = solver.solve_task(
+                    task="Set X = 7 in x.py",
+                    workdir=workdir,
+                    preset="home-race",
+                    output_files=["x.py"],
+                    verify_cmd='python3 -c "import x; assert x.X == 7"',
+                    max_iters=2,
+                    on_progress=progress.append,
+                )
+            self.assertTrue(res["passed"])
+            self.assertIn("qwen4-35b-a3b", seen_models)
+            self.assertIn("qwen4-m5-pro", seen_models)
+            self.assertTrue(any("managerless" in p for p in progress))
+            self.assertFalse(any("planning via" in p for p in progress))
+
+            # Verify home-split pins manager to 'mgr' and Slot 1 worker to 'wrk1'
+            headers_seen: list[str] = []
+
+            def fake_split_chat(model, messages, **kwargs):
+                hdrs = kwargs.get("headers") or {}
+                headers_seen.append(str(hdrs.get("x-session-id") or ""))
+                sys_txt = messages[0].get("content", "")
+                if "Write a tight strategy" in sys_txt:
+                    return "### PLAN\nSet X=9\n### TASKS\n- Set X=9"
+                if "FIRST WORKER" in sys_txt:
+                    return "### NOTES\nSimple\n### NEXT\n- edit x.py"
+                if "PRIMARY manager coordinating" in sys_txt:
+                    return json.dumps({"status": "continue", "next": "Set X=9", "tasks": [{"status": "todo", "desc": "Set X=9"}]})
+                return "### FILE: x.py\n```python\nX = 9\n```\n### STATUS\nsolved"
+
+            with mock.patch.object(solver, "check_mac_resources", return_value=(True, {"free_pct": 50})), \
+                 mock.patch.object(solver, "gateway_decision", return_value={"tier": "multiagent_standard"}), \
+                 mock.patch.object(solver, "gateway_chat", side_effect=fake_split_chat):
+                res2 = solver.solve_task(
+                    task="Set X = 9 in x.py",
+                    workdir=workdir,
+                    preset="home-split",
+                    output_files=["x.py"],
+                    verify_cmd=None,
+                    max_iters=2,
+                )
+            self.assertTrue(res2["passed"])
+            self.assertTrue(any(h.endswith("-mgr") for h in headers_seen))
+            self.assertTrue(any(h.endswith("-wrk1") for h in headers_seen))
+
+
+if __name__ == "__main__":
+    unittest.main()

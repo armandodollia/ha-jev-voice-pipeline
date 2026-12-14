@@ -1,0 +1,29 @@
+{
+  "_comment": "Example T3 Code registration for gvs5h-local as both an MCP server (gvs5h-mcp) and native ACP provider (gvs5h-acp with 2-mode auto/daily dropdown). Install gvs5h-local with `pip install -e ./gvs5h-local` first.",
+  "mcpServers": {
+    "gvs5h-local": {
+      "command": "gvs5h-mcp",
+      "args": [],
+      "env": {
+        "GVS5H_GATEWAY_URL": "https://llm-api.your-tailnet.ts.net/v1",
+        "GVS5H_GATEWAY_KEY_FILE": "~/.config/opencode/home-gateway.key"
+      }
+    }
+  },
+  "acpProviders": {
+    "gvs5h-local": {
+      "name": "GVS5H Local Auto Orchestrator",
+      "command": "gvs5h-acp",
+      "args": [],
+      "env": {
+        "GVS5H_GATEWAY_URL": "https://llm-api.your-tailnet.ts.net/v1",
+        "GVS5H_GATEWAY_KEY_FILE": "~/.config/opencode/home-gateway.key",
+        "GVS5H_DEFAULT_MODE": "auto"
+      },
+      "modes": [
+        { "id": "auto", "label": "Auto (PS5 cluster router: daily / swarm / apex)" },
+        { "id": "daily", "label": "Daily (fast single-model Qwen4)" }
+      ]
+    }
+  }
+}

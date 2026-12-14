@@ -1,0 +1,13 @@
+[Unit]
+Description=HomeLLM OpenAI Audio Proxy (:10310 -> Wyoming Whisper/Piper)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/<user>/home-llm/voice
+ExecStart=/home/<user>/home-llm/.venv/bin/python -u /home/<user>/home-llm/voice/stt_http.py 10310
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target

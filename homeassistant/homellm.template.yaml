@@ -2,7 +2,8 @@
 # Copy to /config/packages/homellm.yaml and make sure configuration.yaml has:
 #   homeassistant:
 #     packages: !include_dir_named packages
-# __LLM_HOST__ is the GPU PC (filled in by install.ps1); give it a DHCP reservation so it doesn't change.
+# __LLM_HOST__ is the control-plane host (or GPU PC on a single-PC setup); give it a DHCP reservation so it doesn't change.
+# __LLM_PORT__ is 8082 when routing decisions through control-plane router.py (PS5 / worker first), or 8080 on a single PC.
 
 rest_command:
   homellm_decision:

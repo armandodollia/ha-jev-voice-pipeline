@@ -8,21 +8,22 @@
 |---|---|
 | GPU | RTX 40 (sm_89). Tested on an RTX 4090 24 GB |
 | OS | Windows (tested here). Linux builds are untested by us |
-| RAM | 64 GB tested (Qwen4 1M + 6-slot 256K swarm, and 256K Swift with direct parking) |
+| RAM | 64 GB tested (Qwen4 1M, 6x 256K, 8x 32K, 8x 16K, and 256K Swift with direct parking) |
 | Disk | ~31.5 GB for `ThinkingCap-Qwen4-35B-A3B-IQ4_XS-MTP.basalt`, ~85 GB for `Swift-FN-IQ3_S.basalt`, plus 50 GB NVMe cache |
 | Toolchain | Visual Studio 2022 C++ tools, CUDA 13 toolkit (no-admin redistributable tree works), CMake 3.24+, Ninja, Python 3.10+ with Basalt's `requirements.txt` |
-| Measured Qwen4 (`v0.5.7`) | **246.5 tok/s** decode (7/7 strict), **5/5 cold recall at 1,046,931 tokens**, **306 to 328 tok/s** local 6-slot aggregate (`2.94 s` / `218.3 tok/s` 6-way over Tailscale) |
-| Measured Swift IQ3_S | **146 tok/s** decode near empty, 133 / 128 / 125 at 125K / 195K / 244K, ~6.6K tok/s prefill at 57 to 98K, 244K cold in 38 s |
+| Measured Qwen4 (`v0.5.7`) | **246.5 tok/s** decode (7/7 strict), **5/5 cold recall at 1,046,931 tokens**, **306 to 328 tok/s** local 6-slot aggregate, **138 tok/s** at **100% cache hit** on 8x 32K (`qwen4-swarm-32k`) |
+| Measured Swift IQ3_S (256K) | **146 tok/s** decode near empty, **125.4 tok/s** at 256K context (133 / 128 / 125 at 125K / 195K / 244K), ~6.6K tok/s prefill at 57 to 98K, 244K cold in 38 s |
 | API | OpenAI and Anthropic, `bin\basalt.exe serve --config <json>`, host/port from the config's `server` block |
 
 ## What `armandodollia/basalt_ada` `v0.5.7` Adds
 
-1. **ThinkingCap Qwen4 35B-A3B at 1M context (`home`):** default alias serves `ThinkingCap-Qwen4-35B-A3B-IQ4_XS-MTP.basalt` at `1,048,576` tokens (`kv=int8`, `spec=8` MTP, `mtp-window=32768`, `vision=dynamic`, `reasoning-effort=low`). Passed cold 5/5 recall at 1,046,931 prompt tokens (zero cached tokens) and 7/7 strict on the 4-way Basalt A/B suite at 246.3 to 246.5 tok/s decode.
-2. **6-slot true parallel batching (`qwen4-swarm`, `G=8` fix):** patching `qsa_decode_attn_batch<8, true>` fixed segmented decode attention for Qwen4's GQA group size (`G=8`), unlocking 6 concurrent slots at 256K context with all 10,240 experts resident in VRAM (`parallel: 6`). Measured `306 to 328 tok/s` local aggregate decode, and `2.94 s` / `218.3 tok/s` (2.04 req/s, 1.75x speedup over serial `5.71 s` / `87.5 tok/s`) on a 6-way parallel probe over Tailscale.
-3. **Qwen4 streaming and non-streaming JSON tool-call repair:** repairs malformed JSON argument payloads in both streaming SSE chunks and non-streaming completions so coding agents (OpenCode, T3 Code, Hermes) do not drop tool calls mid-turn.
-4. **Template-aware `reasoning_effort` probing:** `serve/models/qwen.py` inspects the loaded chat template to distinguish `high` from `xhigh` on `v0.5.7` (matching upstream `fork_4090` 0.7.0+'s `serve/models/qwen4.py`), instead of silently collapsing both to `xhigh`.
-5. **On-demand `Swift-FN-IQ3_S` switching (`qwen3.8-flash-next`):** multi-model config serves Qwen4 1M by default, `qwen4-swarm` for 6-way parallel work, and switches to `Swift-FN-IQ3_S` (128K in the multi-model profile, or 256K standalone with direct NVMe parking) when requested.
-6. **Direct-to-NVMe conversation parking (`conv-cache-disk-direct`):** streams KV snapshots directly to NVMe through an 8 MiB staging buffer so 256K Swift conversations park and restore on 64 GB RAM without a full RAM copy.
+1. **ThinkingCap Qwen4 35B-A3B at 2x 512K / 1M context (`home`):** default alias serves `ThinkingCap-Qwen4-35B-A3B-IQ4_XS-MTP.basalt` at `1,048,576` tokens (`parallel: 2`, `kv=int8`, `spec=8` MTP, `mtp-window=32768`, `vision=dynamic`, `reasoning-effort=low`, `idle-unload: 1200`). Passed cold 5/5 recall at 1,046,931 prompt tokens (zero cached tokens) and 7/7 strict on the 4-way Basalt A/B suite at 246.3 to 246.5 tok/s decode.
+2. **6-slot 256K, 8-slot 32K, and 8-slot 16K parallel batching (`qwen4-swarm`, `qwen4-swarm-32k`, `qwen4-micro`):** patching `qsa_decode_attn_batch<8, true>` fixed segmented decode attention for Qwen4's GQA group size (`G=8`), unlocking 6 concurrent 256K slots (`306 to 328 tok/s` local aggregate, `2.94 s` / `218.3 tok/s` 6-way over Tailscale), **8 concurrent 32K slots** (`qwen4-swarm-32k`, **138 tok/s** at **100% cache hit**, backing the 16-arm and 20-arm GVS5H pools), and **8 concurrent 16K slots** (`qwen4-micro`), all with `idle-unload: 600`.
+3. **Cyber control vectors (`project`, layers 12 to 29):** enabled by default across `home`, `qwen4-swarm`, `qwen4-swarm-32k`, and `qwen4-micro` (`experimental-speed-projection: true`), with twin `*-uncensored` entries using the full refusal-projection vector via hardlinked pack aliases.
+4. **Qwen4 streaming and non-streaming JSON tool-call repair:** repairs malformed JSON argument payloads in both streaming SSE chunks and non-streaming completions so coding agents (OpenCode, T3 Code, Hermes, `gvs5h-local`) do not drop tool calls mid-turn.
+5. **Template-aware `reasoning_effort` probing:** `serve/models/qwen.py` inspects the loaded chat template to distinguish `high` from `xhigh` on `v0.5.7` (matching upstream `fork_4090` 0.7.0+'s `serve/models/qwen4.py`), instead of silently collapsing both to `xhigh`.
+6. **On-demand 256K `Swift-FN-IQ3_S` switching (`qwen3.8-flash-next`):** multi-model config serves Qwen4 by default, switches to `qwen4-swarm` / `qwen4-swarm-32k` / `qwen4-micro` for parallel batches, and switches to `Swift-FN-IQ3_S` at full **256K context** (**125.4 tok/s**, `idle-unload: 600`, direct NVMe conversation parking) when requested by `gvs5h-auto` or `apex-*` presets.
+7. **Per-model `idle-unload` and thin GPU node mode:** `home` and `home-uncensored` unload after `1200 s` (20 min) idle, and swarm/micro/125B profiles unload after `600 s` (10 min) idle so VRAM returns to rest automatically. When running the RTX 4090 as a thin GPU node behind a Linux control plane, `scripts/status-server.py` exposes `state/status.json` on `:8089/status` while `basalt_home.example.json` binds `0.0.0.0:8081` on LAN.
 
 ## 1. Get the Fork
 
@@ -60,7 +61,7 @@ IQ3_S has about 40% less error than IQ3_XXS (KLD 0.145 vs 0.240, from the model 
 
 ## 4. Basalt Config
 
-Start from [`basalt/qwen4-swift.example.json`](../../basalt/qwen4-swift.example.json) (clean 2-model Qwen4 1M + Swift 128K profile) or [`basalt/basalt_home.example.json`](../../basalt/basalt_home.example.json) (adds the 6-slot `qwen4-swarm` entry).
+Start from [`basalt/basalt_home.example.json`](../../basalt/basalt_home.example.json) for the full 7-model RTX 4090 profile (`home` 2x 512K/1M, `home-uncensored`, `qwen4-swarm` 6x 256K, `qwen4-swarm-32k` 8x 32K, `qwen4-micro` 8x 16K, `qwen3.8-flash-next` 256K, and `qwen3.8-flash-next-uncensored` 256K, with cyber cvec `project:12-29` and per-model `idle-unload` timers of `1200 s` / `600 s`), or [`basalt/qwen4-swift.example.json`](../../basalt/qwen4-swift.example.json) for a minimal 2-model setup.
 
 Core 3-alias serving layout (`server.port` must match `cluster.localPorts.llm`, 8081 on an orchestrator):
 
