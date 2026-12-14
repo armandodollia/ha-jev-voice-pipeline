@@ -3,7 +3,7 @@
 # if it is shared.
 
 model:
-  default: gvs5h-auto
+  default: gvs5h-auto                          # main profile default, or gvs5h-daily for lightweight/secondary profiles (zero 125B swap)
   context_length: 1048576
   provider: "custom:home-4090"
 
@@ -17,6 +17,8 @@ providers:
     stale_timeout_seconds: 15300
     models:
       gvs5h-auto:
+        context_length: 1048576
+      gvs5h-daily:                             # zero-125B-swap option for lightweight or secondary profiles
         context_length: 1048576
       qwen4-35b-a3b:
         context_length: 1048576
@@ -55,3 +57,17 @@ agent:
     qwen4-35b-a3b: xhigh                       # home model default; T3 Code's selector overrides it per session
 
 fallback_providers: []                         # local-first: no silent cloud fallback
+
+mcp_servers:
+  gvs5h_local:
+    # Pair with skills/gvs5h-swarm/SKILL.md so routine chat stays single-agent on gvs5h-auto
+    # and multi-GPU verification/batches use gvs5h_presets, gvs5h_solve, and gvs5h_batch.
+    command: "/path/to/gvs5h-local/.venv/bin/python"   # or python on PATH with gvs5h-local installed
+    args: ["-m", "gvs5h_local.mcp_server"]
+    env:
+      GVS5H_GATEWAY_URL: "http://192.168.1.X:8090/v1"  # on LAN, or https://llm-api.your-tailnet.ts.net/v1
+      GVS5H_GATEWAY_BASE: "http://192.168.1.X:8090/v1"
+      GVS5H_GATEWAY_KEY_FILE: "/path/to/home-gateway.key"
+      PYTHONUNBUFFERED: "1"
+    timeout: 1800
+    connect_timeout: 30

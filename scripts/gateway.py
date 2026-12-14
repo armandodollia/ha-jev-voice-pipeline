@@ -100,6 +100,7 @@ QWEN4_3080_MICRO_MODEL = "qwen4-3080-micro"
 QWEN4_M5_MODEL = "qwen4-m5-pro"
 QWEN4_M5_SWARM_MODEL = "qwen4-m5-pro-swarm"
 GVS5H_AUTO_MODEL = "gvs5h-auto"
+GVS5H_DAILY_MODEL = "gvs5h-daily"
 STRATA_3080_MODEL_DISPLAY = "ThinkingCap-Qwen4-35B-A3B-IQ3_XXS"
 STRATA_3080_PROMPT_BUDGET = int(_CONF.get("strata_3080_prompt_budget", 60000))
 STRATA_3080_SSH_HOST = os.environ.get("GATEWAY_STRATA_3080_SSH_HOST") or _CONF.get("strata_3080_ssh_host", "user@192.168.1.20")
@@ -141,6 +142,8 @@ M5_SPLASH_PROFILES = {
 MODELS = {
     GVS5H_AUTO_MODEL: {"kind": "auto", "ctx": 1048576,
                        "name": "GVS5H Auto (PS5 smart cluster router across 4090, M5 Pro, 3080)"},
+    GVS5H_DAILY_MODEL: {"kind": "auto", "allow_125b": False, "ctx": 1048576,
+                        "name": "GVS5H Daily (zero 125B swap, warm-reuse + overflow/offload across 4090, M5 Pro, 3080)"},
     QWEN4_MODEL: {"kind": "strata", "effort": None, "ctx": 1048576,
                   "name": "ThinkingCap Qwen4 35B-A3B (Basalt, 4090, 1M)"},
     QWEN4_SWARM_MODEL: {"kind": "strata", "basalt_model": "qwen4-swarm", "effort": None, "ctx": 262144,
@@ -1630,18 +1633,28 @@ async def _probe_m5_live(app):
     return {"available": True, "profile": prof_name, "model": model_id, "ctx": ctx}
 
 
-async def resolve_gvs5h_auto(app, body):
+async def resolve_gvs5h_auto(app, body, *, allow_125b=True):
     toks = est_request_tokens(body)
-    user_text = _last_user_text(body)
-    cls, b4090, m5, s3080 = await asyncio.gather(
-        _ps5_classify_auto(app, user_text),
-        _probe_basalt_live(app),
-        _probe_m5_live(app),
-        _probe_3080_live(app),
-    )
-    wt = cls["work_type"]
-    needs_125b = cls["needs_125b"]
-    src_tag = cls["source"]
+    if allow_125b:
+        user_text = _last_user_text(body)
+        cls, b4090, m5, s3080 = await asyncio.gather(
+            _ps5_classify_auto(app, user_text),
+            _probe_basalt_live(app),
+            _probe_m5_live(app),
+            _probe_3080_live(app),
+        )
+        wt = cls["work_type"]
+        needs_125b = cls["needs_125b"]
+        src_tag = cls["source"]
+    else:
+        b4090, m5, s3080 = await asyncio.gather(
+            _probe_basalt_live(app),
+            _probe_m5_live(app),
+            _probe_3080_live(app),
+        )
+        wt = "daily"
+        needs_125b = False
+        src_tag = "daily"
 
     # 1. RTX 4090 available
     if b4090.get("available"):
@@ -1652,7 +1665,7 @@ async def resolve_gvs5h_auto(app, body):
         w_busy = w_tot > 0 and w_act >= w_tot
 
         # Escalate to 125B on hard reasoning if 4090 is not actively busy with another workload
-        if (needs_125b or wt == "hard_reasoning") and toks <= 230000 and (not w_busy or warm == FLASH_NEXT_MODEL):
+        if allow_125b and (needs_125b or wt == "hard_reasoning") and toks <= 230000 and (not w_busy or warm == FLASH_NEXT_MODEL):
             return FLASH_NEXT_MODEL, f"ps5({src_tag}):{wt}/125b toks={toks}"
 
         # Reuse whatever 4090 model is already warm if prompt fits and a slot is free (zero Basalt swap!)
@@ -1696,6 +1709,8 @@ async def chat(request):
         mid = QWEN4_MODEL
     elif mid in ("auto", "gvs5h-auto"):
         mid = GVS5H_AUTO_MODEL
+    elif mid in ("daily", "gvs5h-daily"):
+        mid = GVS5H_DAILY_MODEL
     elif mid == "gemma-3080-think":
         mid = "gemma-3080"
     m = MODELS.get(mid)
@@ -1704,7 +1719,8 @@ async def chat(request):
     routed_from = None
     if m["kind"] == "auto":
         routed_from = mid
-        resolved_mid, route_reason = await resolve_gvs5h_auto(request.app, body)
+        allow_125b = bool(m.get("allow_125b", True))
+        resolved_mid, route_reason = await resolve_gvs5h_auto(request.app, body, allow_125b=allow_125b)
         log(f"[{request.get('client')}] {routed_from} -> {resolved_mid} ({route_reason})")
         mid = resolved_mid
         body = dict(body, model=resolved_mid)

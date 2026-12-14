@@ -59,13 +59,13 @@ flowchart LR
 
 | Piece | What it does | Port |
 |---|---|---|
-| **Model gateway** (`scripts/gateway.py`) | Authenticated OpenAI endpoint with virtual `gvs5h-auto` PS5 smart router, 3-tier `Strata3080Coordinator`, 2-tier `SplashM5Coordinator`, Desktop `:8089/status` polling, `/v1/audio/*` proxy, gaming hold queue, HA cache re-warm, and 4-node `/monitor/state` | 8090 (`tsdproxy` HTTPS 443) |
+| **Model gateway** (`scripts/gateway.py`) | Authenticated OpenAI endpoint with virtual `gvs5h-auto` PS5 smart router, `gvs5h-daily` zero-125B-swap router, 3-tier `Strata3080Coordinator`, 2-tier `SplashM5Coordinator`, Desktop `:8089/status` polling, `/v1/audio/*` proxy, gaming hold queue, HA cache re-warm, and 4-node `/monitor/state` | 8090 (`tsdproxy` HTTPS 443) |
 | **Router & decision profile** (`scripts/router.py`, `scripts/decision_profile.py`) | Owns public LLM/decision/Wyoming ports, routes `/v1/decision` to PS5 first (4090 fallback), applies tuned E4B voice profile and transcript normalizer, exposes `/stats`, and sends Wake-on-LAN | 8079 (control), 8082 (decision), 8088 (LLM), 18182 (decision profile) |
 | **Monitoring PWA** (`monitor/`) | Dockerized live 4-node telemetry dashboard, SQLite usage history, responsive wide/foldable layout, and debounced Web Push alerts | 8080 (`tsdproxy` HTTPS 443) |
 | **Big-model engines** (`basalt_ada`, Strata, Splash) | Serve Qwen4 35B-A3B (`2x 512K/1M`, `6x 256K`, `8x 32K`, `8x 16K`, `4x 32K`, `2x 64K`) and Swift Flash-Next 125B (`256K`) | 8081 (4090), 8080 (3080), 8095/8096 (M5 Pro) |
 | **VRAM & game supervisors** (`scripts/homellm.ps1`, `scripts/status-server.py`, `engines/strata-3080/game-watch-3080.ps1`) | Unload models immediately on game/stream start, guard against idle-unload/swap counter straddles, and serve `:8089/status` to the control plane | 8089 |
 | **Voice & watch relays** (`scripts/stt_http.py`, `scripts/speech_api.py`, `scripts/ha_relay.py`, `scripts/rebble_asr_server.py`) | Wyoming Whisper/Piper on control plane, OpenAI `/v1/audio/*`, Wristotle Assist relay, and Rebble-ASR Speex dictation server for Pebble | 10300 (STT), 10200 (TTS), 10310 (HTTP audio), 10320 (HA relay, HTTPS 8443), 10330 (Rebble ASR, HTTPS 8447) |
-| **GVS5H local orchestrator & skills** (`gvs5h-local/`, `skills/`) | Multi-machine solver (MCP + CLI + native T3 Code ACP), 20/16/8-arm context autoscaling, COW tool-calling worker sandboxes, instant cancel/steering, PS5 `tooling_domain`, and 4 reusable agent skills | stdio (MCP / ACP) |
+| **GVS5H local orchestrator & skills** (`gvs5h-local/`, `skills/`) | Multi-machine solver (MCP + CLI + native T3 Code ACP), 20/16/8-arm context autoscaling, COW tool-calling worker sandboxes, instant cancel/steering, PS5 `tooling_domain`, and 5 reusable agent skills | stdio (MCP / ACP) |
 
 ---
 
@@ -496,6 +496,7 @@ If your 24 GB card does not have 64 GB of system RAM for a big MoE tier, you can
 | Gateway Model ID | Target Machine & Backend | Context | Notes |
 |---|---|---|---|
 | **`gvs5h-auto`** | **PS5 smart cluster router** -> 4090 / M5 Pro / 3080 | 1,048,576 | Virtual default alias (used by Hermes and OpenCode). Classifies prompts via PS5 `/v1/decision`, escalates hard reasoning to 256K 125B, reuses warm 4090 models without swapping, and overflows/offloads cleanly to M5 Pro or 3080 when the 4090 is busy or gaming |
+| **`gvs5h-daily`** | **Zero-125B-swap cluster router** -> 4090 / M5 Pro / 3080 | 1,048,576 | Daily and secondary profile endpoint. Skips PS5 classification and never swaps the 4090 to 125B, reuses whatever 4090 model is warm when a slot is free, and overflows/offloads to M5 Pro or 3080 |
 | `qwen4-35b-a3b` | RTX 4090 (`basalt_ada` -> `home`) | 1,048,576 | 2x 512K / 1M default. Falls back to `qwen4-3080` up to ~60K tokens while gaming, holds larger requests |
 | `qwen4-35b-a3b-swarm` | RTX 4090 (`basalt_ada` -> `qwen4-swarm`) | 262,144 | 6-slot true parallel batching for 256K multi-agent swarms |
 | `qwen4-35b-a3b-swarm-32k` | RTX 4090 (`basalt_ada` -> `qwen4-swarm-32k`) | 32,768 | 8-slot 32K batching (**138 tok/s**, **100% cache hit**) for 16-arm and 20-arm GVS5H pools |
@@ -534,9 +535,10 @@ Key capabilities:
 
 ### Included Agent Skills (`skills/`)
 
-Four canonical, hardware-generalized skills ship in [`skills/`](skills/) for use in T3 Code, Claude, Codex, OpenCode, or Hermes:
+Five canonical, hardware-generalized skills ship in [`skills/`](skills/) for use in T3 Code, Claude, Codex, OpenCode, or Hermes:
 
 - [`skills/local-gvs5h/SKILL.md`](skills/local-gvs5h/SKILL.md): quick routing, mode, and slot-limit reference for `gvs5h-local`.
+- [`skills/gvs5h-swarm/SKILL.md`](skills/gvs5h-swarm/SKILL.md): Hermes routing guide that keeps routine chat single-agent on `gvs5h-auto` and invokes `gvs5h_local` MCP tools (`gvs5h_presets`, `gvs5h_solve`, `gvs5h_batch`) only when multi-GPU verification or parallel batches help.
 - [`skills/local-gpu-batch/SKILL.md`](skills/local-gpu-batch/SKILL.md) (+ `references/patterns.md`): 4-stage local GPU wave playbook (deterministic pass first, fast-fail `--max-iters 2` to `3`, live execution probes, daemonized wave driver, batched `apex-single` hard-queue escalation).
 - [`skills/hybrid-gpu-cloud-batch/SKILL.md`](skills/hybrid-gpu-cloud-batch/SKILL.md) (+ `references/shard-patterns.md`): combine up to 20 local GPU arms with multi-provider cloud `delegate_task` shards with zero file/git collisions.
 - [`skills/rea-firmware-map/SKILL.md`](skills/rea-firmware-map/SKILL.md) (+ `references/bootstrap-and-ledgers.md`, `references/gpu-rebuild-and-verify.md`): end-to-end embedded firmware reverse engineering, byte-exact source rebuild, and Unicorn behavioral verification backed by `local-gpu-batch`.
@@ -556,13 +558,14 @@ Templates live in `clients\`. Replace `llm-api.your-tailnet.ts.net` with your co
 
 Merge into your Hermes `config.yaml`:
 
-- Defaults to **`gvs5h-auto`** (`provider: "custom:home-4090"`) pointing at the control-plane gateway (`http://<control-plane-ip>:8090/v1` on LAN or `https://llm-api.your-tailnet.ts.net/v1` over Tailscale), with all 4090, M5 Pro, and 3080 models listed alongside it.
+- Defaults to **`gvs5h-auto`** (`provider: "custom:home-4090"`) pointing at the control-plane gateway (`http://<control-plane-ip>:8090/v1` on LAN or `https://llm-api.your-tailnet.ts.net/v1` over Tailscale), with **`gvs5h-daily`** (zero-125B-swap option for lightweight or secondary profiles) and all 4090, M5 Pro, and 3080 models listed alongside it.
+- Includes a `mcp_servers.gvs5h_local` block (`python -m gvs5h_local.mcp_server`) so Hermes can invoke `gvs5h_presets`, `gvs5h_solve`, and `gvs5h_batch` on demand. Install [`skills/gvs5h-swarm/SKILL.md`](skills/gvs5h-swarm/SKILL.md) into Hermes' skills directory so routine chat stays single-agent on `gvs5h-auto`.
 - Set `request_timeout_seconds`, `stale_timeout_seconds`, `agent.gateway_timeout`, and `agent.local_stream_stale_timeout` to `15300` so held requests survive long gaming sessions.
 - Set per-model defaults under `agent.reasoning_overrides`. Never hard-code `extra_body.chat_template_kwargs.reasoning_effort` on the provider because it overrides the UI effort selector.
 
 ### Remote Hermes ACP Bridge with Multi-Profile Routing (`clients/hermes_acp_bridge.py`)
 
-Stdlib-only Python 3.9+ ACP stdio bridge that lets T3 Code on another machine drive Hermes over tailnet HTTPS (`:8445`). Defaults to `custom:home-4090:gvs5h-auto`, streams `/api/sessions/{id}/chat/stream`, turns dangerous-command approvals into native ACP permission prompts, and supports isolated profiles (`--profile <name>` or `HERMES_PROFILE`).
+Stdlib-only Python 3.9+ ACP stdio bridge that lets T3 Code on another machine drive Hermes over tailnet HTTPS (`:8445`). Defaults to `custom:home-4090:gvs5h-auto` (with `custom:home-4090:gvs5h-daily` right underneath in the model selector), streams `/api/sessions/{id}/chat/stream`, turns dangerous-command approvals into native ACP permission prompts, and supports isolated profiles (`--profile <name>` or `HERMES_PROFILE`).
 
 ### T3 Code Notes
 
@@ -634,7 +637,7 @@ scripts/
   router.py                       multi-PC TCP router, Wake-on-LAN, decision port
   decision_profile.py             tuned Gemma E4B prompt profile, normalizer, and /stats telemetry
   normalize.py / specialize_payload.py  decision transcript normalizer and prompt profiles
-  gateway.py                      authenticated gateway (gvs5h-auto, 3080/M5 coordinators, /monitor/state, /v1/audio/*)
+  gateway.py                      authenticated gateway (gvs5h-auto, gvs5h-daily, 3080/M5 coordinators, /monitor/state, /v1/audio/*)
   ha_payload.py                   rebuilds live HA decision payload (gateway re-warm and eval)
   strata-serve.ps1                launches local Basalt or Strata external tier
   install-worker.ps1              worker PC installer
@@ -650,7 +653,7 @@ control-plane/
   tsdproxy/*.example.yaml         Tailscale ingress templates (llm-api and llm-monitor)
 monitor/                          Dockerized 4-node telemetry and Web Push alert PWA
 gvs5h-local/                      multi-machine GVS5H auto orchestrator (MCP, CLI, T3 Code ACP, 41 unit tests)
-skills/                           local-gvs5h, local-gpu-batch, hybrid-gpu-cloud-batch, rea-firmware-map
+skills/                           local-gvs5h, gvs5h-swarm, local-gpu-batch, hybrid-gpu-cloud-batch, rea-firmware-map
 docs/
   BENCHMARKS.md                   full recorded benchmark tables across all machines
   engines/

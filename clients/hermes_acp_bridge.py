@@ -34,6 +34,7 @@ KEY_FILE = os.path.expanduser(_arg("--key-file", os.environ.get(
 LABEL = f"Hermes {PROFILE.capitalize()}" if PROFILE else "Hermes"
 # First entry is the default: the local model. ChatGPT only when picked explicitly.
 MODELS = [("custom:home-4090:gvs5h-auto", f"{LABEL} · GVS5H Auto (PS5 smart cluster: 4090 / M5 Pro / 3080)"),
+          ("custom:home-4090:gvs5h-daily", f"{LABEL} · GVS5H Daily (zero 125B swap, warm-reuse + overflow/offload)"),
           ("custom:home-4090:qwen4-35b-a3b", f"{LABEL} · ThinkingCap Qwen4 35B-A3B (Basalt, 4090)"),
           ("custom:home-4090:qwen4-35b-a3b-swarm", f"{LABEL} · ThinkingCap Qwen4 35B-A3B Swarm (Basalt, 4090, 6x)"),
           ("custom:home-4090:qwen4-m5-pro", f"{LABEL} · ThinkingCap Qwen4 35B-A3B IQ3_XXS (Splash, M5 Pro)"),
