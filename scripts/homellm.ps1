@@ -375,6 +375,8 @@ $startAt    = $null   # delayed model start after a downgrade
 $deferStart = $false  # model start postponed until the game/stream ends
 $remoteDownAt = $null
 $decisionDownAt = $null
+$idleDowngradeTicks = 0   # consecutive idle polls that wanted to leave an external tier (debounce for Basalt's idle-unload)
+$IdleDowngradeTicksNeeded = 2
 
 while ($true) {
     try {
@@ -402,17 +404,20 @@ while ($true) {
             $desired = $ActivityMax; $reason = "$activity started (capped at $ActivityMax)"
         }
         if (-not $override -and $activity -eq 'idle' -and $current -and $Tiers[$current].External -and $desired -ne $current) {
+            $basaltUnloaded = $false
             try {
                 $basaltHealth = Invoke-RestMethod "http://127.0.0.1:$ServerPort/health" -TimeoutSec 2
-                if ($basaltHealth.swap) {
+                if ($basaltHealth.swap -or $basaltHealth.loading -eq $true) {
                     # The GPU total and per-process counters can straddle the old engine's exit.
                     $desired = $current
                     $reason = 'Basalt is switching models'
                 }
+                elseif ($basaltHealth.loaded -eq $false) { $basaltUnloaded = $true }
             } catch {}
             if ($desired -ne $current -and $null -ne $vram) {
-                # Idle-unload can also straddle nvidia-smi and Get-Counter; re-sample once before downgrading.
-                Start-Sleep -Seconds 1
+                # Idle-unload can also straddle nvidia-smi and Get-Counter; re-sample before downgrading. After Basalt
+                # idle-unloads its worker, WDDM keeps releasing VRAM for a few seconds, so wait longer.
+                Start-Sleep -Seconds $(if ($basaltUnloaded) { 5 } else { 1 })
                 $vram2 = Get-Vram
                 if ($null -ne $vram2) {
                     $vram = $vram2
@@ -420,7 +425,16 @@ while ($true) {
                     $reason = "others $($vram.Others) MiB ($activity)"
                 }
             }
-        }
+            if ($desired -ne $current) {
+                # Idle downgrades off an external tier need 2 consecutive polls of real pressure (games/streams skip this).
+                $idleDowngradeTicks++
+                if ($idleDowngradeTicks -lt $IdleDowngradeTicksNeeded) {
+                    Write-Log "others $($vram.Others) MiB while idle: keeping $current, confirming on the next poll"
+                    $desired = $current
+                    $reason = 'idle downgrade awaiting confirmation'
+                }
+            } else { $idleDowngradeTicks = 0 }
+        } else { $idleDowngradeTicks = 0 }
         if ($IsWorker -and -not $override) {
             Update-Assignment $current $activity
             # no LLM unless asked: step down to the next tier without a model
