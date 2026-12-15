@@ -1095,8 +1095,8 @@ def _filter_pool_for_prompt(
     out: list[str] = []
     skip_m5 = bool(mac_info.get("m5_skipped_fallback_to_4090"))
     # Keep slots safely under per-slot context limit (leaving room for reasoning + output):
-    # - 64K slots (qwen4-3080): ~115K chars
-    # - 32K slots (qwen4-3080-swarm, qwen4-35b-a3b-swarm-32k, qwen4-m5-pro-swarm): ~56K chars
+    # - 64K slots (qwen4-3080, qwen4-m5-pro-swarm): ~115K chars
+    # - 32K slots (qwen4-3080-swarm, qwen4-35b-a3b-swarm-32k, qwen4-m5-pro-micro): ~56K chars
     # - 16K slots (qwen4-3080-micro, qwen4-35b-a3b-micro): ~26K chars
     plen = len(prompt_text)
     skip_64k = plen > 115000
@@ -1107,9 +1107,9 @@ def _filter_pool_for_prompt(
             continue
         if cluster is not None and not _is_model_available(m, cluster):
             continue
-        if m == "qwen4-3080" and skip_64k:
+        if m in ("qwen4-3080", "qwen4-m5-pro-swarm") and skip_64k:
             continue
-        if m in ("qwen4-3080-swarm", "qwen4-35b-a3b-swarm-32k", "qwen4-m5-pro-swarm") and skip_32k:
+        if m in ("qwen4-3080-swarm", "qwen4-35b-a3b-swarm-32k", "qwen4-m5-pro-micro") and skip_32k:
             continue
         if m in ("qwen4-3080-micro", "qwen4-35b-a3b-micro") and skip_16k:
             continue

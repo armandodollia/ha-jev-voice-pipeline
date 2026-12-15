@@ -98,7 +98,10 @@ QWEN4_3080_MODEL = "qwen4-3080"
 QWEN4_3080_SWARM_MODEL = "qwen4-3080-swarm"
 QWEN4_3080_MICRO_MODEL = "qwen4-3080-micro"
 QWEN4_M5_MODEL = "qwen4-m5-pro"
+QWEN4_M5_1M_MODEL = "qwen4-m5-pro-1m"
+QWEN4_M5_512K_MODEL = "qwen4-m5-pro-512k"
 QWEN4_M5_SWARM_MODEL = "qwen4-m5-pro-swarm"
+QWEN4_M5_MICRO_MODEL = "qwen4-m5-pro-micro"
 GVS5H_AUTO_MODEL = "gvs5h-auto"
 GVS5H_DAILY_MODEL = "gvs5h-daily"
 STRATA_3080_MODEL_DISPLAY = "ThinkingCap-Qwen4-35B-A3B-IQ3_XXS"
@@ -135,8 +138,10 @@ def _m5_splash_control_base():
 M5_SPLASH_CONTROL = _m5_splash_control_base()
 M5_SPLASH_SWAP_TIMEOUT_SEC = 90
 M5_SPLASH_PROFILES = {
-    "256k": {"slots_total": 2, "max_context": 262144},
-    "swarm": {"slots_total": 4, "max_context": 32768},
+    "1m": {"slots_total": 1, "max_context": 1048576, "model": QWEN4_M5_1M_MODEL},
+    "256k": {"slots_total": 2, "max_context": 262144, "model": QWEN4_M5_MODEL},
+    "swarm": {"slots_total": 4, "max_context": 65536, "model": QWEN4_M5_SWARM_MODEL},
+    "micro": {"slots_total": 5, "max_context": 32768, "model": QWEN4_M5_MICRO_MODEL},
 }
 
 MODELS = {
@@ -161,11 +166,23 @@ MODELS = {
     QWEN4_M5_MODEL: {"kind": "external", "url": f"{M5_SPLASH}/v1/chat/completions",
                      "backend_model": QWEN4_M5_MODEL, "backend_key_file": M5_SPLASH_KEY_FILE,
                      "splash_profile": "256k", "ctx": 262144,
-                     "name": "ThinkingCap Qwen4 35B-A3B IQ3_XXS (Splash, M5 Pro, 2x 256K)"},
+                     "name": "ShortThink-CodeAgent Qwen4 35B-A3B Abliterated GSQ-RCO IQ3_XXS (Splash, M5 Pro, 2x 256K, text)"},
+    QWEN4_M5_1M_MODEL: {"kind": "external", "url": f"{M5_SPLASH}/v1/chat/completions",
+                        "backend_model": QWEN4_M5_MODEL, "backend_key_file": M5_SPLASH_KEY_FILE,
+                        "splash_profile": "1m", "ctx": 1048576,
+                        "name": "ShortThink-CodeAgent Qwen4 35B-A3B Abliterated GSQ-RCO IQ3_XXS Full-Ctx + Vision (Splash, M5 Pro, 1x up to 1M)"},
+    QWEN4_M5_512K_MODEL: {"kind": "external", "url": f"{M5_SPLASH}/v1/chat/completions",
+                          "backend_model": QWEN4_M5_MODEL, "backend_key_file": M5_SPLASH_KEY_FILE,
+                          "splash_profile": "1m", "ctx": 1048576,
+                          "name": "Alias -> qwen4-m5-pro-1m (Splash, M5 Pro, 1x full-ctx + vision)"},
     QWEN4_M5_SWARM_MODEL: {"kind": "external", "url": f"{M5_SPLASH}/v1/chat/completions",
                            "backend_model": QWEN4_M5_MODEL, "backend_key_file": M5_SPLASH_KEY_FILE,
-                           "splash_profile": "swarm", "ctx": 32768,
-                           "name": "ThinkingCap Qwen4 35B-A3B IQ3_XXS Swarm (Splash, M5 Pro, 4x 32K)"},
+                           "splash_profile": "swarm", "ctx": 65536,
+                           "name": "ShortThink-CodeAgent Qwen4 35B-A3B Abliterated GSQ-RCO IQ3_XXS Swarm (Splash, M5 Pro, 4x 64K, text)"},
+    QWEN4_M5_MICRO_MODEL: {"kind": "external", "url": f"{M5_SPLASH}/v1/chat/completions",
+                           "backend_model": QWEN4_M5_MODEL, "backend_key_file": M5_SPLASH_KEY_FILE,
+                           "splash_profile": "micro", "ctx": 32768,
+                           "name": "ShortThink-CodeAgent Qwen4 35B-A3B Abliterated GSQ-RCO IQ3_XXS Micro (Splash, M5 Pro, 5x 32K, text)"},
     "qwen4-cleanup": {"kind": "strata", "effort": "low", "minMaxTokens": 512, "ctx": 1048576,
                       "name": "ThinkingCap Qwen4 35B-A3B Cleanup (Basalt, 4090, low)"},
     FLASH_NEXT_MODEL: {"kind": "strata", "basalt_model": FLASH_NEXT_MODEL, "effort": None, "ctx": 262144,
@@ -903,8 +920,12 @@ def _detect_m5_splash_profile(m5_status):
         or caps.get("max_context_tokens")
         or 0
     )
-    if slots >= 4 or (0 < max_ctx <= 32768):
+    if slots >= 5 or (0 < max_ctx <= 32768):
+        return "micro"
+    if slots >= 4 or (0 < max_ctx <= 65536):
         return "swarm"
+    if slots == 1 or max_ctx >= 524288:
+        return "1m"
     if slots > 0 or max_ctx > 0:
         return "256k"
     return None
@@ -1088,6 +1109,34 @@ class SplashM5Coordinator:
                 self.cond.notify_all()
 
 
+def prepare_splash_m5(body):
+    """Adapt reasoning fields for Splash 1.8.1 Qwen4 on M5 Pro:
+    - Splash ignores reasoning_budget_tokens and reads thinking_token_budget instead.
+    - Qwen4 only accepts low/high/xhigh, so Splash aliases 'medium' -> 'high';
+      map 'medium' -> 'low' so worker requests stay concise instead of silently upcasting.
+    """
+    out = dict(body)
+    rb = out.pop("reasoning_budget_tokens", None)
+    if rb is not None and out.get("thinking_token_budget") is None:
+        try:
+            rb_int = int(rb)
+            if rb_int > 0:
+                out["thinking_token_budget"] = rb_int
+        except (TypeError, ValueError):
+            pass
+    eff = out.get("reasoning_effort")
+    if isinstance(eff, str) and eff.strip().lower() == "medium":
+        out["reasoning_effort"] = "low"
+    ctk = out.get("chat_template_kwargs")
+    if isinstance(ctk, dict):
+        ceff = ctk.get("reasoning_effort")
+        if isinstance(ceff, str) and ceff.strip().lower() == "medium":
+            ctk2 = dict(ctk)
+            ctk2["reasoning_effort"] = "low"
+            out["chat_template_kwargs"] = ctk2
+    return out
+
+
 async def splash_m5(request, body, m):
     """Route to Splash on M5 Pro (qwen4-m5-pro 2x 256K default, qwen4-m5-pro-swarm 4x 32K on demand)."""
     app = request.app
@@ -1099,7 +1148,7 @@ async def splash_m5(request, body, m):
         return err(503, str(e))
     invalidate = False
     try:
-        return await _proxy_external(request, body, m)
+        return await _proxy_external(request, prepare_splash_m5(body), m)
     except (ConnectionResetError, ClientConnectionResetError, ServerDisconnectedError, OSError):
         invalidate = True
         raise
@@ -1628,13 +1677,26 @@ async def _probe_m5_live(app):
     if not avail:
         return {"available": False}
     prof_name = prof if prof in M5_SPLASH_PROFILES else "256k"
-    model_id = QWEN4_M5_SWARM_MODEL if prof_name == "swarm" else QWEN4_M5_MODEL
+    model_id = M5_SPLASH_PROFILES[prof_name]["model"]
     ctx = M5_SPLASH_PROFILES[prof_name]["max_context"]
     return {"available": True, "profile": prof_name, "model": model_id, "ctx": ctx}
 
 
+def _request_has_image(body):
+    for msg in (body.get("messages") or []):
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and part.get("type") in ("image_url", "image", "input_image"):
+                    return True
+    return False
+
+
 async def resolve_gvs5h_auto(app, body, *, allow_125b=True):
     toks = est_request_tokens(body)
+    has_image = _request_has_image(body)
     if allow_125b:
         user_text = _last_user_text(body)
         cls, b4090, m5, s3080 = await asyncio.gather(
@@ -1674,23 +1736,31 @@ async def resolve_gvs5h_auto(app, body, *, allow_125b=True):
 
         # If 4090 is saturated, overflow cleanly to M5 Pro or 3080 using their active profiles (zero swap!)
         if w_busy:
-            if m5.get("available") and toks <= int(m5["ctx"] * 0.78):
-                return m5["model"], f"ps5({src_tag}):{wt} overflow->m5({m5['profile']}) toks={toks}"
-            if s3080.get("available") and toks <= int(s3080["ctx"] * 0.78):
-                return s3080["model"], f"ps5({src_tag}):{wt} overflow->3080({s3080['profile']}) toks={toks}"
-            if m5.get("available") and toks <= 230000:
-                return QWEN4_M5_MODEL, f"ps5({src_tag}):{wt} overflow->m5(256k) toks={toks}"
-            if s3080.get("available") and toks <= 58000:
-                return QWEN4_3080_MODEL, f"ps5({src_tag}):{wt} overflow->3080(64k) toks={toks}"
+            if has_image:
+                if m5.get("available") and toks <= 900000:
+                    return QWEN4_M5_1M_MODEL, f"ps5({src_tag}):{wt} overflow->m5(1m,vision) toks={toks}"
+            else:
+                if m5.get("available") and toks <= int(m5["ctx"] * 0.78):
+                    return m5["model"], f"ps5({src_tag}):{wt} overflow->m5({m5['profile']}) toks={toks}"
+                if s3080.get("available") and toks <= int(s3080["ctx"] * 0.78):
+                    return s3080["model"], f"ps5({src_tag}):{wt} overflow->3080({s3080['profile']}) toks={toks}"
+                if m5.get("available") and toks <= 230000:
+                    return QWEN4_M5_MODEL, f"ps5({src_tag}):{wt} overflow->m5(256k) toks={toks}"
+                if s3080.get("available") and toks <= 58000:
+                    return QWEN4_3080_MODEL, f"ps5({src_tag}):{wt} overflow->3080(64k) toks={toks}"
 
         # Default to 4090 home (1M ctx, 2x 512K)
         return QWEN4_MODEL, f"ps5({src_tag}):{wt} default4090 toks={toks}"
 
     # 2. RTX 4090 unavailable (gaming / off / small tier) -> auto-offload to M5 Pro or 3080
+    if has_image and m5.get("available") and toks <= 900000:
+        return QWEN4_M5_1M_MODEL, f"ps5({src_tag}):{wt} offload4090({b4090.get('reason')})->m5(1m,vision) toks={toks}"
     if m5.get("available") and toks <= int(m5["ctx"] * 0.78):
         return m5["model"], f"ps5({src_tag}):{wt} offload4090({b4090.get('reason')})->m5({m5['profile']}) toks={toks}"
     if m5.get("available") and toks <= 230000:
         return QWEN4_M5_MODEL, f"ps5({src_tag}):{wt} offload4090({b4090.get('reason')})->m5(256k) toks={toks}"
+    if m5.get("available") and toks <= 900000:
+        return QWEN4_M5_1M_MODEL, f"ps5({src_tag}):{wt} offload4090({b4090.get('reason')})->m5(1m) toks={toks}"
     if s3080.get("available") and toks <= int(s3080["ctx"] * 0.78):
         return s3080["model"], f"ps5({src_tag}):{wt} offload4090({b4090.get('reason')})->3080({s3080['profile']}) toks={toks}"
     if s3080.get("available") and toks <= 58000:
@@ -2004,7 +2074,7 @@ def _build_m5pro_node(m5_status):
 
     profile_str = _detect_m5_splash_profile(m5_status) or "" if ok else ""
     is_ready = bool(m5.get("ready", False))
-    active_model = ((QWEN4_M5_SWARM_MODEL if profile_str == "swarm" else QWEN4_M5_MODEL)
+    active_model = (M5_SPLASH_PROFILES.get(profile_str, {}).get("model", QWEN4_M5_MODEL)
                     if ok and is_ready else None)
 
     return {

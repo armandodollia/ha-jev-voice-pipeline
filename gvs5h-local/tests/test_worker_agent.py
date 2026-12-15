@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import io
 import json
-import os
 import sys
 import tempfile
 import unittest
@@ -41,11 +40,8 @@ class TestWorkerSandboxAndTools(unittest.TestCase):
             try:
                 # .git is never exposed inside sandbox
                 self.assertFalse((sbx1.root / ".git").exists())
-                # Big binary stays a zero-copy symlink (or NTFS hardlink on Windows without symlink privs)
-                self.assertTrue(
-                    (sbx1.root / "big.bin").is_symlink()
-                    or os.path.samefile(sbx1.root / "big.bin", root / "big.bin")
-                )
+                # Big binary stays a zero-copy symlink
+                self.assertTrue((sbx1.root / "big.bin").is_symlink())
 
                 # Both sandboxes edit the exact same file concurrently without touching real workdir or each other
                 r1 = sbx1.edit_file("tools/existing.py", "VAL = 1", "VAL = 100")
@@ -305,19 +301,17 @@ class TestWorkerSandboxAndTools(unittest.TestCase):
     def test_ps5_tool_mode_routing_m5_auto_downgrade_and_readonly_python(self) -> None:
         from gvs5h_local import router
 
-        # Model-aware auto policy:
-        # - ThinkingCap 4090/3080 -> python
-        # - M5 Pro Splash -> python on high-fanout/inspection (research/bulk_batch/data_parse/web_api/binary_re),
-        #   standard on code-editing (single_code)
-        # - none -> off
+        # Unified auto policy across all 3 short-think Qwen4 nodes (4090 ThinkingCap, 3080 ThinkingCap,
+        # M5 Pro Splash ShortThink-CodeAgent): python wins on both workspace coding and high-fanout work.
         self.assertEqual(router.resolve_worker_tool_mode("python", model="qwen4-35b-a3b-swarm-32k", env_override="auto"), "python")
         self.assertEqual(router.resolve_worker_tool_mode("python", model="qwen4-3080-swarm", env_override="auto"), "python")
-        self.assertEqual(router.resolve_worker_tool_mode("python", model="qwen4-m5-pro-swarm", env_override="auto", work_type="single_code"), "standard")
+        self.assertEqual(router.resolve_worker_tool_mode("python", model="qwen4-m5-pro-swarm", env_override="auto", work_type="single_code"), "python")
+        self.assertEqual(router.resolve_worker_tool_mode("python", model="qwen4-m5-pro-micro", env_override="auto", work_type="single_code"), "python")
         self.assertEqual(router.resolve_worker_tool_mode("python", model="qwen4-m5-pro-swarm", env_override="auto", work_type="research"), "python")
         self.assertEqual(router.resolve_worker_tool_mode("python", model="qwen4-m5-pro-swarm", env_override="auto", tooling_domain="web_api"), "python")
         self.assertEqual(router.resolve_worker_tool_mode("none", model="qwen4-35b-a3b-swarm-32k", env_override="auto"), "off")
         self.assertEqual(router.resolve_worker_tool_mode("standard", model="qwen4-35b-a3b-swarm-32k", env_override="auto"), "standard")
-        # Explicit env override wins even on M5 Pro
+        # Explicit env override wins
         self.assertEqual(router.resolve_worker_tool_mode("none", model="qwen4-m5-pro-swarm", env_override="python"), "python")
         self.assertEqual(router.resolve_worker_tool_mode("python", model="qwen4-35b-a3b-swarm-32k", env_override="0"), "off")
 
@@ -360,6 +354,127 @@ class TestWorkerSandboxAndTools(unittest.TestCase):
                 self.assertEqual((Path(td) / "a.txt").read_text(encoding="utf-8"), "hello\n")
             finally:
                 sbx.cleanup()
+
+    def test_m5_splash_reasoning_effort_and_budget_translation(self) -> None:
+        from gvs5h_local import gateway
+
+        # M5 Pro Splash: medium -> low (avoids Splash medium->high upcast) + thinking_token_budget
+        b_m5: dict = {}
+        gateway._apply_reasoning_params(b_m5, "qwen4-m5-pro", "medium", 4096)
+        self.assertEqual(b_m5["reasoning_effort"], "low")
+        self.assertEqual(b_m5["reasoning_budget_tokens"], 4096)
+        self.assertEqual(b_m5["thinking_token_budget"], 4096)
+
+        b_m5_swarm: dict = {}
+        gateway._apply_reasoning_params(b_m5_swarm, "qwen4-m5-pro-swarm", "high", 8192)
+        self.assertEqual(b_m5_swarm["reasoning_effort"], "high")
+        self.assertEqual(b_m5_swarm["thinking_token_budget"], 8192)
+
+        b_m5_512k: dict = {}
+        gateway._apply_reasoning_params(b_m5_512k, "qwen4-m5-pro-512k", "medium", 6144)
+        self.assertEqual(b_m5_512k["reasoning_effort"], "low")
+        self.assertEqual(b_m5_512k["thinking_token_budget"], 6144)
+
+        b_m5_1m: dict = {}
+        gateway._apply_reasoning_params(b_m5_1m, "qwen4-m5-pro-1m", "medium", 8192)
+        self.assertEqual(b_m5_1m["reasoning_effort"], "low")
+        self.assertEqual(b_m5_1m["thinking_token_budget"], 8192)
+
+        b_m5_micro: dict = {}
+        gateway._apply_reasoning_params(b_m5_micro, "qwen4-m5-pro-micro", "medium", 4096)
+        self.assertEqual(b_m5_micro["reasoning_effort"], "low")
+        self.assertEqual(b_m5_micro["thinking_token_budget"], 4096)
+
+    def test_offline_direct_splash_and_mbp_1m_vision_routing(self) -> None:
+        from gvs5h_local import acp_bridge, gateway, router
+
+        cluster = gateway.parse_cluster_availability(
+            None,
+            True,
+            {"free_pct": 55, "min_free_pct": 15, "splash_ready": True},
+            gateway_offline=True,
+        )
+        self.assertFalse(cluster["rtx4090"]["available"])
+        self.assertFalse(cluster["rtx3080"]["available"])
+        self.assertFalse(cluster["ps5"]["available"])
+        self.assertTrue(cluster["m5_pro"]["available"])
+        self.assertTrue(cluster["direct_local_splash"])
+
+        # Normal single_code offline -> 2x 256K mbp-only
+        r_std = router.resolve_session_route(
+            "auto",
+            {"work_type": "single_code", "needs_125b": False, "needs_manager": False, "tooling_domain": "none", "tool_mode": "python"},
+            cluster,
+            prompt_chars=5000,
+        )
+        self.assertEqual(r_std["orchestrator_model"], "qwen4-m5-pro")
+        self.assertEqual(r_std["solve_preset"], "mbp-only")
+
+        # Large-context (>240K) offline -> 1x full-ctx + vision mbp-1m
+        r_big = router.resolve_session_route(
+            "auto",
+            {"work_type": "single_code", "needs_125b": False, "needs_manager": False, "tooling_domain": "none", "tool_mode": "python"},
+            cluster,
+            prompt_chars=300000,
+        )
+        self.assertEqual(r_big["orchestrator_model"], "qwen4-m5-pro-1m")
+        self.assertEqual(r_big["solve_preset"], "mbp-1m")
+
+        # Image prompt offline -> 1x full-ctx + vision mbp-1m
+        r_vis = router.resolve_session_route(
+            "auto",
+            {"work_type": "quick_chat", "needs_125b": False, "needs_manager": False, "tooling_domain": "none", "tool_mode": "none"},
+            cluster,
+            prompt_chars=200,
+            needs_vision=True,
+        )
+        self.assertEqual(r_vis["orchestrator_model"], "qwen4-m5-pro-1m")
+        self.assertEqual(r_vis["solve_preset"], "mbp-1m")
+
+        # Direct local Splash endpoint resolution switches profile and targets 127.0.0.1:8095
+        switched: list[str] = []
+        with (
+            mock.patch.dict("os.environ", {"GVS5H_DIRECT_SPLASH": "1"}),
+            mock.patch.object(gateway, "local_splash_api_key", return_value="local-key"),
+            mock.patch.object(gateway, "_ensure_local_splash_profile", side_effect=lambda m: switched.append(m)),
+        ):
+            url, key, req_model, is_direct = gateway._resolve_chat_endpoint("qwen4-m5-pro-1m")
+        self.assertEqual(url, "http://127.0.0.1:8095/v1/chat/completions")
+        self.assertEqual(key, "local-key")
+        self.assertEqual(req_model, "qwen4-m5-pro")
+        self.assertTrue(is_direct)
+        self.assertEqual(switched, ["qwen4-m5-pro-1m"])
+
+        # Offline direct Splash short-circuits gateway_decision without remote PS5 stall
+        with (
+            mock.patch.dict("os.environ", {"GVS5H_DIRECT_SPLASH": "1"}),
+            mock.patch.object(gateway, "local_splash_api_key", return_value="local-key"),
+            mock.patch("urllib.request.urlopen", side_effect=AssertionError("should not call remote gateway")),
+        ):
+            with self.assertRaises(RuntimeError):
+                gateway.gateway_decision("classify", {"type": "object"}, ["hi"])
+
+        # ACP preset mapping covers all 4 M5 Pro Splash profiles
+        self.assertEqual(acp_bridge.orchestrator_model_for_preset("mbp-1m"), "qwen4-m5-pro-1m")
+        self.assertEqual(acp_bridge.orchestrator_model_for_preset("mbp-only"), "qwen4-m5-pro")
+        self.assertEqual(acp_bridge.orchestrator_model_for_preset("mbp-swarm"), "qwen4-m5-pro-swarm")
+        self.assertEqual(acp_bridge.orchestrator_model_for_preset("mbp-micro"), "qwen4-m5-pro-micro")
+
+        # ACP image prompt extraction
+        txt, imgs = acp_bridge._extract_prompt_parts([
+            {"type": "text", "text": "describe this"},
+            {"type": "image", "mimeType": "image/png", "data": "AAAA"},
+        ])
+        self.assertEqual(txt, "describe this")
+        self.assertEqual(len(imgs), 1)
+        self.assertEqual(imgs[0]["image_url"]["url"], "data:image/png;base64,AAAA")
+
+        # Non-M5 nodes (4090 Basalt / 3080 Strata): unchanged
+        b_4090: dict = {}
+        gateway._apply_reasoning_params(b_4090, "qwen4-35b-a3b-swarm-32k", "medium", 8192)
+        self.assertEqual(b_4090["reasoning_effort"], "medium")
+        self.assertEqual(b_4090["reasoning_budget_tokens"], 8192)
+        self.assertNotIn("thinking_token_budget", b_4090)
 
 
 if __name__ == "__main__":

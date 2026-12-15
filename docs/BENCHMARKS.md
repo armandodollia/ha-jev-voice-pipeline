@@ -303,7 +303,7 @@ The Swift 1.5 IQ3_S build with direct NVMe parking and 64 GiB RAM measured 146 t
 
 ## Apple Silicon M5 Pro (Splash 1.8.1, 24 GiB unified RAM)
 
-Four `Qwen4-35B-A3B` candidates ran on the M5 Pro MacBook Pro (20-core GPU, 24 GiB unified RAM, macOS 26.5.2) with Splash and `incoai/Qwen4-35B-A3B-DFlash2` speculative draft (`--max-context 256K`, `--kv-format nvfp4`, `--idle-release 10m`, PLE table streaming from SSD). The initial 4-way candidate shootout ran on Splash `1.8.0` with `--max-memory 14G`. Production upgraded to **Splash `1.8.1`** with **`--max-memory 11G`** and dual-profile rapid auto-swap via `:8096` (`2x 256K` default `qwen4-m5-pro`, `4x 32K` `qwen4-m5-pro-swarm` fitting in **9.43 / 11 GiB**). The 6-task suite (`eval/bench_splash_m5.py`) covers strict `response_format: json_schema`, a thread-safe TTL cache coding bugfix (`max_tokens=900`), 2-tool typed function calling, `high` effort math reasoning, 20,132-token 5-marker needle recall, and sustained streaming decode.
+An initial 4-way `Qwen4-35B-A3B` candidate shootout ran on the M5 Pro MacBook Pro (20-core GPU, 24 GiB unified RAM, macOS 26.5.2) with Splash `1.8.0` (`--max-memory 14G`, `--max-context 256K`, `--kv-format nvfp4`, `--idle-release 10m`, `incoai/Qwen4-35B-A3B-DFlash2`). The 6-task suite (`eval/bench_splash_m5.py`) covers strict `response_format: json_schema`, a thread-safe TTL cache coding bugfix (`max_tokens=900`), 2-tool typed function calling, `high` effort math reasoning, 20,132-token 5-marker needle recall, and sustained streaming decode.
 
 | Candidate (disk size) | Experts in RAM (14G cap) | Avg decode | Sustained decode | 20K decode | 20K prefill | JSON schema | Coding (900 cap) | Tool calls | High reason | 20K recall |
 | --- | :---: | ---: | ---: | ---: | ---: | --- | --- | :---: | --- | :---: |
@@ -312,7 +312,23 @@ Four `Qwen4-35B-A3B` candidates ran on the M5 Pro MacBook Pro (20-core GPU, 24 G
 | `ThinkingCap-Qwen4-35B-A3B:IQ4_XS` (30.0 GiB) | 36% | 83.8/s | 82.0/s | 86.8/s | 2,256/s | Pass (88/s) | Truncated (hit 900) | 2/2 (51/s) | Pass (669 tok) | 5/5 |
 | `mlx-community/Qwen4-35B-A3B-3bit` Affine (23.5 GiB) | 57% | 110.9/s | 87.7/s | 112.9/s | 2,434/s | Fail (wrong risk) | 0 content (hit 900) | 0/2 | Pass (760 tok) | 5/5 |
 
-`ThinkingCap-Qwen4-35B-A3B-GGUF:IQ3_XXS` won on both speed and accuracy (5/5 real pass, only candidate to finish the coding task cleanly under the 900-token cap, +30% faster decode at 20K context than MXFP4). It runs persistently via `clients/splash-m5-serve.example.sh` behind the `qwen4-m5-pro` gateway alias so it executes concurrently with both the RTX 4090 and RTX 3080. See [splash.md](engines/splash.md) for setup.
+### Production Upgrade: `ShortThink-CodeAgent-GSQ-RCO` + 4-Profile Ladder (`13G` Cap)
+
+Production upgraded to **Splash `1.8.1`** running **`Private-AI-US/Qwen4-35B-A3B-Abliterated-ShortThink-CodeAgent-GSQ-RCO-GGUF`** (`--max-memory 13G`, `--kv-format nvfp4`, `--idle-release 10m`, `--offline`, LaunchAgent `ThrottleInterval=2`) with reasoning-effort (`medium` -> `low`) and `thinking_token_budget` fixes in both `gateway.py` and `gvs5h-local`. Thinking dropped to 64 to 78 chars on coding tasks and 172 chars on ARM32 security audits (zero refusals), tool turns ran at **93 to 117.5 tok/s**, and `run_python` flipped from +6% ptok / +51% ctok (stock Qwen4) to **-30.0% ptok / -17.8% ctok** vs `standard`.
+
+Live 6-task wave concurrency sweep under `--max-memory 13G`:
+
+| Profile / Config | Slots x context | Vision | Routed experts | Resident KV | Swap s | 6-task wave wall / agg tok/s | Status |
+|---|---|---|---:|---:|---:|---|---|
+| **`1m`** (`qwen4-m5-pro-1m`) | `1x 1,048,576` (`auto`) | **ON** (902 MiB) | 33% | 294,897 (spills to 1M) | 4.66 s | 1.32 s PNG vision test | Active top tier |
+| **`256k`** (`qwen4-m5-pro`) | `2x 262,144` | OFF | **43%** | 172,017 | 4.55 s | 93 to 117.5 tok/s tool turns | Active default |
+| **`swarm`** (`qwen4-m5-pro-swarm`) | `4x 65,536` | OFF | **43%** | 147,441 | 7.14 s | **20.14 s / 91.5 tok/s** (warm) | **Active swarm default** |
+| **`micro`** (`qwen4-m5-pro-micro`) | `5x 32,768` (`--ple-memory 256M --expert-memory 4900M`) | OFF | 39 to 42% | **286,720** (0 spill) | 5.68 s | 18.54 to 23.69 s / 77.3 to 87.9 tok/s | Active standalone (`mbp-micro`) |
+| `6x 16K` (tested) | `6x 16,384` | OFF | 35% | resident | - | 26.83 s / 74.2 tok/s | Rejected (expert eviction) |
+| `7x 16K` (tested) | `7x 16,384` | OFF | 33% | resident | - | 33.90 s / 59.5 tok/s | Rejected (expert eviction) |
+| `6x 32K` (tested) | `6x 32,768` | OFF | 38% | resident | - | 44.43 s / 42.1 tok/s | Rejected (slot contention) |
+
+See [splash.md](engines/splash.md) for setup, scripts, and offline direct-local Splash mode.
 
 ## Multi-Machine Swarm & 6-Slot 4090 Batching
 
@@ -355,13 +371,13 @@ Real multi-page web app mapping progression (YOLO + Test mode):
 
 ### 4. 20-Arm Cluster, PS5 Decisions, and Control-Plane Voice
 
-Upgrading the stack to an always-on Linux/Steam Deck control plane, dedicated PS5 `PS5LM` decision node, Splash `1.8.1` (`11G` dual-profile), and RTX 3080 Strata `0.1.75.2` (3-profile) unlocked 20 concurrent local Qwen4 arms (`cascade-20` / `swarm-20`) alongside 16-arm 32K (`cascade-16`) and 8-arm 256K (`cascade-8`) autoscaling:
+Upgrading the stack to an always-on Linux/Steam Deck control plane, dedicated PS5 `PS5LM` decision node, Splash `1.8.1` (`13G` 4-profile `ShortThink-CodeAgent`), and RTX 3080 Strata `0.1.75.2` (3-profile) unlocked 20 concurrent local Qwen4 arms (`cascade-20` / `swarm-20`) alongside 16-arm 32K/64K (`cascade-16`) and 8-arm 256K (`cascade-8`) autoscaling:
 
 | Component / Profile | Machine & Engine | Verified Measurement |
 | --- | --- | --- |
 | `qwen4-35b-a3b-swarm-32k` (`8x 32K`) | RTX 4090, `basalt_ada` 0.5.7 | **138 tok/s** decode at **100% cache hit**, `idle-unload: 600` |
 | `qwen3.8-flash-next` (`125B`, `256K`) | RTX 4090, `basalt_ada` 0.5.7 | **125.4 tok/s** decode at 256K context with direct NVMe parking |
 | `qwen4-3080-micro` (`8x 16K`) | RTX 3080 10 GiB, Strata `0.1.75.2` | **3.19 GiB** expert cache in VRAM, DFlash2 + CPU vision + cyber cvec `project:12-29`, ~12.6 s profile swap |
-| `qwen4-m5-pro-swarm` (`4x 32K`) | Apple M5 Pro 24 GiB, Splash `1.8.1` | **9.43 / 11 GiB** unified memory under load, rapid auto-swap via `:8096` (~3 to 5 s) |
+| `qwen4-m5-pro-swarm` (`4x 64K`) & `-micro` (`5x 32K`) & `-1m` (`1x 1M + vision`) | Apple M5 Pro 24 GiB, Splash `1.8.1` (`13G` cap) | **91.5 tok/s** warm agg on `4x 64K` (43% experts), **87.9 tok/s** peak on `5x 32K` (287K resident KV), **1.32 s** vision on `1m`, **4.6 to 7.1 s** swaps via `:8096` |
 | Dedicated HA `/v1/decision` (`decision_seqs=64`) | PlayStation 5, `PS5LM` (`Gemma 4 E4B QAT`) | **143/143** HA voice eval pass, **341 ms** median, 0 fallback actions |
 | Control-plane Wyoming Whisper + Piper | Steam Deck (Linux) | **715 ms** E2E voice pipeline latency, independent of desktop gaming sessions |

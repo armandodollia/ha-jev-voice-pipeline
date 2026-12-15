@@ -1,78 +1,59 @@
 # gvs5h-local
 
-Local multi-machine GVS5H auto orchestrator exposed as an MCP server (`gvs5h-mcp`), CLI (`gvs5h-solve`, `gvs5h-batch`, `gvs5h-presets`), and native T3 Code ACP provider (`gvs5h-acp`) for T3 Code, Claude, Codex, OpenCode, and Hermes.
+Local multi-machine GVS5H fresh-context solver exposed as an MCP server (`gvs5h-mcp`) and CLI (`gvs5h-solve`, `gvs5h-batch`, `gvs5h-presets`) for T3 Code, Claude, Codex, OpenCode, and Hermes.
 
-It runs fresh-context manager/worker loops and tool-calling COW worker sandboxes against your home gateway (RTX 4090 Basalt `0.5.7` + Apple M5 Pro Splash `1.8.1` + RTX 3080 Strata `0.1.75.2` + PS5 `PS5LM` `jev-decision` with 4090 fallback) with deterministic local `verify_cmd` execution, per-role `reasoning_budget_tokens`, `x-session-id` slot spreading, instant cancel/steering (<500 ms), PS5 `tooling_domain` discovery, and resumable batch checkpoints.
-
-## Configuration
-
-Set the gateway URL and API key via environment variables (or edit `presets.json` / point `GVS5H_PRESETS_FILE` to a custom file):
-
-- `GVS5H_GATEWAY_URL` (or `GVS5H_GATEWAY_BASE`): defaults to `default_gateway_base` in `presets.json` (`https://llm-api.your-tailnet.ts.net/v1`)
-- `GVS5H_GATEWAY_KEY` or `GVS5H_GATEWAY_KEY_FILE`: defaults to `~/.config/opencode/home-gateway.key`
-- `GVS5H_WORKER_TOOLS`: `auto` by default. PS5 `tool_mode` picks `none` (single-shot, unlocks 20-arm `cascade-20` on `<= 20K` char prompts), `python` (`run_python`), or `standard` (6-tool loop) inside an isolated COW sandbox. Set `0`, `standard`, or `python` to force a mode. See [the benchmarks](../docs/benchmarks-programmatic-tools.md)
-
-Install in editable mode:
-
-```bash
-pip install -e ./gvs5h-local
-```
+It runs fresh-context manager/worker loops against your home gateway (RTX 4090 Basalt + Apple M5 Pro Splash + RTX 3080 Strata `qwen4-3080` + PS5 `jev-decision` with 4090 fallback) with local `verify_cmd` execution, per-role `reasoning_budget_tokens`, `x-session-id` slot spreading, and resumable batch checkpoints.
 
 ## Live Gateway Models
 
-- **RTX 4090 (Basalt `0.5.7`):** `qwen4-35b-a3b` (`home`, 2x 512K / 1M ctx, 20m idle unload, cyber cvec `project:12-29`), `qwen4-35b-a3b-swarm` (6x 256K, 10m idle unload), `qwen4-35b-a3b-swarm-32k` (8x 32K, 10m idle unload), `qwen4-35b-a3b-micro` (8x 16K, 10m idle unload), `qwen3.8-flash-next` (125B, 256K ctx, 10m idle unload), plus `-uncensored` refusal-cvec aliases and `qwen4-cleanup`.
-- **Apple M5 Pro (Splash `1.8.1`, dual-mode auto-swap via `:8096`):** `qwen4-m5-pro` (2x 256K, 11G cap, 10m idle release) and `qwen4-m5-pro-swarm` (4x 32K, rapid auto-swap on demand).
-- **RTX 3080 (Strata `0.1.75.2`, 3-mode auto-swap):** `qwen4-3080` (2x 64K), `qwen4-3080-swarm` (4x 32K), and `qwen4-3080-micro` (8x 16K), all with ThinkingCap Qwen4 35B-A3B `IQ3_XXS`, DFlash2, CPU vision, cyber cvec `project:12-29`, 10m idle unload, and game auto-offload.
-- **PS5 (`PS5LM` via control-plane router):** `jev-decision` (4K ctx, `decision_seqs=64`, `/v1/decision` gate with 4090 fallback).
+- **RTX 4090 (Basalt `0.5.7`):** `qwen4-35b-a3b` (1M ctx, 2x 512K, cyber cvec), `qwen4-35b-a3b-swarm` (256K ctx, 6x, cyber cvec), `qwen4-35b-a3b-swarm-32k` (32K ctx, 8x, cyber cvec), `qwen3.8-flash-next` (256K ctx, 125B, 1x, cyber cvec), plus `-uncensored` refusal-cvec aliases and `qwen4-cleanup`.
+- **Apple M5 Pro (Splash `1.8.1`, 13 GiB cap, 4-mode auto-swap via `:8096`, `--idle-release 10m`, `--offline`):** `Private-AI-US/Qwen4-35B-A3B-Abliterated-ShortThink-CodeAgent-GSQ-RCO-GGUF` (short-think, abliterated, DFlash2):
+  - `qwen4-m5-pro-1m` (alias `qwen4-m5-pro-512k`): **1x full 1M ctx + vision ON** (BF16 `mmproj`, only tier with vision loaded).
+  - `qwen4-m5-pro` (default): **2x 256K ctx**, text-only (`--language-only`).
+  - `qwen4-m5-pro-swarm`: **4x 64K ctx**, text-only, used in `cascade-20`, `swarm-20`, `cascade-16`, `swarm-16`, and `mbp-swarm`.
+  - `qwen4-m5-pro-micro`: **5x 32K ctx**, text-only (287K resident KV, zero KV spill), used in `mbp-micro`.
+- **RTX 3080 (Strata `0.1.75.2`, 3-mode auto-swap):** `qwen4-3080` (64K ctx, 2x), `qwen4-3080-swarm` (32K ctx, 4x), `qwen4-3080-micro` (16K ctx, 8x) — ThinkingCap Qwen4 35B-A3B `IQ3_XXS`, cyber cvec `project:12-29`, DFlash2, CPU vision (`gemma-3080` kept as legacy alias).
+- **PS5 (`PS5LM` via HomeRouter):** `jev-decision` (4K ctx, `/v1/decision` gate with 4090 fallback).
 
-## Modes and Presets (`presets.json`)
+## Presets (`presets.json`)
 
-### Primary Modes (`auto` and `daily`)
+Edit `presets.json` (or point `GVS5H_PRESETS_FILE` to a custom file) to tune routes, token budgets, or default presets without reinstalling.
 
-- **`auto` (default):** PS5 smart cluster router with automatic gaming and low-RAM offload.
-  - Single tasks (`gvs5h_solve`): routes everyday verified fixes to `home-race`, unverified or `> 64K` tasks to `home-split`, and hard crypto, reverse-engineering, or algorithmic tasks to `apex-cascade` (256K 125B + 4-slot fast race).
-  - Batches (`gvs5h_batch`): 3-tier context autoscaling across `cascade-20` (20 arms when PS5 picks `tool_mode=none` or `GVS5H_WORKER_TOOLS=0` is set, and prompt + context `<= 20K` chars), `cascade-16` (16 arms when `<= 56K` chars), and `cascade-8` (8x 256K above `56K` chars).
-- **`daily`:** Hermes-safe, PC-friendly mode. Never swaps the 4090 off `home`, caps itself to at most 1 of the 2 `home` slots so Hermes always has a free slot, and pushes parallel exploration to `2x M5 Pro + 2x 3080 (64K)`.
+- `cascade-20` / `swarm-20`: 8x 4090 32K + 4x M5 Pro 64K + 8x 3080 16K (20 concurrent arms, auto-selected when `tool_mode=none` and prompt + context <= 20K chars)
+- `cascade-16` / `swarm-16`: 8x 4090 32K + 4x M5 Pro 64K + 4x 3080 32K (16 concurrent arms)
+- `swarm-12` / `cascade-12` (legacy 12-slot): 6x 4090 256K + 2x M5 Pro 256K + 4x 3080 32K
+- `swarm-8` / `cascade-8`: 6x 4090 256K + 2x M5 Pro 256K (8x 256K/slot workers; omits 3080 primary workers, still uses `qwen4-3080` for cutoffs)
+- `swarm-parallel`: 3x parallel fresh-perspective workers per round on 4090 swarm (256K/slot) + `qwen4-3080` cutoff
+- `apex-single` / `apex-multi` / `apex-cascade` / `apex-het`: 125B `qwen3.8-flash-next` (256K/slot) on 4090 for peak accuracy (+ `qwen4-3080` cutoff)
+- `daily` / `home-race` / `home-split` / `home-1m` / `home-cascade`: zero-swap daily drivers on 4090 `home` (2x 512K) + 2x M5 Pro (256K) + 2x 3080 (64K)
+- `mbp-1m` (1x up to 1M + vision) / `mbp-only` (2x 256K) / `mbp-swarm` (4x 64K) / `mbp-micro` (5x 32K) / `3080-only` (2x 64K) / `3080-swarm` (4x 32K) / `3080-micro` (8x 16K): standalone zero-4090 pools
 
-### Explicit Batch and Escalation Presets
+## Offline / Away-from-Home Mode (Direct Local Splash)
 
-- `cascade-20` / `swarm-20`: 20 concurrent arms (`8x 4090 32K + 4x M5 Pro 32K + 8x 3080 16K`) for compact single-shot batches (`tool_mode=none` or `GVS5H_WORKER_TOOLS=0`)
-- `cascade-16` / `swarm-16`: 16 concurrent arms (`8x 4090 32K + 4x M5 Pro 32K + 4x 3080 32K`) for `<= 32K`/slot tasks
-- `cascade-12` / `swarm-12`: 12 concurrent arms (`6x 4090 256K + 2x M5 Pro 256K + 4x 3080 32K`)
-- `cascade-8` / `swarm-8`: 8x 256K arms (`6x 4090 256K + 2x M5 Pro 256K`, `qwen4-3080` cutoff) for `> 32K`/slot tasks
-- `apex-cascade` / `apex-single` / `apex-multi` / `apex-het`: 125B `qwen3.8-flash-next` (256K/slot) on 4090 for peak accuracy
-- `home-race` / `home-split` / `home-1m` / `home-cascade`: zero-swap pools on 4090 `home` (2x 512K) + M5 Pro + 3080
-- `swarm-parallel`: 3 parallel fresh-perspective workers per round on 4090 swarm without weight swaps
-- `mbp-only` / `mbp-swarm` / `3080-only` / `3080-swarm` / `3080-micro`: single-machine pools with zero 4090 usage
+When your MacBook Pro is away from home and the home gateway is unreachable (or when `GVS5H_DIRECT_SPLASH=1` / `GVS5H_OFFLINE=1` is set), `gvs5h-local` and `gvs5h-acp` automatically fall back to local Splash on `http://127.0.0.1:8095/v1` and the local profile controller on `http://127.0.0.1:8096/switch`, short-circuiting PS5 `jev-decision` with zero timeout stalls. Prompts above 240K chars or containing images automatically switch Splash to `1m` (`qwen4-m5-pro-1m`, full 1M context + vision ON).
 
-## CLI Usage
+## CLI usage
 
 ```bash
 gvs5h-presets
-gvs5h-solve --preset auto --workdir /path/to/repo \
+gvs5h-solve --preset swarm-12 --workdir /path/to/repo \
   --task "Implement foo" \
   --output-file src/foo.py \
   --context-file src/bar.py:1-120 \
   --verify-cmd "pytest tests/test_foo.py"
-gvs5h-batch tasks.jsonl --preset auto --workdir /path/to/repo --checkpoint progress.jsonl
+gvs5h-batch tasks.jsonl --preset swarm-12 --workdir /path/to/repo --checkpoint progress.jsonl
 ```
 
-## T3 Code Integration (MCP + Native ACP)
+## T3 Code Native ACP Provider (`gvs5h-acp`)
 
-See [../clients/t3-code-gvs5h.example.json](../clients/t3-code-gvs5h.example.json) for registering both `gvs5h-mcp` (MCP server) and `gvs5h-acp` (native T3 Code ACP provider with the 2-mode `auto` / `daily` dropdown, workspace tools, live progress streaming, and instant steering/cancel).
+`gvs5h-acp` (`python -m gvs5h_local.acp_bridge`) exposes the local 4-machine GVS5H Apex/Swarm orchestrator directly as a native T3 Code `acpRegistry` provider (`GVS5H Local (Apex / Swarm)`) with zero cloud models.
+
+- **Default preset:** `auto` (PS5 smart cluster router across 4090, M5 Pro, and 3080, with `daily` as the Hermes-safe zero-swap option and automatic offline fallback to local M5 Pro Splash when away from home).
+- **Zero-swap outer orchestrator:** automatically pairs each preset with its matching primary model (`apex-*` -> `qwen3.8-flash-next`, `swarm-*`/`cascade-*` -> `qwen4-35b-a3b-swarm`, `home-*` -> `qwen4-35b-a3b`, `mbp-1m` -> `qwen4-m5-pro-1m`, `mbp-only` -> `qwen4-m5-pro`, `mbp-swarm` -> `qwen4-m5-pro-swarm`, `mbp-micro` -> `qwen4-m5-pro-micro`, `3080-only` -> `qwen4-3080`).
+- **Workspace tools + vision + live streaming:** `list_files`, `search_text`, `read_file`, `run_command`, `cluster_status`, `triage_task`, `gvs5h_solve`, `gvs5h_batch`, and native ACP image prompt blocks (`promptCapabilities.image = true`), with live solver progress streamed to ACP thought/tool updates and sessions persisted under `~/.local/state/gvs5h-local/acp_sessions/`.
 
 Quick health check:
 
 ```bash
 gvs5h-acp --check
-```
-
-## Agent Skills
-
-Canonical agent skills for `gvs5h-local`, local GPU batch orchestration, hybrid local GPU + cloud shard runs, and REA/Ghidra embedded firmware mapping live at [../skills/](../skills/).
-
-## Running Tests
-
-```bash
-python -m unittest discover -s gvs5h-local/tests -v
 ```

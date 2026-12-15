@@ -116,11 +116,9 @@ _KEY_LOCK = threading.Lock()
 
 def gateway_base_url() -> str:
     cfg = load_config()
-    return (
-        os.environ.get("GVS5H_GATEWAY_URL")
-        or os.environ.get("GVS5H_GATEWAY_BASE")
-        or os.environ.get("ESCALATION_GATEWAY_BASE")
-        or cfg.get("default_gateway_base", "")
+    return os.environ.get(
+        "GVS5H_GATEWAY_BASE",
+        os.environ.get("ESCALATION_GATEWAY_BASE", cfg.get("default_gateway_base", "")),
     ).rstrip("/")
 
 
@@ -336,6 +334,8 @@ def parse_cluster_availability(
     monitor_state: dict[str, Any] | None,
     mac_ok: bool,
     mac_info: dict[str, Any],
+    *,
+    gateway_offline: bool = False,
 ) -> dict[str, Any]:
     """Normalize live cluster node availability from /monitor/state + Mac memory_pressure."""
     nodes = (monitor_state.get("nodes") or {}) if isinstance(monitor_state, dict) else {}
@@ -343,7 +343,15 @@ def parse_cluster_availability(
 
     # --- RTX 4090 (Basalt) ---
     n4090 = nodes.get("rtx4090") if isinstance(nodes.get("rtx4090"), dict) else {}
-    if not monitor_state:
+    if gateway_offline:
+        r4090 = {
+            "available": False,
+            "gaming": False,
+            "state": "offline",
+            "wakeable": False,
+            "active_model": None,
+        }
+    elif not monitor_state:
         r4090 = {
             "available": True,
             "gaming": False,
@@ -384,7 +392,15 @@ def parse_cluster_availability(
 
     # --- RTX 3080 (Strata) ---
     n3080 = nodes.get("rtx3080") if isinstance(nodes.get("rtx3080"), dict) else {}
-    if not monitor_state:
+    if gateway_offline:
+        r3080 = {
+            "available": False,
+            "gaming": False,
+            "state": "offline",
+            "wakeable": False,
+            "active_model": None,
+        }
+    elif not monitor_state:
         r3080 = {
             "available": True,
             "gaming": False,
@@ -432,7 +448,10 @@ def parse_cluster_availability(
 
     # --- PS5 (PS5LM jev-decision) ---
     nps5 = nodes.get("ps5") if isinstance(nodes.get("ps5"), dict) else {}
-    ps5_avail = True if not nps5 else (nps5.get("online") is not False and str(nps5.get("state") or "").lower() != "offline")
+    if gateway_offline:
+        ps5_avail = False
+    else:
+        ps5_avail = True if not nps5 else (nps5.get("online") is not False and str(nps5.get("state") or "").lower() != "offline")
     ps5 = {
         "available": bool(ps5_avail),
         "state": "available" if ps5_avail else "offline",
@@ -444,17 +463,162 @@ def parse_cluster_availability(
         "m5_pro": m5,
         "ps5": ps5,
         "monitor_ok": monitor_state is not None,
+        "direct_local_splash": bool(gateway_offline and mac_ok),
     }
+
+
+_HOME_GATEWAY_OFFLINE_UNTIL: float = 0.0
+_LOCAL_SPLASH_SWITCH_LOCK = threading.Lock()
+_M5_SPLASH_MODELS = frozenset(
+    {"qwen4-m5-pro", "qwen4-m5-pro-1m", "qwen4-m5-pro-512k", "qwen4-m5-pro-swarm", "qwen4-m5-pro-micro"}
+)
+_M5_PROFILE_FOR_MODEL: dict[str, str] = {
+    "qwen4-m5-pro": "256k",
+    "qwen4-m5-pro-1m": "1m",
+    "qwen4-m5-pro-512k": "1m",
+    "qwen4-m5-pro-swarm": "swarm",
+    "qwen4-m5-pro-micro": "micro",
+}
+
+
+def direct_splash_forced() -> bool:
+    for var in ("GVS5H_DIRECT_SPLASH", "GVS5H_OFFLINE"):
+        if os.environ.get(var, "").strip().lower() in ("1", "true", "yes", "on"):
+            return True
+    return False
+
+
+def local_splash_base_url() -> str:
+    return os.environ.get("GVS5H_LOCAL_SPLASH_URL", "http://127.0.0.1:8095").rstrip("/")
+
+
+def local_splash_control_url() -> str:
+    return os.environ.get("GVS5H_LOCAL_SPLASH_CONTROL_URL", "http://127.0.0.1:8096").rstrip("/")
+
+
+def local_splash_api_key() -> str | None:
+    env_key = os.environ.get("SPLASH_API_KEY", "").strip()
+    if env_key:
+        return env_key
+    key_path = os.path.expanduser(os.environ.get("GVS5H_LOCAL_SPLASH_KEY_FILE", "~/.config/splash/api.key"))
+    if not os.path.exists(key_path):
+        return None
+    try:
+        with open(key_path, "r", encoding="utf-8") as f:
+            k = f.read().strip()
+        return k or None
+    except OSError:
+        return None
+
+
+def _local_splash_reachable() -> bool:
+    for probe in (f"{local_splash_base_url()}/health", f"{local_splash_control_url()}/health"):
+        try:
+            with urllib.request.urlopen(probe, timeout=1.5) as resp:
+                if resp.status == 200:
+                    return True
+        except Exception:
+            continue
+    return False
+
+
+def _ensure_local_splash_profile(model: str, timeout: int = 80) -> None:
+    target = _M5_PROFILE_FOR_MODEL.get((model or "").strip(), "256k")
+    skey = local_splash_api_key()
+    if not skey:
+        return
+    ctrl = local_splash_control_url()
+    with _LOCAL_SPLASH_SWITCH_LOCK:
+        try:
+            req = urllib.request.Request(
+                f"{ctrl}/profile",
+                headers={"Authorization": f"Bearer {skey}"},
+            )
+            with urllib.request.urlopen(req, timeout=3) as resp:
+                if resp.status == 200:
+                    data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    if data.get("profile") == target:
+                        return
+        except Exception:
+            pass
+        try:
+            req = urllib.request.Request(
+                f"{ctrl}/switch",
+                data=json.dumps({"profile": target}).encode("utf-8"),
+                headers={
+                    "Authorization": f"Bearer {skey}",
+                    "Content-Type": "application/json",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                resp.read()
+        except Exception:
+            pass
+
+
+def _use_direct_local_splash() -> bool:
+    if direct_splash_forced():
+        return local_splash_api_key() is not None
+    if time.monotonic() < _HOME_GATEWAY_OFFLINE_UNTIL:
+        return local_splash_api_key() is not None
+    return False
+
+
+def _resolve_chat_endpoint(model: str) -> tuple[str, str, str, bool]:
+    """Return (url, api_key, backend_model, is_direct_local_splash)."""
+    if _use_direct_local_splash():
+        skey = local_splash_api_key()
+        if skey:
+            _ensure_local_splash_profile(model)
+            return f"{local_splash_base_url()}/v1/chat/completions", skey, "qwen4-m5-pro", True
+    return f"{gateway_base_url()}/chat/completions", gateway_api_key(), model, False
 
 
 def fetch_cluster_availability(
     min_mac_free_pct: int | None = None,
     timeout: int = 4,
 ) -> dict[str, Any]:
-    """Poll /monitor/state + local Mac memory_pressure to determine available cluster GPUs."""
+    """Poll /monitor/state + local Mac memory_pressure; auto-detect offline direct-local Splash."""
+    global _HOME_GATEWAY_OFFLINE_UNTIL
     mac_ok, mac_info = check_mac_resources(min_mac_free_pct)
+    if direct_splash_forced():
+        _HOME_GATEWAY_OFFLINE_UNTIL = time.monotonic() + 30.0
+        return parse_cluster_availability(None, mac_ok, mac_info, gateway_offline=True)
     mon = fetch_monitor_state(timeout=timeout)
+    if mon is not None:
+        _HOME_GATEWAY_OFFLINE_UNTIL = 0.0
+        return parse_cluster_availability(mon, mac_ok, mac_info)
+    # Home monitor unreachable: check whether home gateway itself is down while local Splash is up.
+    if mac_ok and (mac_info.get("splash_ready") or _local_splash_reachable()):
+        gw = check_gateway_health(timeout=min(2, max(1, timeout)))
+        if not gw.get("healthy"):
+            _HOME_GATEWAY_OFFLINE_UNTIL = time.monotonic() + 15.0
+            return parse_cluster_availability(None, mac_ok, mac_info, gateway_offline=True)
     return parse_cluster_availability(mon, mac_ok, mac_info)
+
+
+def _apply_reasoning_params(
+    body: dict[str, Any],
+    model: str,
+    reasoning_effort: str | None,
+    reasoning_budget_tokens: int | None,
+) -> None:
+    """Attach reasoning_effort and thinking-budget fields, adapting for Splash 1.8.1 on M5 Pro.
+
+    Splash 1.8.1 aliases Qwen4 'medium' -> 'high' (because Qwen4's chat template only defines
+    low/high/xhigh) and ignores 'reasoning_budget_tokens' (it reads 'thinking_token_budget').
+    """
+    is_m5 = (model or "").strip() in _M5_SPLASH_MODELS
+    if reasoning_effort:
+        eff = reasoning_effort.strip()
+        if is_m5 and eff.lower() == "medium":
+            eff = "low"
+        body["reasoning_effort"] = eff
+    if reasoning_budget_tokens is not None and int(reasoning_budget_tokens) > 0:
+        rb = int(reasoning_budget_tokens)
+        body["reasoning_budget_tokens"] = rb
+        if is_m5:
+            body["thinking_token_budget"] = rb
 
 
 def gateway_chat(
@@ -479,20 +643,7 @@ def gateway_chat(
             meta["cancelled"] = True
             meta["finish_reason"] = "cancelled"
         return ""
-    api_key = gateway_api_key()
-    url = f"{gateway_base_url()}/chat/completions"
     cur_max = safe_max_tokens(model, messages, role_cap=max_tokens)
-
-    req_headers = {
-        "Content-Type": "application/json",
-        "Accept": "text/event-stream",
-        "Authorization": f"Bearer {api_key}",
-        "User-Agent": "gvs5h-local/0.1",
-    }
-    if headers:
-        for k, v in headers.items():
-            if v is not None:
-                req_headers[str(k)] = str(v)
 
     last_text = ""
     attempts_limit = max(1, min(3, int(attempts)))
@@ -505,18 +656,28 @@ def gateway_chat(
                 meta["cancelled"] = True
                 meta["finish_reason"] = "cancelled"
             return ""
+        url, api_key, req_model, is_direct = _resolve_chat_endpoint(model)
+        req_headers = {
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream",
+            "Authorization": f"Bearer {api_key}",
+            "User-Agent": "gvs5h-local/0.1",
+        }
+        if headers:
+            for k, v in headers.items():
+                if v is not None:
+                    req_headers[str(k)] = str(v)
         body: dict[str, Any] = {
-            "model": model,
+            "model": req_model,
             "messages": req_messages,
             "temperature": temperature,
             "stream": True,
             "stream_options": {"include_usage": True},
             "max_tokens": cur_max,
         }
-        if reasoning_effort:
-            body["reasoning_effort"] = reasoning_effort
-        if reasoning_budget_tokens is not None and int(reasoning_budget_tokens) > 0:
-            body["reasoning_budget_tokens"] = int(reasoning_budget_tokens)
+        _apply_reasoning_params(body, "qwen4-m5-pro" if is_direct else model, reasoning_effort, reasoning_budget_tokens)
+        if is_direct:
+            body.pop("reasoning_budget_tokens", None)
         if use_response_format is not None:
             body["response_format"] = use_response_format
 
@@ -627,6 +788,16 @@ def gateway_chat(
                     "attempt": attempt + 1,
                     "why": f"{type(e).__name__}: {str(e)[:200]}",
                 })
+            if (
+                not is_direct
+                and isinstance(e, (urllib.error.URLError, TimeoutError, OSError))
+                and local_splash_api_key() is not None
+                and _local_splash_reachable()
+                and attempt + 1 < attempts_limit
+            ):
+                global _HOME_GATEWAY_OFFLINE_UNTIL
+                _HOME_GATEWAY_OFFLINE_UNTIL = time.monotonic() + 15.0
+                continue
             if attempt + 1 < attempts_limit:
                 if _sleep_cancellable(2.0 * (attempt + 1), cancel_event):
                     if meta is not None:
@@ -719,20 +890,7 @@ def gateway_chat_stream(
     attempts: int = 2,
 ) -> dict[str, Any]:
     """SSE streaming call to the home gateway supporting OpenAI tools, reasoning_content, and live callbacks."""
-    api_key = gateway_api_key()
-    url = f"{gateway_base_url()}/chat/completions"
     cur_max = safe_max_tokens(model, messages, role_cap=max_tokens, tools=tools)
-
-    req_headers = {
-        "Content-Type": "application/json",
-        "Accept": "text/event-stream",
-        "Authorization": f"Bearer {api_key}",
-        "User-Agent": "gvs5h-local-acp/0.1",
-    }
-    if headers:
-        for k, v in headers.items():
-            if v is not None:
-                req_headers[str(k)] = str(v)
 
     attempts_limit = max(1, min(3, int(attempts)))
     last_err: Exception | None = None
@@ -751,8 +909,20 @@ def gateway_chat_stream(
                 "ttft_s": 0.0,
             }
 
+        url, api_key, req_model, is_direct = _resolve_chat_endpoint(model)
+        req_headers = {
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream",
+            "Authorization": f"Bearer {api_key}",
+            "User-Agent": "gvs5h-local-acp/0.1",
+        }
+        if headers:
+            for k, v in headers.items():
+                if v is not None:
+                    req_headers[str(k)] = str(v)
+
         body: dict[str, Any] = {
-            "model": model,
+            "model": req_model,
             "messages": messages,
             "temperature": temperature,
             "stream": True,
@@ -762,10 +932,9 @@ def gateway_chat_stream(
         if tools:
             body["tools"] = tools
             body["tool_choice"] = tool_choice if tool_choice is not None else "auto"
-        if reasoning_effort:
-            body["reasoning_effort"] = reasoning_effort
-        if reasoning_budget_tokens is not None and int(reasoning_budget_tokens) > 0:
-            body["reasoning_budget_tokens"] = int(reasoning_budget_tokens)
+        _apply_reasoning_params(body, "qwen4-m5-pro" if is_direct else model, reasoning_effort, reasoning_budget_tokens)
+        if is_direct:
+            body.pop("reasoning_budget_tokens", None)
 
         req = urllib.request.Request(
             url,
@@ -925,6 +1094,17 @@ def gateway_chat_stream(
                 cancelled = True
             else:
                 last_err = e
+                if (
+                    not emitted_any
+                    and not is_direct
+                    and isinstance(e, (urllib.error.URLError, TimeoutError, OSError))
+                    and local_splash_api_key() is not None
+                    and _local_splash_reachable()
+                    and attempt + 1 < attempts_limit
+                ):
+                    global _HOME_GATEWAY_OFFLINE_UNTIL
+                    _HOME_GATEWAY_OFFLINE_UNTIL = time.monotonic() + 15.0
+                    continue
                 if emitted_any or attempt + 1 >= attempts_limit:
                     raise
                 if _sleep_cancellable(2.0 * (attempt + 1), cancel_event):
@@ -971,6 +1151,8 @@ def gateway_decision(
     meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Call POST /v1/decision on the home gateway for fast structured gating (PS5 jev-decision, 4090 fallback)."""
+    if _use_direct_local_splash():
+        raise RuntimeError("home gateway offline (direct local Splash mode)")
     api_key = gateway_api_key()
     url = f"{gateway_base_url()}/decision"
     req_headers = {

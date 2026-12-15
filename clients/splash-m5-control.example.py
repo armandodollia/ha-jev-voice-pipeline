@@ -60,8 +60,12 @@ def _probe_splash() -> dict:
     )
     active = data.get("active_requests")
     slots_active = len(active) if isinstance(active, list) else int(data.get("slots_active") or 0)
-    if slots_total >= 4 or (0 < max_ctx <= 32768):
+    if slots_total >= 5 or (0 < max_ctx <= 32768):
+        profile = "micro"
+    elif slots_total >= 4 or (0 < max_ctx <= 65536):
         profile = "swarm"
+    elif slots_total == 1 or max_ctx >= 524288:
+        profile = "1m"
     elif slots_total > 0:
         profile = "256k"
     else:
@@ -114,8 +118,10 @@ class ControlHandler(http.server.BaseHTTPRequestHandler):
             self._send(400, {"ok": False, "error": "invalid_json"})
             return
         target = str(data.get("profile") or "").strip().lower()
-        if target not in ("256k", "swarm"):
-            self._send(400, {"ok": False, "error": "invalid_profile", "allowed": ["256k", "swarm"]})
+        if target in ("512k", "full"):
+            target = "1m"
+        if target not in ("256k", "1m", "swarm", "micro"):
+            self._send(400, {"ok": False, "error": "invalid_profile", "allowed": ["256k", "1m", "swarm", "micro"]})
             return
 
         t0 = time.monotonic()

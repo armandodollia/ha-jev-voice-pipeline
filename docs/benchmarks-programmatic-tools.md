@@ -2,7 +2,7 @@
 
 [README](../README.md) · [All benchmarks](BENCHMARKS.md) · [gvs5h-local](../gvs5h-local/README.md)
 
-Live runs comparing three `gvs5h-local` worker execution modes on Qwen4 35B-A3B. `run_python` wins on multi-step and high-fanout work on the RTX 4090 and RTX 3080. No tools wins on self-contained prompts. The Apple M5 Pro is mixed, so `auto` routes it by task type.
+Live runs comparing three `gvs5h-local` worker execution modes on Qwen4 35B-A3B. `run_python` wins on multi-step workspace tasks and high-fanout work across all three short-think Qwen4 nodes (RTX 4090, RTX 3080, and Apple M5 Pro after upgrading M5 Pro from stock Qwen4 to `ShortThink-CodeAgent-GSQ-RCO-GGUF`). No tools wins on self-contained prompts.
 
 ## Overview and architecture
 
@@ -10,7 +10,7 @@ Live runs comparing three `gvs5h-local` worker execution modes on Qwen4 35B-A3B.
 |---|---|---|
 | RTX 4090 | Basalt | `ThinkingCap-Qwen4-35B-A3B` IQ4_XS + MTP |
 | RTX 3080 | Strata | `ThinkingCap-Qwen4-35B-A3B` IQ3_XXS + DFlash2 |
-| Apple M5 Pro | Splash `1.8.1` | stock Qwen4 35B-A3B |
+| Apple M5 Pro | Splash `1.8.1` | Initially stock Qwen4 35B-A3B (Suite A/C baseline), upgraded to `ShortThink-CodeAgent-GSQ-RCO-GGUF` (follow-up below) |
 
 | Mode | Setting | What the worker gets |
 |---|---|---|
@@ -43,7 +43,18 @@ In the tables below, "ptok" means prompt tokens and "comp tok" means completion 
 | M5 Pro | `standard` | 5/5 | 25 | 31 | 5,786 | 63,983 | 4,671 | 210.3 s |
 | M5 Pro | `python` | 5/5 | 28 (+12%) | 23 (-26%) | 6,009 | 67,808 (+6%) | 7,075 (+51%) | 527.2 s (+151%) |
 
-The M5 Pro slowdown comes from stock Qwen4 (no ThinkingCap) overthinking multi-file `ws.edit()` scripts.
+The initial M5 Pro slowdown came from stock Qwen4 (no short-think tuning, plus Splash's `medium` -> `high` reasoning-effort upcast) overthinking multi-file `ws.edit()` scripts.
+
+### Follow-up: M5 Pro upgraded to `ShortThink-CodeAgent-GSQ-RCO-GGUF` + Splash effort fix
+
+After switching M5 Pro Splash `1.8.1` (`13G` cap) to `Private-AI-US/Qwen4-35B-A3B-Abliterated-ShortThink-CodeAgent-GSQ-RCO-GGUF` and fixing Splash's `medium` -> `low` effort mapping and `thinking_token_budget` forwarding, a direct code-edit head-to-head (`calc.py` bugfix, both fixing the bug on round 2) flipped M5 Pro into a clean win for `run_python`:
+
+| M5 Pro (`ShortThink-CodeAgent`) | Rounds | Sum ptok | Comp tok |
+|---|---|---|---|
+| `standard` (6 tools) | 2 | 8,067 | 518 |
+| `python` (`run_python` + `ws`) | 2 | **5,654 (-30.0%)** | **426 (-17.8%)** |
+
+That eliminated the old M5 Pro `single_code` downgrade in `gvs5h_local/router.py`, so `auto` now routes `python` uniformly across all three Qwen4 nodes.
 
 ## Suite B: three-way comparison with no tools
 
@@ -118,9 +129,7 @@ Each cell reads `standard -> python`.
 | `tool_mode` or case | What `GVS5H_WORKER_TOOLS=auto` does |
 |---|---|
 | `none` | Single-shot, and unlocks the 20-arm `cascade-20` on compact batches |
-| `python` on RTX 4090 and 3080 | Copy-on-write `run_python` |
-| `python` on M5 Pro | `run_python` for `research`, `bulk_batch`, `data_parse`, `web_api`, and `binary_re` work, plus `swarm_explore` scouts |
-| General `single_code` editing on M5 Pro | The 6 `standard` JSON tools |
-| Tiny 1 or 2 lookup tasks and trivial edits | `standard` |
+| `python` on all 3 Qwen4 nodes (4090, 3080, M5 Pro Splash) and 125B | Copy-on-write `run_python` + `ws` helpers (plus read-only `run_python` for `swarm_explore` scouts) |
+| Tiny 1 or 2 lookup tasks and trivial edits | The 6 `standard` JSON tools |
 
 Setting `GVS5H_WORKER_TOOLS` to `0`, `standard`, or `python` overrides `auto`.

@@ -3,7 +3,7 @@
 
 Runs over stdio using JSON-RPC 2.0 matching T3 Code's `acpRegistry` driver.
 Zero cloud models: all chat orchestration, tool calling, triage, and verified
-GVS5H solving run locally across your 4-machine cluster:
+GVS5H solving run locally across Armando's 4-machine cluster:
   - RTX 4090 (Basalt)
   - Apple M5 Pro (Splash)
   - RTX 3080 (Strata `qwen4-3080`)
@@ -142,6 +142,12 @@ def orchestrator_model_for_preset(preset_name: str) -> str:
         return "qwen4-35b-a3b"
     if name == "mbp-only":
         return "qwen4-m5-pro"
+    if name == "mbp-1m":
+        return "qwen4-m5-pro-1m"
+    if name == "mbp-swarm":
+        return "qwen4-m5-pro-swarm"
+    if name == "mbp-micro":
+        return "qwen4-m5-pro-micro"
     if name == "3080-only":
         return "qwen4-3080"
     if name == "3080-swarm":
@@ -1217,7 +1223,7 @@ def _tool_swarm_explore(sid: str, s: dict[str, Any], tcid: str, args: dict[str, 
             sys_msg = {
                 "role": "system",
                 "content": (
-                    "You are a focused parallel research sub-agent on your local GPU cluster. "
+                    "You are a focused parallel research sub-agent on Armando's local GPU cluster. "
                     f"Workspace cwd: {s['cwd']}\n"
                     "You have ONE read-only inspection tool: `run_python` with pre-imported `ws` "
                     "(`ws.files`, `ws.grep`, `ws.read`, `ws.read_bytes`, `ws.sh`). "
@@ -1230,7 +1236,7 @@ def _tool_swarm_explore(sid: str, s: dict[str, Any], tcid: str, args: dict[str, 
             sys_msg = {
                 "role": "system",
                 "content": (
-                    "You are a focused parallel research sub-agent on your local GPU cluster. "
+                    "You are a focused parallel research sub-agent on Armando's local GPU cluster. "
                     f"Workspace cwd: {s['cwd']}\n"
                     "You have read_file, search_text, list_files, and run_command (for inspection, gh api, grep, strings, "
                     "xxd, short probes). Do NOT edit repository files. Gather concrete evidence fast and return a crisp, "
@@ -1469,8 +1475,9 @@ def extract_fallback_tool_calls(content: str) -> tuple[str, list[dict[str, Any]]
     return cleaned, found
 
 
-def _extract_prompt_text(blocks: list[dict[str, Any]] | None) -> str:
+def _extract_prompt_parts(blocks: list[dict[str, Any]] | None) -> tuple[str, list[dict[str, Any]]]:
     parts: list[str] = []
+    images: list[dict[str, Any]] = []
     for b in blocks or []:
         if not isinstance(b, dict):
             continue
@@ -1479,6 +1486,14 @@ def _extract_prompt_text(blocks: list[dict[str, Any]] | None) -> str:
             txt = str(b.get("text") or "")
             if txt:
                 parts.append(txt)
+        elif t == "image":
+            data = str(b.get("data") or "").strip()
+            mime = str(b.get("mimeType") or b.get("mime_type") or "image/png").strip()
+            uri = str(b.get("uri") or "").strip()
+            if data:
+                images.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{data}"}})
+            elif uri:
+                images.append({"type": "image_url", "image_url": {"url": uri}})
         elif t == "resource":
             r = b.get("resource") or {}
             if r.get("text"):
@@ -1487,7 +1502,12 @@ def _extract_prompt_text(blocks: list[dict[str, Any]] | None) -> str:
         elif t == "resource_link":
             uri = b.get("uri") or b.get("name") or "file"
             parts.append(f"[attached file: {uri}]")
-    return "\n\n".join(parts).strip()
+    return "\n\n".join(parts).strip(), images
+
+
+def _extract_prompt_text(blocks: list[dict[str, Any]] | None) -> str:
+    txt, _ = _extract_prompt_parts(blocks)
+    return txt
 
 
 def _system_prompt(s: dict[str, Any], *, orch_model: str | None = None, turn_route: dict[str, Any] | None = None) -> str:
@@ -1504,7 +1524,7 @@ def _system_prompt(s: dict[str, Any], *, orch_model: str | None = None, turn_rou
     tooling_dom = (turn_route or {}).get("tooling_domain", "none")
     tooling_block = build_tooling_guidance(tooling_dom, workdir=s["cwd"])
     return (
-        "You are the local GVS5H Apex/Swarm orchestrator agent running natively on your 4-machine cluster "
+        "You are the local GVS5H Apex/Swarm orchestrator agent running natively on Armando's 4-machine cluster "
         "(RTX 4090 Basalt + Apple M5 Pro Splash + RTX 3080 Strata qwen4-3080 + PS5 PS5LM jev-decision) with ZERO cloud models.\n\n"
         f"Active workspace (cwd): {s['cwd']}\n"
         f"Active GVS5H mode: {preset}\n"
@@ -1722,17 +1742,35 @@ _WORK_TYPE_HINTS: dict[str, str] = {
 }
 
 
-def _triage_prompt_route(sid: str, s: dict[str, Any], user_text: str) -> tuple[str, dict[str, Any], str]:
+def _triage_prompt_route(
+    sid: str,
+    s: dict[str, Any],
+    user_text: str,
+    *,
+    needs_vision: bool = False,
+) -> tuple[str, dict[str, Any], str]:
     """Fast (~100ms) PS5 jev-decision turn classifier + live cluster availability offload router."""
     clean = _T3_INSTR_RE.sub("", user_text or "").strip()
     cluster = _poll_cluster_availability()
     preset = s["preset"]
 
-    if not clean:
+    if not clean and not needs_vision:
         base_model = orchestrator_model_for_preset(preset)
         return base_model, {"cluster": cluster, "solve_preset": preset, "batch_preset": preset, "excluded": []}, ""
 
-    cls = classify_work_ps5(clean, prompt_chars=len(clean), decision_fn=gateway_decision)
+    total_chars = max(
+        len(clean),
+        sum(len(str(m.get("content") or "")) for m in (s.get("messages") or [])),
+    )
+    ps5_avail = bool((cluster.get("ps5") or {}).get("available", True))
+    if ps5_avail:
+        cls = classify_work_ps5(clean, prompt_chars=total_chars, decision_fn=gateway_decision)
+    else:
+        cls = classify_work_ps5(
+            clean,
+            prompt_chars=total_chars,
+            decision_fn=lambda *a, **kw: {},
+        )
 
     if preset in ("auto", "daily"):
         route = resolve_session_route(
@@ -1740,7 +1778,8 @@ def _triage_prompt_route(sid: str, s: dict[str, Any], user_text: str) -> tuple[s
             cls,
             cluster,
             sticky_4090_tier=s.get("sticky_4090_tier"),
-            prompt_chars=len(clean),
+            prompt_chars=total_chars,
+            needs_vision=needs_vision,
         )
         if route.get("sticky_4090_tier"):
             s["sticky_4090_tier"] = route["sticky_4090_tier"]
@@ -1803,18 +1842,27 @@ def _triage_prompt_route(sid: str, s: dict[str, Any], user_text: str) -> tuple[s
 
 def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
     s = _load_or_create_session(sid)
-    user_text = _extract_prompt_text(params.get("prompt"))
-    if not user_text:
+    user_text, image_parts = _extract_prompt_parts(params.get("prompt"))
+    if not user_text and not image_parts:
         return {"stopReason": "end_turn"}
 
     with s["lock"]:
         cancel_ev: threading.Event = s["cancel_event"]
         cancel_ev.clear()
-        s["messages"].append({"role": "user", "content": user_text})
+        if image_parts:
+            content_blocks: list[dict[str, Any]] = []
+            if user_text:
+                content_blocks.append({"type": "text", "text": user_text})
+            content_blocks.extend(image_parts)
+            s["messages"].append({"role": "user", "content": content_blocks})
+        else:
+            s["messages"].append({"role": "user", "content": user_text})
         _persist_session(s)
 
         effort = s["effort"] or default_effort_for_preset(s["preset"])
-        model, turn_route, route_hint = _triage_prompt_route(sid, s, user_text)
+        model, turn_route, route_hint = _triage_prompt_route(
+            sid, s, user_text, needs_vision=bool(image_parts)
+        )
         s["_turn_route"] = turn_route
         _persist_session(s)
         sys_msg = {"role": "system", "content": _system_prompt(s, orch_model=model, turn_route=turn_route) + route_hint}
@@ -2053,7 +2101,7 @@ def handle_message(msg: dict[str, Any]) -> None:
                 "agentInfo": {"name": "gvs5h-local-acp", "version": "0.1.0"},
                 "agentCapabilities": {
                     "loadSession": True,
-                    "promptCapabilities": {"embeddedContext": True, "image": False},
+                    "promptCapabilities": {"embeddedContext": True, "image": True},
                 },
                 "authMethods": [],
             }

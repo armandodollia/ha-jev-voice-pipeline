@@ -36,10 +36,6 @@ def _worker_tools_off_env() -> bool:
     return os.environ.get("GVS5H_WORKER_TOOLS", "auto").strip().lower() in ("0", "false", "no", "off", "none")
 
 
-_M5_PYTHON_WORK_TYPES = {"research", "bulk_batch"}
-_M5_PYTHON_DOMAINS = {"data_parse", "web_api", "binary_re"}
-
-
 def resolve_worker_tool_mode(
     requested_mode: str | None = None,
     *,
@@ -53,12 +49,10 @@ def resolve_worker_tool_mode(
     Policy backed by live 3-node Qwen4 benchmarks (T1-T6 + S1-S3 22-service fanout) + PS5 15/15 test:
     - Explicit GVS5H_WORKER_TOOLS override ('0'/'off'/'none', '1'/'standard', 'python') always wins.
     - Default ('auto'): honors PS5/per-task `tool_mode` ('none' -> 'off', 'standard', 'python').
-    - RTX 4090 / RTX 3080 (ThinkingCap Qwen4) and 125B: 'python' (run_python + ws) wins on both
-      workspace coding (-31 to -46% ptok) and high-fanout parallel fetches (12.8x-100x less ptok).
-    - Apple M5 Pro Splash (stock Qwen4): keeps 'python' on high-fanout/inspection work
-      (work_type in research/bulk_batch or tooling_domain in data_parse/web_api/binary_re, where
-      it is 1.5x-7.2x faster and uses 5.9x-100x fewer prompt tokens), while using 'standard' for
-      general code-editing tasks where stock Qwen4 overthinks inline edit scripts.
+    - All 3 short-think Qwen4 nodes (RTX 4090 ThinkingCap, RTX 3080 ThinkingCap, and Apple M5 Pro
+      Splash running ShortThink-CodeAgent-GSQ-RCO-GGUF with Splash effort/budget fixes) plus 125B
+      use 'python' (run_python + ws) when auto-selected: -30% to -46% prompt tokens and -18%
+      completion tokens on workspace coding, and 5.9x-100x fewer prompt tokens on high-fanout work.
     """
     raw_env = (os.environ.get("GVS5H_WORKER_TOOLS", "auto") if env_override is None else env_override).strip().lower()
     if raw_env in ("0", "false", "no", "off", "none"):
@@ -73,13 +67,6 @@ def resolve_worker_tool_mode(
     if req in ("0", "off", "none"):
         return "off"
     if req == "standard":
-        return "standard"
-
-    if model and is_m5_model(model):
-        wt = (work_type or "").strip().lower()
-        dom = (tooling_domain or "").strip().lower()
-        if wt in _M5_PYTHON_WORK_TYPES or dom in _M5_PYTHON_DOMAINS:
-            return "python"
         return "standard"
     return "python"
 
@@ -105,7 +92,13 @@ def is_3080_model(model: str | None) -> bool:
 
 
 def is_m5_model(model: str | None) -> bool:
-    return (model or "").strip() in ("qwen4-m5-pro", "qwen4-m5-pro-swarm")
+    return (model or "").strip() in (
+        "qwen4-m5-pro",
+        "qwen4-m5-pro-1m",
+        "qwen4-m5-pro-512k",
+        "qwen4-m5-pro-swarm",
+        "qwen4-m5-pro-micro",
+    )
 
 
 def tier_for_4090_model(model: str | None) -> str | None:
@@ -308,13 +301,19 @@ def _offload_route(
     prompt_chars: int = 0,
     excluded: list[str],
     worker_tools_off: bool = False,
+    needs_vision: bool = False,
 ) -> dict[str, Any]:
     """Route when RTX 4090 is gaming/vram_blocked/offline (automatic offload)."""
     has_3080 = bool((cluster.get("rtx3080") or {}).get("available", True))
     has_m5 = bool((cluster.get("m5_pro") or {}).get("available", True))
     wt = classification.get("work_type", "single_code")
 
-    if has_m5 and has_3080:
+    if has_m5 and (needs_vision or prompt_chars > 240000):
+        orch = "qwen4-m5-pro-1m"
+        solve_preset = "mbp-1m"
+        batch_preset = "mbp-1m"
+        pool_desc = "1x M5 Pro full-ctx + vision"
+    elif has_m5 and has_3080:
         orch = "qwen4-m5-pro"
         solve_preset = "daily-race" if not classification.get("needs_manager") and prompt_chars <= 115000 else "daily-split"
         if mode == "auto" and wt == "bulk_batch" and worker_tools_off and prompt_chars <= MICRO_16K_PROMPT_CHARS:
@@ -396,6 +395,7 @@ def resolve_session_route(
     prompt_chars: int = 0,
     task_count: int = 1,
     worker_tools_off: bool | None = None,
+    needs_vision: bool = False,
 ) -> dict[str, Any]:
     """Resolve concrete orchestrator model, solve_preset, and batch_preset for Auto or Daily."""
     norm_mode = "daily" if (mode or "").strip().lower() == "daily" else "auto"
@@ -426,6 +426,7 @@ def resolve_session_route(
             prompt_chars=prompt_chars,
             excluded=excluded,
             worker_tools_off=tools_off,
+            needs_vision=needs_vision,
         )
 
     wt = str(classification.get("work_type") or "single_code")

@@ -49,7 +49,7 @@ solved
             with self.assertRaises(ValueError):
                 solver.validate_target_path(td, ".git/config")
             ok = solver.validate_target_path(td, "sub/ok.py")
-            self.assertTrue(ok.as_posix().endswith("sub/ok.py"))
+            self.assertTrue(str(ok).endswith("sub/ok.py"))
 
 
 class TestSolverLoops(unittest.TestCase):
@@ -167,9 +167,11 @@ class TestSolverLoops(unittest.TestCase):
 
     def test_all_presets_valid(self) -> None:
         all_p = presets.list_presets()
-        for name in ("swarm-12", "cascade-12", "3080-only", "3080-swarm", "swarm-8", "cascade-8", "swarm-parallel", "apex-single", "apex-multi", "apex-cascade", "apex-het", "home-race", "home-split", "home-1m", "home-cascade", "mbp-only"):
+        for name in ("swarm-12", "cascade-12", "3080-only", "3080-swarm", "swarm-8", "cascade-8", "swarm-parallel", "apex-single", "apex-multi", "apex-cascade", "apex-het", "home-race", "home-split", "home-1m", "home-cascade", "mbp-1m", "mbp-only", "mbp-swarm", "mbp-micro"):
             self.assertIn(name, all_p)
             self.assertEqual(all_p[name].get("gate_model"), "jev-decision", f"{name} missing gate_model")
+        self.assertEqual(all_p["mbp-micro"]["max_parallel"], 5)
+        self.assertEqual(all_p["mbp-micro"]["pool_models"], ["qwen4-m5-pro-micro"] * 5)
 
         # Dual-mode 3080 swarm presets: 12 concurrent arms (4x qwen4-3080-swarm) with matching cutoff_model
         for name in ("swarm-12", "cascade-12"):
@@ -185,14 +187,14 @@ class TestSolverLoops(unittest.TestCase):
         self.assertEqual(all_p["3080-swarm"]["cutoff_model"], "qwen4-3080-swarm")
 
     def test_filter_pool_for_prompt_3080_profiles(self) -> None:
-        models = ["qwen4-m5-pro", "qwen4-3080", "qwen4-3080-swarm"]
-        # 70K chars: exceeds 32K swarm threshold (56K), fits 64K default (115K)
+        models = ["qwen4-m5-pro", "qwen4-m5-pro-swarm", "qwen4-m5-pro-micro", "qwen4-3080", "qwen4-3080-swarm"]
+        # 70K chars: exceeds 32K threshold (56K -> drops 3080-swarm and m5-pro-micro), fits 64K (115K -> keeps 3080 and m5-pro-swarm)
         mid = solver._filter_pool_for_prompt(models, "x" * 70000, {}, "qwen4-m5-pro")
-        self.assertEqual(mid, ["qwen4-m5-pro", "qwen4-3080"])
-        # 120K chars: exceeds both 3080 profiles
+        self.assertEqual(mid, ["qwen4-m5-pro", "qwen4-m5-pro-swarm", "qwen4-3080"])
+        # 120K chars: exceeds both 64K and 32K profiles
         big = solver._filter_pool_for_prompt(models, "x" * 120000, {}, "qwen4-m5-pro")
         self.assertEqual(big, ["qwen4-m5-pro"])
-        # 40K chars: fits both
+        # 40K chars: fits all
         small = solver._filter_pool_for_prompt(models, "x" * 40000, {}, "qwen4-m5-pro")
         self.assertEqual(small, models)
 
