@@ -201,6 +201,166 @@ class TestWorkerSandboxAndTools(unittest.TestCase):
         self.assertEqual(meta["attempts"], 2)
         self.assertEqual(meta["discarded"][0]["why"], "hallucinated_tool_calls_without_tools")
 
+    def test_python_tool_mode_cow_isolation_and_single_round_solve(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / ".git").mkdir()
+            (root / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+            (root / "src").mkdir()
+            (root / "src" / "cfg.py").write_text("FACTOR = 6\nOFFSET = 5\n", encoding="utf-8")
+            (root / "data.bin").write_bytes(b"\x01\x02\x03\x04")
+
+            # Verify direct _sbx_run_python COW isolation (both bare ws and `import ws`)
+            sbx = worker_agent.WorkerSandbox(td, tag="pycow")
+            try:
+                out = worker_agent._sbx_run_python(
+                    sbx,
+                    {
+                        "code": (
+                            "import ws\n"
+                            "assert '.git/HEAD' not in ws.files()\n"
+                            "raw = ws.read_bytes('data.bin')\n"
+                            "ws.edit('src/cfg.py', 'OFFSET = 5', 'OFFSET = 9')\n"
+                            "ws.write('nested/out.txt', str(sum(raw)))\n"
+                            "print('OK', sum(raw))\n"
+                        )
+                    },
+                )
+                self.assertEqual(out["returncode"], 0, out)
+                self.assertIn("OK 10", out["output"])
+                self.assertEqual(sorted(out["touched"]), ["nested/out.txt", "src/cfg.py"])
+                # Real workdir must remain completely untouched
+                self.assertIn("OFFSET = 5", (root / "src" / "cfg.py").read_text(encoding="utf-8"))
+                self.assertFalse((root / "nested").exists())
+                # Modified files must be collected cleanly
+                mod = sbx.collect_modified_files()
+                self.assertIn("OFFSET = 9", mod["src/cfg.py"])
+                self.assertEqual(mod["nested/out.txt"], "10")
+            finally:
+                sbx.cleanup()
+
+            # Verify end-to-end solver with GVS5H_WORKER_TOOLS=python
+            step = {"n": 0}
+
+            def fake_stream(model, messages, **kwargs):
+                step["n"] += 1
+                tools = kwargs.get("tools") or []
+                self.assertEqual([t["function"]["name"] for t in tools], ["run_python"])
+                if step["n"] == 1:
+                    code = (
+                        "txt = ws.read('src/cfg.py')\n"
+                        "ns = {}\n"
+                        "exec(txt, ns)\n"
+                        "ws.write('src/answer.py', f'RESULT = {ns[\"FACTOR\"] * 7 + ns[\"OFFSET\"]}\\n')\n"
+                        "r = ws.sh(\"python3 -c 'import src.answer as a; assert a.RESULT == 47; print(a.RESULT)'\")\n"
+                        "print('VERIFY:', r['returncode'], r['output'])\n"
+                    )
+                    return {
+                        "content": "",
+                        "reasoning": "Batch read, write, and verify in one Python script",
+                        "tool_calls": [
+                            {
+                                "id": "p1",
+                                "type": "function",
+                                "function": {"name": "run_python", "arguments": json.dumps({"code": code})},
+                            }
+                        ],
+                        "finish_reason": "tool_calls",
+                        "cancelled": False,
+                        "usage": {"prompt_tokens": 220, "completion_tokens": 90},
+                    }
+                return {
+                    "content": "Wrote and verified src/answer.py (RESULT = 47).",
+                    "reasoning": "",
+                    "tool_calls": [],
+                    "finish_reason": "stop",
+                    "cancelled": False,
+                    "usage": {"prompt_tokens": 310, "completion_tokens": 18},
+                }
+
+            fake_cluster = {
+                "rtx4090": {"available": True, "gaming": False, "state": "available", "wakeable": False, "active_model": "qwen4-35b-a3b"},
+                "rtx3080": {"available": True, "gaming": False, "state": "available", "wakeable": False, "active_model": "qwen4-3080"},
+                "m5_pro": {"available": True, "state": "available", "free_pct": 60, "splash_ready": True},
+                "ps5": {"available": True, "state": "available"},
+                "monitor_ok": True,
+            }
+            with mock.patch.dict("os.environ", {"GVS5H_WORKER_TOOLS": "python"}), \
+                 mock.patch.object(worker_agent, "gateway_chat_stream", side_effect=fake_stream), \
+                 mock.patch.object(solver, "gateway_decision", return_value={"tier": "fast_single"}):
+                res = solver.solve_task(
+                    task="Compute FACTOR*7 + OFFSET from src/cfg.py and write src/answer.py",
+                    workdir=td,
+                    preset="apex-single",
+                    output_files=["src/answer.py"],
+                    verify_cmd=f'{sys.executable} -c "import src.answer as a; assert a.RESULT == 47"',
+                    max_iters=2,
+                    cluster_override=fake_cluster,
+                )
+
+            self.assertTrue(res["passed"])
+            self.assertEqual((root / "src" / "answer.py").read_text(encoding="utf-8"), "RESULT = 47\n")
+            self.assertEqual(step["n"], 2)
+
+    def test_ps5_tool_mode_routing_m5_auto_downgrade_and_readonly_python(self) -> None:
+        from gvs5h_local import router
+
+        # Model-aware auto policy:
+        # - ThinkingCap 4090/3080 -> python
+        # - M5 Pro Splash -> python on high-fanout/inspection (research/bulk_batch/data_parse/web_api/binary_re),
+        #   standard on code-editing (single_code)
+        # - none -> off
+        self.assertEqual(router.resolve_worker_tool_mode("python", model="qwen4-35b-a3b-swarm-32k", env_override="auto"), "python")
+        self.assertEqual(router.resolve_worker_tool_mode("python", model="qwen4-3080-swarm", env_override="auto"), "python")
+        self.assertEqual(router.resolve_worker_tool_mode("python", model="qwen4-m5-pro-swarm", env_override="auto", work_type="single_code"), "standard")
+        self.assertEqual(router.resolve_worker_tool_mode("python", model="qwen4-m5-pro-swarm", env_override="auto", work_type="research"), "python")
+        self.assertEqual(router.resolve_worker_tool_mode("python", model="qwen4-m5-pro-swarm", env_override="auto", tooling_domain="web_api"), "python")
+        self.assertEqual(router.resolve_worker_tool_mode("none", model="qwen4-35b-a3b-swarm-32k", env_override="auto"), "off")
+        self.assertEqual(router.resolve_worker_tool_mode("standard", model="qwen4-35b-a3b-swarm-32k", env_override="auto"), "standard")
+        # Explicit env override wins even on M5 Pro
+        self.assertEqual(router.resolve_worker_tool_mode("none", model="qwen4-m5-pro-swarm", env_override="python"), "python")
+        self.assertEqual(router.resolve_worker_tool_mode("python", model="qwen4-35b-a3b-swarm-32k", env_override="0"), "off")
+
+        # PS5 tool_mode='none' automatically unlocks cascade-20 for <=20K compact batches without GVS5H_WORKER_TOOLS=0
+        fake_cluster = {
+            "rtx4090": {"available": True, "state": "available", "active_model": "qwen4-35b-a3b-swarm-32k"},
+            "rtx3080": {"available": True, "state": "available", "active_model": "qwen4-3080-micro"},
+            "m5_pro": {"available": True, "state": "available", "free_pct": 60},
+            "ps5": {"available": True, "state": "available"},
+        }
+        with mock.patch.dict("os.environ", {"GVS5H_WORKER_TOOLS": "auto"}):
+            r_none = router.resolve_session_route(
+                "auto",
+                {"work_type": "bulk_batch", "needs_125b": False, "needs_manager": False, "tooling_domain": "binary_re", "tool_mode": "none"},
+                fake_cluster,
+                prompt_chars=9000,
+                task_count=20,
+            )
+            self.assertEqual(r_none["batch_preset"], "cascade-20")
+            self.assertEqual(r_none["tool_mode"], "none")
+
+            r_py = router.resolve_session_route(
+                "auto",
+                {"work_type": "bulk_batch", "needs_125b": False, "needs_manager": False, "tooling_domain": "binary_re", "tool_mode": "python"},
+                fake_cluster,
+                prompt_chars=9000,
+                task_count=20,
+            )
+            self.assertEqual(r_py["batch_preset"], "cascade-16")
+            self.assertEqual(r_py["tool_mode"], "python")
+
+        # Read-only python sandbox blocks writes/edits
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "a.txt").write_text("hello\n", encoding="utf-8")
+            sbx = worker_agent.WorkerSandbox(td, tag="rocheck")
+            try:
+                out = worker_agent._sbx_run_python(sbx, {"code": "ws.write('a.txt', 'bad')"}, readonly=True)
+                self.assertNotEqual(out["returncode"], 0)
+                self.assertIn("PermissionError", out["output"])
+                self.assertEqual((Path(td) / "a.txt").read_text(encoding="utf-8"), "hello\n")
+            finally:
+                sbx.cleanup()
+
 
 if __name__ == "__main__":
     unittest.main()

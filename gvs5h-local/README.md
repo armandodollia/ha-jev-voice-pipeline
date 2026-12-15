@@ -10,7 +10,7 @@ Set the gateway URL and API key via environment variables (or edit `presets.json
 
 - `GVS5H_GATEWAY_URL` (or `GVS5H_GATEWAY_BASE`): defaults to `default_gateway_base` in `presets.json` (`https://llm-api.your-tailnet.ts.net/v1`)
 - `GVS5H_GATEWAY_KEY` or `GVS5H_GATEWAY_KEY_FILE`: defaults to `~/.config/opencode/home-gateway.key`
-- `GVS5H_WORKER_TOOLS`: `1` by default (tool-calling loop in isolated COW sandbox). Set `0` for pure single-shot text/JSON batches (unlocks 20-arm `cascade-20` on `<= 20K` char prompts)
+- `GVS5H_WORKER_TOOLS`: `auto` by default. PS5 `tool_mode` picks `none` (single-shot, unlocks 20-arm `cascade-20` on `<= 20K` char prompts), `python` (`run_python`), or `standard` (6-tool loop) inside an isolated COW sandbox. Set `0`, `standard`, or `python` to force a mode. See [the benchmarks](../docs/benchmarks-programmatic-tools.md)
 
 Install in editable mode:
 
@@ -31,12 +31,12 @@ pip install -e ./gvs5h-local
 
 - **`auto` (default):** PS5 smart cluster router with automatic gaming and low-RAM offload.
   - Single tasks (`gvs5h_solve`): routes everyday verified fixes to `home-race`, unverified or `> 64K` tasks to `home-split`, and hard crypto, reverse-engineering, or algorithmic tasks to `apex-cascade` (256K 125B + 4-slot fast race).
-  - Batches (`gvs5h_batch`): 3-tier context autoscaling across `cascade-20` (20 arms when `GVS5H_WORKER_TOOLS=0` and prompt + context `<= 20K` chars), `cascade-16` (16 arms when `<= 56K` chars), and `cascade-8` (8x 256K above `56K` chars).
+  - Batches (`gvs5h_batch`): 3-tier context autoscaling across `cascade-20` (20 arms when PS5 picks `tool_mode=none` or `GVS5H_WORKER_TOOLS=0` is set, and prompt + context `<= 20K` chars), `cascade-16` (16 arms when `<= 56K` chars), and `cascade-8` (8x 256K above `56K` chars).
 - **`daily`:** Hermes-safe, PC-friendly mode. Never swaps the 4090 off `home`, caps itself to at most 1 of the 2 `home` slots so Hermes always has a free slot, and pushes parallel exploration to `2x M5 Pro + 2x 3080 (64K)`.
 
 ### Explicit Batch and Escalation Presets
 
-- `cascade-20` / `swarm-20`: 20 concurrent arms (`8x 4090 32K + 4x M5 Pro 32K + 8x 3080 16K`) for compact single-shot batches (`GVS5H_WORKER_TOOLS=0`)
+- `cascade-20` / `swarm-20`: 20 concurrent arms (`8x 4090 32K + 4x M5 Pro 32K + 8x 3080 16K`) for compact single-shot batches (`tool_mode=none` or `GVS5H_WORKER_TOOLS=0`)
 - `cascade-16` / `swarm-16`: 16 concurrent arms (`8x 4090 32K + 4x M5 Pro 32K + 4x 3080 32K`) for `<= 32K`/slot tasks
 - `cascade-12` / `swarm-12`: 12 concurrent arms (`6x 4090 256K + 2x M5 Pro 256K + 4x 3080 32K`)
 - `cascade-8` / `swarm-8`: 8x 256K arms (`6x 4090 256K + 2x M5 Pro 256K`, `qwen4-3080` cutoff) for `> 32K`/slot tasks

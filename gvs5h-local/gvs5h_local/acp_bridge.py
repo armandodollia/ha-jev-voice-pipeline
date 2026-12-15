@@ -45,13 +45,15 @@ from .router import (
     is_m5_model,
     model_for_4090_tier,
     resolve_session_route,
+    resolve_worker_tool_mode,
     tier_for_4090_model,
 )
 from .solver import pack_context_files, solve_batch, solve_task, strip_think
 from .tooling import build_tooling_guidance
+from .worker_agent import READONLY_PYTHON_TOOL_SPECS, WorkerSandbox, _sbx_run_python
 
 DEFAULT_PRESET = "auto"
-EFFORTS = ["none", "low", "medium", "high", "xhigh"]
+EFFORTS = ["none", "low", "medium", "high"]
 # 0 = unlimited tool rounds per turn (stops only when model finishes or user cancels).
 MAX_TOOL_ROUNDS = int(os.environ.get("GVS5H_ACP_MAX_ROUNDS", "0"))
 SKIP_DIRS = {
@@ -209,6 +211,8 @@ def _load_or_create_session(sid: str, cwd: str | None = None) -> dict[str, Any]:
             preset = DEFAULT_PRESET
 
         effort = saved.get("effort")
+        if effort in ("xhigh", "max"):
+            effort = "high"
         if effort not in EFFORTS:
             effort = None
 
@@ -1043,6 +1047,7 @@ def _tool_gvs5h_solve(sid: str, s: dict[str, Any], tcid: str, args: dict[str, An
     turn_route = s.get("_turn_route") or {}
     turn_cluster = turn_route.get("cluster")
     turn_domain = turn_route.get("tooling_domain")
+    turn_tool_mode = turn_route.get("tool_mode")
     res = solve_task(
         task=task,
         workdir=workdir,
@@ -1058,6 +1063,7 @@ def _tool_gvs5h_solve(sid: str, s: dict[str, Any], tcid: str, args: dict[str, An
         cluster_override=turn_cluster,
         cancel_event=s.get("cancel_event"),
         tooling_domain=turn_domain if preset not in ("auto", "daily") else None,
+        tool_mode=turn_tool_mode if preset not in ("auto", "daily") else None,
     )
     ver = res.get("verify") or {}
     # If gvs5h_solve escalated the 4090 (e.g. to 125B apex-cascade) in Auto mode, keep session sticky on it
@@ -1205,23 +1211,40 @@ def _tool_swarm_explore(sid: str, s: dict[str, Any], tcid: str, args: dict[str, 
             elif has_4090:
                 model = (s.get("_turn_route") or {}).get("orchestrator_model") or orchestrator_model_for_preset(s["preset"])
 
-        sys_msg = {
-            "role": "system",
-            "content": (
-                "You are a focused parallel research sub-agent on your local GPU cluster. "
-                f"Workspace cwd: {s['cwd']}\n"
-                "You have read_file, search_text, list_files, and run_command (for inspection, gh api, grep, strings, "
-                "xxd, short probes). Do NOT edit repository files. Gather concrete evidence fast and return a crisp, "
-                "factual report with exact file paths, line numbers, commands, or values found."
-            ),
-        }
+        use_py_explore = resolve_worker_tool_mode("python", model=model, work_type="research") == "python"
+        active_explore_specs = READONLY_PYTHON_TOOL_SPECS if use_py_explore else EXPLORE_TOOL_SPECS
+        if use_py_explore:
+            sys_msg = {
+                "role": "system",
+                "content": (
+                    "You are a focused parallel research sub-agent on your local GPU cluster. "
+                    f"Workspace cwd: {s['cwd']}\n"
+                    "You have ONE read-only inspection tool: `run_python` with pre-imported `ws` "
+                    "(`ws.files`, `ws.grep`, `ws.read`, `ws.read_bytes`, `ws.sh`). "
+                    "Do NOT edit repository files. Batch file searches, reads, and parsing into 1 to 2 Python scripts, "
+                    "print only concise findings, and return a crisp factual report with exact file paths, line numbers, "
+                    "commands, or values found."
+                ),
+            }
+        else:
+            sys_msg = {
+                "role": "system",
+                "content": (
+                    "You are a focused parallel research sub-agent on your local GPU cluster. "
+                    f"Workspace cwd: {s['cwd']}\n"
+                    "You have read_file, search_text, list_files, and run_command (for inspection, gh api, grep, strings, "
+                    "xxd, short probes). Do NOT edit repository files. Gather concrete evidence fast and return a crisp, "
+                    "factual report with exact file paths, line numbers, commands, or values found."
+                ),
+            }
         sub_s = {"cwd": s["cwd"], "cancel_event": cancel_ev, "active_proc": None}
+        exp_sbx = WorkerSandbox(s["cwd"], tag=f"exp_{tid}") if use_py_explore else None
         sub_msgs: list[dict[str, Any]] = [{"role": "user", "content": full_user}]
         tool_calls_ran = 0
         final_answer = ""
         t_one = time.monotonic()
 
-        emit(f"[{tid}] started on {model}")
+        emit(f"[{tid}] started on {model}{' (run_python)' if use_py_explore else ''}")
         try:
             for step in range(1, max_rounds + 1):
                 if cancel_ev.is_set():
@@ -1237,7 +1260,7 @@ def _tool_swarm_explore(sid: str, s: dict[str, Any], tcid: str, args: dict[str, 
                 res = gateway_chat_stream(
                     model,
                     req_msgs,
-                    tools=EXPLORE_TOOL_SPECS,
+                    tools=active_explore_specs,
                     tool_choice="auto",
                     temperature=0.25,
                     reasoning_effort=effort,
@@ -1266,7 +1289,9 @@ def _tool_swarm_explore(sid: str, s: dict[str, Any], tcid: str, args: dict[str, 
                     call_id = str(tc.get("id") or f"exp_{uuid.uuid4().hex[:8]}")
                     tool_calls_ran += 1
                     emit(f"[{tid}] ({model}) {_tool_title(tname, targs)[:90]}")
-                    if tname == "list_files":
+                    if tname == "run_python" and exp_sbx is not None:
+                        out = _sbx_run_python(exp_sbx, targs, cancel_event=cancel_ev, readonly=True)
+                    elif tname == "list_files":
                         out = _tool_list_files(sub_s["cwd"], targs)
                     elif tname == "search_text":
                         out = _tool_search_text(sub_s["cwd"], targs)
@@ -1316,6 +1341,9 @@ def _tool_swarm_explore(sid: str, s: dict[str, Any], tcid: str, args: dict[str, 
                 "tool_calls": tool_calls_ran,
                 "error": str(exc)[:300],
             }
+        finally:
+            if exp_sbx is not None:
+                exp_sbx.cleanup()
 
     results: list[tuple[int, dict[str, Any]]] = []
     pool = ThreadPoolExecutor(max_workers=len(tasks))
@@ -1652,6 +1680,9 @@ def _tool_title(name: str, args: dict[str, Any]) -> str:
         return f"search_text: {args.get('pattern', '')}"[:140]
     if name == "run_command":
         return f"run_command: {args.get('command', '')}"[:140]
+    if name == "run_python":
+        first = ((str(args.get("code") or "")).strip().splitlines() or [""])[0]
+        return f"run_python: {first}"[:140]
     if name == "gvs5h_solve":
         preset = args.get("preset") or "active"
         files = args.get("output_files") or []
@@ -1740,11 +1771,13 @@ def _triage_prompt_route(sid: str, s: dict[str, Any], user_text: str) -> tuple[s
 
     wt = cls["work_type"]
     dom = str(cls.get("tooling_domain") or "none")
+    tm = str(cls.get("tool_mode") or "python")
     dom_s = f" tools={dom}" if dom != "none" else ""
+    tm_s = f" tm={tm}"
     el = cls.get("elapsed_s")
     el_str = f" {el}s" if el is not None else ""
     excl_s = f" skip=[{', '.join(excluded)}]" if excluded else ""
-    summary = f"[ps5-auto] preset={preset} work={wt}{dom_s}{el_str}{excl_s} -> {base_model}"
+    summary = f"[ps5-auto] preset={preset} work={wt}{dom_s}{tm_s}{el_str}{excl_s} -> {base_model}"
     _notify(
         sid,
         {
@@ -1758,6 +1791,7 @@ def _triage_prompt_route(sid: str, s: dict[str, Any], user_text: str) -> tuple[s
         "solve_preset": preset,
         "batch_preset": preset,
         "tooling_domain": dom,
+        "tool_mode": tm,
         "excluded": excluded,
         "cluster": cluster,
         "work_type": wt,
@@ -2050,6 +2084,8 @@ def handle_message(msg: dict[str, Any]) -> None:
                     s["sticky_4090_tier"] = None
                 s["preset"] = str(val)
             elif cid == "reasoning_effort":
+                if val in ("xhigh", "max"):
+                    val = "high"
                 if val not in EFFORTS:
                     raise RpcError(-32602, f"Invalid reasoning_effort: {val} (expected one of {', '.join(EFFORTS)})")
                 s["effort"] = str(val)

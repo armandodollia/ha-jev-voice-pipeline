@@ -11,6 +11,7 @@ from .gateway import fetch_cluster_availability, gateway_decision
 from .tooling import TOOLING_DOMAINS
 
 WORK_TYPES = ("quick_chat", "research", "single_code", "hard_reasoning", "bulk_batch")
+TOOL_MODES = ("none", "python", "standard")
 
 _TIER_RANK = {"home": 1, "swarm": 2, "apex": 3}
 
@@ -32,7 +33,55 @@ SWARM_32K_PROMPT_CHARS = 56000
 
 
 def _worker_tools_off_env() -> bool:
-    return os.environ.get("GVS5H_WORKER_TOOLS", "1").strip().lower() in ("0", "false", "no", "off")
+    return os.environ.get("GVS5H_WORKER_TOOLS", "auto").strip().lower() in ("0", "false", "no", "off", "none")
+
+
+_M5_PYTHON_WORK_TYPES = {"research", "bulk_batch"}
+_M5_PYTHON_DOMAINS = {"data_parse", "web_api", "binary_re"}
+
+
+def resolve_worker_tool_mode(
+    requested_mode: str | None = None,
+    *,
+    model: str | None = None,
+    env_override: str | None = None,
+    work_type: str | None = None,
+    tooling_domain: str | None = None,
+) -> str:
+    """Resolve concrete worker execution mode: 'off', 'standard', or 'python'.
+
+    Policy backed by live 3-node Qwen4 benchmarks (T1-T6 + S1-S3 22-service fanout) + PS5 15/15 test:
+    - Explicit GVS5H_WORKER_TOOLS override ('0'/'off'/'none', '1'/'standard', 'python') always wins.
+    - Default ('auto'): honors PS5/per-task `tool_mode` ('none' -> 'off', 'standard', 'python').
+    - RTX 4090 / RTX 3080 (ThinkingCap Qwen4) and 125B: 'python' (run_python + ws) wins on both
+      workspace coding (-31 to -46% ptok) and high-fanout parallel fetches (12.8x-100x less ptok).
+    - Apple M5 Pro Splash (stock Qwen4): keeps 'python' on high-fanout/inspection work
+      (work_type in research/bulk_batch or tooling_domain in data_parse/web_api/binary_re, where
+      it is 1.5x-7.2x faster and uses 5.9x-100x fewer prompt tokens), while using 'standard' for
+      general code-editing tasks where stock Qwen4 overthinks inline edit scripts.
+    """
+    raw_env = (os.environ.get("GVS5H_WORKER_TOOLS", "auto") if env_override is None else env_override).strip().lower()
+    if raw_env in ("0", "false", "no", "off", "none"):
+        return "off"
+    if raw_env in ("1", "true", "yes", "on", "standard"):
+        return "standard"
+    if raw_env in ("python", "codeact", "py"):
+        return "python"
+
+    # Auto mode (default)
+    req = (requested_mode or "").strip().lower()
+    if req in ("0", "off", "none"):
+        return "off"
+    if req == "standard":
+        return "standard"
+
+    if model and is_m5_model(model):
+        wt = (work_type or "").strip().lower()
+        dom = (tooling_domain or "").strip().lower()
+        if wt in _M5_PYTHON_WORK_TYPES or dom in _M5_PYTHON_DOMAINS:
+            return "python"
+        return "standard"
+    return "python"
 
 
 def is_4090_model(model: str | None) -> bool:
@@ -117,7 +166,7 @@ def _extract_decision_fields(out: Any) -> dict[str, Any]:
                 if isinstance(nested, dict):
                     for nk, nv in nested.items():
                         extracted.setdefault(nk, nv)
-            for k in ("work_type", "needs_125b", "needs_manager", "tooling_domain"):
+            for k in ("work_type", "needs_125b", "needs_manager", "tooling_domain", "tool_mode"):
                 if k in first and k not in extracted:
                     extracted[k] = first[k]
             if extracted:
@@ -138,11 +187,13 @@ def classify_work_ps5(
     clean = (prompt_text or "").strip()
     eff_chars = prompt_chars or len(clean)
     fallback_type = "bulk_batch" if task_count >= 3 else ("single_code" if has_verify_cmd else "quick_chat")
+    fallback_tool_mode = "none" if fallback_type == "quick_chat" else "python"
     fallback = {
         "work_type": fallback_type,
         "needs_125b": False,
         "needs_manager": (not has_verify_cmd) or (eff_chars > 64000),
         "tooling_domain": "none",
+        "tool_mode": fallback_tool_mode,
         "elapsed_s": None,
         "source": "fallback",
     }
@@ -163,8 +214,12 @@ def classify_work_ps5(
                 "type": "string",
                 "enum": list(TOOLING_DOMAINS),
             },
+            "tool_mode": {
+                "type": "string",
+                "enum": list(TOOL_MODES),
+            },
         },
-        "required": ["work_type", "needs_125b", "needs_manager", "tooling_domain"],
+        "required": ["work_type", "needs_125b", "needs_manager", "tooling_domain", "tool_mode"],
     }
     instructions = (
         "Classify this user engineering request for a 4-machine local AI cluster: "
@@ -178,7 +233,11 @@ def classify_work_ps5(
         "Set tooling_domain to the primary native-library domain so workers reuse OS/installed tools instead of hand-rolling primitives: "
         "'crypto_hash' (AES/SHA/HMAC/TLS/encryption/decryption), 'binary_re' (firmware/ELF/disassembly/hex/flash dumps), "
         "'data_parse' (JSON/CSV/SQL/XML/plist/YAML), 'media_image' (video/audio/images/RAW/LUT), "
-        "'web_api' (HTTP/GitHub API/scraping), 'system_build' (compilers/CMake/packaging), or 'none'."
+        "'web_api' (HTTP/GitHub API/scraping), 'system_build' (compilers/CMake/packaging), or 'none'. "
+        "Set tool_mode to the best worker execution mode: "
+        "'none' when the prompt is self-contained (Q&A, inline data/disassembly transform, writing a snippet with no workspace files to read or run); "
+        "'python' when the task needs reading/searching 3+ files, parallel 3+ endpoint/API fan-out or graph walks, parsing binaries/logs/CSVs, multi-file edits, or compiling/running verification commands (batching work into 1-2 Python scripts saves context and rounds); "
+        "'standard' for trivial single-file text edits (fixing a typo, bumping a single constant, adding one line to .gitignore) OR tiny 1-2 file/service lookups."
     )
 
     meta: dict[str, Any] = {}
@@ -201,6 +260,9 @@ def classify_work_ps5(
     tooling_domain = str(extracted.get("tooling_domain") or "none").strip().lower()
     if tooling_domain not in TOOLING_DOMAINS:
         tooling_domain = "none"
+    tool_mode = str(extracted.get("tool_mode") or "").strip().lower()
+    if tool_mode not in TOOL_MODES:
+        tool_mode = "none" if wt == "quick_chat" else "python"
 
     # Explicit user steering overrides
     if _FORCE_125B_RE.search(clean):
@@ -217,6 +279,7 @@ def classify_work_ps5(
         "needs_125b": needs_125b,
         "needs_manager": needs_manager,
         "tooling_domain": tooling_domain,
+        "tool_mode": tool_mode,
         "elapsed_s": meta.get("elapsed_s"),
         "source": source,
     }
@@ -301,9 +364,11 @@ def _offload_route(
     el_s = f" {el}s" if el is not None else ""
     dom = str(classification.get("tooling_domain") or "none")
     dom_s = f" tools={dom}" if dom != "none" else ""
+    tm = str(classification.get("tool_mode") or "python")
+    tm_s = f" tm={tm}"
     excl_s = f" skip=[{', '.join(excluded)}]" if excluded else ""
     tag = "ps5-daily" if mode == "daily" else "ps5-auto"
-    summary = f"[{tag}] work={wt}{dom_s}{el_s}{excl_s} -> {orch} / {solve_preset} ({pool_desc})"
+    summary = f"[{tag}] work={wt}{dom_s}{tm_s}{el_s}{excl_s} -> {orch} / {solve_preset} ({pool_desc})"
     return {
         "mode": mode,
         "orchestrator_model": orch,
@@ -314,6 +379,7 @@ def _offload_route(
         "needs_125b": bool(classification.get("needs_125b")),
         "needs_manager": bool(classification.get("needs_manager")),
         "tooling_domain": dom,
+        "tool_mode": tm,
         "excluded": excluded,
         "cluster": cluster,
         "summary": summary,
@@ -333,7 +399,17 @@ def resolve_session_route(
 ) -> dict[str, Any]:
     """Resolve concrete orchestrator model, solve_preset, and batch_preset for Auto or Daily."""
     norm_mode = "daily" if (mode or "").strip().lower() == "daily" else "auto"
-    tools_off = _worker_tools_off_env() if worker_tools_off is None else bool(worker_tools_off)
+    cls_tool_mode = str(classification.get("tool_mode") or "").strip().lower()
+    raw_env = os.environ.get("GVS5H_WORKER_TOOLS", "auto").strip().lower()
+    if worker_tools_off is not None:
+        tools_off = bool(worker_tools_off)
+    elif raw_env in ("0", "false", "no", "off", "none"):
+        tools_off = True
+    elif raw_env in ("1", "true", "yes", "on", "standard", "python", "codeact", "py"):
+        tools_off = False
+    else:
+        # Auto mode: PS5 tool_mode='none' automatically unlocks 20-arm 16K batches
+        tools_off = cls_tool_mode == "none"
     r4 = cluster.get("rtx4090") or {}
     r3 = cluster.get("rtx3080") or {}
     m5 = cluster.get("m5_pro") or {}
@@ -375,9 +451,11 @@ def resolve_session_route(
         el_s = f" {el}s" if el is not None else ""
         dom = str(classification.get("tooling_domain") or "none")
         dom_s = f" tools={dom}" if dom != "none" else ""
+        tm = str(classification.get("tool_mode") or "python")
+        tm_s = f" tm={tm}"
         excl_s = f" skip=[{', '.join(excluded)}]" if excluded else ""
         summary = (
-            f"[ps5-daily] work={wt} mgr={int(needs_manager)}{dom_s}{el_s}{excl_s} "
+            f"[ps5-daily] work={wt} mgr={int(needs_manager)}{dom_s}{tm_s}{el_s}{excl_s} "
             f"-> {orch} / {solve_preset} ({' + '.join(active_workers)})"
         )
         return {
@@ -390,6 +468,7 @@ def resolve_session_route(
             "needs_125b": False,
             "needs_manager": needs_manager,
             "tooling_domain": dom,
+            "tool_mode": tm,
             "excluded": excluded,
             "cluster": cluster,
             "summary": summary,
@@ -465,10 +544,12 @@ def resolve_session_route(
     el_s = f" {el}s" if el is not None else ""
     dom = str(classification.get("tooling_domain") or "none")
     dom_s = f" tools={dom}" if dom != "none" else ""
+    tm = str(classification.get("tool_mode") or "python")
+    tm_s = f" tm={tm}"
     warm_s = f" warm={warm_4090_tier}" if warm_4090_tier else (" warm=idle" if r4.get("wakeable") else "")
     excl_s = f" skip=[{', '.join(excluded)}]" if excluded else ""
     summary = (
-        f"[ps5-auto] work={wt} 125b={int(needs_125b)} mgr={int(needs_manager)}{dom_s}{el_s}{warm_s}{excl_s} "
+        f"[ps5-auto] work={wt} 125b={int(needs_125b)} mgr={int(needs_manager)}{dom_s}{tm_s}{el_s}{warm_s}{excl_s} "
         f"-> {orch} / {solve_preset} ({pool_note})"
     )
     return {
@@ -481,6 +562,7 @@ def resolve_session_route(
         "needs_125b": needs_125b,
         "needs_manager": needs_manager,
         "tooling_domain": dom,
+        "tool_mode": tm,
         "excluded": excluded,
         "cluster": cluster,
         "summary": summary,
@@ -564,16 +646,22 @@ def resolve_batch_preset(
         "work_type": "bulk_batch" if len(items) >= 2 else "single_code",
         "needs_125b": False,
         "needs_manager": False,
+        "tooling_domain": "none",
+        "tool_mode": "python",
         "elapsed_s": None,
         "source": "batch",
     }
-    if len(items) == 1 and sample_parts:
-        cls = classify_work_ps5(
-            sample_parts[0],
-            task_count=1,
-            has_verify_cmd=bool(items[0].get("verify_cmd")),
+    if sample_parts:
+        sample_blob = "\n---\n".join(sample_parts) if len(items) >= 2 else sample_parts[0]
+        cls_ps5 = classify_work_ps5(
+            sample_blob,
+            task_count=max(1, len(items)),
+            has_verify_cmd=any(bool(it.get("verify_cmd")) for it in items),
             prompt_chars=max_chars,
         )
+        cls.update(cls_ps5)
+        if len(items) >= 2:
+            cls["work_type"] = "bulk_batch"
     route = resolve_session_route(
         norm,
         cls,

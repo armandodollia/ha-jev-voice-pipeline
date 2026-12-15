@@ -36,20 +36,26 @@ from .router import (
     is_m5_model,
     resolve_batch_preset,
     resolve_task_preset,
+    resolve_worker_tool_mode,
 )
 from .tooling import build_tooling_guidance
 from .worker_agent import WorkerSandbox, run_tool_worker
 
 
-def _worker_tools_enabled() -> bool:
-    """Enable full tool-calling workers by default; stay off when unit tests mock gateway_chat only."""
-    env = os.environ.get("GVS5H_WORKER_TOOLS", "1").strip().lower()
-    if env in ("0", "false", "no", "off"):
-        return False
+def _worker_tool_mode(ws: "LedgerWorkspace | None" = None, *, model: str | None = None) -> str:
+    """Return active worker tool mode: 'off', 'standard', or 'python'."""
     # Preserve backwards compatibility with existing unit tests that mock solver.gateway_chat
     if getattr(gateway_chat, "__module__", "") != "gvs5h_local.gateway":
-        return False
-    return True
+        return "off"
+    requested = getattr(ws, "tool_mode", None) if ws is not None else None
+    wt = getattr(ws, "work_type", None) if ws is not None else None
+    dom = getattr(ws, "tooling_domain", None) if ws is not None else None
+    return resolve_worker_tool_mode(requested, model=model, work_type=wt, tooling_domain=dom)
+
+
+def _worker_tools_enabled(ws: "LedgerWorkspace | None" = None, *, model: str | None = None) -> bool:
+    """Enable full tool-calling workers unless PS5/env selects 'none'/'off' or tests mock gateway_chat."""
+    return _worker_tool_mode(ws, model=model) != "off"
 
 
 def _execute_tool_worker_attempt(
@@ -81,30 +87,60 @@ def _execute_tool_worker_attempt(
             "verify": {"ran": False, "passed": False, "returncode": -1, "output": "CANCELLED"},
         }
 
+    tool_mode = _worker_tool_mode(ws, model=model)
     sbx = WorkerSandbox(workdir, output_files=output_files, tag=f"{ws.task_id}_{session_suffix}")
     try:
-        target_clause = (
-            "Target files to create or update via `write_file` / `edit_file`:\n"
-            + "\n".join(f"- {p}" for p in output_files)
-            if output_files
-            else "Use `write_file` / `edit_file` to create or update the required files cleanly in your sandbox."
-        )
-        verify_clause = (
-            f"\nVerification command (run this with `run_command` to test and debug before finishing):\n{verify_cmd}"
-            if verify_cmd
-            else ""
-        )
-        tool_sys = (
-            f"{system_intro}\n\n"
-            "You have full agentic tools inside an isolated copy-on-write sandbox of the workspace: "
-            "`list_files`, `search_text`, `read_file`, `write_file`, `edit_file`, and `run_command`.\n"
-            "Inspect any files you need, write/edit code directly with `write_file`/`edit_file`, run compilers/tests/Python "
-            "scripts with `run_command`, fix any errors you observe, and finish with a short factual summary."
-            + ws.tooling_suffix()
-            + "\n\n"
-            + target_clause
-            + verify_clause
-        )
+        if tool_mode == "python":
+            target_clause = (
+                "Target files to create or update via `ws.write` / `ws.edit`:\n"
+                + "\n".join(f"- {p}" for p in output_files)
+                if output_files
+                else "Use `ws.write` / `ws.edit` to create or update the required files cleanly in your sandbox."
+            )
+            verify_clause = (
+                f"\nVerification command (run this with `ws.sh(...)` inside `run_python` before finishing):\n{verify_cmd}"
+                if verify_cmd
+                else ""
+            )
+            tool_sys = (
+                f"{system_intro}\n\n"
+                "You have ONE agentic tool inside an isolated copy-on-write sandbox of the workspace: `run_python`.\n"
+                "A pre-imported `ws` helper is already in scope (no import needed): "
+                "`ws.files(subdir='.', glob='')`, `ws.grep(pattern, subdir='.', glob='')`, "
+                "`ws.read(path, start=1, end=None)`, `ws.read_bytes(path)`, "
+                "`ws.write(path, content)`, `ws.edit(path, old, new)`, and `ws.sh(cmd, timeout=60)`.\n"
+                "Batch multiple file reads, searches, calculations, edits, and verification commands into as few "
+                "`run_python` calls as possible (ideally 1 to 2). Filter and summarize inside Python and `print()` only "
+                "concise facts so context stays small. Always write/edit via `ws.write`/`ws.edit` (not raw `open(..., 'w')`), "
+                "fix any errors you observe, and finish with a short factual summary."
+                + ws.tooling_suffix()
+                + "\n\n"
+                + target_clause
+                + verify_clause
+            )
+        else:
+            target_clause = (
+                "Target files to create or update via `write_file` / `edit_file`:\n"
+                + "\n".join(f"- {p}" for p in output_files)
+                if output_files
+                else "Use `write_file` / `edit_file` to create or update the required files cleanly in your sandbox."
+            )
+            verify_clause = (
+                f"\nVerification command (run this with `run_command` to test and debug before finishing):\n{verify_cmd}"
+                if verify_cmd
+                else ""
+            )
+            tool_sys = (
+                f"{system_intro}\n\n"
+                "You have full agentic tools inside an isolated copy-on-write sandbox of the workspace: "
+                "`list_files`, `search_text`, `read_file`, `write_file`, `edit_file`, and `run_command`.\n"
+                "Inspect any files you need, write/edit code directly with `write_file`/`edit_file`, run compilers/tests/Python "
+                "scripts with `run_command`, fix any errors you observe, and finish with a short factual summary."
+                + ws.tooling_suffix()
+                + "\n\n"
+                + target_clause
+                + verify_clause
+            )
 
         session_id = f"gvs5h-{ws.task_id}-{session_suffix}" if session_suffix else f"gvs5h-{ws.task_id}"
         flow_id = f"gvs5h-{ws.task_id}:{role}"
@@ -113,6 +149,7 @@ def _execute_tool_worker_attempt(
             model=model,
             system_prompt=tool_sys,
             user_prompt=user_prompt,
+            tool_mode=tool_mode,
             reasoning_effort=route.get("reasoning_effort"),
             reasoning_budget_tokens=route.get("reasoning_budget_tokens"),
             max_tokens=int(route.get("max_tokens") or 16384),
@@ -131,12 +168,15 @@ def _execute_tool_worker_attempt(
             "role": role,
             "model": model,
             "session_id": session_id,
+            "tool_mode": res.get("tool_mode", tool_mode),
             "reasoning_effort": route.get("reasoning_effort"),
             "reasoning_budget_tokens": route.get("reasoning_budget_tokens"),
             "finish_reason": res.get("finish_reason"),
             "prompt_tokens": res.get("prompt_tokens"),
+            "peak_prompt_tokens": res.get("peak_prompt_tokens"),
             "completion_tokens": res.get("completion_tokens"),
             "elapsed_s": res.get("elapsed_s"),
+            "rounds_ran": res.get("rounds_ran", 0),
             "tool_calls_ran": res.get("tool_calls_ran", 0),
             "infra_exhausted": False,
         })
@@ -592,12 +632,18 @@ class LedgerWorkspace:
         task_id: str,
         cancel_event: threading.Event | None = None,
         tooling_guidance: str = "",
+        tool_mode: str | None = None,
+        work_type: str | None = None,
+        tooling_domain: str | None = None,
     ) -> None:
         self.dir = artifact_dir
         self.dir.mkdir(parents=True, exist_ok=True)
         self.task_id = task_id
         self.cancel_event = cancel_event
         self.tooling_guidance = (tooling_guidance or "").strip()
+        self.tool_mode = (tool_mode or "").strip().lower() or None
+        self.work_type = (work_type or "").strip().lower() or None
+        self.tooling_domain = (tooling_domain or "").strip().lower() or None
         self.lock = threading.Lock()
         self.calls: list[dict[str, Any]] = []
         self.parse_fallbacks: list[str] = []
@@ -909,7 +955,7 @@ def _run_single_retry(
                 "Do not repeat the same bug."
             )
 
-        if _worker_tools_enabled():
+        if _worker_tools_enabled(ws, model=route.get("model")):
             tr = _execute_tool_worker_attempt(
                 ws,
                 role=f"single:{it}",
@@ -1119,7 +1165,7 @@ def _run_fast_race(
             if branch_idx == 1
             else "\n\nNOTE: Provide an independent, clean implementation from scratch and double-check all edge cases."
         )
-        if _worker_tools_enabled():
+        if _worker_tools_enabled(ws, model=model_name):
             tr = _execute_tool_worker_attempt(
                 ws,
                 role=f"single:fast{branch_idx}",
@@ -1305,7 +1351,7 @@ def _run_parallel_race(
                     _ledger_prompt(ws, full_problem, best_files, last_verify)
                     + "\n\nFix every remaining verification failure and return the complete updated file(s)."
                 )
-            if _worker_tools_enabled():
+            if _worker_tools_enabled(ws, model=model_name):
                 tr = _execute_tool_worker_attempt(
                     ws,
                     role=f"race:{it}.{branch_idx}",
@@ -1554,7 +1600,7 @@ def _run_multiagent(
         else:
             w_user = _ledger_prompt(ws, full_problem, best_files, last_verify) + f"\n\nASSIGNED TASK:\n{next_instr}"
 
-        if _worker_tools_enabled():
+        if _worker_tools_enabled(ws, model=eff_model):
             w_route = _resolve_route("worker", eff_routes)
             tr = _execute_tool_worker_attempt(
                 ws,
@@ -1811,7 +1857,7 @@ def _run_multiagent(
     fin_route = _resolve_route("finalize", role_routes)
     fin_model = fin_route.get("model", "unknown")
     _emit_progress(on_progress, f"[{ws.task_id}] finalize pass via {fin_model}")
-    if _worker_tools_enabled():
+    if _worker_tools_enabled(ws, model=str(fin_model)):
         tr = _execute_tool_worker_attempt(
             ws,
             role="finalize",
@@ -2007,6 +2053,7 @@ def solve_task(
     cluster_override: dict[str, Any] | None = None,
     cancel_event: threading.Event | None = None,
     tooling_domain: str | None = None,
+    tool_mode: str | None = None,
 ) -> dict[str, Any]:
     """Solve one task using a named GVS5H local preset (or 'auto' / 'daily' smart router)."""
     t_start = time.monotonic()
@@ -2036,13 +2083,23 @@ def solve_task(
         validate_target_path(workdir, rel)
 
     eff_tooling_domain = tooling_domain or (route_info.get("tooling_domain") if route_info else None) or "none"
+    eff_tool_mode = tool_mode or (route_info.get("tool_mode") if route_info else None)
+    eff_work_type = (route_info.get("work_type") if route_info else None) or ("bulk_batch" if slot_model_override else None)
     tooling_guidance = build_tooling_guidance(eff_tooling_domain, workdir=workdir)
 
     tid = task_id or hashlib.sha1(f"{time.time()}-{task[:200]}".encode("utf-8")).hexdigest()[:10]
     tid_safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", tid)[:48]
     run_stamp = time.strftime("%Y%m%d-%H%M%S")
     artifact_dir = DEFAULT_ARTIFACT_ROOT / f"{run_stamp}_{tid_safe}"
-    ws = LedgerWorkspace(artifact_dir, tid_safe, cancel_event=cancel_event, tooling_guidance=tooling_guidance)
+    ws = LedgerWorkspace(
+        artifact_dir,
+        tid_safe,
+        cancel_event=cancel_event,
+        tooling_guidance=tooling_guidance,
+        tool_mode=eff_tool_mode,
+        work_type=eff_work_type,
+        tooling_domain=eff_tooling_domain,
+    )
 
     max_ctx_chars = int(pcfg.get("max_context_chars", 60000))
     ctx_blob = pack_context_files(workdir, context_files, max_total_chars=max_ctx_chars)
@@ -2406,7 +2463,8 @@ def solve_batch(
         preset_name, pcfg = get_preset(requested_preset)
 
     batch_tooling_domain = str((route_info or {}).get("tooling_domain") or "none")
-    if batch_tooling_domain == "none" and tasks:
+    batch_tool_mode = (route_info or {}).get("tool_mode")
+    if (batch_tooling_domain == "none" or not batch_tool_mode) and tasks:
         sample_blob = "\n---\n".join(str(it.get("task") or "")[:600] for it in tasks[:3] if it.get("task"))
         if sample_blob.strip():
             cls_batch = classify_work_ps5(
@@ -2415,7 +2473,10 @@ def solve_batch(
                 has_verify_cmd=any(bool(it.get("verify_cmd")) for it in tasks),
                 decision_fn=gateway_decision,
             )
-            batch_tooling_domain = str(cls_batch.get("tooling_domain") or "none")
+            if batch_tooling_domain == "none":
+                batch_tooling_domain = str(cls_batch.get("tooling_domain") or "none")
+            if not batch_tool_mode:
+                batch_tool_mode = cls_batch.get("tool_mode")
     pool_models, mac_info = _effective_pool(pcfg, min_mac_free_pct, cluster=cluster)
     if not pool_models:
         m = _pick_live_model(
@@ -2485,6 +2546,7 @@ def solve_batch(
                 cluster_override=cluster,
                 cancel_event=cancel_event,
                 tooling_domain=item.get("tooling_domain") or batch_tooling_domain,
+                tool_mode=item.get("tool_mode") or batch_tool_mode,
             )
             if checkpoint_file and not res.get("cancelled"):
                 os.makedirs(os.path.dirname(os.path.abspath(checkpoint_file)), exist_ok=True)

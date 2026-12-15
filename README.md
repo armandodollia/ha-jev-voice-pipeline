@@ -1,6 +1,6 @@
 # Home LLM GPU Kit
 
-[Benchmarks](docs/BENCHMARKS.md) · [Choose an Engine](#choose-an-engine) · [Quick Start](#1-install-on-the-pc) · [Multi-Machine Cluster](#5-multi-machine-cluster) · [Model Gateway](#6-model-gateway) · [GVS5H Local & Skills](#7-gvs5h-local-auto-orchestrator-and-skills) · [Clients](#8-clients-opencode-t3-code-hermes)
+[Benchmarks](docs/BENCHMARKS.md) · [Tool-Mode Benchmarks](docs/benchmarks-programmatic-tools.md) · [Choose an Engine](#choose-an-engine) · [Quick Start](#1-install-on-the-pc) · [Multi-Machine Cluster](#5-multi-machine-cluster) · [Model Gateway](#6-model-gateway) · [GVS5H Local & Skills](#7-gvs5h-local-auto-orchestrator-and-skills) · [Clients](#8-clients-opencode-t3-code-hermes)
 
 Run a local AI, voice, and multi-agent batch stack across an always-on Linux/Steam Deck control plane, a thin RTX 4090 gaming PC, an RTX 3080 Strata worker, an Apple M5 Pro MacBook Pro, and a dedicated PlayStation 5 `PS5LM` decision node. Wire it into Home Assistant Assist, a Pebble watch (Wristotle + Rebble ASR), a live 4-node telemetry PWA (`monitor/`), and coding agents (OpenCode, T3 Code, Hermes, and `gvs5h-local`) over Tailscale. On both Windows gaming PCs, VRAM and game supervisors unload models automatically when a game or Apollo stream starts so GPUs stay responsive without driver resets.
 
@@ -65,7 +65,7 @@ flowchart LR
 | **Big-model engines** (`basalt_ada`, Strata, Splash) | Serve Qwen4 35B-A3B (`2x 512K/1M`, `6x 256K`, `8x 32K`, `8x 16K`, `4x 32K`, `2x 64K`) and Swift Flash-Next 125B (`256K`) | 8081 (4090), 8080 (3080), 8095/8096 (M5 Pro) |
 | **VRAM & game supervisors** (`scripts/homellm.ps1`, `scripts/status-server.py`, `engines/strata-3080/game-watch-3080.ps1`) | Unload models immediately on game/stream start, guard against idle-unload/swap counter straddles, and serve `:8089/status` to the control plane | 8089 |
 | **Voice & watch relays** (`scripts/stt_http.py`, `scripts/speech_api.py`, `scripts/ha_relay.py`, `scripts/rebble_asr_server.py`) | Wyoming Whisper/Piper on control plane, OpenAI `/v1/audio/*`, Wristotle Assist relay, and Rebble-ASR Speex dictation server for Pebble | 10300 (STT), 10200 (TTS), 10310 (HTTP audio), 10320 (HA relay, HTTPS 8443), 10330 (Rebble ASR, HTTPS 8447) |
-| **GVS5H local orchestrator & skills** (`gvs5h-local/`, `skills/`) | Multi-machine solver (MCP + CLI + native T3 Code ACP), 20/16/8-arm context autoscaling, COW tool-calling worker sandboxes, instant cancel/steering, PS5 `tooling_domain`, and 5 reusable agent skills | stdio (MCP / ACP) |
+| **GVS5H local orchestrator & skills** (`gvs5h-local/`, `skills/`) | Multi-machine solver (MCP + CLI + native T3 Code ACP), 20/16/8-arm context autoscaling, COW worker sandboxes with `run_python` programmatic tool-calling, instant cancel/steering, PS5 `tooling_domain` and `tool_mode` routing, and 5 reusable agent skills | stdio (MCP / ACP) |
 
 ---
 
@@ -527,11 +527,25 @@ If your 24 GB card does not have 64 GB of system RAM for a big MoE tier, you can
 
 Key capabilities:
 
-- **3-tier context autoscaling (20 / 16 / 8 arms):** in `auto` mode, `gvs5h_batch` inspects prompt + `context_files` sizes and scales automatically between **`cascade-20`** (20 arms: `8x 4090 32K + 4x M5 Pro 32K + 8x 3080 16K`, when `GVS5H_WORKER_TOOLS=0` and `<= 20K` chars), **`cascade-16`** (16 arms: `8x 4090 32K + 4x M5 Pro 32K + 4x 3080 32K`, `<= 56K` chars), and **`cascade-8`** (`6x 4090 256K + 2x M5 Pro 256K`, `> 56K` chars), automatically stripping any gaming GPU or low-RAM Mac (`< 15%` free).
+- **3-tier context autoscaling (20 / 16 / 8 arms):** in `auto` mode, `gvs5h_batch` inspects prompt + `context_files` sizes and scales automatically between **`cascade-20`** (20 arms: `8x 4090 32K + 4x M5 Pro 32K + 8x 3080 16K`, when PS5 picks `tool_mode=none` or `GVS5H_WORKER_TOOLS=0` is set, and `<= 20K` chars), **`cascade-16`** (16 arms: `8x 4090 32K + 4x M5 Pro 32K + 4x 3080 32K`, `<= 56K` chars), and **`cascade-8`** (`6x 4090 256K + 2x M5 Pro 256K`, `> 56K` chars), automatically stripping any gaming GPU or low-RAM Mac (`< 15%` free).
 - **`daily` mode:** Hermes-safe daily driver that never swaps the 4090 off `home` and caps itself to at most 1 of the 2 `home` slots so Hermes always keeps a free slot while parallel exploration runs on M5 Pro and 3080.
-- **COW tool-calling worker sandboxes:** every worker runs a full tool-calling loop (`list_files`, `search_text`, `read_file`, `write_file`, `edit_file`, `run_command`) inside an isolated copy-on-write sandbox (`.git` hidden, binaries zero-copy linked, passing edits copied back cleanly).
+- **COW worker sandboxes:** tool-calling workers run inside an isolated copy-on-write sandbox (`.git` hidden, binaries zero-copy linked, passing edits copied back cleanly).
+- **`run_python` programmatic tool-calling:** one tool that runs a Python script with a pre-imported `ws` helper (`ws.files`, `ws.grep`, `ws.read`, `ws.read_bytes`, `ws.write`, `ws.edit`, `ws.sh`), so a worker can batch reads, filtering, edits, and verification into 1 or 2 rounds. `swarm_explore` scouts get a version with `ws.write` and `ws.edit` disabled. Raw `open()` writes and shell redirects are not blocked, so treat the sandbox as protection against mistakes, not a security boundary.
+- **PS5 `tool_mode` auto-routing:** `GVS5H_WORKER_TOOLS=auto` (default) picks `none` (single-shot, which unlocks `cascade-20` on compact batches), `python` (`run_python`), or `standard` (`list_files`, `search_text`, `read_file`, `write_file`, `edit_file`, `run_command`). On the M5 Pro (Splash), `python` is used only for `research`, `bulk_batch`, `data_parse`, `web_api`, and `binary_re` work and `swarm_explore` scouts, while general code editing stays on `standard`. Set `0`, `standard`, or `python` to force a mode.
 - **Instant steering and cancel (<500 ms):** cancels active solves, races, and verification subprocesses and force-closes upstream gateway sockets so GPU slots free immediately.
-- **PS5 `tooling_domain` discovery:** runs one ~120 ms PS5 `/v1/decision` pass per task or batch so workers reuse native host libraries and repo helper scripts instead of hand-rolling standard primitives.
+- **PS5 `tooling_domain` discovery:** the same PS5 `/v1/decision` pass per task or batch has workers reuse native host libraries and repo helper scripts instead of hand-rolling standard primitives.
+
+### Worker tool-mode benchmarks
+
+Full results and method are in [docs/benchmarks-programmatic-tools.md](docs/benchmarks-programmatic-tools.md). The table compares `run_python` with the 6-tool `standard` loop (negative percentages are savings).
+
+| Workload | RTX 4090 | RTX 3080 | M5 Pro |
+|---|---|---|---|
+| 5 workspace tasks, prompt tokens / time | -45.5% / -22% | -31.1% / -7.6% | +6% / +151% |
+| 22-service fan-out with hashing | 3/3 vs 0/3, 48x faster | 3/3 vs 0/3, 44x faster | 3/3 vs 0/3, 7.2x faster |
+| 22-service blast radius, prompt tokens / speed | 12.8x less / 2.1x faster | 12.8x less / 3.1x faster | 5.9x less / 1.5x faster |
+
+For self-contained prompts, `none` used 8x to 12.5x fewer prompt tokens than either tool mode.
 
 ### Included Agent Skills (`skills/`)
 
@@ -652,7 +666,7 @@ control-plane/
   systemd/*.service               systemd user units for gateway, router, decision, voice relays
   tsdproxy/*.example.yaml         Tailscale ingress templates (llm-api and llm-monitor)
 monitor/                          Dockerized 4-node telemetry and Web Push alert PWA
-gvs5h-local/                      multi-machine GVS5H auto orchestrator (MCP, CLI, T3 Code ACP, 41 unit tests)
+gvs5h-local/                      multi-machine GVS5H auto orchestrator (MCP, CLI, T3 Code ACP, 43 unit tests)
 skills/                           local-gvs5h, gvs5h-swarm, local-gpu-batch, hybrid-gpu-cloud-batch, rea-firmware-map
 docs/
   BENCHMARKS.md                   full recorded benchmark tables across all machines

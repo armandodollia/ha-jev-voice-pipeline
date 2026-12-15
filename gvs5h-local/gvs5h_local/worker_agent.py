@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -462,6 +463,331 @@ WORKER_TOOL_SPECS: list[dict[str, Any]] = [
     },
 ]
 
+PYTHON_WORKER_TOOL_SPECS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "run_python",
+            "description": (
+                "Execute a Python 3 script inside your isolated workspace sandbox. "
+                "A pre-imported `ws` helper is already in scope (no import needed): "
+                "ws.files(subdir='.', glob='', max_entries=200), "
+                "ws.grep(pattern, subdir='.', glob='', max_matches=60), "
+                "ws.read(path, start=1, end=None), "
+                "ws.read_bytes(path), "
+                "ws.write(path, content), "
+                "ws.edit(path, old, new), "
+                "ws.sh(cmd, timeout=60). "
+                "Batch reads, searches, computation, edits, and verification into ONE script "
+                "and print only concise findings."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "code": {"type": "string", "description": "Python 3 script to execute (`ws` is pre-imported)."},
+                    "timeout_s": {"type": "integer", "description": "Timeout in seconds (default 60, max 240)."},
+                },
+                "required": ["code"],
+            },
+        },
+    },
+]
+
+READONLY_PYTHON_TOOL_SPECS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "run_python",
+            "description": (
+                "Execute a read-only Python 3 inspection script inside an isolated workspace view. "
+                "A pre-imported `ws` helper is already in scope (no import needed): "
+                "ws.files(subdir='.', glob='', max_entries=200), "
+                "ws.grep(pattern, subdir='.', glob='', max_matches=60), "
+                "ws.read(path, start=1, end=None), "
+                "ws.read_bytes(path), "
+                "ws.sh(cmd, timeout=60). "
+                "Do NOT modify repository files. Batch file listing, searching, slicing, and parsing into 1-2 scripts "
+                "and print only concise evidence (file paths, line numbers, exact values)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "code": {"type": "string", "description": "Read-only Python 3 script to execute (`ws` is pre-imported)."},
+                    "timeout_s": {"type": "integer", "description": "Timeout in seconds (default 60, max 120)."},
+                },
+                "required": ["code"],
+            },
+        },
+    },
+]
+
+_PY_WS_PRELUDE = r'''
+import fnmatch as _fnmatch
+import json as _json
+import os as _os
+import re as _re
+import subprocess as _subprocess
+import sys as _sys
+import types as _types
+from pathlib import Path as _Path
+
+_SKIP_DIRS = {
+    ".git", "node_modules", ".venv", "venv", "__pycache__",
+    ".mypy_cache", ".pytest_cache", ".ruff_cache", ".tox", "dist", "build",
+}
+_SBX_ROOT = _Path(_os.path.realpath(_os.environ["GVS5H_SBX_ROOT"]))
+_REAL_WORKDIR = _Path(_os.path.realpath(_os.environ["GVS5H_REAL_WORKDIR"]))
+_STATE_FILE = _os.environ["GVS5H_PY_STATE_FILE"]
+_TOUCHED: set[str] = set()
+_MDIRS: set[str] = set()
+
+
+def _is_under(path_real: str, root_real: str) -> bool:
+    try:
+        return _os.path.commonpath([root_real, path_real]) == root_real
+    except ValueError:
+        return False
+
+
+def _is_explicit_tmp(raw_path: str):
+    raw = (raw_path or "").strip()
+    cand = _Path(_os.path.expanduser(raw))
+    if not cand.is_absolute() or ".." in cand.parts:
+        return False, None
+    resolved = _os.path.realpath(str(cand))
+    for tmp_root in (_os.path.realpath("/tmp"), "/tmp", "/private/tmp"):
+        if _is_under(resolved, tmp_root):
+            return True, _Path(resolved)
+    return False, None
+
+
+def _norm_rel(path_str: str) -> str:
+    p = (path_str or "").strip().strip("`").strip("\"'").replace("\\", "/")
+    while p.startswith("./"):
+        p = p[2:]
+    return p
+
+
+def _materialize_dir(rel_dir: str) -> _Path:
+    norm = _norm_rel(rel_dir).strip("/")
+    if not norm or norm == ".":
+        return _SBX_ROOT
+    parts = [p for p in _Path(norm).parts if p not in ("", ".")]
+    if any(p == ".." or p == ".git" for p in parts):
+        raise ValueError(f"Unsafe directory path: {rel_dir}")
+    cur = _SBX_ROOT
+    rel_acc = ""
+    for part in parts:
+        rel_acc = f"{rel_acc}/{part}" if rel_acc else part
+        cur = cur / part
+        if cur.is_symlink():
+            real_target = _Path(_os.path.realpath(str(cur)))
+            cur.unlink()
+            cur.mkdir(parents=True, exist_ok=True)
+            _MDIRS.add(rel_acc)
+            if real_target.is_dir():
+                try:
+                    for sub in sorted(real_target.iterdir(), key=lambda p: p.name):
+                        if sub.name == ".git":
+                            continue
+                        _os.symlink(str(sub), str(cur / sub.name))
+                except OSError:
+                    pass
+        elif not cur.exists():
+            cur.mkdir(parents=True, exist_ok=True)
+            _MDIRS.add(rel_acc)
+        else:
+            _MDIRS.add(rel_acc)
+    return cur
+
+
+def _resolve_read(raw_path: str):
+    ok_tmp, tmp_p = _is_explicit_tmp(raw_path)
+    if ok_tmp and tmp_p is not None:
+        return tmp_p, str(tmp_p)
+    rel = _norm_rel(raw_path)
+    cand = _Path(_os.path.expanduser(rel))
+    if not cand.is_absolute():
+        cand = _SBX_ROOT / cand
+    abs_logical = _Path(_os.path.abspath(str(cand)))
+    if not _is_under(str(abs_logical), str(_SBX_ROOT)):
+        real_cand = _os.path.realpath(str(cand))
+        if _is_under(real_cand, str(_REAL_WORKDIR)):
+            rel_from_real = _os.path.relpath(real_cand, str(_REAL_WORKDIR)).replace(_os.sep, "/")
+            abs_logical = _SBX_ROOT / rel_from_real
+        else:
+            raise ValueError(f"Path escapes sandbox: {raw_path}")
+    rel_out = _os.path.relpath(str(abs_logical), str(_SBX_ROOT)).replace(_os.sep, "/")
+    return abs_logical, rel_out
+
+
+def _prepare_write(raw_path: str):
+    ok_tmp, tmp_p = _is_explicit_tmp(raw_path)
+    if ok_tmp and tmp_p is not None:
+        tmp_p.parent.mkdir(parents=True, exist_ok=True)
+        return tmp_p, None
+    raw = (raw_path or "").strip()
+    cand = _Path(_os.path.expanduser(raw))
+    if cand.is_absolute():
+        real_c = _os.path.realpath(str(cand))
+        if _is_under(real_c, str(_SBX_ROOT)):
+            rel = _os.path.relpath(real_c, str(_SBX_ROOT)).replace(_os.sep, "/")
+        elif _is_under(real_c, str(_REAL_WORKDIR)):
+            rel = _os.path.relpath(real_c, str(_REAL_WORKDIR)).replace(_os.sep, "/")
+        else:
+            raise ValueError(f"Write path escapes workspace: {raw_path}")
+    else:
+        rel = _norm_rel(raw)
+    parts = _Path(rel).parts
+    if not rel or rel.startswith("/") or ".." in parts or ".git" in parts:
+        raise ValueError(f"Unsafe write path: {raw_path}")
+    parent = _os.path.dirname(rel)
+    if parent:
+        _materialize_dir(parent)
+    dst = _SBX_ROOT / rel
+    if dst.is_symlink():
+        dst.unlink()
+    elif dst.is_file():
+        real_src = _REAL_WORKDIR / rel
+        try:
+            if real_src.exists() and _os.path.samefile(str(dst), str(real_src)):
+                dst.unlink()
+        except OSError:
+            pass
+    _TOUCHED.add(rel)
+    return dst, rel
+
+
+class _WS:
+    def files(self, subdir: str = ".", glob: str = "", max_entries: int = 200) -> list[str]:
+        base, _ = _resolve_read(subdir)
+        if not base.exists() or not base.is_dir():
+            raise FileNotFoundError(f"Directory not found: {subdir}")
+        out: list[str] = []
+        cap = max(1, min(1000, int(max_entries or 200)))
+        for dirpath, dirnames, filenames in _os.walk(base, followlinks=True):
+            dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS)
+            for fn in sorted(filenames):
+                full = _os.path.join(dirpath, fn)
+                rel = _os.path.relpath(full, str(_SBX_ROOT)).replace(_os.sep, "/")
+                if glob and not (_fnmatch.fnmatch(rel, glob) or _fnmatch.fnmatch(fn, glob)):
+                    continue
+                out.append(rel)
+                if len(out) >= cap:
+                    return out
+        return out
+
+    def grep(self, pattern: str, subdir: str = ".", glob: str = "", max_matches: int = 60) -> list[str]:
+        base, _ = _resolve_read(subdir)
+        if not base.exists():
+            raise FileNotFoundError(f"Path not found: {subdir}")
+        rx = _re.compile(pattern)
+        cap = max(1, min(500, int(max_matches or 60)))
+        matches: list[str] = []
+        for dirpath, dirnames, filenames in _os.walk(base, followlinks=True):
+            dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS)
+            for fn in sorted(filenames):
+                if glob and not _fnmatch.fnmatch(fn, glob):
+                    continue
+                fp = _Path(dirpath) / fn
+                try:
+                    if fp.stat().st_size > 2_000_000:
+                        continue
+                    text = fp.read_text(encoding="utf-8", errors="ignore")
+                except OSError:
+                    continue
+                rel = _os.path.relpath(str(fp), str(_SBX_ROOT)).replace(_os.sep, "/")
+                for idx, line in enumerate(text.splitlines(), start=1):
+                    if rx.search(line):
+                        matches.append(f"{rel}:{idx}: {line}")
+                        if len(matches) >= cap:
+                            return matches
+        return matches
+
+    def read(self, path: str, start: int = 1, end: int | None = None) -> str:
+        target, _ = _resolve_read(path)
+        if not target.exists() or not target.is_file():
+            raise FileNotFoundError(f"File not found: {path}")
+        text = target.read_text(encoding="utf-8", errors="replace")
+        if start == 1 and end is None:
+            return text
+        lines = text.splitlines()
+        s = max(1, int(start or 1))
+        e = len(lines) if end is None else max(s, int(end))
+        return "\n".join(lines[s - 1 : e])
+
+    def read_bytes(self, path: str) -> bytes:
+        target, _ = _resolve_read(path)
+        if not target.exists() or not target.is_file():
+            raise FileNotFoundError(f"File not found: {path}")
+        return target.read_bytes()
+
+    def write(self, path: str, content: str) -> dict:
+        if _os.environ.get("GVS5H_PY_READONLY") == "1":
+            raise PermissionError("Read-only inspection sandbox: ws.write() is disabled")
+        dst, rel = _prepare_write(path)
+        dst.write_text(content, encoding="utf-8")
+        return {"path": rel or str(dst), "bytes": len(content.encode("utf-8")), "lines": len(content.splitlines())}
+
+    def edit(self, path: str, old: str, new: str) -> dict:
+        if _os.environ.get("GVS5H_PY_READONLY") == "1":
+            raise PermissionError("Read-only inspection sandbox: ws.edit() is disabled")
+        if not old:
+            raise ValueError("old must be non-empty")
+        src, _ = _resolve_read(path)
+        if not src.exists() or not src.is_file():
+            raise FileNotFoundError(f"File not found: {path}")
+        text = src.read_text(encoding="utf-8", errors="replace")
+        count = text.count(old)
+        if count == 0:
+            raise ValueError(f"target text not found in {path}")
+        updated = text.replace(old, new)
+        dst, rel = _prepare_write(path)
+        dst.write_text(updated, encoding="utf-8")
+        return {"path": rel or str(dst), "replacements": count, "lines": len(updated.splitlines())}
+
+    def sh(self, cmd: str, timeout: int = 60) -> dict:
+        proc = _subprocess.run(
+            cmd,
+            cwd=str(_SBX_ROOT),
+            shell=True,
+            stdout=_subprocess.PIPE,
+            stderr=_subprocess.PIPE,
+            text=True,
+            timeout=max(5, min(240, int(timeout or 60))),
+        )
+        combined = (proc.stdout or "") + (("\n" if proc.stdout and proc.stderr and not proc.stdout.endswith("\n") else "") + (proc.stderr or ""))
+        return {"returncode": proc.returncode, "output": combined.strip()}
+
+
+ws = _WS()
+_ws_mod = _types.ModuleType("ws")
+for _attr in ("files", "grep", "read", "read_bytes", "write", "edit", "sh"):
+    setattr(_ws_mod, _attr, getattr(ws, _attr))
+_sys.modules["ws"] = _ws_mod
+
+_script_path = _os.environ["GVS5H_PY_SCRIPT_FILE"]
+_code = _Path(_script_path).read_text(encoding="utf-8")
+_exit_code = 0
+try:
+    exec(compile(_code, "<run_python>", "exec"), {"__name__": "__main__", "ws": ws})
+except SystemExit as _se:
+    _exit_code = _se.code if isinstance(_se.code, int) else (0 if _se.code is None else 1)
+except BaseException:
+    import traceback as _tb
+    _tb.print_exc()
+    _exit_code = 1
+finally:
+    try:
+        _Path(_STATE_FILE).write_text(
+            _json.dumps({"touched": sorted(_TOUCHED), "materialized_dirs": sorted(_MDIRS)}),
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
+_sys.exit(_exit_code)
+'''
+
 
 def _parse_tool_args(raw: Any) -> dict[str, Any]:
     if isinstance(raw, dict):
@@ -678,18 +1004,116 @@ def _sbx_run_command(
     }
 
 
-def _trim_worker_history(model: str, sys_msg: dict[str, Any], msgs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _sbx_run_python(
+    sbx: WorkerSandbox,
+    args: dict[str, Any],
+    *,
+    cancel_event: threading.Event | None = None,
+    readonly: bool = False,
+) -> dict[str, Any]:
+    code = str(args.get("code") or "")
+    if not code.strip():
+        return {"error": "code is required"}
+    timeout_s = max(5, min(240, int(args.get("timeout_s") or 60)))
+
+    # Write script and state file outside sbx.root so they never pollute collect_modified_files()
+    tmp_dir = Path(tempfile.mkdtemp(prefix="gvs5h_pyrun_"))
+    script_file = tmp_dir / "script.py"
+    runner_file = tmp_dir / "runner.py"
+    state_file = tmp_dir / "state.json"
+    script_file.write_text(code, encoding="utf-8")
+    runner_file.write_text(_PY_WS_PRELUDE, encoding="utf-8")
+
+    env = dict(os.environ)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["GVS5H_SBX_ROOT"] = str(sbx.root)
+    env["GVS5H_REAL_WORKDIR"] = str(sbx.real_workdir)
+    env["GVS5H_PY_SCRIPT_FILE"] = str(script_file)
+    env["GVS5H_PY_STATE_FILE"] = str(state_file)
+    if readonly:
+        env["GVS5H_PY_READONLY"] = "1"
+
+    t0 = time.monotonic()
+    timed_out = False
+    cancelled = False
+    touched: list[str] = []
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, str(runner_file)],
+            cwd=str(sbx.root),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        while proc.poll() is None:
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+                break
+            if time.monotonic() - t0 > timeout_s:
+                timed_out = True
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+                break
+            time.sleep(0.1)
+        try:
+            out, err = proc.communicate(timeout=2)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            out, err = proc.communicate(timeout=2)
+
+        if state_file.exists():
+            try:
+                st = json.loads(state_file.read_text(encoding="utf-8"))
+                touched = list(st.get("touched") or [])
+                sbx.touched_files.update(touched)
+                sbx._materialized_dirs.update(st.get("materialized_dirs") or [])
+            except Exception:
+                pass
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    combined = (out or "") + (("\n" if out and err and not out.endswith("\n") else "") + (err or ""))
+    if len(combined) > 5500:
+        combined = combined[:2200] + "\n...[truncated]...\n" + combined[-3200:]
+    return {
+        "returncode": proc.returncode if proc.returncode is not None else -1,
+        "timed_out": timed_out,
+        "cancelled": cancelled,
+        "elapsed_s": round(time.monotonic() - t0, 2),
+        "touched": touched,
+        "output": combined.strip(),
+    }
+
+
+def _trim_worker_history(
+    model: str,
+    sys_msg: dict[str, Any],
+    msgs: list[dict[str, Any]],
+    *,
+    tool_specs: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    specs = tool_specs if tool_specs is not None else WORKER_TOOL_SPECS
     cfg = load_config()
     model_ctx = int((cfg.get("model_ctx") or {}).get(model, 65536))
     budget = max(8000, int(model_ctx * 0.72))
-    if est_prompt_tokens([sys_msg] + msgs, tools=WORKER_TOOL_SPECS) <= budget:
+    if est_prompt_tokens([sys_msg] + msgs, tools=specs) <= budget:
         return list(msgs)
     # Compact older tool outputs first while keeping initial task + recent turns intact
     trimmed = [dict(m) for m in msgs]
     for i in range(1, max(1, len(trimmed) - 6)):
         if trimmed[i].get("role") == "tool" and len(str(trimmed[i].get("content") or "")) > 600:
             trimmed[i]["content"] = str(trimmed[i]["content"])[:500] + '..."truncated":true}'
-    if est_prompt_tokens([sys_msg] + trimmed, tools=WORKER_TOOL_SPECS) <= budget:
+    if est_prompt_tokens([sys_msg] + trimmed, tools=specs) <= budget:
         return trimmed
     # Drop middle turns cleanly on assistant/user boundaries
     keep_head = trimmed[:1]
@@ -705,6 +1129,7 @@ def run_tool_worker(
     model: str,
     system_prompt: str,
     user_prompt: str,
+    tool_mode: str = "standard",
     reasoning_effort: str | None = "medium",
     reasoning_budget_tokens: int | None = None,
     max_tokens: int = 16384,
@@ -716,13 +1141,17 @@ def run_tool_worker(
     on_step: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Execute a full agentic tool-calling loop inside `sbx` until the worker finishes or cancels."""
+    use_python = (tool_mode or "standard").strip().lower() in ("python", "codeact", "py")
+    active_specs = PYTHON_WORKER_TOOL_SPECS if use_python else WORKER_TOOL_SPECS
     rounds_cap = max(1, int(max_rounds if max_rounds is not None else DEFAULT_WORKER_TOOL_ROUNDS))
     sys_msg = {"role": "system", "content": system_prompt}
     msgs: list[dict[str, Any]] = [{"role": "user", "content": user_prompt}]
 
     total_ptok = 0
+    peak_ptok = 0
     total_ctok = 0
     tool_calls_ran = 0
+    rounds_ran = 0
     final_text = ""
     finish_reason: str | None = None
     cancelled = False
@@ -733,11 +1162,12 @@ def run_tool_worker(
             cancelled = True
             break
 
-        req_msgs = [sys_msg] + _trim_worker_history(model, sys_msg, msgs)
+        rounds_ran = r_idx
+        req_msgs = [sys_msg] + _trim_worker_history(model, sys_msg, msgs, tool_specs=active_specs)
         res = gateway_chat_stream(
             model,
             req_msgs,
-            tools=WORKER_TOOL_SPECS,
+            tools=active_specs,
             tool_choice="auto",
             temperature=temperature,
             reasoning_effort=reasoning_effort,
@@ -747,7 +1177,10 @@ def run_tool_worker(
             cancel_event=cancel_event,
         )
         usage = res.get("usage") or {}
-        total_ptok += int(usage.get("prompt_tokens") or 0)
+        cur_ptok = int(usage.get("prompt_tokens") or 0)
+        total_ptok += cur_ptok
+        if cur_ptok > peak_ptok:
+            peak_ptok = cur_ptok
         total_ctok += int(usage.get("completion_tokens") or 0)
         finish_reason = res.get("finish_reason")
 
@@ -780,11 +1213,15 @@ def run_tool_worker(
             tool_calls_ran += 1
             if on_step is not None:
                 try:
-                    on_step(f"{tname}({str(targs.get('path') or targs.get('command') or targs.get('pattern') or '')[:60]})")
+                    code_first = ((targs.get("code") or "").strip().splitlines() or [""])[0]
+                    preview = str(targs.get("path") or targs.get("command") or targs.get("pattern") or code_first)
+                    on_step(f"{tname}({preview[:60]})")
                 except Exception:
                     pass
             try:
-                if tname == "list_files":
+                if tname == "run_python":
+                    out = _sbx_run_python(sbx, targs, cancel_event=cancel_event)
+                elif tname == "list_files":
                     out = _sbx_list_files(sbx, targs)
                 elif tname == "search_text":
                     out = _sbx_search_text(sbx, targs)
@@ -806,8 +1243,9 @@ def run_tool_worker(
                 out = {"error": f"{type(exc).__name__}: {exc}"}
 
             out_str = json.dumps(out, ensure_ascii=False)
-            if len(out_str) > 10000:
-                out_str = out_str[:9800] + '..."truncated":true}'
+            max_out_len = 6200 if use_python else 10000
+            if len(out_str) > max_out_len:
+                out_str = out_str[: max_out_len - 200] + '..."truncated":true}'
             msgs.append({"role": "tool", "tool_call_id": tcid, "name": tname, "content": out_str})
         if cancelled:
             break
@@ -819,10 +1257,13 @@ def run_tool_worker(
     return {
         "content": final_text,
         "files": sbx.collect_modified_files(),
+        "tool_mode": "python" if use_python else "standard",
+        "rounds_ran": rounds_ran,
         "tool_calls_ran": tool_calls_ran,
         "finish_reason": "cancelled" if cancelled else finish_reason,
         "cancelled": cancelled,
         "prompt_tokens": total_ptok,
+        "peak_prompt_tokens": peak_ptok,
         "completion_tokens": total_ctok,
         "elapsed_s": round(time.monotonic() - t0, 3),
     }
