@@ -49,7 +49,7 @@ flowchart LR
 
 | Node | Engine & Active Profiles | Role & Availability |
 |---|---|---|
-| **Linux / Steam Deck Control Plane** (always on) | `home-llm-gateway`, `home-llm-router`, `home-llm-decision`, Wyoming Whisper/Piper (**715 ms** E2E voice), `stt_http.py`, `ha_relay.py`, `rebble_asr_server.py`, `tsdproxy`, and `llm-monitor` PWA (`monitor/`) | Always-on API ingress, Tailscale publishing, voice stack, 4-node telemetry, and push alerts even when gaming PCs are off or busy |
+| **Linux / Steam Deck Control Plane** (always on) | `home-llm-gateway`, `home-llm-router`, `home-llm-decision`, `home-llm-ps5lm-watch`, Wyoming Whisper/Piper (**715 ms** E2E voice), `stt_http.py`, `ha_relay.py`, `rebble_asr_server.py`, `tsdproxy`, and `llm-monitor` PWA (`monitor/`) | Always-on API ingress, Tailscale publishing, voice stack, 4-node telemetry, and push alerts even when gaming PCs are off or busy |
 | **RTX 4090 Desktop** (thin GPU node, 24 GB VRAM, 64 GB RAM, Windows) | [`basalt_ada` 0.5.7](docs/engines/basalt-ada.md) on `:8081` + `status-server.py` on `:8089`: `home` (`2x 512K / 1M`, `idle-unload: 1200`), `qwen4-swarm` (`6x 256K`), `qwen4-swarm-32k` (`8x 32K`, **138 tok/s** at **100% hit**), `qwen4-micro` (`8x 16K`), `qwen3.8-flash-next` (`125B`, **256K**, **125.4 tok/s**), cyber cvec `project:12-29`, and `*-uncensored` twins (`idle-unload: 600` on swarm/micro/125B) | Primary coding, swarm, and 125B escalation node. Polls control-plane router `/status` and unloads automatically when a game or Apollo stream starts |
 | **RTX 3080 Worker** (10 GB VRAM, 32 GB RAM, Windows) | [`Strata 0.1.75.2`](docs/engines/strata.md) (`engines/strata-3080/`): `ThinkingCap-Qwen4-35B-A3B-IQ3_XXS` + DFlash2 + CPU vision + cyber cvec `project:12-29` with 3-profile auto-swap (`2x 64K` / `4x 32K` / `8x 16K`, **3.19 GiB** expert cache), `idle_unload_s: 600`, and `game-watch-3080.ps1` (`:8089/status`) | Parallel swarm worker, cutoff summarizer, and 4090 gaming fallback (prompts up to ~60K tokens) |
 | **Apple M5 Pro MacBook Pro** (20-core GPU, 24 GB unified RAM, macOS) | [`Splash 1.8.1`](docs/engines/splash.md): `ShortThink-CodeAgent-GSQ-RCO-GGUF` (abliterated Qwen4 35B-A3B `IQ3_XXS`) + DFlash2 with **`13G` cap**, `--kv-format nvfp4`, `--idle-release 10m`, `--offline`, and 4-profile auto-swap via `:8096` (`1x 1M` + vision `qwen4-m5-pro-1m`, `2x 256K` default `qwen4-m5-pro`, `4x 64K` `qwen4-m5-pro-swarm`, `5x 32K` `qwen4-m5-pro-micro`) | Independent external backend behind `gateway.py`, plus automatic offline direct-local Splash fallback when away from home. Stays online while desktops game |
@@ -454,7 +454,7 @@ In a multi-PC setup, the 4090 desktop runs as the **orchestrator** with `scripts
 
 Moving `gateway.py`, `router.py`, `decision_profile.py`, Wyoming Whisper/Piper (**715 ms** E2E voice), `stt_http.py`, `ha_relay.py`, `rebble_asr_server.py`, `tsdproxy`, and `llm-monitor` onto a low-power always-on Linux box (such as a docked Steam Deck) decouples home voice, API ingress, and monitoring from both gaming PCs:
 
-- **Systemd user units (`control-plane/systemd/*.service`):** run `home-llm-decision`, `home-llm-router`, `home-llm-gateway`, `home-llm-stt-http`, `home-llm-ha-relay`, and `home-llm-rebble-asr` with automatic restart.
+- **Systemd user units (`control-plane/systemd/*.service`):** run `home-llm-decision`, `home-llm-router`, `home-llm-gateway`, `home-llm-stt-http`, `home-llm-ha-relay`, `home-llm-rebble-asr`, and `home-llm-ps5lm-watch` with automatic restart.
 - **Tailscale ingress (`control-plane/tsdproxy/*.example.yaml`):** publishes `https://llm-api.your-tailnet.ts.net` (`443` -> gateway + `/v1/audio/*`, `8443` -> `ha_relay.py`, `8447` -> `rebble_asr_server.py`) and `https://llm.your-tailnet.ts.net` (`443` -> `llm-monitor` PWA), tailnet-only with no public Funnel.
 - **Thin RTX 4090 GPU node:** the desktop runs only `homellm.ps1` (polling `cluster.routerStatusUrl` on the control plane), `basalt_ada` on `:8081`, and `scripts/status-server.py` on `:8089/status`. `gateway.py` polls `:8089/status` every 2 s and mirrors it atomically to `state/desktop-status.json`.
 - **Live telemetry & Web Push PWA (`monitor/`):** Dockerized dashboard polling `/monitor/state` for all 4 inference nodes (RTX 4090, M5 Pro, RTX 3080, PS5), recording SQLite usage/throughput history, adapting to foldable and wide screens, and sending debounced Web Push alerts when nodes go offline, overheat, or spike errors.
@@ -466,6 +466,15 @@ Home Assistant voice decisions run on a dedicated PlayStation 5 running **`PS5LM
 **Measured live accuracy:**
 - **PS5 (`PS5LM`, `decision_seqs=64`):** **143/143** HA voice eval pass at **341 ms** median with **0 fallback actions**.
 - **RTX 3080 (`llama.cpp` Jev, `decision_seqs=24`):** **143/143** live through the router at **144 ms median / 167 ms p95** with **0 fallback actions** (up from 122/143 bare). See [docs/BENCHMARKS.md#live-decision-route](docs/BENCHMARKS.md#live-decision-route).
+
+**PS5LM auto-restart (`control-plane/ps5lm-watch/`):** PS5LM can crash (for example after a burst of cancelled decision requests), and without a decision worker the 4090 supervisor won't run Basalt. `home-llm-ps5lm-watch` on the control plane checks `PS5LM_HOST:8081/health` every 20 s and relaunches PS5LM through the PS5's Payload Manager (`GET :8084/loadpayload:/data/pldmgr/payloads/launch-PPSA99575.elf`, healthy about 60 s later). PS5LM runs as the PS5's foreground app (`eboot.bin`), so:
+
+- **Crashed (no `eboot.bin`):** relaunch after 3 failed checks (about 1 min).
+- **Hung (`eboot.bin` alive, API dead):** kill it with Payload Manager's `/process_kill` and relaunch after 6 failed checks (about 2 to 3 min), so a busy PS5LM isn't killed.
+- **PS5 off or in rest mode (`:8084` unreachable):** do nothing. Payload Manager's autoload starts PS5LM at boot.
+- **At most 3 launches an hour**, then it backs off. The monitor's `PS5LM Offline` push alert still fires.
+
+Before gaming on the PS5, pause it so the game isn't killed: `ps5lm-watch pause 3` (hours, max 24), `ps5lm-watch resume`, `ps5lm-watch status`, or ask a GVS5H ACP session ("pause the PS5LM watcher for 3 hours"), which calls its `ps5lm_watch` tool (set `GVS5H_PS5LM_WATCH_SSH=user@<control-plane-ip>` when the bridge runs elsewhere). Any app seen running while paused with PS5LM down counts as the game and is never killed, even after the pause ends. PS5LM relaunches once it exits.
 
 ### RTX 4090 Big-Model Tier (`basalt_ada 0.5.7`)
 
@@ -514,6 +523,7 @@ If your 24 GB card does not have 64 GB of system RAM for a big MoE tier, you can
 - **Gaming hold queue (`HOLD_MAX_HOURS` = 4 h):** while the 4090 is gaming, prompts up to `STRATA_3080_PROMPT_BUDGET` (~60K tokens) offload to `qwen4-3080` if available. Larger requests stay open with keepalives every 15 s until Basalt returns without loading anything on the gaming GPU.
 - **Per-machine API keys & `/v1/audio/*` passthrough:** every LLM/decision/monitor call requires `Authorization: Bearer <key>` (`secrets/gateway-key.txt` + `secrets/keys/<label>.txt`, re-read per request). `/v1/audio/*` proxies directly to local `stt_http.py` (`127.0.0.1:10310`) for watch dictation.
 - **4-node `/monitor/state` & HA cache re-warm:** aggregates live telemetry across RTX 4090, M5 Pro, RTX 3080, and PS5 for `monitor/`, and re-warms Home Assistant's live `/v1/decision` prefix after non-HA decision calls.
+- **Probe grace:** node probes time out after 4 s, and a node whose probes fail right after a good poll keeps its last good state for 30 s (120 s for Basalt while the supervisor still has it as the active tier) with `stale: true`, so one slow reply from a busy node doesn't mark it offline or strip it from the GVS5H pools. Gaming and VRAM-blocked states still show immediately.
 
 ---
 
@@ -522,7 +532,7 @@ If your 24 GB card does not have 64 GB of system RAM for a big MoE tier, you can
 [`gvs5h-local/`](gvs5h-local/README.md) is a standalone Python package (`pip install -e ./gvs5h-local`) that turns the 4-node cluster into a verified local coding and batch solver exposed simultaneously as:
 
 - **MCP server (`gvs5h-mcp`):** tools `gvs5h_presets`, `gvs5h_solve`, and `gvs5h_batch` for T3 Code, Claude, Codex, OpenCode, and Hermes.
-- **Native T3 Code ACP provider (`gvs5h-acp`):** exposes a 2-mode dropdown (**`auto`** and **`daily`**) with workspace tools, live progress streaming, persistent sessions, and zero cloud tokens. See [`clients/t3-code-gvs5h.example.json`](clients/t3-code-gvs5h.example.json).
+- **Native T3 Code ACP provider (`gvs5h-acp`):** exposes a 2-mode dropdown (**`auto`** and **`daily`**) with workspace tools (including `ps5lm_watch` to pause the PS5LM auto-restart before gaming), live progress streaming, persistent sessions, and zero cloud tokens. See [`clients/t3-code-gvs5h.example.json`](clients/t3-code-gvs5h.example.json).
 - **CLI (`gvs5h-solve`, `gvs5h-batch`, `gvs5h-presets`):** resumable JSONL wave execution with checkpoints and deterministic local `verify_cmd` gates.
 
 Key capabilities:
@@ -664,10 +674,11 @@ scripts/
 control-plane/
   router.example.json             always-on Linux control-plane router config
   gateway.example.json            control-plane gateway backend URL config
-  systemd/*.service               systemd user units for gateway, router, decision, voice relays
+  systemd/*.service               systemd user units for gateway, router, decision, voice relays, PS5LM watcher
+  ps5lm-watch/ps5lm_watch.py      PS5LM auto-restart via Payload Manager (pause/resume/status for gaming)
   tsdproxy/*.example.yaml         Tailscale ingress templates (llm-api and llm-monitor)
 monitor/                          Dockerized 4-node telemetry and Web Push alert PWA
-gvs5h-local/                      multi-machine GVS5H auto orchestrator (MCP, CLI, T3 Code ACP, 43 unit tests)
+gvs5h-local/                      multi-machine GVS5H auto orchestrator (MCP, CLI, T3 Code ACP, 52 unit tests)
 skills/                           local-gvs5h, gvs5h-swarm, local-gpu-batch, hybrid-gpu-cloud-batch, rea-firmware-map
 docs/
   BENCHMARKS.md                   full recorded benchmark tables across all machines

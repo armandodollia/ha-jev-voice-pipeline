@@ -54,6 +54,7 @@ class TestSolverProgress(unittest.TestCase):
 
             with mock.patch.object(solver, "gateway_chat", side_effect=fake_chat), \
                  mock.patch.object(solver, "gateway_decision", return_value={"decisions": [{"tier": "fast_single"}]}), \
+                 mock.patch.object(solver, "fetch_monitor_state", return_value=None), \
                  mock.patch.object(solver, "check_mac_resources", return_value=(True, {"free_pct": 65})):
                 res = solver.solve_task(
                     task="Fix mul(a, b) in calc.py",
@@ -69,7 +70,7 @@ class TestSolverProgress(unittest.TestCase):
             self.assertTrue(res["passed"])
             joined = "\n".join(events)
             self.assertIn("triage (jev-decision) -> tier=fast_single", joined)
-            self.assertIn("fast-race (4 parallel)", joined)
+            self.assertIn("fast-race (5 parallel)", joined)
             self.assertIn("escalating to multiagent on qwen3.8-flash-next", joined)
             self.assertIn("round 1/2", joined)
             self.assertIn("verify PASSED", joined)
@@ -676,8 +677,8 @@ class TestAcpBridgeLogic(unittest.TestCase):
 
             def fake_chat(model, messages, **kwargs):
                 models_called.append(model)
-                # Fast-race branches emit broken code so we exercise 4-machine escalation too
-                if len(models_called) <= 4:
+                # Fast-race branches (4090 heavy + 4 fast) emit broken code so we exercise escalation too
+                if len(models_called) <= 5:
                     return "### FILE: ok.py\n```python\nVAL = 1\n```\n### NOTES\ntried\n"
                 if any("PRIMARY manager" in m.get("content", "") for m in messages):
                     return "### PLAN\nFix VAL\n### TASKS\n- [todo] Set VAL=42\n### STATUS\ncontinue\n### NEXT\nSet VAL=42\n"
@@ -688,13 +689,14 @@ class TestAcpBridgeLogic(unittest.TestCase):
 
             with mock.patch.object(solver, "check_mac_resources", return_value=(True, {"free_pct": 40})), \
                  mock.patch.object(solver, "gateway_decision", return_value={"tier": "fast_single"}), \
+                 mock.patch.object(solver, "fetch_monitor_state", return_value=None), \
                  mock.patch.object(solver, "gateway_chat", side_effect=fake_chat):
                 res = solver.solve_task(
                     task="Set VAL to 42 in ok.py",
                     workdir=workdir,
                     preset="apex-cascade",
                     output_files=["ok.py"],
-                    verify_cmd='python3 -c "import ok; assert ok.VAL == 42"',
+                    verify_cmd=f'{sys.executable} -c "import ok; assert ok.VAL == 42"',
                     max_iters=2,
                     on_progress=progress_lines.append,
                 )
@@ -702,8 +704,76 @@ class TestAcpBridgeLogic(unittest.TestCase):
             self.assertIn("qwen4-m5-pro", models_called)
             self.assertIn("qwen4-3080", models_called)
             self.assertIn("qwen3.8-flash-next", models_called)
-            self.assertTrue(any("fast-race" in p for p in progress_lines))
-            self.assertTrue(any("heavy single-shot" in p for p in progress_lines))
+            self.assertTrue(any("fast-race (5 parallel)" in p and "qwen3.8-flash-next:high" in p for p in progress_lines))
+            # The heavy single-shot ran inside the race, so there is no separate sequential stage
+            self.assertFalse(any("heavy single-shot" in p for p in progress_lines))
+
+    def test_apex_cascade_heavy_races_and_wins_without_escalation(self) -> None:
+        from gvs5h_local import solver
+
+        with tempfile.TemporaryDirectory() as workdir:
+            Path(workdir, "ok.py").write_text("VAL = 0\n", encoding="utf-8")
+            models_called: list[str] = []
+            progress_lines: list[str] = []
+            lock = threading.Lock()
+
+            def fake_chat(model, messages, **kwargs):
+                with lock:
+                    models_called.append(model)
+                if model == "qwen3.8-flash-next":
+                    return "### FILE: ok.py\n```python\nVAL = 42\n```\n### NOTES\nheavy fix\n"
+                return "### FILE: ok.py\n```python\nVAL = 1\n```\n### NOTES\nwrong\n"
+
+            with mock.patch.object(solver, "check_mac_resources", return_value=(True, {"free_pct": 40})), \
+                 mock.patch.object(solver, "gateway_decision", return_value={"tier": "fast_single"}), \
+                 mock.patch.object(solver, "fetch_monitor_state", return_value=None), \
+                 mock.patch.object(solver, "gateway_chat", side_effect=fake_chat):
+                res = solver.solve_task(
+                    task="Set VAL to 42 in ok.py",
+                    workdir=workdir,
+                    preset="apex-cascade",
+                    output_files=["ok.py"],
+                    verify_cmd=f'{sys.executable} -c "import ok; assert ok.VAL == 42"',
+                    max_iters=2,
+                    on_progress=progress_lines.append,
+                )
+            self.assertTrue(res["passed"])
+            self.assertEqual(Path(workdir, "ok.py").read_text(encoding="utf-8").strip(), "VAL = 42")
+            self.assertTrue(any("fast-race PASSED on qwen3.8-flash-next" in p for p in progress_lines))
+            self.assertFalse(any("escalating to multiagent" in p for p in progress_lines))
+            self.assertFalse(any("heavy single-shot" in p for p in progress_lines))
+            self.assertEqual(models_called.count("qwen3.8-flash-next"), 1)
+
+    def test_apex_cascade_keeps_sequential_heavy_when_4090_down(self) -> None:
+        from gvs5h_local import solver
+
+        with tempfile.TemporaryDirectory() as workdir:
+            Path(workdir, "ok.py").write_text("VAL = 0\n", encoding="utf-8")
+            progress_lines: list[str] = []
+            monitor = {"nodes": {"rtx4090": {"state": "offline", "available": False, "ok": False}}}
+
+            def fake_chat(model, messages, **kwargs):
+                return "### FILE: ok.py\n```python\nVAL = 42\n```\n### NOTES\nok\n"
+
+            with mock.patch.object(solver, "check_mac_resources", return_value=(True, {"free_pct": 40})), \
+                 mock.patch.object(solver, "gateway_decision", return_value={"tier": "fast_single"}), \
+                 mock.patch.object(solver, "fetch_monitor_state", return_value=monitor), \
+                 mock.patch.object(solver, "gateway_chat", side_effect=fake_chat):
+                res = solver.solve_task(
+                    task="Set VAL to 42 in ok.py",
+                    workdir=workdir,
+                    preset="apex-cascade",
+                    output_files=["ok.py"],
+                    verify_cmd=f'{sys.executable} -c "import ok; assert ok.VAL == 42"',
+                    max_iters=2,
+                    on_progress=progress_lines.append,
+                )
+            self.assertTrue(res["passed"])
+            race = [p for p in progress_lines if "fast-race (" in p]
+            self.assertTrue(race)
+            # With the 4090 offline the heavy model falls back to a pool model, so it is not added as an extra branch
+            self.assertNotIn("qwen3.8-flash-next", race[0])
+            self.assertNotIn("efforts=", race[0])
 
     def test_home_race_managerless_and_home_split_pinned_sessions(self) -> None:
         from gvs5h_local import solver
@@ -722,6 +792,7 @@ class TestAcpBridgeLogic(unittest.TestCase):
 
             with mock.patch.object(solver, "check_mac_resources", return_value=(True, {"free_pct": 50})), \
                  mock.patch.object(solver, "gateway_decision", return_value={"tier": "fast_single"}), \
+                 mock.patch.object(solver, "fetch_monitor_state", return_value=None), \
                  mock.patch.object(solver, "gateway_chat", side_effect=fake_race_chat):
                 res = solver.solve_task(
                     task="Set X = 7 in x.py",
@@ -767,6 +838,41 @@ class TestAcpBridgeLogic(unittest.TestCase):
             self.assertTrue(res2["passed"])
             self.assertTrue(any(h.endswith("-mgr") for h in headers_seen))
             self.assertTrue(any(h.endswith("-wrk1") for h in headers_seen))
+
+
+class TestPs5lmWatchTool(unittest.TestCase):
+    def _run(self, args, stdout='{"paused": true}', rc=0, local=False):
+        done = subprocess.CompletedProcess([], rc, stdout=stdout, stderr="boom" if rc else "")
+        with mock.patch.object(acp_bridge.os.path, "exists", return_value=local), \
+             mock.patch.object(acp_bridge.subprocess, "run", return_value=done) as run:
+            out = acp_bridge._tool_ps5lm_watch(args)
+        return out, (run.call_args[0][0] if run.called else None)
+
+    def test_pause_goes_over_ssh_with_hours(self):
+        out, cmd = self._run({"action": "pause", "hours": 2.5})
+        self.assertEqual(out, {"paused": True})
+        self.assertEqual(cmd[0], "ssh")
+        self.assertEqual(cmd[-2:], ["pause", "2.5"])
+
+    def test_runs_locally_on_control_plane(self):
+        _, cmd = self._run({"action": "status"}, local=True)
+        self.assertNotEqual(cmd[0], "ssh")
+        self.assertEqual(cmd[-1], "status")
+
+    def test_rejects_bad_input_without_running(self):
+        for args in ({"action": "pause", "hours": 48}, {"action": "pause", "hours": -1}, {"action": "kill"}):
+            out, cmd = self._run(args)
+            self.assertIn("error", out)
+            self.assertIsNone(cmd)
+
+    def test_command_failure_is_an_error(self):
+        out, _ = self._run({"action": "resume"}, stdout="", rc=255)
+        self.assertIn("error", out)
+
+    def test_tool_is_registered(self):
+        names = [t["function"]["name"] for t in acp_bridge.TOOL_SPECS]
+        self.assertIn("ps5lm_watch", names)
+        self.assertEqual(acp_bridge.TOOL_KINDS["ps5lm_watch"], "other")
 
 
 if __name__ == "__main__":

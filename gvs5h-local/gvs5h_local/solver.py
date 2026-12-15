@@ -1138,8 +1138,13 @@ def _run_fast_race(
     timeout_s: int = 120,
     verify_lock: threading.Lock | None = None,
     on_progress: Callable[[str], None] | None = None,
+    efforts: list[str] | None = None,
 ) -> tuple[bool, dict[str, str], str, dict[str, Any] | None]:
-    """Race multiple fast models in parallel (e.g. 2x M5 Pro + 2x 3080); first passing verify wins."""
+    """Race multiple fast models in parallel (e.g. 2x M5 Pro + 2x 3080); first passing verify wins.
+
+    ``efforts`` optionally sets a per-branch effort (aligned with ``fast_pool``); missing entries use ``fast_effort``.
+    When every branch fails, the lowest-numbered branch with files is kept, so put the preferred model first.
+    """
     sys_msg = (
         "You are a senior software engineer solving a focused task in one clean pass."
         + ws.tooling_suffix()
@@ -1147,9 +1152,15 @@ def _run_fast_race(
         + _output_contract(output_files)
     )
     n_branches = len(fast_pool)
+    branch_efforts = [(efforts[i] if efforts and i < len(efforts) and efforts[i] else fast_effort) for i in range(n_branches)]
+    effort_note = (
+        f"effort={fast_effort}"
+        if all(e == fast_effort for e in branch_efforts)
+        else "efforts=" + ", ".join(f"{m}:{e}" for m, e in zip(fast_pool, branch_efforts))
+    )
     _emit_progress(
         on_progress,
-        f"[{ws.task_id}] fast-race ({n_branches} parallel): {_summarize_pool(fast_pool)} (effort={fast_effort})",
+        f"[{ws.task_id}] fast-race ({n_branches} parallel): {_summarize_pool(fast_pool)} ({effort_note})",
     )
 
     race_cancel, stop_link = _link_cancel_event(ws.cancel_event)
@@ -1157,7 +1168,7 @@ def _run_fast_race(
     def _run_one_fast(branch_idx: int, model_name: str) -> dict[str, Any]:
         if race_cancel.is_set():
             return {"branch": branch_idx, "model": model_name, "files": {}, "answer": "", "notes": "", "verify": {"ran": False, "passed": False, "returncode": -1, "output": "CANCELLED"}}
-        route = build_role_route(model_name, fast_effort, "single", max_tokens)
+        route = build_role_route(model_name, branch_efforts[branch_idx - 1], "single", max_tokens)
         routes = {"single": route, "cutoff_summary": cutoff_route}
         temp = round(0.2 + 0.1 * ((branch_idx - 1) % 4), 2)
         extra = (
@@ -2281,6 +2292,7 @@ def solve_task(
                 raw_fast = pcfg.get("heavy_model") or pcfg.get("slot_4090") or "qwen4-35b-a3b-swarm"
             fast_model = _pick_live_model(raw_fast, cluster, pool_models)
             heavy_model = _pick_live_model(slot_model_override or pcfg.get("heavy_model") or primary_model, cluster, pool_models)
+            heavy_raced = False
 
             if gate_tier == "fast_single" or verify_cmd:
                 raw_fast_pool = list(pcfg.get("fast_pool") or []) if not slot_model_override else []
@@ -2289,6 +2301,20 @@ def solve_task(
                     if (len(raw_fast_pool) > 1 and verify_cmd)
                     else []
                 )
+                race_efforts: list[str] | None = None
+                if (
+                    pcfg.get("heavy_in_fast_race")
+                    and verify_cmd
+                    and not slot_model_override
+                    and heavy_model != fast_model
+                    and heavy_model not in eff_fast_pool
+                ):
+                    # Run the heavy single-shot as branch 1 of the race instead of after it, so the big GPU
+                    # works while the fast pool does; the first passing verify wins either way.
+                    base_pool = eff_fast_pool or [fast_model]
+                    eff_fast_pool = [heavy_model] + base_pool
+                    race_efforts = [pcfg.get("wrk_effort", "high")] + [pcfg.get("fast_effort", "medium")] * len(base_pool)
+                    heavy_raced = True
                 if len(eff_fast_pool) > 1:
                     passed, best_files, final_text, last_verify = _run_fast_race(
                         ws,
@@ -2303,6 +2329,7 @@ def solve_task(
                         timeout_s=timeout_s,
                         verify_lock=verify_lock,
                         on_progress=on_progress,
+                        efforts=race_efforts,
                     )
                 else:
                     _emit_progress(
@@ -2318,7 +2345,7 @@ def solve_task(
                     if passed:
                         _emit_progress(on_progress, f"[{tid_safe}] fast-first PASSED on {fast_model}")
 
-            if not passed and not ws.is_cancelled() and pcfg.get("heavy_single_first") and verify_cmd:
+            if not passed and not ws.is_cancelled() and pcfg.get("heavy_single_first") and verify_cmd and not heavy_raced:
                 heavy_effort = pcfg.get("wrk_effort", "high")
                 _emit_progress(
                     on_progress,

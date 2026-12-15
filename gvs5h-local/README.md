@@ -24,7 +24,7 @@ Edit `presets.json` (or point `GVS5H_PRESETS_FILE` to a custom file) to tune rou
 - `swarm-12` / `cascade-12` (legacy 12-slot): 6x 4090 256K + 2x M5 Pro 256K + 4x 3080 32K
 - `swarm-8` / `cascade-8`: 6x 4090 256K + 2x M5 Pro 256K (8x 256K/slot workers; omits 3080 primary workers, still uses `qwen4-3080` for cutoffs)
 - `swarm-parallel`: 3x parallel fresh-perspective workers per round on 4090 swarm (256K/slot) + `qwen4-3080` cutoff
-- `apex-single` / `apex-multi` / `apex-cascade` / `apex-het`: 125B `qwen3.8-flash-next` (256K/slot) on 4090 for peak accuracy (+ `qwen4-3080` cutoff)
+- `apex-single` / `apex-multi` / `apex-cascade` / `apex-het`: 125B `qwen3.8-flash-next` (256K/slot) on 4090 for peak accuracy (+ `qwen4-3080` cutoff). With `heavy_in_fast_race: true` (on for `apex-cascade`), the 125B single-shot runs at high effort as a fifth branch of the fast race instead of waiting for the 4 fast slots to fail, and the first answer that passes `verify_cmd` wins. If the 4090 is down, the old fast race -> single-shot -> multiagent order applies.
 - `daily` / `home-race` / `home-split` / `home-1m` / `home-cascade`: zero-swap daily drivers on 4090 `home` (2x 512K) + 2x M5 Pro (256K) + 2x 3080 (64K)
 - `mbp-1m` (1x up to 1M + vision) / `mbp-only` (2x 256K) / `mbp-swarm` (4x 64K) / `mbp-micro` (5x 32K) / `3080-only` (2x 64K) / `3080-swarm` (4x 32K) / `3080-micro` (8x 16K): standalone zero-4090 pools
 
@@ -50,7 +50,7 @@ gvs5h-batch tasks.jsonl --preset swarm-12 --workdir /path/to/repo --checkpoint p
 
 - **Default preset:** `auto` (PS5 smart cluster router across 4090, M5 Pro, and 3080, with `daily` as the Hermes-safe zero-swap option and automatic offline fallback to local M5 Pro Splash when away from home).
 - **Zero-swap outer orchestrator:** automatically pairs each preset with its matching primary model (`apex-*` -> `qwen3.8-flash-next`, `swarm-*`/`cascade-*` -> `qwen4-35b-a3b-swarm`, `home-*` -> `qwen4-35b-a3b`, `mbp-1m` -> `qwen4-m5-pro-1m`, `mbp-only` -> `qwen4-m5-pro`, `mbp-swarm` -> `qwen4-m5-pro-swarm`, `mbp-micro` -> `qwen4-m5-pro-micro`, `3080-only` -> `qwen4-3080`).
-- **Workspace tools + vision + live streaming:** `list_files`, `search_text`, `read_file`, `run_command`, `cluster_status`, `triage_task`, `gvs5h_solve`, `gvs5h_batch`, and native ACP image prompt blocks (`promptCapabilities.image = true`), with live solver progress streamed to ACP thought/tool updates and sessions persisted under `~/.local/state/gvs5h-local/acp_sessions/`.
+- **Workspace tools + vision + live streaming:** `list_files`, `search_text`, `read_file`, `run_command`, `cluster_status`, `ps5lm_watch` (pause, resume or check the control plane's PS5LM auto-restart, for example before gaming on the PS5. Set `GVS5H_PS5LM_WATCH_SSH` and `GVS5H_PS5LM_WATCH_CMD` when the bridge doesn't run on the control plane), `triage_task`, `gvs5h_solve`, `gvs5h_batch`, and native ACP image prompt blocks (`promptCapabilities.image = true`), with live solver progress streamed to ACP thought/tool updates and sessions persisted under `~/.local/state/gvs5h-local/acp_sessions/`.
 
 Quick health check:
 

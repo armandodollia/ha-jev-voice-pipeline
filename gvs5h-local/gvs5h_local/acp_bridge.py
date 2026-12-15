@@ -390,6 +390,25 @@ TOOL_SPECS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "ps5lm_watch",
+            "description": (
+                "Control the PS5LM watcher on the Deck server, which auto-restarts PS5LM (the PS5 jev-decision model) "
+                "when it dies. Use action 'pause' with hours when the user is about to game on the PS5 (the watcher "
+                "would otherwise kill the game and relaunch PS5LM), 'resume' when they are done, 'status' to check."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["pause", "resume", "status"]},
+                    "hours": {"type": "number", "description": "Pause length in hours (default 3, max 24). Only for pause."},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "triage_task",
             "description": "Call PS5 jev-decision (/v1/decision) to classify task difficulty and recommended routing.",
             "parameters": {
@@ -548,6 +567,7 @@ TOOL_KINDS: dict[str, str] = {
     "run_command": "execute",
     "cluster_status": "read",
     "triage_task": "think",
+    "ps5lm_watch": "other",
     "swarm_explore": "think",
     "gvs5h_solve": "edit",
     "gvs5h_batch": "edit",
@@ -944,6 +964,42 @@ def _tool_cluster_status(s: dict[str, Any]) -> dict[str, Any]:
         "machines": machines,
         "presets": {k: {"desc": v.get("desc"), "engine": v.get("engine"), "max_parallel": v.get("max_parallel")} for k, v in presets.items()},
     }
+
+
+# The PS5LM watcher runs on the control plane (control-plane/ps5lm-watch). Run it directly when this bridge
+# is on that box, otherwise over ssh.
+PS5LM_WATCH_CMD = os.environ.get("GVS5H_PS5LM_WATCH_CMD", "~/.local/bin/ps5lm-watch")
+PS5LM_WATCH_SSH = os.environ.get("GVS5H_PS5LM_WATCH_SSH", "user@<control-plane-ip>")
+
+
+def _tool_ps5lm_watch(args: dict[str, Any]) -> dict[str, Any]:
+    action = str(args.get("action") or "status").strip().lower()
+    if action not in ("pause", "resume", "status"):
+        return {"error": "action must be pause, resume or status"}
+    argv = [action]
+    if action == "pause":
+        try:
+            hours = float(args.get("hours") or 3)
+        except (TypeError, ValueError):
+            return {"error": "hours must be a number"}
+        if not 0 < hours <= 24:
+            return {"error": "hours must be between 0 and 24"}
+        argv.append(f"{hours:g}")
+    local_cmd = os.path.expanduser(PS5LM_WATCH_CMD)
+    if os.path.exists(local_cmd):
+        cmd = [local_cmd, *argv]
+    else:
+        cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", PS5LM_WATCH_SSH, PS5LM_WATCH_CMD, *argv]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=40)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return {"error": f"could not reach the watcher: {e}"}
+    if proc.returncode != 0:
+        return {"error": (proc.stderr or proc.stdout or "watcher command failed").strip()[-400:]}
+    try:
+        return json.loads(proc.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return {"output": proc.stdout.strip()[-400:]}
 
 
 def _tool_triage_task(args: dict[str, Any]) -> dict[str, Any]:
@@ -1392,6 +1448,8 @@ def _execute_tool(sid: str, s: dict[str, Any], tcid: str, name: str, args: dict[
             out = _tool_cluster_status(s)
         elif name == "triage_task":
             out = _tool_triage_task(args)
+        elif name == "ps5lm_watch":
+            out = _tool_ps5lm_watch(args)
         elif name == "swarm_explore":
             out = _tool_swarm_explore(sid, s, tcid, args)
         elif name == "gvs5h_solve":
@@ -1715,6 +1773,9 @@ def _tool_title(name: str, args: dict[str, Any]) -> str:
     if name == "swarm_explore":
         n = len(args.get("tasks") or []) if isinstance(args.get("tasks"), list) else 0
         return f"swarm_explore (2x M5 Pro + 2x 3080 64K): {n} angle(s)"[:140]
+    if name == "ps5lm_watch":
+        hrs = f" {args.get('hours', 3)}h" if args.get("action") == "pause" else ""
+        return f"ps5lm_watch: {args.get('action', 'status')}{hrs}"[:140]
     if name == "triage_task":
         return f"triage_task (PS5 jev-decision): {str(args.get('task', ''))[:80]}"[:140]
     return name

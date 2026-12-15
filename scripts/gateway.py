@@ -58,7 +58,12 @@ def load_keys():
 STATUS_FILE = ROOT.parent / "state" / "desktop-status.json"
 ROUTER_FILE = ROOT.parent / "state" / "router.json"
 MONITOR_CACHE_TTL_SEC = 1.0
-MONITOR_PROBE_TIMEOUT_SEC = 1.5
+MONITOR_PROBE_TIMEOUT_SEC = 4.0
+# A node whose probes fail right after a good poll is usually busy (full slots, profile swap), not down:
+# keep its last good state this long before calling it offline. Basalt gets longer while the supervisor
+# still has it as the active tier.
+NODE_PROBE_GRACE_SEC = 30.0
+BASALT_PROBE_GRACE_SEC = 120.0
 SESSION_ID_HEADERS = (
     "x-session-id",
     "x-basalt-session-id",
@@ -2384,6 +2389,29 @@ def _build_ps5_node(p_props, p_slots, p_models, p_stats):
     }
 
 
+def _apply_probe_grace(cache, nodes, mono, status_file):
+    """Hold a node's last good state for a short while when its probes fail, so one slow poll doesn't mark it offline."""
+    last_ok = cache.setdefault("last_ok", {})
+    sf = status_file if isinstance(status_file, dict) else {}
+    basalt_tier = str(sf.get("tier") or "").strip().lower() == "strata"
+    for key, node in list(nodes.items()):
+        if not isinstance(node, dict):
+            continue
+        if node.get("ok"):
+            last_ok[key] = (mono, node)
+            continue
+        prev = last_ok.get(key)
+        if not prev or node.get("state") not in (None, "offline"):   # gaming/vram_blocked are real
+            continue
+        grace = BASALT_PROBE_GRACE_SEC if (key == "rtx4090" and basalt_tier) else NODE_PROBE_GRACE_SEC
+        age = mono - prev[0]
+        if age < grace:
+            held = dict(prev[1])
+            held["stale"] = True
+            held["stale_s"] = round(age, 1)
+            nodes[key] = held
+
+
 async def build_monitor_state(app, session=None):
     now = time.time()
     mono = time.monotonic()
@@ -2422,6 +2450,7 @@ async def build_monitor_state(app, session=None):
             "rtx3080": _build_rtx3080_node(s3080_status, s3080_metrics, s3080_slots, s3080_models, game_watch=s3080_game_watch),
             "ps5": _build_ps5_node(p_props, p_slots, p_models, p_stats),
         }
+        _apply_probe_grace(cache, nodes, mono, status_file)
         ha_recent = []
         if isinstance(p_stats, dict) and isinstance(p_stats.get("recent"), list):
             for entry in p_stats["recent"]:

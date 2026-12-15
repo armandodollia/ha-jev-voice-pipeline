@@ -449,7 +449,7 @@
       "max_tokens": 32768
     },
     "apex-cascade": {
-      "desc": "Peak accuracy 4-machine cascade: PS5 jev-decision -> 4-slot Qwen4 fast race -> 1x 4090 125B single-shot -> 4090 125B + 4-slot multiagent",
+      "desc": "Peak accuracy 4-machine cascade: PS5 jev-decision -> 4090 125B single-shot racing a 4-slot Qwen4 fast pool -> 4090 125B + 4-slot multiagent",
       "slot_4090": "qwen3.8-flash-next",
       "engine": "cascade",
       "max_parallel": 2,
@@ -465,6 +465,7 @@
       "fast_effort": "medium",
       "heavy_model": "qwen3.8-flash-next",
       "heavy_single_first": true,
+      "heavy_in_fast_race": true,
       "worker_pool": [
         "qwen3.8-flash-next",
         "qwen4-m5-pro",

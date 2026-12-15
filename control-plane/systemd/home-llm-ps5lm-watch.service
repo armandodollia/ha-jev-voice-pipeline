@@ -1,0 +1,13 @@
+[Unit]
+Description=HomeLLM PS5LM watcher (relaunch PS5LM via Payload Manager when it dies)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/<user>/home-llm/ps5lm-watch
+ExecStart=/home/<user>/home-llm/.venv/bin/python -u /home/<user>/home-llm/ps5lm-watch/ps5lm_watch.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target
