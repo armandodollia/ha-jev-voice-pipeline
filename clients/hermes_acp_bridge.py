@@ -48,7 +48,7 @@ DEFAULT_MODEL = os.environ.get("HERMES_MODEL", "custom:home-4090:gvs5h-auto")
 def default_effort(model_spec):
     model_id = (model_spec or "").rsplit(":", 1)[-1]
     if model_id in ("qwen4-35b-a3b", "qwen4-35b-a3b-uncensored"):
-        return "xhigh"
+        return "high"
     if model_id == "qwen4-m5-pro":
         return "high"
     if model_id == "swift-1.5-125b-strata":

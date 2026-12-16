@@ -54,9 +54,19 @@ agent:
   reasoning_effort: medium                     # cloud and other models
   reasoning_overrides:
     gvs5h-auto: high
-    qwen4-35b-a3b: xhigh                       # home model default; T3 Code's selector overrides it per session
+    qwen4-35b-a3b: high                        # home model default; T3 Code's selector overrides it per session
 
 fallback_providers: []                         # local-first: no silent cloud fallback
+
+# gvs5h-auto picks the effort itself: the gateway asks the decision model whether the request is a hard coding task
+# (xhigh on the 4090 / M5) or not (high). The overrides above only apply when you pick a model name directly.
+
+delegation:
+  max_iterations: 100                          # cap for delegated children (unset = unlimited)
+
+plugins:
+  enabled:
+    - loopwatch                                # clients/hermes-plugins/loopwatch: copy to $HERMES_HOME/plugins/loopwatch
 
 mcp_servers:
   gvs5h_local:

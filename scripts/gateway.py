@@ -14,7 +14,7 @@ request is HELD (never failed, and nothing is loaded on the 4090 for it) until t
 most HOLD_MAX_HOURS. While it waits, a streaming reply carries SSE comment lines and a plain reply leading spaces
 every HOLD_KEEPALIVE_SEC, so the client's connection stays open; then the request runs on Basalt as if it had just
 arrived. Overrides in gateway/config.json: {"hold_max_hours": 4, "hold_keepalive_sec": 15}.
-  qwen4-3080                           ThinkingCap Qwen4 35B-A3B IQ3_XXS via Strata on the RTX 3080 worker
+  qwen4-3080                           CodeAgent-v3 Qwen4 35B-A3B IQ3_XXS via Strata on the RTX 3080 worker
                                        (<worker-3080-ip>:8080): 2x 64K slots, tools, CPU vision, reasoning, cyber cvec.
   gemma-3080                           Backwards-compatible alias routing to qwen4-3080.
   jev-decision                         Jev mode: the last user message becomes a /v1/decision call (router :8082,
@@ -109,7 +109,7 @@ QWEN4_M5_SWARM_MODEL = "qwen4-m5-pro-swarm"
 QWEN4_M5_MICRO_MODEL = "qwen4-m5-pro-micro"
 GVS5H_AUTO_MODEL = "gvs5h-auto"
 GVS5H_DAILY_MODEL = "gvs5h-daily"
-STRATA_3080_MODEL_DISPLAY = "ThinkingCap-Qwen4-35B-A3B-IQ3_XXS"
+STRATA_3080_MODEL_DISPLAY = "CodeAgent-v3-Qwen4-35B-A3B-IQ3_XXS"
 STRATA_3080_PROMPT_BUDGET = int(_CONF.get("strata_3080_prompt_budget", 60000))
 STRATA_3080_SSH_HOST = os.environ.get("GATEWAY_STRATA_3080_SSH_HOST") or _CONF.get("strata_3080_ssh_host", "user@192.168.1.20")
 STRATA_3080_SSH_KEY = str(ROOT / "secrets" / "strata-3080-ssh.key")
@@ -155,27 +155,25 @@ MODELS = {
     GVS5H_DAILY_MODEL: {"kind": "auto", "allow_125b": False, "ctx": 1048576,
                         "name": "GVS5H Daily (zero 125B swap, warm-reuse + overflow/offload across 4090, M5 Pro, 3080)"},
     QWEN4_MODEL: {"kind": "strata", "effort": None, "ctx": 1048576,
-                  "name": "ThinkingCap Qwen4 35B-A3B (Basalt, 4090, 1M)"},
-    QWEN4_SWARM_MODEL: {"kind": "strata", "basalt_model": "qwen4-swarm", "effort": None, "ctx": 262144,
-                        "name": "ThinkingCap Qwen4 35B-A3B Swarm (Basalt, 4090, 256K, 6x)"},
-    QWEN4_MICRO_MODEL: {"kind": "strata", "basalt_model": "qwen4-micro", "effort": None, "ctx": 16384,
-                        "name": "ThinkingCap Qwen4 35B-A3B Micro (Basalt, 4090, 16K, 8x)"},
-    QWEN4_SWARM_32K_MODEL: {"kind": "strata", "basalt_model": "qwen4-swarm-32k", "effort": None, "ctx": 32768,
-                            "name": "ThinkingCap Qwen4 35B-A3B Swarm 32K (Basalt, 4090, 32K, 8x)"},
-    "qwen4-35b-a3b-swarm-uncensored": {"kind": "strata", "basalt_model": "qwen4-swarm", "effort": None, "ctx": 262144,
-                                       "experimental_speed_projection": True,
-                                       "name": "ThinkingCap Qwen4 35B-A3B Swarm Uncensored (Basalt cvec, 4090, 256K, 6x)"},
-    "qwen4-35b-a3b-uncensored": {"kind": "strata", "basalt_model": "home-uncensored", "effort": None, "ctx": 1048576,
-                                 "experimental_speed_projection": True,
-                                 "name": "ThinkingCap Qwen4 35B-A3B Uncensored (Basalt cvec, 4090, 1M)"},
+                  "name": "CodeAgent-v3 Qwen4 35B-A3B (Basalt, 4090, 1M)"},
+    QWEN4_SWARM_MODEL: {"kind": "strata", "basalt_model": "home", "effort": None, "ctx": 262144,
+                        "name": "CodeAgent-v3 Qwen4 35B-A3B Swarm (Basalt, 4090, 256K, 6x)"},
+    QWEN4_MICRO_MODEL: {"kind": "strata", "basalt_model": "home", "effort": None, "ctx": 16384,
+                        "name": "CodeAgent-v3 Qwen4 35B-A3B Micro (Basalt, 4090, 16K, 8x)"},
+    QWEN4_SWARM_32K_MODEL: {"kind": "strata", "basalt_model": "home", "effort": None, "ctx": 32768,
+                            "name": "CodeAgent-v3 Qwen4 35B-A3B Swarm 32K (Basalt, 4090, 32K, 8x)"},
+    "qwen4-35b-a3b-swarm-uncensored": {"kind": "strata", "basalt_model": "home", "effort": None, "ctx": 262144,
+                                       "name": "CodeAgent-v3 Qwen4 35B-A3B Swarm, legacy uncensored alias (Basalt, 4090, 256K, 6x)"},
+    "qwen4-35b-a3b-uncensored": {"kind": "strata", "basalt_model": "home", "effort": None, "ctx": 1048576,
+                                 "name": "CodeAgent-v3 Qwen4 35B-A3B legacy uncensored alias (Basalt, 4090, 1M)"},
     QWEN4_M5_MODEL: {"kind": "external", "url": f"{M5_SPLASH}/v1/chat/completions",
                      "backend_model": QWEN4_M5_MODEL, "backend_key_file": M5_SPLASH_KEY_FILE,
                      "splash_profile": "256k", "ctx": 262144,
-                     "name": "ShortThink-CodeAgent Qwen4 35B-A3B Abliterated GSQ-RCO IQ3_XXS (Splash, M5 Pro, 2x 256K, text)"},
+                     "name": "CodeAgent-v3 Qwen4 35B-A3B Abliterated GSQ-RCO IQ3_XXS (Splash, M5 Pro, 2x 256K, text)"},
     QWEN4_M5_1M_MODEL: {"kind": "external", "url": f"{M5_SPLASH}/v1/chat/completions",
                         "backend_model": QWEN4_M5_MODEL, "backend_key_file": M5_SPLASH_KEY_FILE,
                         "splash_profile": "1m", "ctx": 1048576,
-                        "name": "ShortThink-CodeAgent Qwen4 35B-A3B Abliterated GSQ-RCO IQ3_XXS Full-Ctx + Vision (Splash, M5 Pro, 1x up to 1M)"},
+                        "name": "CodeAgent-v3 Qwen4 35B-A3B Abliterated GSQ-RCO IQ3_XXS Full-Ctx + Vision (Splash, M5 Pro, 1x up to 1M)"},
     QWEN4_M5_512K_MODEL: {"kind": "external", "url": f"{M5_SPLASH}/v1/chat/completions",
                           "backend_model": QWEN4_M5_MODEL, "backend_key_file": M5_SPLASH_KEY_FILE,
                           "splash_profile": "1m", "ctx": 1048576,
@@ -183,35 +181,35 @@ MODELS = {
     QWEN4_M5_SWARM_MODEL: {"kind": "external", "url": f"{M5_SPLASH}/v1/chat/completions",
                            "backend_model": QWEN4_M5_MODEL, "backend_key_file": M5_SPLASH_KEY_FILE,
                            "splash_profile": "swarm", "ctx": 65536,
-                           "name": "ShortThink-CodeAgent Qwen4 35B-A3B Abliterated GSQ-RCO IQ3_XXS Swarm (Splash, M5 Pro, 4x 64K, text)"},
+                           "name": "CodeAgent-v3 Qwen4 35B-A3B Abliterated GSQ-RCO IQ3_XXS Swarm (Splash, M5 Pro, 4x 64K, text)"},
     QWEN4_M5_MICRO_MODEL: {"kind": "external", "url": f"{M5_SPLASH}/v1/chat/completions",
                            "backend_model": QWEN4_M5_MODEL, "backend_key_file": M5_SPLASH_KEY_FILE,
                            "splash_profile": "micro", "ctx": 32768,
-                           "name": "ShortThink-CodeAgent Qwen4 35B-A3B Abliterated GSQ-RCO IQ3_XXS Micro (Splash, M5 Pro, 5x 32K, text)"},
+                           "name": "CodeAgent-v3 Qwen4 35B-A3B Abliterated GSQ-RCO IQ3_XXS Micro (Splash, M5 Pro, 5x 32K, text)"},
     "qwen4-cleanup": {"kind": "strata", "effort": "low", "minMaxTokens": 512, "ctx": 1048576,
-                      "name": "ThinkingCap Qwen4 35B-A3B Cleanup (Basalt, 4090, low)"},
+                      "name": "CodeAgent-v3 Qwen4 35B-A3B Cleanup (Basalt, 4090, low)"},
     FLASH_NEXT_MODEL: {"kind": "strata", "basalt_model": FLASH_NEXT_MODEL, "effort": None, "ctx": 262144,
                        "name": "Qwen3.8 Flash-Next / Swift IQ3_S (Basalt, 4090)"},
     "qwen3.8-flash-next-uncensored": {"kind": "strata", "basalt_model": "qwen3.8-flash-next-uncensored", "effort": None, "ctx": 262144,
                                       "experimental_speed_projection": True,
                                       "name": "Qwen3.8 Flash-Next / Swift IQ3_S Uncensored (Basalt cvec, 4090)"},
     **{f"strata-swift-{lvl}": {"kind": "strata", "effort": lvl, "ctx": 1048576,
-                               "name": f"Legacy alias -> ThinkingCap Qwen4 35B-A3B (Basalt, 4090) - thinking {lvl}"}
+                               "name": f"Legacy alias -> CodeAgent-v3 Qwen4 35B-A3B (Basalt, 4090) - thinking {lvl}"}
        for lvl in ("none", "low", "medium", "high")},
     "swift-1.5-125b-strata": {"kind": "strata", "effort": None, "ctx": 1048576,
-                              "name": "Legacy alias -> ThinkingCap Qwen4 35B-A3B (Basalt, 4090) - client's own settings; held while the 4090 is busy"},
+                              "name": "Legacy alias -> CodeAgent-v3 Qwen4 35B-A3B (Basalt, 4090) - client's own settings; held while the 4090 is busy"},
     QWEN4_3080_MODEL: {"kind": "strata3080", "backend_model": QWEN4_3080_MODEL, "ctx": 65536,
                        "strata_profile": "64k",
-                       "name": "ThinkingCap Qwen4 35B-A3B IQ3_XXS (Strata, 3080, 2x 64K, cyber cvec)"},
+                       "name": "CodeAgent-v3 Qwen4 35B-A3B IQ3_XXS (Strata, 3080, 2x 64K)"},
     QWEN4_3080_SWARM_MODEL: {"kind": "strata3080", "backend_model": QWEN4_3080_MODEL, "ctx": 32768,
                              "strata_profile": "swarm",
-                             "name": "ThinkingCap Qwen4 35B-A3B IQ3_XXS Swarm (Strata, 3080, 4x 32K, cyber cvec)"},
+                             "name": "CodeAgent-v3 Qwen4 35B-A3B IQ3_XXS Swarm (Strata, 3080, 4x 32K)"},
     QWEN4_3080_MICRO_MODEL: {"kind": "strata3080", "backend_model": QWEN4_3080_MODEL, "ctx": 16384,
                              "strata_profile": "micro",
-                             "name": "ThinkingCap Qwen4 35B-A3B IQ3_XXS Micro (Strata, 3080, 8x 16K, cyber cvec)"},
+                             "name": "CodeAgent-v3 Qwen4 35B-A3B IQ3_XXS Micro (Strata, 3080, 8x 16K)"},
     "gemma-3080": {"kind": "strata3080", "backend_model": QWEN4_3080_MODEL, "ctx": 65536,
                    "strata_profile": "64k",
-                   "name": "Legacy alias -> qwen4-3080 (ThinkingCap Qwen4 35B-A3B IQ3_XXS, Strata 3080, 2x 64K)"},
+                   "name": "Legacy alias -> qwen4-3080 (CodeAgent-v3 Qwen4 35B-A3B IQ3_XXS, Strata 3080, 2x 64K)"},
     "jev-decision": {"kind": "jev", "ctx": 4096, "name": "jev-decision (PS5 / 4090 fallback) - fixed-choice answers"},
 }
 # Home Assistant's decision prompt stays cached on the 3080 only while nothing else uses /v1/decision. After another
@@ -848,6 +846,32 @@ async def hold(request, body, m, t, est, wait_for_alt=False):
                 apply_nonstream_telemetry(tel, b"".join(raw_parts), up.status)
     await resp.write_eof()
     return resp
+
+
+FLASH_NEXT_MODELS = {FLASH_NEXT_MODEL, "qwen3.8-flash-next-uncensored"}
+
+
+def clamp_reasoning_effort(body, mid, m):
+    """Explicit Qwen4 model names: clamp xhigh/max to high (everyday level). Swift 1.5 125B keeps what it asked for.
+    gvs5h-auto requests are re-set afterwards by apply_auto_effort (xhigh only for hard coding)."""
+    if mid in FLASH_NEXT_MODELS or m.get("kind") not in ("strata", "strata3080", "external"):
+        return body
+    changed = False
+    eff = body.get("reasoning_effort")
+    if isinstance(eff, str) and eff.strip().lower() in ("xhigh", "max"):
+        body = dict(body)
+        body["reasoning_effort"] = "high"
+        changed = True
+    ctk = body.get("chat_template_kwargs")
+    if isinstance(ctk, dict):
+        ceff = ctk.get("reasoning_effort")
+        if isinstance(ceff, str) and ceff.strip().lower() in ("xhigh", "max"):
+            if not changed:
+                body = dict(body)
+            ctk2 = dict(ctk)
+            ctk2["reasoning_effort"] = "high"
+            body["chat_template_kwargs"] = ctk2
+    return body
 
 
 def prepare_basalt(body, m):
@@ -1541,6 +1565,8 @@ _AUTO_FORCE_125B_RE = re.compile(
     r"\b(?:use\s+125b|125b|swift\s*1\.5|qwen3\.8[- ]flash[- ]next|apex[- ]cascade|apex[- ]single|apex[- ]multi)\b",
     re.IGNORECASE,
 )
+# Apex = CodeAgent-v3 (home alias, 1M ctx); Swift 1.5 125B only when the user names it.
+_AUTO_SWIFT_RE = re.compile(r"\b(?:use\s+125b|125b|swift\s*1\.5|qwen3\.8[- ]flash[- ]next)\b", re.IGNORECASE)
 _AUTO_BASALT_TO_GATEWAY = {
     "home": QWEN4_MODEL,
     "home-uncensored": "qwen4-35b-a3b-uncensored",
@@ -1560,6 +1586,58 @@ def _last_user_text(body):
             if t:
                 return t
     return ""
+
+
+HARD_CODING_QUESTION = (
+    "Is this a hard coding task that needs deep thought: a complex algorithm, a concurrency or memory-ordering problem, "
+    "reverse engineering, a subtle bug spread over several files, or a large multi-file refactor? "
+    "Answer no for chat, home control, summaries, simple scripts, small edits, renames, typos or single small functions."
+)
+
+
+async def _ps5_hard_coding(app, user_text):
+    """gvs5h-auto: one yes/no from the decision model. Hard coding gets reasoning effort xhigh, everything else high.
+    Concrete yes/no phrasing classifies reliably (18/18 on mixed prompts); the work_type enum rarely says hard."""
+    if not user_text:
+        return False
+    if _AUTO_FORCE_125B_RE.search(user_text):
+        return True
+    payload = {
+        "model": "jev-decision",
+        "instructions": "Classify the user's request.",
+        "schema": {"hard_coding": {"type": "boolean", "description": HARD_CODING_QUESTION}},
+        "contexts": [user_text[:2500]],
+    }
+    try:
+        async with app["session"].post(f"{DECISION}/v1/decision", json=payload,
+                                       timeout=ClientTimeout(total=3.0)) as r:
+            if r.status != 200:
+                return False
+            out = await r.json(content_type=None)
+        f = out["results"][0]["fields"]["hard_coding"]
+        return f.get("value") is True and float(f.get("probability") or 0) >= 0.7
+    except Exception:
+        return False
+
+
+def apply_auto_effort(body, mid, m, hard):
+    """Auto-routed v3 requests: xhigh for hard coding (Basalt and M5), high for everything else.
+    The 3080 (64K) stays on high; a client that asked for less thinking keeps it; Swift keeps its own."""
+    if mid in FLASH_NEXT_MODELS or m.get("kind") not in ("strata", "strata3080", "external"):
+        return body
+    if m.get("effort") is not None:   # fixed-effort entries (e.g. qwen4-cleanup) keep theirs
+        return body
+    eff = "xhigh" if hard and m.get("kind") in ("strata", "external") else "high"
+    cur = str(body.get("reasoning_effort") or "").strip().lower()
+    if not hard and cur in ("none", "off", "minimal", "low"):
+        return body
+    body = dict(body)
+    body["reasoning_effort"] = eff
+    ctk = dict(body.get("chat_template_kwargs") or {})
+    ctk["reasoning_effort"] = eff
+    ctk.setdefault("enable_thinking", True)
+    body["chat_template_kwargs"] = ctk
+    return body
 
 
 async def _ps5_classify_auto(app, user_text):
@@ -1704,12 +1782,14 @@ async def resolve_gvs5h_auto(app, body, *, allow_125b=True):
     has_image = _request_has_image(body)
     if allow_125b:
         user_text = _last_user_text(body)
-        cls, b4090, m5, s3080 = await asyncio.gather(
+        cls, b4090, m5, s3080, hard = await asyncio.gather(
             _ps5_classify_auto(app, user_text),
             _probe_basalt_live(app),
             _probe_m5_live(app),
             _probe_3080_live(app),
+            _ps5_hard_coding(app, user_text),
         )
+        body["_gvs5h_hard"] = hard
         wt = cls["work_type"]
         needs_125b = cls["needs_125b"]
         src_tag = cls["source"]
@@ -1732,8 +1812,10 @@ async def resolve_gvs5h_auto(app, body, *, allow_125b=True):
         w_busy = w_tot > 0 and w_act >= w_tot
 
         # Escalate to 125B on hard reasoning if 4090 is not actively busy with another workload
-        if allow_125b and (needs_125b or wt == "hard_reasoning") and toks <= 230000 and (not w_busy or warm == FLASH_NEXT_MODEL):
+        if allow_125b and (needs_125b or wt == "hard_reasoning") and _AUTO_SWIFT_RE.search(user_text) and toks <= 230000 and (not w_busy or warm == FLASH_NEXT_MODEL):
             return FLASH_NEXT_MODEL, f"ps5({src_tag}):{wt}/125b toks={toks}"
+        if allow_125b and (needs_125b or wt == "hard_reasoning") and (not w_busy or warm == QWEN4_MODEL):
+            return QWEN4_MODEL, f"ps5({src_tag}):{wt}/apex-v3 toks={toks}"
 
         # Reuse whatever 4090 model is already warm if prompt fits and a slot is free (zero Basalt swap!)
         if warm and warm in MODELS and not w_busy and (w_ctx <= 0 or toks <= int(w_ctx * 0.78)):
@@ -1798,8 +1880,13 @@ async def chat(request):
         resolved_mid, route_reason = await resolve_gvs5h_auto(request.app, body, allow_125b=allow_125b)
         log(f"[{request.get('client')}] {routed_from} -> {resolved_mid} ({route_reason})")
         mid = resolved_mid
+        hard = bool(body.pop("_gvs5h_hard", False))
         body = dict(body, model=resolved_mid)
         m = MODELS[resolved_mid]
+    body = clamp_reasoning_effort(body, mid, m)
+    if routed_from:
+        body = apply_auto_effort(body, mid, m, hard)
+        log(f"[{request.get('client')}] {routed_from} effort={body.get('reasoning_effort')} hard={hard}")
     kind = m["kind"]
     machine = {"strata": "4090", "external": "m5", "strata3080": "3080", "jev": decision_machine()}[kind]
     target = (basalt_model_of(m) if kind == "strata"

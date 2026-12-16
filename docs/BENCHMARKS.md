@@ -8,13 +8,12 @@ Recorded runs for this voice pipeline and its local model stack. Voice accuracy 
 
 | Role / route | Machine & runtime | Model / quant | Key measured result | Details |
 |---|---|---|---|---|
-| 4090 default chat & coding | RTX 4090, `basalt_ada` 0.5.7 | `ThinkingCap-Qwen4-35B-A3B-IQ4_XS-MTP` (2x 512K / 1M, `idle-unload: 1200`) | 246.5 tok/s decode, 7/7 strict, 5/5 cold recall at 1,046,931 tok | [Qwen4 and Swift on Basalt](#qwen4-and-swift-on-basalt) |
-| 4090 8-slot 32K batching | RTX 4090, `basalt_ada` 0.5.7 | `qwen4-35b-a3b-swarm-32k` (8x 32K, `idle-unload: 600`) | **138 tok/s** decode at **100% cache hit** (backs 16-arm and 20-arm GVS5H pools) | [20-Arm Cluster & High-Concurrency Tiers](#4-20-arm-cluster-ps5-decisions-and-control-plane-voice) |
-| 4090 6-slot 256K swarm | RTX 4090, `basalt_ada` 0.5.7 (`G=8`) | `qwen4-35b-a3b-swarm` (6x 256K, `idle-unload: 600`) | 306-328 tok/s local aggregate, 2.94 s / 218.3 tok/s 6-way Tailscale (1.75x) | [6-Slot 4090 Batching](#2-basalt-057-g8-batched-decode-fix-qwen4-35b-a3b-swarm-6-slot-4090) |
+| 4090 default chat & coding | RTX 4090, `basalt_ada` 0.7.3 | `CodeAgent-v3-BF16-MTP` (`home`, 8 slots, up to 1M each, `idle-unload: 1200`) | **87/108** codebench at `xhigh` (80 at `high`), 38/40 tools, **172 tok/s** per stream with 2 streams | [CodeAgent-v3 on Basalt 0.7.3](#codeagent-v3-on-basalt-073-december-2026) |
+| 4090 parallel streams | RTX 4090, `basalt_ada` 0.7.3 | Same `home` entry (serves the `-swarm`, `-swarm-32k` and `-micro` aliases) | ~107 tok/s per stream with 4 streams, ~57 with 8, no slowdown over 2 h with the pack on a cool SSD | [CodeAgent-v3 on Basalt 0.7.3](#codeagent-v3-on-basalt-073-december-2026) |
 | 4090 dictation cleanup | RTX 4090, `gateway.py` (`low`, `minMaxTokens: 512`) | `qwen4-cleanup` | 14/16 pass (9/11 Rambler, 5/5 Light), 341 ms median | [Dictation cleanup sweep](#thinkingcap-qwen4-dictation-cleanup-rambler--light-thinking-effort-sweep) |
-| 4090 on-demand 125B MoE | RTX 4090, `basalt_ada` 0.5.7 | `Swift-FN-IQ3_S` (`qwen3.8-flash-next`, **256K ctx**, `idle-unload: 600`) | 146 tok/s empty, **125.4 tok/s** at 256K, 1.2-1.4 s NVMe restore | [Earlier Basalt Ada builds](#earlier-basalt-ada-builds-on-the-4090) |
-| M5 Pro dual-profile node | Apple M5 Pro 24 GiB, **Splash 1.8.1** + DFlash2 | `ThinkingCap-Qwen4-35B-A3B:IQ3_XXS` (`2x 256K` / `4x 32K`, **11G cap**) | 120.8 tok/s sustained, 109.4 tok/s at 20K, 5/5 pass, `4x 32K` fits in **9.43 / 11 GiB** | [Apple Silicon M5 Pro](#apple-silicon-m5-pro-splash-181-24-gib-unified-ram) |
-| 3080 3-profile Strata worker | RTX 3080 10 GiB, **Strata 0.1.75.2** + DFlash2 | `ThinkingCap-Qwen4-35B-A3B-IQ3_XXS` (`2x 64K` / `4x 32K` / `8x 16K`) | Auto-swaps in ~12.6 s, `8x 16K` micro keeps **3.19 GiB** expert cache + cyber cvec | [20-Arm Cluster & High-Concurrency Tiers](#4-20-arm-cluster-ps5-decisions-and-control-plane-voice) |
+| 4090 on-demand 125B MoE | RTX 4090, `basalt_ada` 0.7.3 (speed measured on 0.5.7) | `Swift-FN-IQ3_S` (`qwen3.8-flash-next`, **256K ctx**, `idle-unload: 600`) | 146 tok/s empty, **125.4 tok/s** at 256K, 1.2-1.4 s NVMe restore, loads in 101 s from a cool SSD | [Earlier Basalt Ada builds](#earlier-basalt-ada-builds-on-the-4090) |
+| M5 Pro 4-profile node | Apple M5 Pro 24 GiB, **Splash 1.8.1** + DFlash2 | `CodeAgent-v3` `IQ3_XXS` (`1x 1M` / `2x 256K` / `4x 64K` / `5x 32K`, **13G cap**) | 120.8 tok/s sustained, 109.4 tok/s at 20K (measured on ThinkingCap `IQ3_XXS`), accepts `xhigh` for hard coding | [Apple Silicon M5 Pro](#apple-silicon-m5-pro-splash-181-24-gib-unified-ram) |
+| 3080 3-profile Strata worker | RTX 3080 10 GiB, **Strata 0.1.75.2** + DFlash2 | `CodeAgent-v3-Qwen4-35B-A3B-IQ3_XXS` (`2x 64K` / `4x 32K` / `8x 16K`) | Auto-swaps in ~12.6 s, `8x 16K` micro keeps **3.19 GiB** expert cache | [20-Arm Cluster & High-Concurrency Tiers](#4-20-arm-cluster-ps5-decisions-and-control-plane-voice) |
 | PS5 dedicated HA decisions | PlayStation 5, **PS5LM** (`decision_seqs=64`) | `Gemma 4 E4B QAT UD-Q4_K_XL` (tuned) | **143/143** HA voice eval pass, **341 ms** median, 0 fallback actions | [Live decision route](#live-decision-route) |
 | Control-plane voice (STT + TTS) | Steam Deck (Linux), Wyoming Whisper + Piper | `faster-whisper` + `piper` | **715 ms** E2E voice pipeline latency, always-on independent of gaming PCs | [20-Arm Cluster & High-Concurrency Tiers](#4-20-arm-cluster-ps5-decisions-and-control-plane-voice) |
 | 3-machine 4-tier cascade | 4090 + M5 Pro + 3080 + Gemini 4 Neon | `qwen4-swarm` + `qwen4-m5-pro` + `gemma-3080` + `jev` | 38.0 s safe / 130.2 s YOLO+Test (-66% cloud tok), real app 10/10 (-89.5%) | [Multi-Tier Swarm Cascades](#3-multi-tier-swarm-cascades-synthetic-jobcraft-spa--real-app-mapping) |
@@ -24,10 +23,89 @@ Recorded runs for this voice pipeline and its local model stack. Voice accuracy 
 | Machine | CPU | GPU | Memory | Runtime |
 | --- | --- | --- | --- | --- |
 | Linux / Steam Deck control plane | AMD Custom APU 0405 | AMD RDNA 2 iGPU | 16 GiB unified | Always-on Linux control plane: `gateway.py`, `router.py`, `decision_profile.py`, Wyoming Whisper/Piper, `stt_http.py`, `ha_relay.py`, `rebble_asr_server.py`, `tsdproxy`, `llm-monitor` PWA |
-| 4090 desktop (thin GPU node) | AMD Ryzen 7 7800X3D | NVIDIA RTX 4090, 24 GiB | 64 GiB RAM | Windows, CUDA. `basalt_ada` 0.5.7 on `:8081` + `status-server.py` on `:8089` |
+| 4090 desktop (thin GPU node) | AMD Ryzen 7 7800X3D | NVIDIA RTX 4090, 24 GiB | 64 GiB RAM | Windows, CUDA. `basalt_ada` 0.7.3 on `:8081` + `status-server.py` on `:8089` |
 | 3080 worker | AMD Ryzen 7 5800X | NVIDIA RTX 3080, 10 GiB | 32 GiB RAM | Windows, CUDA. Strata `0.1.75.2` (3-profile auto-swap: `2x 64K` / `4x 32K` / `8x 16K`) + `game-watch-3080.ps1` |
-| Mac | Apple M5 Pro | 20-core Apple GPU | 24 GiB unified | macOS. Splash `1.8.1` (Metal + DFlash2, `11G` cap, 2-profile `:8096` auto-swap: `2x 256K` / `4x 32K`) |
+| Mac | Apple M5 Pro | 20-core Apple GPU | 24 GiB unified | macOS. Splash `1.8.1` (Metal + DFlash2, `13G` cap, 4-profile `:8096` auto-swap: `1x 1M` / `2x 256K` / `4x 64K` / `5x 32K`) |
 | PlayStation 5 | AMD Zen 2 8-core | AMD RDNA 2 iGPU | 16 GiB unified | `PS5LM` dedicated `/v1/decision` node (`Gemma 4 E4B QAT`, `decision_seqs=64`, f16 KV) |
+
+## CodeAgent-v3 on Basalt 0.7.3 (December 2026)
+
+Every machine now runs Private-AI-US `Qwen4-35B-A3B-Abliterated-CodeAgent-v3-GSQ-RCO`: a BF16-attention MTP pack on the 4090 and `IQ3_XXS` on the M5 Pro and 3080. It's already abliterated, so the cyber control vector is gone. The 4090 runs it on `basalt_ada` 0.7.3 (branch `ada-home`) as a single `home` entry.
+
+### Why CodeAgent-v3 (isolated bench, 4090)
+
+The bench has 18 coding and terminal tasks (each checked by tests or by the resulting files) and 40 tool-calling cases, 2 samples per task here.
+
+| Model | Code + terminal | Tools | Median time per task |
+|---|---|---|---|
+| **CodeAgent-v3 BF16-attn MTP** (Basalt) | **31/36** | **39/40** | **~19 s** |
+| CodeAgent-v3 Q8_0 attention (Basalt) | 26/36 | 38/40 | about 2.5% faster than BF16 |
+| Swift 1.5 Flash-Next 125B `IQ3_S` (Basalt) | 29/36 | 36/40 | ~193 s |
+
+`gvs5h-auto` now escalates hard reasoning to CodeAgent-v3 and only uses Swift when the prompt names it.
+
+### Codebench, 6 seeds (108 runs per row)
+
+Same 18 tasks, 6 samples each (fixed seeds per sample, temperature 0.6, top-p 0.95, top-k 20), 2 requests at a time. "Old build" is the pre-0.7.3 Basalt with a BF16 attention patch. It ran `parallel 8` at 1M context, which put 9.4 GiB of experts in system RAM, hence its slow streams. p-values are paired (same task and seed) against the old build.
+
+| Run | Pass | Coding | Terminal | Median time | Tokens (median) | p vs old |
+|---|---|---|---|---|---|---|
+| Old build, `high` | **89/108** | 64/72 | 25/36 | 46 s | 2,670 | |
+| 0.7.3 `high`, pack on throttling SSD | 78/108 | 57/72 | 21/36 | 19 s | 2,601 | 0.035 |
+| 0.7.3 `xhigh`, pack on throttling SSD | 76/108 | 54/72 | 22/36 | 21 s | 3,142 | |
+| 0.7.3 `high`, pack on cool SSD | 80/108 | 57/72 | 23/36 | 85 s* | 2,648 | 0.11 |
+| **0.7.3 `xhigh`, pack on cool SSD** | **87/108** | 62/72 | 25/36 | 96 s* | 2,992 | **0.83** |
+
+\* The two cool-SSD runs ran at the same time (4 streams), so their times aren't comparable with the other rows. No run hit the token limit. The `xhigh` run on the throttling SSD had 8 request errors, counted as fails.
+
+`xhigh` against `high` on the cool SSD is 87 vs 80 (p = 0.28). That isn't conclusive on its own, but it closes the gap to the old build, and `xhigh` costs about 13% more tokens. The gateway uses `xhigh` only for hard coding prompts (see [README: Reasoning effort by task](../README.md#reasoning-effort-by-task)).
+
+| Task | Old build | 0.7.3 high (hot SSD) | 0.7.3 xhigh (hot SSD) | 0.7.3 high (cool SSD) | 0.7.3 xhigh (cool SSD) |
+|---|---|---|---|---|---|
+| lru_ttl | 6/6 | 6/6 | 4/6 | 6/6 | 6/6 |
+| expr_eval | 4/6 | 3/6 | 5/6 | 5/6 | 6/6 |
+| toposort_cycle | 6/6 | 6/6 | 6/6 | 6/6 | 6/6 |
+| csv_parse | 5/6 | 2/6 | 1/6 | 2/6 | 1/6 |
+| semver_sort | 4/6 | 6/6 | 4/6 | 4/6 | 6/6 |
+| bisect_debug | 6/6 | 5/6 | 6/6 | 5/6 | 6/6 |
+| token_bucket | 6/6 | 5/6 | 6/6 | 5/6 | 6/6 |
+| bank_deadlock | 6/6 | 6/6 | 6/6 | 6/6 | 6/6 |
+| dijkstra_path | 6/6 | 6/6 | 5/6 | 5/6 | 6/6 |
+| roman_strict | 6/6 | 5/6 | 6/6 | 5/6 | 6/6 |
+| cron_next | 5/6 | 4/6 | 2/6 | 4/6 | 3/6 |
+| largest_logs | 6/6 | 6/6 | 5/6 | 6/6 | 6/6 |
+| json_pointer_patch | 4/6 | 3/6 | 3/6 | 4/6 | 4/6 |
+| sort_photos | 4/6 | 2/6 | 4/6 | 3/6 | 5/6 |
+| count_5xx | 5/6 | 4/6 | 3/6 | 4/6 | 4/6 |
+| git_pickaxe | 6/6 | 5/6 | 5/6 | 5/6 | 6/6 |
+| fix_wc_script | 3/6 | 2/6 | 2/6 | 3/6 | 3/6 |
+| merge_env | 1/6 | 2/6 | 3/6 | 2/6 | 1/6 |
+
+A logit comparison between the two builds on the same prompts matched the top-1 token 98% of the time (KL 0.011), which is noise level. Tools bench: old build 39/40, 0.7.3 38/40. 0.7.3 also returns real JSON booleans in tool arguments, where the old build returned `"False"` strings.
+
+### Speed and the SSD temperature problem
+
+0.7.3 keeps all experts on the GPU (13.8 GiB) and caps KV at about 16.4 GiB for 8 slots.
+
+| Concurrent streams | Decode per stream |
+|---|---|
+| 2 | 172 tok/s |
+| 4 | ~107 tok/s |
+| 8 to 11 | ~57 tok/s |
+
+At first, decode fell from ~170 to 30-60 tok/s per stream after 15 to 35 minutes of load and stayed there until the model was reloaded. Stock memory clocks and cancelling requests in bulk didn't change it. The cause was the boot SSD: Basalt reads n-gram rows from the pack on every decode window, the GPU waits for them at layer 1, and that M.2 drive sat next to the 4090 and throttled above 75 C (1,591 hours of throttling over its life). With the packs on a cooler NVMe drive, the speed held for 2 hours and load times dropped:
+
+| Pack | Load from throttling SSD | Load from cool SSD |
+|---|---|---|
+| CodeAgent-v3 BF16-MTP | 582 s | 16 to 45 s |
+| Swift 1.5 Flash-Next `IQ3_S` | 540 s | 101 s |
+
+### Routing, Home Assistant and agent checks
+
+- **Hard coding classifier** (PS5 decision model, yes/no, threshold 0.7): 18/18 test prompts, about 0.5 s, runs in parallel with routing. End to end through the gateway, an everyday prompt got `high` and a hard coding prompt got `xhigh`.
+- **Home Assistant decisions** on the Deck router after the switch: 41/41 on the live eval. The HA chat fallback answered 3/3 questions correctly on CodeAgent-v3.
+- **Hermes `execute_code` task** on CodeAgent-v3: 6 runs, all 15/15 checks, 50 to 177 s each.
+- **loopwatch** ([plugin](../clients/hermes-plugins/loopwatch)): replayed against 5 real fix runs with 0 false alarms, stopped 3 of 3 synthetic loops (at tool calls 12, 7 and 10), and stopped a live polling loop at call 7.
 
 ## Live decision route
 
