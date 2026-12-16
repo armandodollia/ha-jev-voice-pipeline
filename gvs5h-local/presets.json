@@ -27,34 +27,88 @@
   },
   "role_budgets": {
     "primary_plan": {
-      "low": [4096, 6144],
-      "medium": [6144, 8192],
-      "high": [8192, 12288]
+      "low": [
+        4096,
+        6144
+      ],
+      "medium": [
+        6144,
+        8192
+      ],
+      "high": [
+        8192,
+        12288
+      ]
     },
     "primary_manage": {
-      "low": [3072, 5120],
-      "medium": [4096, 6144],
-      "high": [6144, 8192]
+      "low": [
+        3072,
+        5120
+      ],
+      "medium": [
+        4096,
+        6144
+      ],
+      "high": [
+        6144,
+        8192
+      ]
     },
     "ideation": {
-      "low": [4096, 8192],
-      "medium": [6144, 10240],
-      "high": [8192, 12288]
+      "low": [
+        4096,
+        8192
+      ],
+      "medium": [
+        6144,
+        10240
+      ],
+      "high": [
+        8192,
+        12288
+      ]
     },
     "worker": {
-      "low": [6144, 12288],
-      "medium": [8192, 16384],
-      "high": [16384, 24576]
+      "low": [
+        6144,
+        12288
+      ],
+      "medium": [
+        8192,
+        16384
+      ],
+      "high": [
+        16384,
+        24576
+      ]
     },
     "finalize": {
-      "low": [6144, 12288],
-      "medium": [8192, 16384],
-      "high": [16384, 24576]
+      "low": [
+        6144,
+        12288
+      ],
+      "medium": [
+        8192,
+        16384
+      ],
+      "high": [
+        16384,
+        24576
+      ]
     },
     "single": {
-      "low": [6144, 12288],
-      "medium": [10240, 16384],
-      "high": [16384, 24576]
+      "low": [
+        6144,
+        12288
+      ],
+      "medium": [
+        10240,
+        16384
+      ],
+      "high": [
+        16384,
+        24576
+      ]
     }
   },
   "presets": {
@@ -421,10 +475,10 @@
       "max_tokens": 32768
     },
     "apex-single": {
-      "desc": "Peak accuracy single/retry solver: 4090 qwen3.8-flash-next 125B (high effort, verified 100% 4/4 on mini4 shootout)",
-      "slot_4090": "qwen3.8-flash-next",
+      "desc": "Peak accuracy single/retry solver: 4090 CodeAgent-v3 1M (high effort, verified 100% 4/4 on mini4 shootout)",
+      "slot_4090": "qwen4-35b-a3b",
       "engine": "single_retry",
-      "model": "qwen3.8-flash-next",
+      "model": "qwen4-35b-a3b",
       "max_parallel": 1,
       "parallel_workers": 1,
       "gate_model": "jev-decision",
@@ -434,10 +488,10 @@
       "max_tokens": 32768
     },
     "apex-multi": {
-      "desc": "Full GVS5H multiagent on 4090 qwen3.8-flash-next 125B (med mgr / high wrk) + 3080 cutoff for hardest tasks",
-      "slot_4090": "qwen3.8-flash-next",
+      "desc": "Full GVS5H multiagent on 4090 CodeAgent-v3 1M (med mgr / high wrk) + 3080 cutoff for hardest tasks",
+      "slot_4090": "qwen4-35b-a3b",
       "engine": "multiagent",
-      "model": "qwen3.8-flash-next",
+      "model": "qwen4-35b-a3b",
       "max_parallel": 1,
       "parallel_workers": 1,
       "gate_model": "jev-decision",
@@ -449,8 +503,8 @@
       "max_tokens": 32768
     },
     "apex-cascade": {
-      "desc": "Peak accuracy 4-machine cascade: PS5 jev-decision -> 4090 125B single-shot racing a 4-slot Qwen4 fast pool -> 4090 125B + 4-slot multiagent",
-      "slot_4090": "qwen3.8-flash-next",
+      "desc": "Peak accuracy 4-machine cascade: PS5 jev-decision -> 4090 CodeAgent-v3 1M single-shot racing a 4-slot Qwen4 fast pool -> 4090 CodeAgent-v3 1M + 4-slot multiagent",
+      "slot_4090": "qwen4-35b-a3b",
       "engine": "cascade",
       "max_parallel": 2,
       "parallel_workers": 5,
@@ -463,11 +517,11 @@
         "qwen4-3080"
       ],
       "fast_effort": "medium",
-      "heavy_model": "qwen3.8-flash-next",
+      "heavy_model": "qwen4-35b-a3b",
       "heavy_single_first": true,
       "heavy_in_fast_race": true,
       "worker_pool": [
-        "qwen3.8-flash-next",
+        "qwen4-35b-a3b",
         "qwen4-m5-pro",
         "qwen4-m5-pro",
         "qwen4-3080",
@@ -481,13 +535,13 @@
       "max_tokens": 32768
     },
     "apex-het": {
-      "desc": "Role split (prefer apex-single or apex-cascade for hardest tasks): 4090 125B plans/ideates/finalizes, 2x M5 Pro manages/executes workers, 3080 cutoff",
-      "slot_4090": "qwen3.8-flash-next",
+      "desc": "Role split (prefer apex-single or apex-cascade for hardest tasks): 4090 CodeAgent-v3 1M plans/ideates/finalizes, 2x M5 Pro manages/executes workers, 3080 cutoff",
+      "slot_4090": "qwen4-35b-a3b",
       "engine": "heterogeneous",
       "max_parallel": 2,
       "parallel_workers": 1,
       "gate_model": "jev-decision",
-      "plan_model": "qwen3.8-flash-next",
+      "plan_model": "qwen4-35b-a3b",
       "plan_effort": "high",
       "worker_model": "qwen4-m5-pro",
       "worker_effort": "medium",
@@ -705,6 +759,38 @@
       "mgr_effort": "low",
       "wrk_effort": "medium",
       "use_json_mgr": true,
+      "cutoff_model": "qwen4-3080",
+      "uses_m5": true,
+      "max_tokens": 32768
+    },
+    "apex-swift": {
+      "desc": "Explicit Swift 1.5 125B cascade (only when asked by name): PS5 jev-decision -> 4090 Swift single-shot racing the fast pool -> Swift + pool multiagent",
+      "slot_4090": "qwen3.8-flash-next",
+      "engine": "cascade",
+      "max_parallel": 2,
+      "parallel_workers": 5,
+      "gate_model": "jev-decision",
+      "fast_model": "qwen4-m5-pro",
+      "fast_pool": [
+        "qwen4-m5-pro",
+        "qwen4-m5-pro",
+        "qwen4-3080",
+        "qwen4-3080"
+      ],
+      "fast_effort": "medium",
+      "heavy_model": "qwen3.8-flash-next",
+      "heavy_single_first": true,
+      "heavy_in_fast_race": true,
+      "worker_pool": [
+        "qwen3.8-flash-next",
+        "qwen4-m5-pro",
+        "qwen4-m5-pro",
+        "qwen4-3080",
+        "qwen4-3080"
+      ],
+      "mgr_effort": "medium",
+      "wrk_effort": "high",
+      "use_json_mgr": false,
       "cutoff_model": "qwen4-3080",
       "uses_m5": true,
       "max_tokens": 32768

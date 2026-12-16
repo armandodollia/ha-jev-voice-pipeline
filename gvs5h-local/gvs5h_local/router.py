@@ -25,6 +25,12 @@ _FORCE_BATCH_RE = re.compile(
 )
 _SWARM_EXPLORE_RE = re.compile(r"\bswarm[_ ]explore\b", re.IGNORECASE)
 
+# Apex = CodeAgent-v3 (BF16 attn) at full context on the 4090: it beat Swift 1.5 125B on the 2026-12-15
+# coding/tool benchmarks at ~10x the speed. Swift stays available only when the user asks for it by name.
+APEX_MODEL = "qwen4-35b-a3b"
+SWIFT_MODEL = "qwen3.8-flash-next"
+_FORCE_SWIFT_RE = re.compile(r"\b(?:use\s+125b|125b|swift\s*1\.5|qwen3\.8[- ]flash[- ]next)\b", re.IGNORECASE)
+
 # Per-slot input char thresholds leaving comfortable headroom for thinking + output tokens:
 # - 16K micro tier (GVS5H_WORKER_TOOLS=0): <= 20K chars (~5K prompt tok + up to ~11K thinking/output)
 # - 32K swarm tier: <= 56K chars (~14K prompt tok + up to ~18K thinking/output)
@@ -119,7 +125,7 @@ def tier_for_4090_model(model: str | None) -> str | None:
 
 def model_for_4090_tier(tier: str | None) -> str:
     if tier == "apex":
-        return "qwen3.8-flash-next"
+        return APEX_MODEL
     if tier == "swarm":
         return "qwen4-35b-a3b-swarm"
     return "qwen4-35b-a3b"
@@ -273,6 +279,7 @@ def classify_work_ps5(
         "needs_manager": needs_manager,
         "tooling_domain": tooling_domain,
         "tool_mode": tool_mode,
+        "wants_swift": bool(_FORCE_SWIFT_RE.search(clean)),
         "elapsed_s": meta.get("elapsed_s"),
         "source": source,
     }
@@ -505,10 +512,13 @@ def resolve_session_route(
         chosen_tier = sticky_4090_tier
 
     orch = model_for_4090_tier(chosen_tier)
+    wants_swift = chosen_tier == "apex" and bool(classification.get("wants_swift"))
+    if wants_swift:
+        orch = SWIFT_MODEL
 
     # Pick concrete solve_preset + batch_preset
     if chosen_tier == "apex":
-        solve_preset = "apex-cascade"
+        solve_preset = "apex-swift" if wants_swift else "apex-cascade"
     elif chosen_tier == "swarm":
         solve_preset = "swarm-parallel"
     else:
@@ -533,7 +543,8 @@ def resolve_session_route(
         batch_preset = "cascade-8"
 
     pool_note = {
-        "apex-cascade": "4090 125B + M5 + 3080",
+        "apex-cascade": "4090 v3 1M + M5 + 3080",
+        "apex-swift": "4090 Swift 125B + M5 + 3080",
         "swarm-parallel": "4090 6x swarm + 3080",
         "home-race": "2x 4090 home + M5 + 3080 race",
         "home-split": "4090 512K split + M5 + 3080",

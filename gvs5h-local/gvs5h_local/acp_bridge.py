@@ -134,8 +134,10 @@ def orchestrator_model_for_preset(preset_name: str) -> str:
     name = (preset_name or DEFAULT_PRESET).strip()
     if name in ("auto", "daily", "daily-race", "daily-split"):
         return "qwen4-35b-a3b"
-    if name.startswith("apex-"):
+    if name == "apex-swift":
         return "qwen3.8-flash-next"
+    if name.startswith("apex-"):
+        return "qwen4-35b-a3b"
     if name.startswith("swarm-") or name.startswith("cascade-"):
         return "qwen4-35b-a3b-swarm"
     if name.startswith("home-"):

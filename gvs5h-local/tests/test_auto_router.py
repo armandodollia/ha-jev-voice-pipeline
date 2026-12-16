@@ -92,7 +92,7 @@ class TestAutoDailyRouter(unittest.TestCase):
             c_home,
             sticky_4090_tier="home",
         )
-        self.assertEqual(r3["orchestrator_model"], "qwen3.8-flash-next")
+        self.assertEqual(r3["orchestrator_model"], "qwen4-35b-a3b")
         self.assertEqual(r3["solve_preset"], "apex-cascade")
         self.assertEqual(r3["sticky_4090_tier"], "apex")
 
@@ -103,7 +103,7 @@ class TestAutoDailyRouter(unittest.TestCase):
             c_home,
             sticky_4090_tier=r3["sticky_4090_tier"],
         )
-        self.assertEqual(r4["orchestrator_model"], "qwen3.8-flash-next")
+        self.assertEqual(r4["orchestrator_model"], "qwen4-35b-a3b")
         self.assertEqual(r4["sticky_4090_tier"], "apex")
 
         # bulk_batch 3-tier context autoscaling:
@@ -168,7 +168,7 @@ class TestAutoDailyRouter(unittest.TestCase):
             {"work_type": "quick_chat", "needs_125b": False, "needs_manager": False},
             c_warm_125b,
         )
-        self.assertEqual(r["orchestrator_model"], "qwen3.8-flash-next")
+        self.assertEqual(r["orchestrator_model"], "qwen4-35b-a3b")
         self.assertEqual(r["sticky_4090_tier"], "apex")
 
     def test_daily_mode_never_swaps_4090_and_caps_home_to_one_slot(self) -> None:
@@ -260,6 +260,15 @@ class TestAutoDailyRouter(unittest.TestCase):
             for m in seen_models:
                 self.assertEqual(m, "qwen4-m5-pro")
 
+    def test_explicit_swift_request_routes_to_swift(self) -> None:
+        r = router.resolve_session_route(
+            "auto",
+            {"work_type": "hard_reasoning", "needs_125b": True, "needs_manager": True, "wants_swift": True},
+            _cluster(),
+        )
+        self.assertEqual(r["orchestrator_model"], "qwen3.8-flash-next")
+        self.assertEqual(r["solve_preset"], "apex-swift")
+
     def test_classify_work_ps5_parses_ps5lm_fields_and_125b_steering(self) -> None:
         fake_ps5_resp = {
             "decisions": [
@@ -324,7 +333,7 @@ class TestAutoDailyRouter(unittest.TestCase):
                  mock.patch.object(acp_bridge, "solve_task", return_value=fake_solve_res):
                 acp_bridge._tool_gvs5h_solve("s_esc", s, "tc1", {"task": "Solve hard crypto", "output_files": ["a.py"]})
             self.assertEqual(s["sticky_4090_tier"], "apex")
-            self.assertEqual(s["_turn_route"]["orchestrator_model"], "qwen3.8-flash-next")
+            self.assertEqual(s["_turn_route"]["orchestrator_model"], "qwen4-35b-a3b")
 
     def test_steering_cancel_aborts_parallel_gvs5h_solve_fast(self) -> None:
         import threading

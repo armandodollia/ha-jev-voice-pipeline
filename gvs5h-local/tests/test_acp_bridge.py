@@ -71,7 +71,7 @@ class TestSolverProgress(unittest.TestCase):
             joined = "\n".join(events)
             self.assertIn("triage (jev-decision) -> tier=fast_single", joined)
             self.assertIn("fast-race (5 parallel)", joined)
-            self.assertIn("escalating to multiagent on qwen3.8-flash-next", joined)
+            self.assertIn("escalating to multiagent on qwen4-35b-a3b", joined)
             self.assertIn("round 1/2", joined)
             self.assertIn("verify PASSED", joined)
 
@@ -159,10 +159,11 @@ class TestAcpBridgeLogic(unittest.TestCase):
         self.assertEqual(acp_bridge.orchestrator_model_for_preset("daily"), "qwen4-35b-a3b")
         self.assertEqual(acp_bridge.orchestrator_model_for_preset("daily-race"), "qwen4-35b-a3b")
         self.assertEqual(acp_bridge.orchestrator_model_for_preset("daily-split"), "qwen4-35b-a3b")
-        self.assertEqual(acp_bridge.orchestrator_model_for_preset("apex-cascade"), "qwen3.8-flash-next")
-        self.assertEqual(acp_bridge.orchestrator_model_for_preset("apex-single"), "qwen3.8-flash-next")
-        self.assertEqual(acp_bridge.orchestrator_model_for_preset("apex-multi"), "qwen3.8-flash-next")
-        self.assertEqual(acp_bridge.orchestrator_model_for_preset("apex-het"), "qwen3.8-flash-next")
+        self.assertEqual(acp_bridge.orchestrator_model_for_preset("apex-cascade"), "qwen4-35b-a3b")
+        self.assertEqual(acp_bridge.orchestrator_model_for_preset("apex-single"), "qwen4-35b-a3b")
+        self.assertEqual(acp_bridge.orchestrator_model_for_preset("apex-multi"), "qwen4-35b-a3b")
+        self.assertEqual(acp_bridge.orchestrator_model_for_preset("apex-het"), "qwen4-35b-a3b")
+        self.assertEqual(acp_bridge.orchestrator_model_for_preset("apex-swift"), "qwen3.8-flash-next")
         self.assertEqual(acp_bridge.orchestrator_model_for_preset("swarm-12"), "qwen4-35b-a3b-swarm")
         self.assertEqual(acp_bridge.orchestrator_model_for_preset("cascade-12"), "qwen4-35b-a3b-swarm")
         self.assertEqual(acp_bridge.orchestrator_model_for_preset("swarm-8"), "qwen4-35b-a3b-swarm")
@@ -703,8 +704,8 @@ class TestAcpBridgeLogic(unittest.TestCase):
             self.assertTrue(res["passed"])
             self.assertIn("qwen4-m5-pro", models_called)
             self.assertIn("qwen4-3080", models_called)
-            self.assertIn("qwen3.8-flash-next", models_called)
-            self.assertTrue(any("fast-race (5 parallel)" in p and "qwen3.8-flash-next:high" in p for p in progress_lines))
+            self.assertIn("qwen4-35b-a3b", models_called)
+            self.assertTrue(any("fast-race (5 parallel)" in p and "qwen4-35b-a3b:high" in p for p in progress_lines))
             # The heavy single-shot ran inside the race, so there is no separate sequential stage
             self.assertFalse(any("heavy single-shot" in p for p in progress_lines))
 
@@ -720,7 +721,7 @@ class TestAcpBridgeLogic(unittest.TestCase):
             def fake_chat(model, messages, **kwargs):
                 with lock:
                     models_called.append(model)
-                if model == "qwen3.8-flash-next":
+                if model == "qwen4-35b-a3b":
                     return "### FILE: ok.py\n```python\nVAL = 42\n```\n### NOTES\nheavy fix\n"
                 return "### FILE: ok.py\n```python\nVAL = 1\n```\n### NOTES\nwrong\n"
 
@@ -739,10 +740,10 @@ class TestAcpBridgeLogic(unittest.TestCase):
                 )
             self.assertTrue(res["passed"])
             self.assertEqual(Path(workdir, "ok.py").read_text(encoding="utf-8").strip(), "VAL = 42")
-            self.assertTrue(any("fast-race PASSED on qwen3.8-flash-next" in p for p in progress_lines))
+            self.assertTrue(any("fast-race PASSED on qwen4-35b-a3b" in p for p in progress_lines))
             self.assertFalse(any("escalating to multiagent" in p for p in progress_lines))
             self.assertFalse(any("heavy single-shot" in p for p in progress_lines))
-            self.assertEqual(models_called.count("qwen3.8-flash-next"), 1)
+            self.assertEqual(models_called.count("qwen4-35b-a3b"), 1)
 
     def test_apex_cascade_keeps_sequential_heavy_when_4090_down(self) -> None:
         from gvs5h_local import solver
@@ -772,7 +773,7 @@ class TestAcpBridgeLogic(unittest.TestCase):
             race = [p for p in progress_lines if "fast-race (" in p]
             self.assertTrue(race)
             # With the 4090 offline the heavy model falls back to a pool model, so it is not added as an extra branch
-            self.assertNotIn("qwen3.8-flash-next", race[0])
+            self.assertNotIn("qwen4-35b-a3b", race[0])
             self.assertNotIn("efforts=", race[0])
 
     def test_home_race_managerless_and_home_split_pinned_sessions(self) -> None:
