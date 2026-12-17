@@ -2055,6 +2055,9 @@ def _triage_complexity(ws: LedgerWorkspace, problem_text: str, gate_model: str =
 # Public API: solve_task & solve_batch
 # ---------------------------------------------------------------------------
 
+_M5_REPROBE_INTERVAL_S = 30.0
+
+
 def _cluster_availability(min_mac_free_pct: int | None = None) -> dict[str, Any]:
     mac_ok, mac_info = check_mac_resources(min_mac_free_pct)
     mon = fetch_monitor_state(timeout=3)
@@ -2597,6 +2600,17 @@ def solve_batch(
             if not batch_tool_mode:
                 batch_tool_mode = cls_batch.get("tool_mode")
     pool_models, mac_info = _effective_pool(pcfg, min_mac_free_pct, cluster=cluster)
+    if (
+        cluster_override is None
+        and pcfg.get("uses_m5")
+        and mac_info.get("m5_skipped_fallback_to_4090")
+    ):
+        m5_init = cluster.get("m5_pro") or {}
+        raw_m5 = [m for m in (pcfg.get("pool_models") or []) if is_m5_model(m)]
+        if raw_m5 and m5_init.get("state") == "low_ram" and m5_init.get("splash_ready") is not False:
+            # Keep one standby M5 slot so transient startup memory_pressure dips can recover mid-batch.
+            pool_models = list(pool_models) + [raw_m5[0]]
+            mac_info["m5_standby_reprobe"] = True
     if not pool_models:
         m = _pick_live_model(
             pcfg.get("model") or pcfg.get("heavy_model") or pcfg.get("plan_model") or "qwen4-35b-a3b-swarm",
@@ -2672,13 +2686,67 @@ def solve_batch(
     max_esc_inflight = max(1, fast_4090_slots // 2) if fast_4090_slots > 1 else 1
     defer_slow = pcfg["engine"] == "cascade_pool" and fast_4090_slots > 0 and slow_slots > 0
 
+    m5_live_lock = threading.Lock()
+    m5_live_state: dict[str, Any] = {
+        "available": bool((cluster.get("m5_pro") or {}).get("available", True)),
+        "mac_info": dict(mac_info),
+        "last_check": time.monotonic(),
+        "resumed": False,
+    }
+
+    def _cluster_with_m5(ok: bool, info: dict[str, Any]) -> dict[str, Any]:
+        c = dict(cluster)
+        m5_state = "available" if ok else (
+            "low_ram"
+            if (info.get("free_pct") is not None and info.get("free_pct") < info.get("min_free_pct", 15))
+            else "offline"
+        )
+        c["m5_pro"] = {"available": bool(ok), "state": m5_state, **dict(info or {})}
+        return c
+
+    def _check_m5_live() -> tuple[bool, dict[str, Any]]:
+        if cluster_override is not None:
+            return bool((cluster.get("m5_pro") or {}).get("available", True)), cluster
+        now_m = time.monotonic()
+        with m5_live_lock:
+            if now_m - m5_live_state["last_check"] < _M5_REPROBE_INTERVAL_S:
+                return m5_live_state["available"], _cluster_with_m5(m5_live_state["available"], m5_live_state["mac_info"])
+            ok, fresh_info = check_mac_resources(min_mac_free_pct)
+            prev_ok = m5_live_state["available"]
+            m5_live_state["available"] = bool(ok)
+            m5_live_state["mac_info"] = dict(fresh_info or {})
+            m5_live_state["last_check"] = time.monotonic()
+            if ok and not prev_ok:
+                m5_live_state["resumed"] = True
+                _emit_progress(
+                    on_progress,
+                    f"[batch] M5 Pro resumed (free_pct={fresh_info.get('free_pct')}, splash_ready={fresh_info.get('splash_ready')})",
+                )
+            elif not ok and prev_ok:
+                _emit_progress(
+                    on_progress,
+                    f"[batch] M5 Pro paused (free_pct={fresh_info.get('free_pct')}, splash_ready={fresh_info.get('splash_ready')})",
+                )
+            return m5_live_state["available"], _cluster_with_m5(m5_live_state["available"], m5_live_state["mac_info"])
+
     def _slot_worker(slot_model: str) -> None:
         nonlocal next_idx, completed_count, slow_inflight, esc_inflight
         is_slow = not is_4090_model(slot_model)
+        is_m5_slot = is_m5_model(slot_model)
         defer = defer_slow and is_slow
         while True:
             if cancel_event is not None and cancel_event.is_set():
                 return
+            slot_cluster = cluster
+            if is_m5_slot and cluster_override is None:
+                with work_lock:
+                    rem_now = len(pending_items) - next_idx
+                if rem_now <= 0 or (tail_cutoff > 0 and rem_now <= tail_cutoff):
+                    return
+                m5_ok, slot_cluster = _check_m5_live()
+                if not m5_ok:
+                    time.sleep(min(1.0, max(0.02, _M5_REPROBE_INTERVAL_S / 4.0)))
+                    continue
             prior: dict[str, Any] | None = None
             took_esc = False
             with work_lock:
@@ -2704,7 +2772,7 @@ def solve_batch(
                 continue
             tid = str(item.get("id") or item.get("task_id") or f"task_{idx + 1}")
             try:
-                res = _run_slot_task(item, tid, slot_model, defer=defer, prior=prior)
+                res = _run_slot_task(item, tid, slot_model, defer=defer, prior=prior, slot_cluster=slot_cluster)
             except BaseException:
                 with work_lock:
                     if defer:
@@ -2735,7 +2803,13 @@ def solve_batch(
         return merged
 
     def _run_slot_task(
-        item: dict[str, Any], tid: str, slot_model: str, *, defer: bool, prior: dict[str, Any] | None
+        item: dict[str, Any],
+        tid: str,
+        slot_model: str,
+        *,
+        defer: bool,
+        prior: dict[str, Any] | None,
+        slot_cluster: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         return solve_task(
                 task=str(item["task"]),
@@ -2751,7 +2825,7 @@ def solve_batch(
                 slot_model_override=slot_model if pcfg["engine"] in ("multiagent_pool", "cascade_pool") else None,
                 min_mac_free_pct=min_mac_free_pct,
                 on_progress=on_progress,
-                cluster_override=cluster,
+                cluster_override=slot_cluster if slot_cluster is not None else cluster,
                 cancel_event=cancel_event,
                 tooling_domain=item.get("tooling_domain") or batch_tooling_domain,
                 tool_mode=item.get("tool_mode") or batch_tool_mode,
@@ -2805,6 +2879,9 @@ def solve_batch(
         on_progress,
         f"[batch] complete: {passed_count}/{len(results)} passed in {elapsed_s}s ({agg_tps} tok/s)",
     )
+
+    if m5_live_state["resumed"]:
+        mac_info = dict(m5_live_state["mac_info"], m5_resumed_mid_batch=True)
 
     return {
         "preset": preset_name,

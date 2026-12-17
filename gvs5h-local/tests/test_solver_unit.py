@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -426,6 +427,99 @@ class TestSolverLoops(unittest.TestCase):
             self.assertEqual(calls_seen[1][1], "low")
             self.assertEqual(calls_seen[1][2], 4096)
             self.assertEqual(calls_seen[2][1], "low")
+
+    def test_solve_batch_m5_standby_recovers_after_startup_low_ram(self) -> None:
+        m4090 = "qwen4-35b-a3b-swarm-32k"
+        m5 = "qwen4-m5-pro-micro"
+        preset_cfg = {
+            "engine": "cascade_pool",
+            "pool_models": [m4090, m5],
+            "max_parallel": 2,
+            "slot_4090": m4090,
+            "uses_m5": True,
+            "slow_tail_cutoff": 0,
+        }
+        calls = {"mac": 0}
+        m5_seen: list[tuple[str, bool]] = []
+
+        def fake_check_mac(_min_free=None):
+            calls["mac"] += 1
+            if calls["mac"] == 1:
+                return False, {"free_pct": 13, "min_free_pct": 15, "splash_ready": True}
+            return True, {"free_pct": 68, "min_free_pct": 15, "splash_ready": True}
+
+        def fake_solve_task(**kw):
+            sm = kw["slot_model_override"]
+            if sm == m5:
+                m5_ok = bool((kw.get("cluster_override") or {}).get("m5_pro", {}).get("available"))
+                m5_seen.append((kw["task_id"], m5_ok))
+                time.sleep(0.02)
+            else:
+                time.sleep(0.08)
+            return {
+                "task_id": kw["task_id"],
+                "passed": True,
+                "cancelled": False,
+                "primary_model": sm,
+                "elapsed_s": 0.05,
+                "completion_tokens": 50,
+            }
+
+        tasks = [{"id": f"t{i}", "task": f"task {i}", "verify_cmd": "true"} for i in range(6)]
+        with tempfile.TemporaryDirectory() as td, \
+             mock.patch.object(solver, "_M5_REPROBE_INTERVAL_S", 0.03), \
+             mock.patch.object(solver, "check_mac_resources", side_effect=fake_check_mac), \
+             mock.patch.object(solver, "fetch_monitor_state", return_value=None), \
+             mock.patch.object(solver, "solve_task", side_effect=fake_solve_task), \
+             mock.patch.object(solver, "get_preset", return_value=("test-m5-reprobe", dict(preset_cfg))):
+            res = solver.solve_batch(tasks=tasks, preset="test-m5-reprobe", default_workdir=td)
+
+        self.assertEqual(res["passed"], 6)
+        self.assertGreaterEqual(len(m5_seen), 1, "M5 standby slot did not recover mid-batch")
+        self.assertTrue(all(ok for _, ok in m5_seen), m5_seen)
+        self.assertTrue((res.get("mac_guard") or {}).get("m5_resumed_mid_batch"))
+
+    def test_solve_batch_m5_standby_stays_paused_and_exits_cleanly(self) -> None:
+        m4090 = "qwen4-35b-a3b-swarm-32k"
+        m5 = "qwen4-m5-pro-micro"
+        preset_cfg = {
+            "engine": "cascade_pool",
+            "pool_models": [m4090, m5],
+            "max_parallel": 2,
+            "slot_4090": m4090,
+            "uses_m5": True,
+            "slow_tail_cutoff": 0,
+        }
+        seen_models: list[str] = []
+
+        def fake_solve_task(**kw):
+            sm = kw["slot_model_override"]
+            seen_models.append(sm)
+            time.sleep(0.02)
+            return {
+                "task_id": kw["task_id"],
+                "passed": True,
+                "cancelled": False,
+                "primary_model": sm,
+                "elapsed_s": 0.02,
+                "completion_tokens": 20,
+            }
+
+        tasks = [{"id": f"t{i}", "task": f"task {i}", "verify_cmd": "true"} for i in range(4)]
+        with tempfile.TemporaryDirectory() as td, \
+             mock.patch.object(solver, "_M5_REPROBE_INTERVAL_S", 0.03), \
+             mock.patch.object(
+                 solver,
+                 "check_mac_resources",
+                 return_value=(False, {"free_pct": 10, "min_free_pct": 15, "splash_ready": True}),
+             ), \
+             mock.patch.object(solver, "fetch_monitor_state", return_value=None), \
+             mock.patch.object(solver, "solve_task", side_effect=fake_solve_task), \
+             mock.patch.object(solver, "get_preset", return_value=("test-m5-stay-paused", dict(preset_cfg))):
+            res = solver.solve_batch(tasks=tasks, preset="test-m5-stay-paused", default_workdir=td)
+
+        self.assertEqual(res["passed"], 4)
+        self.assertEqual(seen_models, [m4090] * 4)
 
 
 if __name__ == "__main__":
