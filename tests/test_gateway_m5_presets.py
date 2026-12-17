@@ -25,10 +25,10 @@ class M5Profiles(unittest.TestCase):
     def test_one_lane_is_1m(self):
         self.assertEqual(gateway._detect_m5_splash_profile({"max_concurrent_requests": 1, "maximum_context_tokens": 1048576}), "1m")
 
-    def test_old_aliases_share_512x2(self):
+    def test_every_m5_name_uses_1m(self):
         profiles = {mid: m["splash_profile"] for mid, m in gateway.MODELS.items() if m.get("splash_profile")}
-        self.assertEqual(profiles.pop(gateway.QWEN4_M5_1M_MODEL), "1m")
-        self.assertEqual(set(profiles.values()), {"512x2"})
+        self.assertIn(gateway.QWEN4_M5_MODEL, profiles)
+        self.assertEqual(set(profiles.values()), {"1m"})
 
 
 @unittest.skipIf(gateway is None, SKIP)

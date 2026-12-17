@@ -8,7 +8,7 @@ It runs fresh-context manager/worker loops against your home gateway (RTX 4090 B
 
 - **RTX 4090 (Basalt `0.5.7`):** `qwen4-35b-a3b` (1M ctx, 2x 512K, cyber cvec), `qwen4-35b-a3b-swarm` (256K ctx, 6x, cyber cvec), `qwen4-35b-a3b-swarm-32k` (32K ctx, 8x, cyber cvec), `qwen3.8-flash-next` (256K ctx, 125B, 1x, cyber cvec), plus `-uncensored` refusal-cvec aliases and `qwen4-cleanup`.
 - **Apple M5 Pro (Splash `1.8.1`, 15 GiB cap, 2 profiles via `:8096`, `--idle-release 10m`, `--offline`):** `Private-AI-US/Qwen4-35B-A3B-Abliterated-CodeAgent-v3-GSQ-RCO-GGUF` (abliterated, DFlash2, text only):
-  - `qwen4-m5-pro` (default `512x2`): **2x 512K ctx**, `--expert-memory 6656M`, 103 to 109 tok/s total at 1 to 4 streams. `qwen4-m5-pro-512k`, `-swarm` and `-micro` are names for the same profile, so presets that use them never trigger a swap.
+  - `qwen4-m5-pro` (profile `1m`): **1 lane x 1M ctx**, ~117 tok/s. `qwen4-m5-pro-1m`, `-512k`, `-swarm` and `-micro` are names for the same profile, so presets that use them never trigger a swap. The `512x2` profile (2 lanes x 512K) is still available by hand but a second lane only waits on a memory claim.
   - `qwen4-m5-pro-1m` (`1m`): **1x 1M ctx**, 116.7 tok/s.
   - `m5_max_lanes: 1` caps M5 arms in every pool. A second concurrent request waits 14 to 34 s for a Splash memory claim and total throughput doesn't rise (108.8 tok/s with 1 stream, 103.4 with 2), so the extra cluster is better left for a free 4090 or 3080 slot.
 - **RTX 3080 (Strata `0.1.75.2`, 3-mode auto-swap):** `qwen4-3080` (64K ctx, 2x), `qwen4-3080-swarm` (32K ctx, 4x), `qwen4-3080-micro` (16K ctx, 8x) — ThinkingCap Qwen4 35B-A3B `IQ3_XXS`, cyber cvec `project:12-29`, DFlash2, CPU vision (`gemma-3080` kept as legacy alias).

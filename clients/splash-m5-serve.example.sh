@@ -4,14 +4,14 @@ export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
 export SPLASH_API_KEY="$(tr -d '\r\n' < "$HOME/.config/splash/api.key")"
 PROFILE_FILE="$HOME/.config/splash/profile"
 VISION_FILE="$HOME/.config/splash/vision"
-PROFILE="512x2"
+PROFILE="1m"
 MAX_MEM="13G"
 if [[ -f "$PROFILE_FILE" ]]; then
   PROFILE="$(tr -d '[:space:]' < "$PROFILE_FILE" | tr '[:upper:]' '[:lower:]')"
 fi
 case "$PROFILE" in
   1m|full|max|1x)
-    # 1x max context: one request, native 1M window, vision on
+    # 1m (default): one request, native 1M window, vision on
     MAX_CTX="auto"
     MAX_CONC="1"
     MAX_MEM="15G"
@@ -19,7 +19,7 @@ case "$PROFILE" in
     EXTRA_ARGS=()
     ;;
   *)
-    # 512x2 (default; also serves the old 256k, 512k, swarm and micro names)
+    # 512x2 (manual only: 2 lanes x 512K, a second lane waits on memory and adds no throughput)
     MAX_CTX="512K"
     MAX_CONC="2"
     MAX_MEM="15G"

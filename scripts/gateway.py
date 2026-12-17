@@ -82,7 +82,7 @@ HOLD_KEEPALIVE_SEC = float(_CONF.get("hold_keepalive_sec", 15))
 HOLD_POLL_SEC = 5
 HERMES_CLIENTS = set(_CONF.get("hermes_clients", ["hermes-pc"]))
 BASALT_ALT_COOLDOWN_SEC = float(_CONF.get("basalt_alt_cooldown_sec", 180))  # idle window before Hermes reclaims Basalt
-M5_SPLASH_PROMPT_BUDGET = int(_CONF.get("m5_splash_prompt_budget", 500000))
+M5_SPLASH_PROMPT_BUDGET = int(_CONF.get("m5_splash_prompt_budget", 900000))
 LOG = ROOT / "gateway.log"
 DESKTOP_STATUS_URL = os.environ.get("GATEWAY_DESKTOP_STATUS_URL") or _CONF.get("desktop_status_url", "http://192.168.1.10:8089/status")
 STT_HTTP = os.environ.get("GATEWAY_STT_HTTP_URL") or _CONF.get("stt_http_url", "http://127.0.0.1:10310")
@@ -142,7 +142,8 @@ def _m5_splash_control_base():
 
 M5_SPLASH_CONTROL = _m5_splash_control_base()
 M5_SPLASH_SWAP_TIMEOUT_SEC = 90
-# Splash on the M5 has two profiles: 512x2 (default, 2 lanes x 512K) and 1m (1 lane).
+# Splash on the M5 has two profiles: 1m (default since 2026-12-17, 1 lane x 1M) and 512x2 (2 lanes x 512K,
+# kept for manual use; a second lane waits on memory and adds no throughput on the M5).
 M5_SPLASH_PROFILES = {
     "1m": {"slots_total": 1, "max_context": 1048576, "model": QWEN4_M5_1M_MODEL},
     "512x2": {"slots_total": 2, "max_context": 524288, "model": QWEN4_M5_MODEL},
@@ -167,24 +168,24 @@ MODELS = {
                                  "name": "CodeAgent-v3 Qwen4 35B-A3B legacy uncensored alias (Basalt, 4090, 1M)"},
     QWEN4_M5_MODEL: {"kind": "external", "url": f"{M5_SPLASH}/v1/chat/completions",
                      "backend_model": QWEN4_M5_MODEL, "backend_key_file": M5_SPLASH_KEY_FILE,
-                     "splash_profile": "512x2", "ctx": 524288,
-                     "name": "CodeAgent-v3 Qwen4 35B-A3B Abliterated GSQ-RCO IQ3_XXS (Splash, M5 Pro, 2x 512K, text)"},
+                     "splash_profile": "1m", "ctx": 1048576,
+                     "name": "CodeAgent-v3 Qwen4 35B-A3B Abliterated GSQ-RCO IQ3_XXS (Splash, M5 Pro, 1x up to 1M, text)"},
     QWEN4_M5_1M_MODEL: {"kind": "external", "url": f"{M5_SPLASH}/v1/chat/completions",
                         "backend_model": QWEN4_M5_MODEL, "backend_key_file": M5_SPLASH_KEY_FILE,
                         "splash_profile": "1m", "ctx": 1048576,
                         "name": "CodeAgent-v3 Qwen4 35B-A3B Abliterated GSQ-RCO IQ3_XXS Full-Ctx (Splash, M5 Pro, 1x up to 1M, text)"},
     QWEN4_M5_512K_MODEL: {"kind": "external", "url": f"{M5_SPLASH}/v1/chat/completions",
                           "backend_model": QWEN4_M5_MODEL, "backend_key_file": M5_SPLASH_KEY_FILE,
-                          "splash_profile": "512x2", "ctx": 524288,
-                          "name": "Alias -> qwen4-m5-pro (Splash, M5 Pro, 2x 512K, text)"},
+                          "splash_profile": "1m", "ctx": 1048576,
+                          "name": "Alias -> qwen4-m5-pro (Splash, M5 Pro, 1x up to 1M, text)"},
     QWEN4_M5_SWARM_MODEL: {"kind": "external", "url": f"{M5_SPLASH}/v1/chat/completions",
                            "backend_model": QWEN4_M5_MODEL, "backend_key_file": M5_SPLASH_KEY_FILE,
-                           "splash_profile": "512x2", "ctx": 524288,
-                           "name": "Alias -> qwen4-m5-pro (Splash, M5 Pro, 2x 512K, text)"},
+                           "splash_profile": "1m", "ctx": 1048576,
+                           "name": "Alias -> qwen4-m5-pro (Splash, M5 Pro, 1x up to 1M, text)"},
     QWEN4_M5_MICRO_MODEL: {"kind": "external", "url": f"{M5_SPLASH}/v1/chat/completions",
                            "backend_model": QWEN4_M5_MODEL, "backend_key_file": M5_SPLASH_KEY_FILE,
-                           "splash_profile": "512x2", "ctx": 524288,
-                           "name": "Alias -> qwen4-m5-pro (Splash, M5 Pro, 2x 512K, text)"},
+                           "splash_profile": "1m", "ctx": 1048576,
+                           "name": "Alias -> qwen4-m5-pro (Splash, M5 Pro, 1x up to 1M, text)"},
     "qwen4-cleanup": {"kind": "strata", "effort": "low", "minMaxTokens": 512, "ctx": 1048576,
                       "name": "CodeAgent-v3 Qwen4 35B-A3B Cleanup (Basalt, 4090, low)"},
     FLASH_NEXT_MODEL: {"kind": "strata", "basalt_model": FLASH_NEXT_MODEL, "effort": None, "ctx": 262144,
@@ -1179,10 +1180,10 @@ def prepare_splash_m5(body):
 
 
 async def splash_m5(request, body, m):
-    """Route to Splash on M5 Pro (qwen4-m5-pro 2x 256K default, qwen4-m5-pro-swarm 4x 32K on demand)."""
+    """Route to Splash on M5 Pro (every M5 model name uses the 1m profile, 1 lane up to 1M)."""
     app = request.app
     coord: SplashM5Coordinator = app["splash_m5_coord"]
-    target_profile = m.get("splash_profile", "512x2")
+    target_profile = m.get("splash_profile", "1m")
     try:
         await coord.acquire(app, target_profile, request)
     except SplashM5UnavailableError as e:
@@ -1771,7 +1772,7 @@ async def _probe_m5_live(app):
     avail, prof, _ = await m5_splash_probe_profile(app)
     if not avail:
         return {"available": False}
-    prof_name = prof if prof in M5_SPLASH_PROFILES else "512x2"
+    prof_name = prof if prof in M5_SPLASH_PROFILES else "1m"
     model_id = M5_SPLASH_PROFILES[prof_name]["model"]
     ctx = M5_SPLASH_PROFILES[prof_name]["max_context"]
     return {"available": True, "profile": prof_name, "model": model_id, "ctx": ctx}

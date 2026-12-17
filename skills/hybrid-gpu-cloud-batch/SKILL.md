@@ -16,7 +16,7 @@ description: >-
 
 # Hybrid Local GPU + Cloud Shard Orchestration
 > **4090 slot count (Dec 2026 sweep):** Basalt runs `max-running: 22`. More concurrent requests than that slow the 4090 (30 slots: -32% e2e on ~7K-token prompts; 22 arms on a 28-slot engine: -21%). `auto` picks `cascade-fast-22` (22x 4090 + 2x M5 + 8x 3080, `fast_effort: minimal`, no gate). Pools and the auto table live in `presets.json` on the Deck, which every machine fetches (`/v1/gvs5h/presets`, cached, local fallback when the Deck is unreachable). A 3080/M5 arm whose fast attempt fails hands the task to the next free 4090 slot and moves on for verified compact batches, `cascade-32` (same pool, medium effort, PS5 gate) for unverified compact ones, `cascade-28-32k` for <= 32K contexts and `cascade-8` above that.
-> **M5 Pro (Dec 2026):** Splash runs two profiles: `512x2` (default, 2 lanes x 512K, ~103-109 tok/s total) and `1m` (1 lane). Batches use 1 M5 lane (`m5_max_lanes: 1`) because a second request only waits for a memory claim. Every older M5 name (`-micro`, `-swarm`, `-512k`) maps to `512x2`, so batches never swap it.
+> **M5 Pro (Dec 2026):** Splash runs the `1m` profile (1 lane x 1M, ~117 tok/s) for every M5 name (`qwen4-m5-pro`, `-1m`, `-micro`, `-swarm`, `-512k`), so batches never swap it. A second lane (`512x2`, manual only) waits 14 to 34 s for a memory claim and adds no throughput because the M5 streams most experts from SSD.
 
 
 Scale verified batch queues by **10x+** over local GPUs alone by running parallel `delegate_task` shards across **one or more user-chosen providers** alongside the local 3-GPU GVS5H loop (up to 32 arms across 22x RTX 4090 + 2x M5 Pro Splash + 8x RTX 3080 Strata) without colliding on files, git, or bloating the orchestrator's context.

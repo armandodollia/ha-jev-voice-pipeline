@@ -65,7 +65,7 @@ def _probe_splash() -> dict:
     elif slots_total > 0:
         profile = "512x2"
     else:
-        profile = PROFILE_PATH.read_text(encoding="utf-8").strip() if PROFILE_PATH.exists() else "512x2"
+        profile = PROFILE_PATH.read_text(encoding="utf-8").strip() if PROFILE_PATH.exists() else "1m"
     return {
         "ok": True,
         "profile": profile,

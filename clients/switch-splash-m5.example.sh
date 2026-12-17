@@ -14,7 +14,7 @@ case "$TARGET" in
     WANT_CTX=524288
     ;;
   *)
-    echo "Usage: $0 <512x2|1m> (old names 256k, 512k, swarm, micro map to 512x2)" >&2
+    echo "Usage: $0 <1m|512x2> (1m is the default, old names 256k, 512k, swarm, micro map to 512x2)" >&2
     exit 2
     ;;
 esac

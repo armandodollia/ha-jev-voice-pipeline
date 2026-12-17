@@ -565,14 +565,14 @@ _LOCAL_SPLASH_SWITCH_LOCK = threading.Lock()
 _M5_SPLASH_MODELS = frozenset(
     {"qwen4-m5-pro", "qwen4-m5-pro-1m", "qwen4-m5-pro-512k", "qwen4-m5-pro-swarm", "qwen4-m5-pro-micro"}
 )
-# Splash on the M5 has two profiles: 512x2 (default, 2 lanes x 512K) and 1m (1 lane). The older
-# names (swarm, micro, 512k) are aliases of 512x2.
+# Splash on the M5 has two profiles: 1m (default, 1 lane x 1M) and 512x2 (2 lanes x 512K, manual only).
+# Every M5 model name uses 1m: a second lane waits on a memory claim and adds no throughput.
 _M5_PROFILE_FOR_MODEL: dict[str, str] = {
-    "qwen4-m5-pro": "512x2",
+    "qwen4-m5-pro": "1m",
     "qwen4-m5-pro-1m": "1m",
-    "qwen4-m5-pro-512k": "512x2",
-    "qwen4-m5-pro-swarm": "512x2",
-    "qwen4-m5-pro-micro": "512x2",
+    "qwen4-m5-pro-512k": "1m",
+    "qwen4-m5-pro-swarm": "1m",
+    "qwen4-m5-pro-micro": "1m",
 }
 
 
@@ -618,7 +618,7 @@ def _local_splash_reachable() -> bool:
 
 
 def _ensure_local_splash_profile(model: str, timeout: int = 80) -> None:
-    target = _M5_PROFILE_FOR_MODEL.get((model or "").strip(), "512x2")
+    target = _M5_PROFILE_FOR_MODEL.get((model or "").strip(), "1m")
     skey = local_splash_api_key()
     if not skey:
         return
