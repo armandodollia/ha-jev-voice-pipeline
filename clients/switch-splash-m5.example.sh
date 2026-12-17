@@ -3,27 +3,18 @@ set -euo pipefail
 
 TARGET="${1:-}"
 case "$TARGET" in
-  256k)
-    WANT_SLOTS=2
-    WANT_CTX=262144
-    ;;
-  1m|512k|full)
+  1m|full|max|1x)
     TARGET="1m"
     WANT_SLOTS=1
     WANT_CTX=524288
     ;;
-  swarm|64k)
-    TARGET="swarm"
-    WANT_SLOTS=4
-    WANT_CTX=65536
-    ;;
-  micro|5x32k|32k|16k)
-    TARGET="micro"
-    WANT_SLOTS=5
-    WANT_CTX=32768
+  512x2|2x512k|512k|256k|swarm|64k|micro|5x32k|32k|16k)
+    TARGET="512x2"
+    WANT_SLOTS=2
+    WANT_CTX=524288
     ;;
   *)
-    echo "Usage: $0 <256k|1m|swarm|micro>" >&2
+    echo "Usage: $0 <512x2|1m> (old names 256k, 512k, swarm, micro map to 512x2)" >&2
     exit 2
     ;;
 esac
@@ -44,6 +35,7 @@ try:
         d = json.loads(r.read())
 except Exception:
     sys.exit(1)
+# Extract slots / max_context from Splash /status schema (schema_version 8)
 budget = ((d.get("memory_plan") or {}).get("budget") or {})
 caps = d.get("capabilities") or {}
 slots = int(budget.get("concurrent_requests") or d.get("max_concurrent_requests") or d.get("slots_total") or 0)
@@ -65,7 +57,7 @@ printf '%s\n' "$TARGET" > "$PROFILE_FILE"
 UID_NUM="$(id -u)"
 launchctl kickstart -k "gui/${UID_NUM}/com.user.splash-m5"
 
-# Wait for Splash to come up on the requested profile
+# Wait up to 75 s for Splash to come up on the requested profile
 DEADLINE=$(( $(date +%s) + 75 ))
 while (( $(date +%s) < DEADLINE )); do
   if curl -fsS --max-time 1.5 http://127.0.0.1:8095/ready >/dev/null 2>&1; then

@@ -4,34 +4,27 @@ export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
 export SPLASH_API_KEY="$(tr -d '\r\n' < "$HOME/.config/splash/api.key")"
 PROFILE_FILE="$HOME/.config/splash/profile"
 VISION_FILE="$HOME/.config/splash/vision"
-PROFILE="256k"
+PROFILE="512x2"
+MAX_MEM="13G"
 if [[ -f "$PROFILE_FILE" ]]; then
   PROFILE="$(tr -d '[:space:]' < "$PROFILE_FILE" | tr '[:upper:]' '[:lower:]')"
 fi
 case "$PROFILE" in
-  micro|5x32k|32k|16k)
-    MAX_CTX="32K"
-    MAX_CONC="5"
-    VISION_DEFAULT="off"
-    EXTRA_ARGS=(--ple-memory 256M --expert-memory 4900M)
-    ;;
-  swarm|64k)
-    MAX_CTX="64K"
-    MAX_CONC="4"
-    VISION_DEFAULT="off"
-    EXTRA_ARGS=()
-    ;;
-  1m|512k|full)
+  1m|full|max|1x)
+    # 1x max context: one request, native 1M window, vision on
     MAX_CTX="auto"
     MAX_CONC="1"
+    MAX_MEM="15G"
     VISION_DEFAULT="on"
     EXTRA_ARGS=()
     ;;
   *)
-    MAX_CTX="256K"
+    # 512x2 (default; also serves the old 256k, 512k, swarm and micro names)
+    MAX_CTX="512K"
     MAX_CONC="2"
+    MAX_MEM="15G"
     VISION_DEFAULT="off"
-    EXTRA_ARGS=()
+    EXTRA_ARGS=(--expert-memory 6656M)
     ;;
 esac
 VISION_MODE="$VISION_DEFAULT"
@@ -45,7 +38,8 @@ fi
 LAN_IP="$(ipconfig getifaddr en0 2>/dev/null || true)"
 ARGS=(
   serve
-  --model "Private-AI-US/Qwen4-35B-A3B-Abliterated-ShortThink-CodeAgent-GSQ-RCO-GGUF"
+  --model "Private-AI-US/Qwen4-35B-A3B-Abliterated-CodeAgent-v3-GSQ-RCO-GGUF"
+  --model-dir "$HOME/models/codeagent-v3"
   --offline
   --host 0.0.0.0
   --port 8095
@@ -57,7 +51,7 @@ ARGS=(
   --no-webui
   --served-model-name qwen4-m5-pro
   --announce-served-name
-  --max-memory 13G
+  --max-memory "$MAX_MEM"
   --max-context "$MAX_CTX"
   --max-concurrent-requests "$MAX_CONC"
   --kv-format nvfp4

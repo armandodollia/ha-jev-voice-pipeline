@@ -7,17 +7,20 @@ It runs fresh-context manager/worker loops against your home gateway (RTX 4090 B
 ## Live Gateway Models
 
 - **RTX 4090 (Basalt `0.5.7`):** `qwen4-35b-a3b` (1M ctx, 2x 512K, cyber cvec), `qwen4-35b-a3b-swarm` (256K ctx, 6x, cyber cvec), `qwen4-35b-a3b-swarm-32k` (32K ctx, 8x, cyber cvec), `qwen3.8-flash-next` (256K ctx, 125B, 1x, cyber cvec), plus `-uncensored` refusal-cvec aliases and `qwen4-cleanup`.
-- **Apple M5 Pro (Splash `1.8.1`, 13 GiB cap, 4-mode auto-swap via `:8096`, `--idle-release 10m`, `--offline`):** `Private-AI-US/Qwen4-35B-A3B-Abliterated-ShortThink-CodeAgent-GSQ-RCO-GGUF` (short-think, abliterated, DFlash2):
-  - `qwen4-m5-pro-1m` (alias `qwen4-m5-pro-512k`): **1x full 1M ctx + vision ON** (BF16 `mmproj`, only tier with vision loaded).
-  - `qwen4-m5-pro` (default): **2x 256K ctx**, text-only (`--language-only`).
-  - `qwen4-m5-pro-swarm`: **4x 64K ctx**, text-only, used in `cascade-20`, `swarm-20`, `cascade-16`, `swarm-16`, and `mbp-swarm`.
-  - `qwen4-m5-pro-micro`: **5x 32K ctx**, text-only (287K resident KV, zero KV spill), used in `mbp-micro`.
+- **Apple M5 Pro (Splash `1.8.1`, 15 GiB cap, 2 profiles via `:8096`, `--idle-release 10m`, `--offline`):** `Private-AI-US/Qwen4-35B-A3B-Abliterated-CodeAgent-v3-GSQ-RCO-GGUF` (abliterated, DFlash2, text only):
+  - `qwen4-m5-pro` (default `512x2`): **2x 512K ctx**, `--expert-memory 6656M`, 103 to 109 tok/s total at 1 to 4 streams. `qwen4-m5-pro-512k`, `-swarm` and `-micro` are names for the same profile, so presets that use them never trigger a swap.
+  - `qwen4-m5-pro-1m` (`1m`): **1x 1M ctx**, 116.7 tok/s.
+  - `m5_max_lanes: 2` caps M5 arms in every pool (more lanes were slower).
 - **RTX 3080 (Strata `0.1.75.2`, 3-mode auto-swap):** `qwen4-3080` (64K ctx, 2x), `qwen4-3080-swarm` (32K ctx, 4x), `qwen4-3080-micro` (16K ctx, 8x) — ThinkingCap Qwen4 35B-A3B `IQ3_XXS`, cyber cvec `project:12-29`, DFlash2, CPU vision (`gemma-3080` kept as legacy alias).
 - **PS5 (`PS5LM` via HomeRouter):** `jev-decision` (4K ctx, `/v1/decision` gate with 4090 fallback).
 
 ## Presets (`presets.json`)
 
 Edit `presets.json` (or point `GVS5H_PRESETS_FILE` to a custom file) to tune routes, token budgets, or default presets without reinstalling.
+
+**One shared copy on the control plane.** The control-plane gateway serves its `presets.json` at `GET /v1/gvs5h/presets` (same API key as chat). Every machine running `gvs5h-local` loads that copy, caches it for 60 s in memory and in `~/.cache/gvs5h-local/presets.json`, and keeps its own `default_preset`, `default_gateway_base` and `default_gateway_key_file`. If the gateway can't be reached it uses the cached copy, then its local `presets.json`, and retries after 5 minutes. Offline mode (`GVS5H_OFFLINE` / `GVS5H_DIRECT_SPLASH`), `GVS5H_PRESETS_URL=off`, `"remote_presets": false` or an explicit `GVS5H_PRESETS_FILE` skip the shared copy. The `auto_batch` block in `presets.json` holds the auto batch routing table (size cutoffs and preset per tier), so slot counts and preset names change in one place.
+
+**Slow-slot handoff.** In `cascade_pool` batches that have both 4090 and 3080/M5 slots, a 3080 or M5 arm whose fast attempt fails hands the task to the next free 4090 slot (which skips straight to the heavy single-shot with the failed verify output) and takes its next task. The result records `escalated_from` and the combined tokens and time. Before this, the 4090 retry ran inside the slow slot's thread and left that GPU idle.
 
 - `cascade-fast-22` (default for verified compact batches): 22x 4090 32K + 2x M5 Pro micro + 8x 3080 16K (32 arms), `fast_effort: minimal`, no gate model. Auto-selected when the batch has a `verify_cmd`, tools are off and prompt + context <= 20K chars. 22 matches Basalt's `max-running` (see the [slot count sweep](../docs/BENCHMARKS.md#4090-slot-count-sweep)).
 - `cascade-32`: same pool at `medium` effort with the PS5 `jev-decision` gate, auto-selected for unverified compact batches.

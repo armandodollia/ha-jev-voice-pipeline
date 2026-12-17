@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from .gateway import fetch_cluster_availability, gateway_decision
+from .presets import load_config
 from .tooling import TOOLING_DOMAINS
 
 WORK_TYPES = ("quick_chat", "research", "single_code", "hard_reasoning", "bulk_batch")
@@ -36,6 +37,43 @@ _FORCE_SWIFT_RE = re.compile(r"\b(?:use\s+125b|125b|swift\s*1\.5|qwen3\.8[- ]fla
 # - 32K swarm tier: <= 56K chars (22x 4090 + 2x M5 64K + 4x 3080 32K)
 MICRO_16K_PROMPT_CHARS = 20000
 SWARM_32K_PROMPT_CHARS = 56000
+
+
+AUTO_BATCH_DEFAULTS: dict[str, Any] = {
+    "compact_chars": MICRO_16K_PROMPT_CHARS,
+    "mid_chars": SWARM_32K_PROMPT_CHARS,
+    "compact_verified": "cascade-fast-22",
+    "compact": "cascade-32",
+    "mid": "cascade-28-32k",
+    "large": "cascade-8",
+}
+
+
+def auto_batch_table() -> dict[str, Any]:
+    """Auto batch routing table: presets.json "auto_batch" over AUTO_BATCH_DEFAULTS.
+
+    A preset name the loaded presets don't define falls back to the default name.
+    """
+    table = dict(AUTO_BATCH_DEFAULTS)
+    try:
+        cfg = load_config()
+    except Exception:
+        return table
+    raw = cfg.get("auto_batch")
+    presets = cfg.get("presets") or {}
+    if isinstance(raw, dict):
+        for k, default in AUTO_BATCH_DEFAULTS.items():
+            v = raw.get(k)
+            if v is None:
+                continue
+            if isinstance(default, int):
+                try:
+                    table[k] = int(v)
+                except (TypeError, ValueError):
+                    pass
+            elif isinstance(v, str) and v.strip() and (not presets or v.strip() in presets):
+                table[k] = v.strip()
+    return table
 
 
 def _worker_tools_off_env() -> bool:
@@ -539,12 +577,15 @@ def resolve_session_route(
     #     cascade-28-32k (28 arms: 22x 4090 32K + 2x M5 64K + 4x 3080 32K)
     # - > 32K batches (up to 256K): cascade-8 (8 arms: 6x 4090 256K + 2x M5 256K)
     # Note: solver._effective_pool automatically strips unavailable 3080/M5 slots and caps M5 via Splash governor.
-    if tools_off and prompt_chars <= MICRO_16K_PROMPT_CHARS:
-        batch_preset = "cascade-fast-22" if has_verify_cmd else "cascade-32"
-    elif prompt_chars <= SWARM_32K_PROMPT_CHARS:
-        batch_preset = "cascade-28-32k"
+    # The table lives in presets.json ("auto_batch"), which clients fetch from the control plane,
+    # so slot counts and preset names change in one place. These are the defaults.
+    ab = auto_batch_table()
+    if tools_off and prompt_chars <= ab["compact_chars"]:
+        batch_preset = ab["compact_verified"] if has_verify_cmd else ab["compact"]
+    elif prompt_chars <= ab["mid_chars"]:
+        batch_preset = ab["mid"]
     else:
-        batch_preset = "cascade-8"
+        batch_preset = ab["large"]
 
     pool_note = {
         "apex-cascade": "4090 v3 1M + M5 + 3080",

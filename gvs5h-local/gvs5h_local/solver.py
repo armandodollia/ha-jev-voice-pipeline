@@ -2084,8 +2084,16 @@ def solve_task(
     cancel_event: threading.Event | None = None,
     tooling_domain: str | None = None,
     tool_mode: str | None = None,
+    defer_escalation: bool = False,
+    skip_fast: bool = False,
+    prior_verify: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Solve one task using a named GVS5H local preset (or 'auto' / 'daily' smart router)."""
+    """Solve one task using a named GVS5H local preset (or 'auto' / 'daily' smart router).
+
+    cascade_pool batches use defer_escalation on 3080/M5 slots: when the fast attempt fails, the
+    result comes back with deferred_escalation=True instead of running the 4090 escalation in the
+    slow slot's thread, and solve_batch hands the task to a 4090 slot with skip_fast=True.
+    """
     t_start = time.monotonic()
     cluster = cluster_override if cluster_override is not None else _cluster_availability(min_mac_free_pct)
     requested_preset = (preset or "auto").strip()
@@ -2164,6 +2172,7 @@ def solve_task(
     verify_lock = _get_verify_lock(workdir) if needs_lock else None
 
     passed = False
+    deferred = False
     best_files: dict[str, str] = {}
     final_text = ""
     last_verify: dict[str, Any] | None = None
@@ -2326,8 +2335,10 @@ def solve_task(
             )
             heavy_model = _pick_live_model(raw_heavy, cluster, pool_models)
             heavy_raced = False
+            if skip_fast and prior_verify:
+                last_verify = prior_verify
 
-            if gate_tier == "fast_single" or verify_cmd:
+            if (gate_tier == "fast_single" or verify_cmd) and not skip_fast:
                 raw_fast_pool = list(pcfg.get("fast_pool") or []) if not slot_model_override else []
                 eff_fast_pool = (
                     _filter_pool_for_prompt(raw_fast_pool, full_problem, mac_info, fast_model, cluster=cluster)
@@ -2378,7 +2389,11 @@ def solve_task(
                     if passed:
                         _emit_progress(on_progress, f"[{tid_safe}] fast-first PASSED on {fast_model}")
 
-            if not passed and not ws.is_cancelled() and pcfg.get("heavy_single_first") and verify_cmd and not heavy_raced:
+            if not passed and not ws.is_cancelled() and defer_escalation:
+                deferred = True
+                _emit_progress(on_progress, f"[{tid_safe}] fast attempt failed on {fast_model}; handing to a 4090 slot")
+
+            if not passed and not ws.is_cancelled() and not deferred and pcfg.get("heavy_single_first") and verify_cmd and not heavy_raced:
                 heavy_effort = pcfg.get("wrk_effort", "high")
                 _emit_progress(
                     on_progress,
@@ -2405,7 +2420,7 @@ def solve_task(
                 if passed:
                     _emit_progress(on_progress, f"[{tid_safe}] heavy single-shot PASSED on {heavy_model}")
 
-            if not passed and not ws.is_cancelled():
+            if not passed and not ws.is_cancelled() and not deferred:
                 raw_worker_pool = list(pcfg.get("worker_pool") or []) if not slot_model_override else []
                 eff_worker_pool = (
                     _filter_pool_for_prompt(raw_worker_pool, full_problem, mac_info, heavy_model, cluster=cluster)
@@ -2485,6 +2500,8 @@ def solve_task(
         "artifact_dir": str(artifact_dir),
         "mac_guard": mac_info or None,
     }
+    if deferred:
+        result["deferred_escalation"] = True
     ws.write("result.json", json.dumps(result, indent=2))
     return result
 
@@ -2604,23 +2621,70 @@ def solve_batch(
 
     work_lock = threading.Lock()
     next_idx = 0
+    # Failed fast attempts from 3080/M5 slots wait here for a 4090 slot, so the slow slot moves on to
+    # its next task instead of idling while the 4090 escalation runs in its thread.
+    escalations: list[tuple[int, dict[str, Any], dict[str, Any]]] = []
+    slow_inflight = 0
+    defer_slow = pcfg["engine"] == "cascade_pool" and fast_4090_slots > 0 and slow_slots > 0
 
     def _slot_worker(slot_model: str) -> None:
-        nonlocal next_idx, completed_count
+        nonlocal next_idx, completed_count, slow_inflight
         is_slow = not is_4090_model(slot_model)
+        defer = defer_slow and is_slow
         while True:
             if cancel_event is not None and cancel_event.is_set():
                 return
+            prior: dict[str, Any] | None = None
             with work_lock:
-                rem = len(pending_items) - next_idx
-                if rem <= 0:
-                    return
-                if is_slow and tail_cutoff > 0 and rem <= tail_cutoff:
-                    return
-                idx, item = pending_items[next_idx]
-                next_idx += 1
+                if not is_slow and escalations:
+                    idx, item, prior = escalations.pop(0)
+                else:
+                    rem = len(pending_items) - next_idx
+                    if rem <= 0:
+                        if is_slow or (slow_inflight == 0 and not escalations):
+                            return
+                        idx = -1
+                    elif is_slow and tail_cutoff > 0 and rem <= tail_cutoff:
+                        return
+                    else:
+                        idx, item = pending_items[next_idx]
+                        next_idx += 1
+                        if defer:
+                            slow_inflight += 1
+            if idx < 0:
+                time.sleep(0.5)  # a slow slot may still hand a task to the 4090
+                continue
             tid = str(item.get("id") or item.get("task_id") or f"task_{idx + 1}")
-            res = solve_task(
+            try:
+                res = _run_slot_task(item, tid, slot_model, defer=defer, prior=prior)
+            except BaseException:
+                if defer:
+                    with work_lock:
+                        slow_inflight -= 1
+                raise
+            if defer:
+                with work_lock:
+                    if res.get("deferred_escalation"):
+                        escalations.append((idx, item, res))
+                    slow_inflight -= 1
+                if res.get("deferred_escalation"):
+                    continue
+            if prior is not None:
+                res = _merge_escalated(prior, res)
+            _record(res)
+
+    def _merge_escalated(first: dict[str, Any], res: dict[str, Any]) -> dict[str, Any]:
+        merged = dict(res)
+        for k in ("calls", "prompt_tokens", "completion_tokens", "infra_errors", "parse_fallbacks"):
+            merged[k] = int(res.get(k) or 0) + int(first.get(k) or 0)
+        merged["elapsed_s"] = round(float(res.get("elapsed_s") or 0) + float(first.get("elapsed_s") or 0), 2)
+        merged["escalated_from"] = first.get("primary_model")
+        return merged
+
+    def _run_slot_task(
+        item: dict[str, Any], tid: str, slot_model: str, *, defer: bool, prior: dict[str, Any] | None
+    ) -> dict[str, Any]:
+        return solve_task(
                 task=str(item["task"]),
                 workdir=str(item.get("workdir") or default_workdir or os.getcwd()),
                 preset=preset_name,
@@ -2638,23 +2702,29 @@ def solve_batch(
                 cancel_event=cancel_event,
                 tooling_domain=item.get("tooling_domain") or batch_tooling_domain,
                 tool_mode=item.get("tool_mode") or batch_tool_mode,
+                defer_escalation=defer and prior is None,
+                skip_fast=prior is not None,
+                prior_verify=(prior or {}).get("verify"),
             )
-            if checkpoint_file and not res.get("cancelled"):
-                os.makedirs(os.path.dirname(os.path.abspath(checkpoint_file)), exist_ok=True)
-                with ckpt_lock:
-                    with open(checkpoint_file, "a", encoding="utf-8") as f:
-                        f.write(json.dumps(res) + "\n")
-                        f.flush()
-            with progress_lock:
-                results.append(res)
-                completed_count += 1
-                done_now = completed_count
-            _emit_progress(
-                on_progress,
-                f"[batch] [{done_now}/{len(tasks)}] {res.get('task_id')} "
-                f"{'CANCELLED' if res.get('cancelled') else ('PASSED' if res.get('passed') else 'FAILED')} "
-                f"({res.get('primary_model')}, {res.get('elapsed_s', 0)}s)",
-            )
+
+    def _record(res: dict[str, Any]) -> None:
+        nonlocal completed_count
+        if checkpoint_file and not res.get("cancelled"):
+            os.makedirs(os.path.dirname(os.path.abspath(checkpoint_file)), exist_ok=True)
+            with ckpt_lock:
+                with open(checkpoint_file, "a", encoding="utf-8") as f:
+                    f.write(json.dumps(res) + "\n")
+                    f.flush()
+        with progress_lock:
+            results.append(res)
+            completed_count += 1
+            done_now = completed_count
+        _emit_progress(
+            on_progress,
+            f"[batch] [{done_now}/{len(tasks)}] {res.get('task_id')} "
+            f"{'CANCELLED' if res.get('cancelled') else ('PASSED' if res.get('passed') else 'FAILED')} "
+            f"({res.get('primary_model')}, {res.get('elapsed_s', 0)}s)",
+        )
 
     if pending_items:
         ex = ThreadPoolExecutor(max_workers=len(active_slots))

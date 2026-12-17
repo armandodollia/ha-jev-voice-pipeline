@@ -60,16 +60,12 @@ def _probe_splash() -> dict:
     )
     active = data.get("active_requests")
     slots_active = len(active) if isinstance(active, list) else int(data.get("slots_active") or 0)
-    if slots_total >= 5 or (0 < max_ctx <= 32768):
-        profile = "micro"
-    elif slots_total >= 4 or (0 < max_ctx <= 65536):
-        profile = "swarm"
-    elif slots_total == 1 or max_ctx >= 524288:
+    if slots_total == 1:
         profile = "1m"
     elif slots_total > 0:
-        profile = "256k"
+        profile = "512x2"
     else:
-        profile = PROFILE_PATH.read_text(encoding="utf-8").strip() if PROFILE_PATH.exists() else "256k"
+        profile = PROFILE_PATH.read_text(encoding="utf-8").strip() if PROFILE_PATH.exists() else "512x2"
     return {
         "ok": True,
         "profile": profile,
@@ -118,10 +114,12 @@ class ControlHandler(http.server.BaseHTTPRequestHandler):
             self._send(400, {"ok": False, "error": "invalid_json"})
             return
         target = str(data.get("profile") or "").strip().lower()
-        if target in ("512k", "full"):
+        if target in ("full", "max", "1x"):
             target = "1m"
-        if target not in ("256k", "1m", "swarm", "micro"):
-            self._send(400, {"ok": False, "error": "invalid_profile", "allowed": ["256k", "1m", "swarm", "micro"]})
+        elif target in ("2x512k", "512k", "256k", "swarm", "64k", "micro"):
+            target = "512x2"
+        if target not in ("512x2", "1m"):
+            self._send(400, {"ok": False, "error": "invalid_profile", "allowed": ["512x2", "1m"]})
             return
 
         t0 = time.monotonic()

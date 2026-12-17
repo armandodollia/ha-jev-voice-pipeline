@@ -190,15 +190,17 @@ def safe_max_tokens(
 
 _SPLASH_HYSTERESIS_LOCK = threading.Lock()
 _SPLASH_GROWTH_SINCE: float | None = None
+_SPLASH_BLOCK_SEEN: bool = False  # hysteresis only applies after a blocked reading in this process
 _SPLASH_HYSTERESIS_S: float = 60.0
 _SPLASH_START_CLAIM_BYTES: int = 135 * 1024 * 1024  # 135 MiB per new request state claim
 
 
 def reset_splash_hysteresis() -> None:
     """Reset the Splash memory-governor growth hysteresis timer (primarily for tests)."""
-    global _SPLASH_GROWTH_SINCE
+    global _SPLASH_GROWTH_SINCE, _SPLASH_BLOCK_SEEN
     with _SPLASH_HYSTERESIS_LOCK:
         _SPLASH_GROWTH_SINCE = None
+        _SPLASH_BLOCK_SEEN = False
 
 
 def compute_splash_safe_lanes(
@@ -216,7 +218,7 @@ def compute_splash_safe_lanes(
     (from `m5_max_lanes` config, defaulting to 1 until a clean width sweep raises it) caps the
     ceiling regardless of Splash's `maximum_batch_width`.
     """
-    global _SPLASH_GROWTH_SINCE
+    global _SPLASH_GROWTH_SINCE, _SPLASH_BLOCK_SEEN
     if not isinstance(status_payload, dict):
         return None, {}
     gov = status_payload.get("memory_governor")
@@ -246,11 +248,14 @@ def compute_splash_safe_lanes(
     with _SPLASH_HYSTERESIS_LOCK:
         if not can_grow:
             _SPLASH_GROWTH_SINCE = None
+            _SPLASH_BLOCK_SEEN = True
             safe_lanes = 1
             held_s = 0.0
         else:
             if _SPLASH_GROWTH_SINCE is None:
-                _SPLASH_GROWTH_SINCE = now
+                # A fresh process (e.g. a new batch sizing its pool once) has no flapping history, so a
+                # healthy first reading counts as already held; the 60 s wait starts after a blocked one.
+                _SPLASH_GROWTH_SINCE = now if _SPLASH_BLOCK_SEEN else now - hysteresis_s
             held_s = max(0.0, now - _SPLASH_GROWTH_SINCE)
             if held_s < hysteresis_s:
                 safe_lanes = 1
@@ -560,12 +565,14 @@ _LOCAL_SPLASH_SWITCH_LOCK = threading.Lock()
 _M5_SPLASH_MODELS = frozenset(
     {"qwen4-m5-pro", "qwen4-m5-pro-1m", "qwen4-m5-pro-512k", "qwen4-m5-pro-swarm", "qwen4-m5-pro-micro"}
 )
+# Splash on the M5 has two profiles: 512x2 (default, 2 lanes x 512K) and 1m (1 lane). The older
+# names (swarm, micro, 512k) are aliases of 512x2.
 _M5_PROFILE_FOR_MODEL: dict[str, str] = {
-    "qwen4-m5-pro": "256k",
+    "qwen4-m5-pro": "512x2",
     "qwen4-m5-pro-1m": "1m",
-    "qwen4-m5-pro-512k": "1m",
-    "qwen4-m5-pro-swarm": "swarm",
-    "qwen4-m5-pro-micro": "micro",
+    "qwen4-m5-pro-512k": "512x2",
+    "qwen4-m5-pro-swarm": "512x2",
+    "qwen4-m5-pro-micro": "512x2",
 }
 
 
@@ -611,7 +618,7 @@ def _local_splash_reachable() -> bool:
 
 
 def _ensure_local_splash_profile(model: str, timeout: int = 80) -> None:
-    target = _M5_PROFILE_FOR_MODEL.get((model or "").strip(), "256k")
+    target = _M5_PROFILE_FOR_MODEL.get((model or "").strip(), "512x2")
     skey = local_splash_api_key()
     if not skey:
         return
