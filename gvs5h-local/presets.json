@@ -1082,7 +1082,8 @@
       "use_json_mgr": true,
       "cutoff_model": "qwen4-3080-micro",
       "uses_m5": true,
-      "max_tokens": 16384
+      "max_tokens": 16384,
+      "length_retry_max_tokens": 24576
     }
   }
 }

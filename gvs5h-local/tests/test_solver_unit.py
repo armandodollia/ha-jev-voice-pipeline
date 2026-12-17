@@ -344,6 +344,51 @@ class TestSolverLoops(unittest.TestCase):
             proc.terminate()
             proc.wait(timeout=5)
 
+    def test_cascade_fast_22_raises_max_tokens_after_cutoff(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            solve_calls: list[tuple[str | None, int | None]] = []
+
+            def fake_chat(model, messages, **kwargs):
+                meta = kwargs.get("meta")
+                sys_txt = str(messages[0].get("content") or "") if messages else ""
+                if "cutoff" in sys_txt.lower() or "summar" in sys_txt.lower():
+                    if meta is not None:
+                        meta.update({"completion_tokens": 10, "prompt_tokens": 10, "finish_reason": "stop"})
+                    return "summary"
+                mt = kwargs.get("max_tokens")
+                solve_calls.append((kwargs.get("reasoning_effort"), mt))
+                if (mt or 0) < 24576:
+                    if meta is not None:
+                        meta.update({"completion_tokens": mt or 0, "prompt_tokens": 50, "finish_reason": "length"})
+                    return "### FILE: out.py\n```python\nVAL = "
+                if meta is not None:
+                    meta.update({"completion_tokens": 20, "prompt_tokens": 50, "finish_reason": "stop"})
+                return "### FILE: out.py\n```python\nVAL = 7\n```\n### STATUS\nsolved"
+
+            cluster = {
+                "rtx4090": {"available": True, "state": "available", "active_model": "qwen4-35b-a3b-swarm-32k"},
+                "rtx3080": {"available": True, "state": "available", "active_model": "qwen4-3080-micro"},
+                "m5_pro": {"available": True, "state": "available", "free_pct": 60},
+                "ps5": {"available": True, "state": "available"},
+            }
+            with mock.patch.dict("os.environ", {"GVS5H_WORKER_TOOLS": "0", "GVS5H_PRESETS_URL": "off"}), \
+                 mock.patch.object(solver, "gateway_chat", side_effect=fake_chat):
+                res = solver.solve_task(
+                    task="Write VAL = 7 in out.py",
+                    workdir=td,
+                    preset="cascade-fast-22",
+                    output_files=["out.py"],
+                    verify_cmd=f'{sys.executable} -c "import out; assert out.VAL == 7"',
+                    max_iters=3,
+                    slot_model_override="qwen4-35b-a3b-swarm-32k",
+                    cluster_override=cluster,
+                )
+            self.assertTrue(res["passed"], solve_calls)
+            # minimal fast attempt is cut off, so the low-effort heavy attempt starts at the raised cap
+            self.assertEqual(solve_calls[0][0], "minimal")
+            self.assertEqual(solve_calls[1], ("low", 24576))
+            self.assertEqual(len(solve_calls), 2, solve_calls)
+
     def test_cascade_fast_22_skips_multiagent_and_retries_low_effort(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             calls_seen: list[tuple[str, str | None, int | None]] = []

@@ -923,6 +923,16 @@ def _evaluate_candidate(
     return _do()
 
 
+TOKEN_LIMIT_PREFIX = "Model hit output token limit:"
+
+
+def _hit_token_limit(verify: dict[str, Any] | None) -> bool:
+    if (verify or {}).get("hit_token_limit"):
+        return True
+    out = str((verify or {}).get("output") or "")
+    return out.startswith(TOKEN_LIMIT_PREFIX) or out.startswith("Cutoff:")
+
+
 def _run_single_retry(
     ws: LedgerWorkspace,
     full_problem: str,
@@ -936,8 +946,17 @@ def _run_single_retry(
     timeout_s: int = 120,
     verify_lock: threading.Lock | None = None,
     on_progress: Callable[[str], None] | None = None,
+    length_retry_max_tokens: int | None = None,
 ) -> tuple[bool, dict[str, str], str, dict[str, Any] | None]:
+    """``length_retry_max_tokens`` raises the output cap for later attempts after one hits the token limit."""
     role_routes = {"single": route, "default": route, "cutoff_summary": cutoff_route}
+
+    def _raise_cap() -> None:
+        nonlocal route, role_routes
+        if length_retry_max_tokens and int(route.get("max_tokens") or 0) < length_retry_max_tokens:
+            route = dict(route, max_tokens=int(length_retry_max_tokens))
+            role_routes = {"single": route, "default": route, "cutoff_summary": cutoff_route}
+            _emit_progress(on_progress, f"[{ws.task_id}] raising single max_tokens to {length_retry_max_tokens} after cutoff")
     best_files: dict[str, str] = {}
     final_text = ""
     last_verify: dict[str, Any] | None = None
@@ -1021,7 +1040,11 @@ def _run_single_retry(
             )
             summary = _cutoff_summarize(ws, role_routes, "single attempt", reply)
             ws.append("notes.md", f"\n## single:{it} (cutoff)\n{summary}\n")
-            last_verify = {"ran": True, "passed": False, "returncode": 1, "output": f"Model hit output token limit: {summary}"}
+            last_verify = {
+                "ran": True, "passed": False, "returncode": 1,
+                "output": f"{TOKEN_LIMIT_PREFIX} {summary}", "hit_token_limit": True,
+            }
+            _raise_cap()
             continue
 
         if output_files:
@@ -1044,6 +1067,10 @@ def _run_single_retry(
                 return True, cand, final_text, last_verify
             if not verify_cmd and cand:
                 return True, cand, sec.get("NOTES") or "", last_verify
+            if meta.get("finish_reason") == "length":
+                # A truncated reply can still parse as a partial file; flag it so the next try gets room.
+                last_verify = dict(last_verify, hit_token_limit=True)
+                _raise_cap()
         else:
             sec = parse_sections(reply)
             final_text = sec.get("ANSWER") or strip_think(reply)
@@ -2412,6 +2439,9 @@ def solve_task(
                     f"[{tid_safe}] heavy single-shot on {heavy_model} (effort={heavy_effort}, iters={heavy_iters}, skipping manager overhead)",
                 )
                 heavy_single_route = build_role_route(heavy_model, heavy_effort, "single", max_tokens)
+                length_retry = int(pcfg.get("length_retry_max_tokens") or 0) or None
+                if length_retry and _hit_token_limit(last_verify):
+                    heavy_single_route = dict(heavy_single_route, max_tokens=max(length_retry, int(heavy_single_route["max_tokens"])))
                 heavy_prompt = full_problem
                 if last_verify and last_verify.get("ran") and not last_verify.get("passed"):
                     heavy_prompt = (
@@ -2421,7 +2451,7 @@ def solve_task(
                 passed, h_files, h_text, h_verify = _run_single_retry(
                     ws, heavy_prompt, workdir, norm_outputs, verify_cmd, heavy_single_route, cutoff_route,
                     max_iters=heavy_iters, timeout_s=timeout_s, verify_lock=verify_lock,
-                    on_progress=on_progress,
+                    on_progress=on_progress, length_retry_max_tokens=length_retry,
                 )
                 if h_files:
                     best_files = h_files
