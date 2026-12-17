@@ -19,7 +19,12 @@ It runs fresh-context manager/worker loops against your home gateway (RTX 4090 B
 
 Edit `presets.json` (or point `GVS5H_PRESETS_FILE` to a custom file) to tune routes, token budgets, or default presets without reinstalling.
 
-- `cascade-20` / `swarm-20`: 8x 4090 32K + 4x M5 Pro 64K + 8x 3080 16K (20 concurrent arms, auto-selected when `tool_mode=none` and prompt + context <= 20K chars)
+- `cascade-fast-22` (default for verified compact batches): 22x 4090 32K + 2x M5 Pro micro + 8x 3080 16K (32 arms), `fast_effort: minimal`, no gate model. Auto-selected when the batch has a `verify_cmd`, tools are off and prompt + context <= 20K chars. 22 matches Basalt's `max-running` (see the [slot count sweep](../docs/BENCHMARKS.md#4090-slot-count-sweep)).
+- `cascade-32`: same pool at `medium` effort with the PS5 `jev-decision` gate, auto-selected for unverified compact batches.
+- `cascade-28-32k`: 22x 4090 32K + 2x M5 Pro 64K + 4x 3080 32K (28 arms), auto-selected up to 56K chars or when worker tools are on.
+- `m5_max_lanes: 2` caps M5 Pro lanes in every pool (Splash slows down past 2 concurrent requests), and arms still running on the 3080 or M5 at the wave tail are escalated to the 4090.
+- `cascade-28` / `swarm-28` / `cascade-24` / `swarm-24`: older 16x 4090 pools, kept for scripts that name them.
+- `cascade-20` / `swarm-20`: 8x 4090 32K + 4x M5 Pro 64K + 8x 3080 16K (20 concurrent arms, legacy)
 - `cascade-16` / `swarm-16`: 8x 4090 32K + 4x M5 Pro 64K + 4x 3080 32K (16 concurrent arms)
 - `swarm-12` / `cascade-12` (legacy 12-slot): 6x 4090 256K + 2x M5 Pro 256K + 4x 3080 32K
 - `swarm-8` / `cascade-8`: 6x 4090 256K + 2x M5 Pro 256K (8x 256K/slot workers; omits 3080 primary workers, still uses `qwen4-3080` for cutoffs)

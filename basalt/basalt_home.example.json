@@ -1,5 +1,5 @@
 {
-  "_comment": "basalt_ada 0.7.3 (armandodollia/basalt_ada branch ada-home) on an RTX 4090. One entry serves every CodeAgent-v3 name: the gateway maps them all to alias 'home' (separate aliases made Basalt load separate copies and swap for 80-412 s). 0.7.3 takes max-running (it refuses 'parallel'); 8 is qwen4exp's limit and keeps all experts on the GPU (13.8 GiB, KV capped at ~16.4 GiB). Keep the packs on an SSD that stays below its throttle point: Basalt reads n-gram rows from the pack on every decode step, and a throttling drive drops decode from ~170 to 30-60 tok/s per stream (docs/engines/basalt-ada.md).",
+  "_comment": "basalt_ada 0.7.3 (armandodollia/basalt_ada branch ada-home) on an RTX 4090. One entry serves every CodeAgent-v3 name: the gateway maps them all to alias 'home' (separate aliases made Basalt load separate copies and swap for 80-412 s). 0.7.3 takes max-running (it refuses 'parallel'). 22 was the fastest slot count in a December 2026 sweep (8 to 30 slots, docs/BENCHMARKS.md#4090-slot-count-sweep): more concurrent requests than that slow total decode, and all experts stay on the GPU at every count tried (13.8 GiB, elastic KV ~15-16.5 GiB). Keep the packs on an SSD that stays below its throttle point: Basalt reads n-gram rows from the pack on every decode step, and a throttling drive drops decode from ~170 to 30-60 tok/s per stream (docs/engines/basalt-ada.md).",
   "version": 2,
   "models": [
     {
@@ -10,7 +10,7 @@
       "idle-unload": 1200,
       "gpu": "0",
       "max-context": 1048576,
-      "max-running": 8,
+      "max-running": 22,
       "kv": "int8",
       "vision": "dynamic",
       "reasoning-effort": "low",

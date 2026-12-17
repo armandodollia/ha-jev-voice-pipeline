@@ -6,7 +6,7 @@ Provider-agnostic templates for zero-collision head-vs-tail sharding, multi-prov
 
 The local GPU loop (`run_waves.py`) pulls from the **head** (largest items first) without needing to know about cloud shards in real time, as long as:
 1. The cloud shard packer skips any item whose verified output file already exists on disk AND skips any item in the active local wave manifest (`--exclude-manifests`).
-2. The cloud shard packer reserves `--reserve-head 80` (at least 2 full 20-arm local waves of 40 on `cascade-20`, `--reserve-head 64` for 16-arm waves of 32 on `cascade-16`, or `--reserve-head 32` for 8-slot waves of 16 on `cascade-8`/`swarm-8`) at the top and pulls from the **tail** (smallest items first, `available[reserve_head:][::-1]`).
+2. The cloud shard packer reserves `--reserve-head 112` (at least 2 full 32-arm local waves of 64 on `cascade-32`, `--reserve-head 112` for 28-arm waves of 56 on `cascade-28-32k`, or `--reserve-head 32` for 8-slot waves of 16 on `cascade-8`/`swarm-8`) at the top and pulls from the **tail** (smallest items first, `available[reserve_head:][::-1]`).
 3. Excluded or non-uniform tracks (data-table audits, mixed-ISA code, doc-to-code reviews) go to dedicated mid/audit-tier shards with separate output prefixes (`verify_*_audit_*`, `exports/*-audit_*`).
 
 Always run a 1-second overlap assertion across the active local manifest AND every shard manifest before spawning workers across providers:

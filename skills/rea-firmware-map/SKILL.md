@@ -3,8 +3,8 @@ name: rea-firmware-map
 description: >-
   Run an end-to-end firmware reverse-engineering, byte-exact source rebuild,
   and behavioral verification campaign using REA/Ghidra plus the `local-gpu-batch`
-  skill across the local 3-GPU GVS5H pool (up to 20 arms: 8x RTX 4090 +
-  4x M5 Pro Splash + 8x RTX 3080 Strata). Minimizes wall-clock time
+  skill across the local 3-GPU GVS5H pool (up to 32 arms: 22x RTX 4090 +
+  2x M5 Pro Splash + 8x RTX 3080 Strata). Minimizes wall-clock time
   and cloud token usage from raw encrypted update binary through 100% byte-exact
   package rebuild and Unicorn-verified semantic mapping. USE FOR: "map this
   firmware with REA", "reverse engineer firmware", "byte-exact firmware rebuild",
@@ -13,7 +13,7 @@ description: >-
 
 # REA Firmware Mapping (Local GPU-Backed)
 
-Run a complete firmware mapping and byte-exact rebuild campaign from a stock firmware binary while keeping frontier cloud context small and offloading mechanical reassembly and emulator verification to the local 3-GPU GVS5H pool (auto-scaling up to **20 arms** on `cascade-20` with 8x RTX 4090 `32K` + 4x M5 Pro `64K` Splash `1.8.1` + 8x RTX 3080 `16K` Strata, **16 arms** on `cascade-16` at `32K`/`64K`, or **8 arms** on `cascade-8` at `256K`, plus PS5 `jev-decision` with 4090 fallback).
+Run a complete firmware mapping and byte-exact rebuild campaign from a stock firmware binary while keeping frontier cloud context small and offloading mechanical reassembly and emulator verification to the local 3-GPU GVS5H pool (auto-scaling up to **32 arms** on `cascade-32` with 22x RTX 4090 `32K` + 2x M5 Pro Splash `1.8.1` + 8x RTX 3080 `16K` Strata, **28 arms** on `cascade-28-32k` at `32K`/`64K`, or **8 arms** on `cascade-8` at `256K`, plus PS5 `jev-decision` with 4090 fallback).
 
 Always pair this skill with **`local-gpu-batch`** (`~/.agents/skills/local-gpu-batch/SKILL.md`) for batch sizing, `--max-iters 2` to `3` fast-fail rules, zero-swap preset discipline, and autonomous multi-wave driving.
 
@@ -48,7 +48,7 @@ Track both bars separately in `work/inventory.md` and `work/firmware_rebuild.md`
 ### Phase 3: Byte-exact source rebuild via `local-gpu-batch`
 - Pack open rebuild gaps into non-overlapping clusters sized to **100 to 160 instructions (<= 800 B)** per task (prevents 35B output truncation). Pre-split TBB/TBH jump tables, pre-compute PC-relative offsets and literal readers, and attach 1 working `.S`/`.csv` example.
 - Give each task a fast (<3s) byte-exact `verify_cmd` (`clang` + `llvm-objcopy` + exact stock comparison printing first mismatching VA/hex).
-- Drain waves on `auto` (which picks **`cascade-20`** 20-slot 16K when PS5 classifies `tool_mode=none` or `GVS5H_WORKER_TOOLS=0` is set and prompt + context <= 20K chars, **`cascade-16`** 16-slot 32K/64K <= 56K chars using `run_python` across all 3 short-think Qwen4 nodes, or **`cascade-8`** 8-slot 256K > 56K chars, with explicit `cascade-12`/`swarm-12`/`3080-micro`/`3080-swarm`/`mbp-swarm`/`mbp-micro` also supported) with `--max-iters 2` or `3` and `--checkpoint`, merge passing recipes via a single-writer merger into `rebuild/fragments.json` and `work/reviewed_regions.tsv`, and batch-retry `.local/hard_queue.jsonl` in ONE pass on `apex-single` (125B).
+- Drain waves on `auto` (which picks **`cascade-32`** 32-slot 16K when PS5 classifies `tool_mode=none` or `GVS5H_WORKER_TOOLS=0` is set and prompt + context <= 20K chars, **`cascade-28-32k`** 28-slot 32K/64K <= 56K chars using `run_python` across all 3 short-think Qwen4 nodes, or **`cascade-8`** 8-slot 256K > 56K chars, with explicit `cascade-12`/`swarm-12`/`3080-micro`/`3080-swarm`/`mbp-swarm`/`mbp-micro` also supported) with `--max-iters 2` or `3` and `--checkpoint`, merge passing recipes via a single-writer merger into `rebuild/fragments.json` and `work/reviewed_regions.tsv`, and batch-retry `.local/hard_queue.jsonl` in ONE pass on `apex-single` (125B).
 - Once open rebuild gaps hit 0, run full `--assemble --compare-stock` on every module and verify the repacked encrypted update package passes `cmp` against stock.
 
 For one hard case, `swarm-parallel` uses three perspectives on the 4090. For daily/zero-swap runs on 4090 `home`, use `daily`, `home-race`, `home-split`, or `home-cascade`. The 125B model `qwen3.8-flash-next` has **256K** tokens per slot. Choose `apex-single` for one solver, `apex-multi` for multiple roles, `apex-cascade` for 1x 125B single-shot racing a 4-slot fast pool -> 125B + 4-slot multiagent escalation, or `apex-het` for 4090 planning with M5 Pro workers. See [the full preset guide](../local-gvs5h/SKILL.md) for slot limits and cutoff models.
@@ -70,3 +70,5 @@ For one hard case, `swarm-parallel` uses three perspectives on the 4090. For dai
 - **Whole-image open-consumer resolution pass:** Close remaining open-consumer `.rodata` spans with a whole-image ROM+RAM 32-bit pointer, `movw`/`movt`, `adr`, and base+offset consumer scan that separates Unicorn-verified indirect consumers from provably dead or linker-orphaned bytes. Never accept a blanket boot-shadow `memcpy` as semantic consumer proof: register only genuinely consumer-verified spans and document remaining open-consumer storage honestly.
 - **Single-worker deterministic pipeline builders for deep passes:** For post-0-gap symbol reconstruction (`a-symbols.csv` / `b-symbols.csv`) and embedded coprocessor disassembly (for example ARM9 Wi-Fi or FR80/FR81S codec images), spend one worker call building reusable deterministic scripts instead of fanning out per-function shards.
 - Re-run `scripts/inventory_coverage.py`, `scripts/rebuild_firmware.py --assemble --compare-stock`, and the encrypted package repack + `cmp` check, then update `work/inventory.md`, `work/firmware_rebuild.md`, `work/address_index.md`, and `work/<device>_firmware_map.md`.
+> **4090 slot count (Dec 2026 sweep):** Basalt runs `max-running: 22`. More concurrent requests than that slow the 4090 (30 slots: -32% e2e on ~7K-token prompts; 22 arms on a 28-slot engine: -21%). `auto` picks `cascade-fast-22` (22x 4090 + 2x M5 + 8x 3080, `fast_effort: minimal`, no gate) for verified compact batches, `cascade-32` (same pool, medium effort, PS5 gate) for unverified compact ones, `cascade-28-32k` for <= 32K contexts and `cascade-8` above that.
+

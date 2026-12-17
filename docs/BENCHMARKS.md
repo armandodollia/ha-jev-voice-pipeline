@@ -8,8 +8,8 @@ Recorded runs for this voice pipeline and its local model stack. Voice accuracy 
 
 | Role / route | Machine & runtime | Model / quant | Key measured result | Details |
 |---|---|---|---|---|
-| 4090 default chat & coding | RTX 4090, `basalt_ada` 0.7.3 | `CodeAgent-v3-BF16-MTP` (`home`, 8 slots, up to 1M each, `idle-unload: 1200`) | **87/108** codebench at `xhigh` (80 at `high`), 38/40 tools, **172 tok/s** per stream with 2 streams | [CodeAgent-v3 on Basalt 0.7.3](#codeagent-v3-on-basalt-073-december-2026) |
-| 4090 parallel streams | RTX 4090, `basalt_ada` 0.7.3 | Same `home` entry (serves the `-swarm`, `-swarm-32k` and `-micro` aliases) | ~107 tok/s per stream with 4 streams, ~57 with 8, no slowdown over 2 h with the pack on a cool SSD | [CodeAgent-v3 on Basalt 0.7.3](#codeagent-v3-on-basalt-073-december-2026) |
+| 4090 default chat & coding | RTX 4090, `basalt_ada` 0.7.3 | `CodeAgent-v3-BF16-MTP` (`home`, 22 slots, up to 1M each, `idle-unload: 1200`) | **87/108** codebench at `xhigh` (80 at `high`), 38/40 tools, **172 tok/s** per stream with 2 streams | [CodeAgent-v3 on Basalt 0.7.3](#codeagent-v3-on-basalt-073-december-2026) |
+| 4090 parallel streams | RTX 4090, `basalt_ada` 0.7.3 | Same `home` entry (serves the `-swarm`, `-swarm-32k` and `-micro` aliases) | ~107 tok/s per stream with 4 streams, ~57 with 8, **820 tok/s total at 22 slots** (best of 8 to 30), no slowdown over 2 h with the pack on a cool SSD | [4090 slot count sweep](#4090-slot-count-sweep) |
 | 4090 dictation cleanup | RTX 4090, `gateway.py` (`low`, `minMaxTokens: 512`) | `qwen4-cleanup` | 14/16 pass (9/11 Rambler, 5/5 Light), 341 ms median | [Dictation cleanup sweep](#thinkingcap-qwen4-dictation-cleanup-rambler--light-thinking-effort-sweep) |
 | 4090 on-demand 125B MoE | RTX 4090, `basalt_ada` 0.7.3 (speed measured on 0.5.7) | `Swift-FN-IQ3_S` (`qwen3.8-flash-next`, **256K ctx**, `idle-unload: 600`) | 146 tok/s empty, **125.4 tok/s** at 256K, 1.2-1.4 s NVMe restore, loads in 101 s from a cool SSD | [Earlier Basalt Ada builds](#earlier-basalt-ada-builds-on-the-4090) |
 | M5 Pro 4-profile node | Apple M5 Pro 24 GiB, **Splash 1.8.1** + DFlash2 | `CodeAgent-v3` `IQ3_XXS` (`1x 1M` / `2x 256K` / `4x 64K` / `5x 32K`, **13G cap**) | 120.8 tok/s sustained, 109.4 tok/s at 20K (measured on ThinkingCap `IQ3_XXS`), accepts `xhigh` for hard coding | [Apple Silicon M5 Pro](#apple-silicon-m5-pro-splash-181-24-gib-unified-ram) |
@@ -85,7 +85,7 @@ A logit comparison between the two builds on the same prompts matched the top-1 
 
 ### Speed and the SSD temperature problem
 
-0.7.3 keeps all experts on the GPU (13.8 GiB) and caps KV at about 16.4 GiB for 8 slots.
+0.7.3 keeps all experts on the GPU (13.8 GiB) and caps KV at about 16.4 GiB (shared by all slots).
 
 | Concurrent streams | Decode per stream |
 |---|---|
@@ -106,6 +106,51 @@ At first, decode fell from ~170 to 30-60 tok/s per stream after 15 to 35 minutes
 - **Home Assistant decisions** on the Deck router after the switch: 41/41 on the live eval. The HA chat fallback answered 3/3 questions correctly on CodeAgent-v3.
 - **Hermes `execute_code` task** on CodeAgent-v3: 6 runs, all 15/15 checks, 50 to 177 s each.
 - **loopwatch** ([plugin](../clients/hermes-plugins/loopwatch)): replayed against 5 real fix runs with 0 false alarms, stopped 3 of 3 synthetic loops (at tool calls 12, 7 and 10), and stopped a live polling loop at call 7.
+
+### 4090 slot count sweep
+
+Run during a real firmware-mapping batch (the S9 map: JSON-only clusters, ~7K-token prompts, `minimal` effort), restarting Basalt mid-wave at each count. "Decode" is Basalt's summed decode rate. "E2E" is the batch's own clusters-per-hour converted to output tok/s, so it includes prefill, queueing and retries. All counts loaded with `cuda0=13.8GiB ram=0.9GiB` (no expert spill).
+
+Earlier probes, old clocks (4090 undervolt + memory overclock):
+
+| Slots | Prompt / effort | Decode | Notes |
+|---|---|---|---|
+| 8 | medium | 498 tok/s | 61 tok/s per stream |
+| 16 | medium | 535 tok/s | 33 per stream |
+| 16 | ~4K tokens, minimal | 438 tok/s | |
+| 24 | ~4K tokens, minimal | 661 tok/s | |
+| 28 | ~4K tokens, minimal | 680 tok/s | best for short prompts |
+| 32 | ~4K tokens, minimal | 573 tok/s | 247 W, requests queued up to 6 deep |
+
+Wave with ~7K-token prompts, old clocks:
+
+| Slots | Decode | E2E |
+|---|---|---|
+| 30 | 509 | 439 |
+| 28 | 599 | 513 |
+| 26 | 697 | 604 |
+| 25 | 738 | 616 |
+| 24 | 734 | 653 |
+| 23 | 796 | 670 |
+
+Same wave after going back to stock core voltage and a smaller memory overclock:
+
+| Slots | Decode | E2E |
+|---|---|---|
+| 21 | 808 | 627 |
+| **22** | **820** | **643** |
+| 23 | 805 | 620 |
+
+Results:
+
+- **`max-running: 22`** is the production setting. 21 to 23 are within ~4%, 22 led on both measures on the current clocks.
+- The engine cap has to match the batch, not exceed it. 22 batch arms on a 28-slot engine still ran 24 requests at once (escalations and other traffic fill the spare slots) and dropped to 641 decode / 507 E2E (-21%).
+- Short prompts tolerate more slots (28 was best at ~4K tokens on the old clocks). Not yet re-checked on the current clocks.
+- The cost of 22 slots: Home Assistant and Hermes requests wait behind a full batch while one runs.
+- `minimal` effort on the fast arms (`fast_effort: minimal`, no gate model) used about 7x fewer tokens per cluster than `medium`, with a 100% first-pass rate on this batch.
+- The M5 Pro adds little at this scale. Splash at 1 to 2 lanes runs about 97 tok/s, and more lanes slowed it, so `m5_max_lanes: 2` caps it.
+
+The `gvs5h-local` presets follow this: `auto` routes verified compact batches to `cascade-fast-22` (22x 4090 + 2x M5 Pro + 8x 3080, `minimal`, no gate), unverified compact ones to `cascade-32` (same pool, `medium`, PS5 gate), batches up to 56K chars or with tools on to `cascade-28-32k` (22x 4090 + 2x M5 Pro 64K + 4x 3080 32K), and larger ones to `cascade-8`.
 
 ## Live decision route
 

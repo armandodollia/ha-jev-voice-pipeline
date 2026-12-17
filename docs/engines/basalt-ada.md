@@ -17,9 +17,9 @@
 
 ## Production build: 0.7.3 (`ada-home`)
 
-1. **One Basalt entry for every CodeAgent-v3 name.** `basalt_home.example.json` has a single `home` entry (`max-running: 8`, 1M context per slot, elastic int8 KV, `spec: 8` MTP). The gateway sends `qwen4-35b-a3b`, `-swarm`, `-micro`, `-swarm-32k` and the legacy `-uncensored` names all as Basalt model `home`. Separate aliases for the same pack made Basalt load separate copies and swap between them (80 to 412 s each time).
-2. **`max-running`, not `parallel`.** 0.7.3 refuses `parallel` (`--parallel is not an engine flag`). 8 is the `qwen4exp` limit (`--batch 10` fails at start).
-3. **Experts stay on the GPU at 8 slots.** 0.7.3 caps the elastic KV at ~16.4 GiB and keeps all experts in VRAM (`loaded 14.7GiB cuda0=13.8GiB ram=0.9GiB`). The older `v0.5.7`-based build with `parallel: 8` at 1M context planned KV for 96.9 GiB and pushed 9.4 GiB of experts to RAM, which cut decode to 25 to 70 tok/s per stream. If you run the older build, keep `parallel` at 2 for 1M context.
+1. **One Basalt entry for every CodeAgent-v3 name.** `basalt_home.example.json` has a single `home` entry (`max-running: 22`, up to 1M context per slot from a shared elastic int8 KV, `spec: 8` MTP). The gateway sends `qwen4-35b-a3b`, `-swarm`, `-micro`, `-swarm-32k` and the legacy `-uncensored` names all as Basalt model `home`. Separate aliases for the same pack made Basalt load separate copies and swap between them (80 to 412 s each time).
+2. **`max-running`, not `parallel`.** 0.7.3 refuses `parallel` (`--parallel is not an engine flag`). The `qwen4exp` engine allows up to 64 slots (`kMaxBatchSlots`). 22 was the fastest count in a sweep from 8 to 30 ([slot count sweep](../BENCHMARKS.md#4090-slot-count-sweep)). Above that, total decode drops, mostly because the MTP verify window holds 256 rows (`kVerifyMaxT`) and each slot uses up to 9 rows with `spec: 8`, so past ~28 active slots a step splits into two verify passes.
+3. **Experts stay on the GPU at every slot count tried (8 to 30).** 0.7.3 caps the elastic KV at ~16.4 GiB and keeps all experts in VRAM (`loaded 14.7GiB cuda0=13.8GiB ram=0.9GiB`). The older `v0.5.7`-based build with `parallel: 8` at 1M context planned KV for 96.9 GiB and pushed 9.4 GiB of experts to RAM, which cut decode to 25 to 70 tok/s per stream. If you run the older build, keep `parallel` at 2 for 1M context.
 4. **BF16 attention K/V is served natively.** The CodeAgent-v3 GSQ-RCO pack keeps `attn_k`/`attn_v` at BF16. 0.7.3 reads them through its BF16 GEMV in decode and the BF16 product in prefill, so the older build's BF16 K/V patch is not needed.
 5. **Tool-call booleans come back as JSON booleans** (`"on": false`). The older build returned `"False"` strings.
 6. **Thinking-loop guard for repeated phrases** (commit `7997f6d11`). 0.7.3 only ended a thinking loop when one token repeated. The guard from the older build also ends a phrase of 2 to 32 tokens repeating back to back.
@@ -69,7 +69,7 @@ IQ3_S has about 40% less error than IQ3_XXS (KLD 0.145 vs 0.240, from the model 
 
 ## 4. Basalt Config
 
-Start from [`basalt/basalt_home.example.json`](../../basalt/basalt_home.example.json), the production 0.7.3 profile: one CodeAgent-v3 `home` entry (`max-running: 8`, 1M per slot, `idle-unload: 1200`) plus the two on-demand Swift entries (`qwen3.8-flash-next`, `qwen3.8-flash-next-uncensored`, 256K, `idle-unload: 600`). [`basalt/qwen4-swift.example.json`](../../basalt/qwen4-swift.example.json) is a minimal 2-model setup.
+Start from [`basalt/basalt_home.example.json`](../../basalt/basalt_home.example.json), the production 0.7.3 profile: one CodeAgent-v3 `home` entry (`max-running: 22`, up to 1M per slot, `idle-unload: 1200`) plus the two on-demand Swift entries (`qwen3.8-flash-next`, `qwen3.8-flash-next-uncensored`, 256K, `idle-unload: 600`). [`basalt/qwen4-swift.example.json`](../../basalt/qwen4-swift.example.json) is a minimal 2-model setup.
 
 The layout below is the older `v0.5.7` multi-alias form, kept for that build (`parallel` instead of `max-running`). `server.port` must match `cluster.localPorts.llm`, 8081 on an orchestrator:
 

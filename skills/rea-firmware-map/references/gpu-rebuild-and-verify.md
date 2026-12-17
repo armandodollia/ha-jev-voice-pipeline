@@ -1,11 +1,11 @@
 # Phase 3 to 5: GPU Rebuild Batches, Package Verification, and Behavioral Mapping
 
-Reference guide for running the mechanical rebuild and behavioral verification phases across the local 3-GPU GVS5H pool (auto-scaling up to 20 arms: 8x RTX 4090 + 4x M5 Pro Splash + 8x RTX 3080 Strata) using `local-gpu-batch`.
+Reference guide for running the mechanical rebuild and behavioral verification phases across the local 3-GPU GVS5H pool (auto-scaling up to 32 arms: 22x RTX 4090 + 2x M5 Pro Splash + 8x RTX 3080 Strata) using `local-gpu-batch`.
 
 ## 1. Phase 3: Byte-exact source rebuild via `local-gpu-batch`
 
 ### Packing rules for assembly rebuild gaps
-- **Cap task size to 100 to 160 instructions (<= 800 B):** Larger assembly clusters (270 to 470 instructions) trigger 35B output-token truncation on `cascade-20`/`cascade-16`/`cascade-12`/`cascade-8`, and keeping per-slot **input + output** cleanly under 16K tokens (with `GVS5H_WORKER_TOOLS=0`, <= 20K prompt + context chars) unlocks all 20 arms (`cascade-20`), while <= 32K tokens unlocks 16 arms (`cascade-16`). Split oversized gaps cleanly at Capstone instruction boundaries before launching.
+- **Cap task size to 100 to 160 instructions (<= 800 B):** Larger assembly clusters (270 to 470 instructions) trigger 35B output-token truncation on `cascade-32`/`cascade-28-32k`/`cascade-12`/`cascade-8`, and keeping per-slot **input + output** cleanly under 16K tokens (with `GVS5H_WORKER_TOOLS=0`, <= 20K prompt + context chars) unlocks all 32 arms (`cascade-32`), while <= 32K tokens unlocks 28 arms (`cascade-28-32k`). Split oversized gaps cleanly at Capstone instruction boundaries before launching.
 - **Pre-split data inside code windows:** Run a deterministic scan before packing:
   - Detect `tbb`/`tbh` jump tables and separate table bytes from surrounding instructions.
   - Run a PC-relative literal reader scan (`find_pc_rel_readers`) ahead of every gap so literal-pool prefixes are labeled up front.
@@ -52,7 +52,7 @@ Do NOT run 1 tiny gap per GPU task when thousands of small gaps remain. Cluster 
 
 ### Step D: Autonomous multi-wave execution
 Run the resumable wave driver (`scripts/run_gvs5h_inv_waves.py`) as a background daemon (`IsDaemon: true`, logging to `.local/inv_waves_daemon.log`) with 10 to 15 minute `schedule` check-ins so you never hit a 30-minute silent-wait cutoff:
-- **Preset and retry budget:** Use `--preset auto` (which picks **`cascade-20`** 20-arm 16K with `GVS5H_WORKER_TOOLS=0` and `--wave-size 40`, **`cascade-16`** 16-arm 32K with `--wave-size 32`, or **`cascade-8`** 8-arm 256K with `--wave-size 16`) with **`--max-iters 2` or `3`** passed on the CLI (never hardcoded in JSONL). Explicit `3080-micro` (8x 16K), `3080-swarm` (4x 32K), `3080-only` (2x 64K), `mbp-swarm` (4x 32K), or `mbp-only` (2x 256K) avoid the 4090, and direct `qwen4-35b-a3b` (1M/slot or single-task `home-1m` on the 4090 slot, since pooled `home-1m` mixes 1M and 256K slots) handles single large-context reviews. Passing 35B tasks with live probes routinely hit **94 to 100% pass rates** per wave (70%+ passing first-shot in `calls=2`).
+- **Preset and retry budget:** Use `--preset auto` (which picks **`cascade-32`** 32-arm 16K with `GVS5H_WORKER_TOOLS=0` and `--wave-size 64`, **`cascade-28-32k`** 28-arm 32K with `--wave-size 56`, or **`cascade-8`** 8-arm 256K with `--wave-size 16`) with **`--max-iters 2` or `3`** passed on the CLI (never hardcoded in JSONL). Explicit `3080-micro` (8x 16K), `3080-swarm` (4x 32K), `3080-only` (2x 64K), `mbp-swarm` (4x 32K), or `mbp-only` (2x 256K) avoid the 4090, and direct `qwen4-35b-a3b` (1M/slot or single-task `home-1m` on the 4090 slot, since pooled `home-1m` mixes 1M and 256K slots) handles single large-context reviews. Passing 35B tasks with live probes routinely hit **94 to 100% pass rates** per wave (70%+ passing first-shot in `calls=2`).
 - **Per-wave loop:** `inventory_coverage.py` refresh -> file-cluster pack (using Unicorn venv for probes) -> `gvs5h-batch` with `--checkpoint` -> single-writer re-verify & merge -> delete failed tasks' untracked outputs -> exact-path `git add` + commit -> write 1 summary line to `.local/inv_waves_status.json`.
 - **Stop-on-zero guard:** Halt the loop automatically if a wave scores 0 passes so a broken prompt never burns hours.
 
@@ -61,7 +61,7 @@ Run the resumable wave driver (`scripts/run_gvs5h_inv_waves.py`) as a background
 After code waves finish:
 1. Read ONLY `.local/inv_waves_status.json` and the last 200 chars of `verify.output` for failed tasks in `.local/hard_queue.jsonl` (never load raw transcripts into cloud context).
 2. **Triage by failure class:**
-   - **Shared harness/packer error (2+ tasks):** Fix `b_replay_harness.py` (takes effect live on the next verify) or `pack_gvs5h_file_clusters.py`, archive/clear `.local/hard_queue.jsonl`, and re-pack those clusters fresh on `auto` (`cascade-20` / `cascade-16` / `cascade-8`, 0 weight swaps).
+   - **Shared harness/packer error (2+ tasks):** Fix `b_replay_harness.py` (takes effect live on the next verify) or `pack_gvs5h_file_clusters.py`, archive/clear `.local/hard_queue.jsonl`, and re-pack those clusters fresh on `auto` (`cascade-32` / `cascade-28-32k` / `cascade-8`, 0 weight swaps).
    - **Genuine hard tasks:** Batch into ONE `--preset apex-single` pass (125B `qwen3.8-flash-next` **256K/slot**, `--max-iters 3`, 1 weight swap), `apex-cascade`, or `swarm-parallel` (3 fresh workers/round on 4090 swarm, 0 swaps), or a single on-demand cloud escalation shard (per `hybrid-gpu-cloud-batch`). For single large-context reviews (>32K total tokens/slot), route directly to `qwen4-35b-a3b` (1M/slot) or a pinned `home-1m` 4090 slot (pooled `home-1m` mixes 1M 4090 and 256K M5 Pro slots).
 3. **Final zero-LLM sweeps (recover remaining code tails in seconds):**
    - Run `scripts/verify_b_veneers_and_tbb.py` (or equivalent) to Unicorn-verify ARM/Thumb interworking veneers, verify `tbb`/`tbh` switch jump tables, and close 1 to 3 byte leading zero pads at odd addresses (which immediately unlocks aligned Thumb routines hidden behind NUL-terminated strings or odd-length `tbb` tables).

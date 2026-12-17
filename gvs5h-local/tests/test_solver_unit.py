@@ -198,6 +198,103 @@ class TestSolverLoops(unittest.TestCase):
         small = solver._filter_pool_for_prompt(models, "x" * 40000, {}, "qwen4-m5-pro")
         self.assertEqual(small, models)
 
+    def test_effective_pool_caps_m5_lanes_from_splash_governor(self) -> None:
+        cfg = {
+            "uses_m5": True,
+            "pool_models": [
+                "qwen4-35b-a3b-swarm-32k",
+                "qwen4-35b-a3b-swarm-32k",
+                "qwen4-m5-pro-micro",
+                "qwen4-m5-pro-micro",
+                "qwen4-m5-pro-micro",
+                "qwen4-m5-pro-micro",
+                "qwen4-3080-micro",
+            ],
+        }
+        cluster = {
+            "rtx4090": {"available": True, "state": "available"},
+            "rtx3080": {"available": True, "state": "available"},
+            "m5_pro": {"available": True, "state": "available", "free_pct": 25, "splash_safe_lanes": 1},
+            "ps5": {"available": True, "state": "available"},
+        }
+        pool, mac_info = solver._effective_pool(cfg, cluster=cluster)
+        self.assertEqual(pool.count("qwen4-m5-pro-micro"), 1)
+        self.assertEqual(pool.count("qwen4-35b-a3b-swarm-32k"), 2)
+        self.assertEqual(pool.count("qwen4-3080-micro"), 1)
+        self.assertEqual(mac_info.get("m5_capped_lanes"), 1)
+
+    def test_cascade_pool_3080_failure_escalates_to_4090(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            seen_models: list[str] = []
+
+            def fake_chat(model, messages, **kwargs):
+                seen_models.append(model)
+                meta = kwargs.get("meta")
+                if meta is not None:
+                    meta.update({"completion_tokens": 25, "prompt_tokens": 50, "finish_reason": "stop"})
+                # First call on 3080 produces wrong value; escalated 4090 calls fix it
+                if model == "qwen4-3080-micro":
+                    return "### FILE: out.py\n```python\nVAL = 0\n```\n### STATUS\nsolved"
+                if "### PLAN" in str(messages[0].get("content", "")) or "plan" in str(messages[0].get("content", "")).lower():
+                    return "### PLAN\nFix VAL=7\n### TASKS\n- Write out.py"
+                if "json" in str(kwargs.get("response_format") or "").lower():
+                    return json.dumps({"status": "continue", "next": "Write VAL=7", "tasks": [{"status": "todo", "desc": "Write out.py"}]})
+                return "### FILE: out.py\n```python\nVAL = 7\n```\n### STATUS\nsolved"
+
+            cluster = {
+                "rtx4090": {"available": True, "state": "available", "active_model": "qwen4-35b-a3b-swarm-32k"},
+                "rtx3080": {"available": True, "state": "available", "active_model": "qwen4-3080-micro"},
+                "m5_pro": {"available": True, "state": "available", "free_pct": 60},
+                "ps5": {"available": True, "state": "available"},
+            }
+            with mock.patch.dict("os.environ", {"GVS5H_WORKER_TOOLS": "0"}), \
+                 mock.patch.object(solver, "gateway_chat", side_effect=fake_chat), \
+                 mock.patch.object(solver, "gateway_decision", return_value={"tier": "fast_single"}):
+                res = solver.solve_task(
+                    task="Write VAL = 7 in out.py",
+                    workdir=td,
+                    preset="cascade-28",
+                    output_files=["out.py"],
+                    verify_cmd=f'{sys.executable} -c "import out; assert out.VAL == 7"',
+                    max_iters=2,
+                    slot_model_override="qwen4-3080-micro",
+                    cluster_override=cluster,
+                )
+            self.assertTrue(res["passed"])
+            self.assertEqual(seen_models[0], "qwen4-3080-micro")
+            self.assertIn("qwen4-35b-a3b-swarm-32k", seen_models[1:])
+            self.assertNotIn("qwen4-3080-micro", seen_models[1:])
+
+    def test_solve_batch_slow_node_wave_tail_cutoff(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            assigned: list[tuple[str, str]] = []
+
+            def fake_solve_task(**kwargs):
+                tid = kwargs["task_id"]
+                sm = kwargs["slot_model_override"]
+                assigned.append((tid, sm))
+                return {
+                    "task_id": tid,
+                    "passed": True,
+                    "cancelled": False,
+                    "primary_model": sm,
+                    "elapsed_s": 0.01,
+                    "completion_tokens": 10,
+                }
+
+            cluster = {
+                "rtx4090": {"available": True, "state": "available", "active_model": "qwen4-35b-a3b-swarm-32k"},
+                "rtx3080": {"available": True, "state": "available", "active_model": "qwen4-3080-micro"},
+                "m5_pro": {"available": False, "state": "low_ram", "free_pct": 10},
+                "ps5": {"available": True, "state": "available"},
+            }
+            # 6 tasks on cascade-28 (16x 4090 + 8x 3080): all 6 <= fast_4090_slots (16), so 3080 retires cleanly
+            tasks = [{"id": f"t{i}", "task": f"task {i}"} for i in range(6)]
+            with mock.patch.object(solver, "solve_task", side_effect=fake_solve_task):
+                res = solver.solve_batch(tasks=tasks, preset="cascade-28", default_workdir=td, cluster_override=cluster)
+            self.assertEqual(res["passed"], 6)
+            self.assertTrue(all(m == "qwen4-35b-a3b-swarm-32k" for _, m in assigned), assigned)
+
     def test_mcp_stdio_handshake_and_tools_list(self) -> None:
         proc = subprocess.Popen(
             [sys.executable, "-m", "gvs5h_local.mcp_server"],

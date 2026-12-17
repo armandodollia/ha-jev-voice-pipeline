@@ -2042,6 +2042,25 @@ def _effective_pool(
             if non_m5:
                 pool = non_m5
                 mac_info["m5_skipped_fallback_to_4090"] = True
+
+    # Cap M5 Pro arms to Splash memory_governor safe lane width (e.g. 1 lane under macOS memory pressure)
+    safe_m5_lanes = mac_info.get("splash_safe_lanes")
+    if isinstance(safe_m5_lanes, int) and safe_m5_lanes >= 1:
+        m5_seen = 0
+        capped_pool: list[str] = []
+        trimmed = False
+        for m in pool:
+            if is_m5_model(m):
+                if m5_seen < safe_m5_lanes:
+                    capped_pool.append(m)
+                    m5_seen += 1
+                else:
+                    trimmed = True
+            else:
+                capped_pool.append(m)
+        if trimmed and capped_pool:
+            pool = capped_pool
+            mac_info["m5_capped_lanes"] = safe_m5_lanes
     return pool, mac_info
 
 
@@ -2288,10 +2307,24 @@ def solve_task(
             )
         elif engine in ("cascade", "cascade_pool"):
             raw_fast = slot_model_override or pcfg.get("fast_model") or primary_model
-            if raw_fast == "qwen4-m5-pro" and mac_info.get("m5_skipped_fallback_to_4090"):
+            if is_m5_model(raw_fast) and mac_info.get("m5_skipped_fallback_to_4090"):
                 raw_fast = pcfg.get("heavy_model") or pcfg.get("slot_4090") or "qwen4-35b-a3b-swarm"
             fast_model = _pick_live_model(raw_fast, cluster, pool_models)
-            heavy_model = _pick_live_model(slot_model_override or pcfg.get("heavy_model") or primary_model, cluster, pool_models)
+            raw_heavy = (
+                pcfg.get("heavy_model")
+                or (
+                    pcfg.get("slot_4090")
+                    if (
+                        slot_model_override
+                        and (is_3080_model(slot_model_override) or is_m5_model(slot_model_override))
+                        and pcfg.get("slot_4090")
+                    )
+                    else None
+                )
+                or slot_model_override
+                or primary_model
+            )
+            heavy_model = _pick_live_model(raw_heavy, cluster, pool_models)
             heavy_raced = False
 
             if gate_tier == "fast_single" or verify_cmd:
@@ -2538,24 +2571,55 @@ def solve_batch(
                 except Exception:
                     continue
 
-    # Queue slot models so each active worker thread owns a dedicated GPU slot
-    slot_queue: queue.Queue[str] = queue.Queue()
-    for m in pool_models[:concurrency]:
-        slot_queue.put(m)
+    active_slots = pool_models[:concurrency]
+    fast_4090_slots = sum(1 for m in active_slots if is_4090_model(m))
+    slow_slots = len(active_slots) - fast_4090_slots
+    raw_tail = pcfg.get("slow_tail_cutoff")
+    if raw_tail is not None:
+        tail_cutoff = max(0, int(raw_tail)) if (fast_4090_slots > 0 and slow_slots > 0) else 0
+    else:
+        tail_cutoff = fast_4090_slots if (fast_4090_slots > 0 and slow_slots > 0) else 0
 
     results: list[dict[str, Any]] = []
     skipped = 0
     completed_count = 0
     progress_lock = threading.Lock()
+    pending_items: list[tuple[int, dict[str, Any]]] = []
 
-    def _run_item(idx: int, item: dict[str, Any]) -> dict[str, Any]:
+    for idx, item in enumerate(tasks):
         tid = str(item.get("id") or item.get("task_id") or f"task_{idx + 1}")
         if tid in done_by_id:
-            return dict(done_by_id[tid], resumed_from_checkpoint=True)
-        if cancel_event is not None and cancel_event.is_set():
-            return {"task_id": tid, "passed": False, "cancelled": True, "elapsed_s": 0.0}
-        slot_model = slot_queue.get()
-        try:
+            rec = dict(done_by_id[tid], resumed_from_checkpoint=True)
+            results.append(rec)
+            skipped += 1
+            completed_count += 1
+            _emit_progress(
+                on_progress,
+                f"[batch] [{completed_count}/{len(tasks)}] {rec.get('task_id')} "
+                f"{'CANCELLED' if rec.get('cancelled') else ('PASSED' if rec.get('passed') else 'FAILED')} "
+                f"({rec.get('primary_model')}, {rec.get('elapsed_s', 0)}s)",
+            )
+        else:
+            pending_items.append((idx, item))
+
+    work_lock = threading.Lock()
+    next_idx = 0
+
+    def _slot_worker(slot_model: str) -> None:
+        nonlocal next_idx, completed_count
+        is_slow = not is_4090_model(slot_model)
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                return
+            with work_lock:
+                rem = len(pending_items) - next_idx
+                if rem <= 0:
+                    return
+                if is_slow and tail_cutoff > 0 and rem <= tail_cutoff:
+                    return
+                idx, item = pending_items[next_idx]
+                next_idx += 1
+            tid = str(item.get("id") or item.get("task_id") or f"task_{idx + 1}")
             res = solve_task(
                 task=str(item["task"]),
                 workdir=str(item.get("workdir") or default_workdir or os.getcwd()),
@@ -2581,34 +2645,30 @@ def solve_batch(
                     with open(checkpoint_file, "a", encoding="utf-8") as f:
                         f.write(json.dumps(res) + "\n")
                         f.flush()
-            return res
-        finally:
-            slot_queue.put(slot_model)
+            with progress_lock:
+                results.append(res)
+                completed_count += 1
+                done_now = completed_count
+            _emit_progress(
+                on_progress,
+                f"[batch] [{done_now}/{len(tasks)}] {res.get('task_id')} "
+                f"{'CANCELLED' if res.get('cancelled') else ('PASSED' if res.get('passed') else 'FAILED')} "
+                f"({res.get('primary_model')}, {res.get('elapsed_s', 0)}s)",
+            )
 
-    ex = ThreadPoolExecutor(max_workers=concurrency)
-    try:
-        pending = {ex.submit(_run_item, i, item) for i, item in enumerate(tasks)}
-        while pending:
-            if cancel_event is not None and cancel_event.is_set():
-                ex.shutdown(wait=False, cancel_futures=True)
-                break
-            done_futs, pending = wait(pending, timeout=0.2, return_when=FIRST_COMPLETED)
-            for f in done_futs:
-                rec = f.result()
-                if rec.get("resumed_from_checkpoint"):
-                    skipped += 1
-                results.append(rec)
-                with progress_lock:
-                    completed_count += 1
-                    done_now = completed_count
-                _emit_progress(
-                    on_progress,
-                    f"[batch] [{done_now}/{len(tasks)}] {rec.get('task_id')} "
-                    f"{'CANCELLED' if rec.get('cancelled') else ('PASSED' if rec.get('passed') else 'FAILED')} "
-                    f"({rec.get('primary_model')}, {rec.get('elapsed_s', 0)}s)",
-                )
-    finally:
-        ex.shutdown(wait=False, cancel_futures=True)
+    if pending_items:
+        ex = ThreadPoolExecutor(max_workers=len(active_slots))
+        try:
+            futs = {ex.submit(_slot_worker, m) for m in active_slots}
+            while futs:
+                if cancel_event is not None and cancel_event.is_set():
+                    ex.shutdown(wait=False, cancel_futures=True)
+                    break
+                done_futs, futs = wait(futs, timeout=0.2, return_when=FIRST_COMPLETED)
+                for f in done_futs:
+                    f.result()
+        finally:
+            ex.shutdown(wait=False, cancel_futures=True)
 
     # Preserve input order
     order = {str(item.get("id") or item.get("task_id") or f"task_{i + 1}"): i for i, item in enumerate(tasks)}

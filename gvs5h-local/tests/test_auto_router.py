@@ -106,9 +106,10 @@ class TestAutoDailyRouter(unittest.TestCase):
         self.assertEqual(r4["orchestrator_model"], "qwen4-35b-a3b")
         self.assertEqual(r4["sticky_4090_tier"], "apex")
 
-        # bulk_batch 3-tier context autoscaling:
-        # - GVS5H_WORKER_TOOLS=0 & <=20K chars -> cascade-20 (20 slots: 8x 4090 32K + 4x M5 32K + 8x 3080 16K)
-        # - <=56K chars (or tools=1) -> cascade-16 (16 slots: 8x 4090 32K + 4x M5 32K + 4x 3080 32K)
+        # bulk_batch context autoscaling (aligned to Basalt max-running=22 + Splash m5_max_lanes=2):
+        # - GVS5H_WORKER_TOOLS=0 & <=20K chars (unverified) -> cascade-32 (32 slots: 22x 4090 + 2x M5 micro + 8x 3080 micro)
+        # - GVS5H_WORKER_TOOLS=0 & <=20K chars (verified)   -> cascade-fast-22 (same 32 slots, minimal effort, no gate)
+        # - <=56K chars (or tools=1) -> cascade-28-32k (28 slots: 22x 4090 + 2x M5 64K + 4x 3080 32K)
         # - >56K chars -> cascade-8 (8 slots @ 256K)
         r_batch_20 = router.resolve_session_route(
             "auto",
@@ -118,7 +119,7 @@ class TestAutoDailyRouter(unittest.TestCase):
             task_count=8,
             worker_tools_off=True,
         )
-        self.assertEqual(r_batch_20["batch_preset"], "cascade-20")
+        self.assertEqual(r_batch_20["batch_preset"], "cascade-32")
         r_batch_16 = router.resolve_session_route(
             "auto",
             {"work_type": "bulk_batch", "needs_125b": False, "needs_manager": False},
@@ -127,7 +128,7 @@ class TestAutoDailyRouter(unittest.TestCase):
             task_count=8,
             worker_tools_off=False,
         )
-        self.assertEqual(r_batch_16["batch_preset"], "cascade-16")
+        self.assertEqual(r_batch_16["batch_preset"], "cascade-28-32k")
         r_batch_8 = router.resolve_session_route(
             "auto",
             {"work_type": "bulk_batch", "needs_125b": False, "needs_manager": False},
@@ -151,7 +152,7 @@ class TestAutoDailyRouter(unittest.TestCase):
                 default_workdir=td,
                 worker_tools_off=True,
             )
-            self.assertEqual(p_small, "cascade-20")
+            self.assertEqual(p_small, "cascade-32")
             p_big, _ = router.resolve_batch_preset(
                 "auto",
                 tasks=[{"task": "compact", "context_files": ["big_ctx.txt"]}, {"task": "compact2"}],
@@ -160,6 +161,34 @@ class TestAutoDailyRouter(unittest.TestCase):
                 worker_tools_off=True,
             )
             self.assertEqual(p_big, "cascade-8")
+
+            # Verified compact batches (<=20K chars) auto-select cascade-fast-22 (22x 4090 + 2x M5 + 8x 3080, minimal, gate=null)
+            ctx_short = Path(td) / "short_verified.txt"
+            ctx_short.write_text("a" * 6500, encoding="utf-8")
+            ctx_med = Path(td) / "med_verified.txt"
+            ctx_med.write_text("b" * 10500, encoding="utf-8")
+            p_fast_short, _ = router.resolve_batch_preset(
+                "auto",
+                tasks=[
+                    {"task": "short1", "context_files": ["short_verified.txt"], "verify_cmd": "true"},
+                    {"task": "short2", "context_files": ["short_verified.txt"], "verify_cmd": "true"},
+                ],
+                cluster=c_home,
+                default_workdir=td,
+                worker_tools_off=True,
+            )
+            self.assertEqual(p_fast_short, "cascade-fast-22")
+            p_fast_med, _ = router.resolve_batch_preset(
+                "auto",
+                tasks=[
+                    {"task": "med1", "context_files": ["med_verified.txt"], "verify_cmd": "true"},
+                    {"task": "med2", "context_files": ["med_verified.txt"], "verify_cmd": "true"},
+                ],
+                cluster=c_home,
+                default_workdir=td,
+                worker_tools_off=True,
+            )
+            self.assertEqual(p_fast_med, "cascade-fast-22")
 
     def test_auto_reuses_already_warm_4090_model(self) -> None:
         c_warm_125b = _cluster(r4_state="available", r4_model="qwen3.8-flash-next")
@@ -215,7 +244,7 @@ class TestAutoDailyRouter(unittest.TestCase):
         self.assertIn("4090(gaming)", r2["excluded"])
         self.assertIn("M5(low_ram:8%)", r2["excluded"])
 
-        # 3080 gaming -> compact <=32K batch stays on cascade-16 so _effective_pool keeps 8x 4090 + 4x M5 = 12 live arms (0 3080 slots)
+        # 3080 gaming -> compact <=32K batch stays on cascade-28-32k so _effective_pool keeps 22x 4090 + 2x M5 = 24 live arms (0 3080 slots)
         c_3080_game = _cluster(r4_state="available", r3_state="gaming", m5_ok=True)
         r3 = router.resolve_session_route(
             "auto",
@@ -225,10 +254,10 @@ class TestAutoDailyRouter(unittest.TestCase):
             task_count=6,
             worker_tools_off=False,
         )
-        self.assertEqual(r3["batch_preset"], "cascade-16")
+        self.assertEqual(r3["batch_preset"], "cascade-28-32k")
         self.assertIn("3080(gaming)", r3["excluded"])
-        pool16, _ = solver._effective_pool(presets.get_preset("cascade-16")[1], cluster=c_3080_game)
-        self.assertEqual(len(pool16), 12)
+        pool16, _ = solver._effective_pool(presets.get_preset("cascade-28-32k")[1], cluster=c_3080_game)
+        self.assertEqual(len(pool16), 24)
         self.assertFalse(any(router.is_3080_model(m) for m in pool16))
 
     def test_solver_auto_offloads_gaming_4090_and_3080(self) -> None:

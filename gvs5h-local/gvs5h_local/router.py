@@ -32,8 +32,8 @@ SWIFT_MODEL = "qwen3.8-flash-next"
 _FORCE_SWIFT_RE = re.compile(r"\b(?:use\s+125b|125b|swift\s*1\.5|qwen3\.8[- ]flash[- ]next)\b", re.IGNORECASE)
 
 # Per-slot input char thresholds leaving comfortable headroom for thinking + output tokens:
-# - 16K micro tier (GVS5H_WORKER_TOOLS=0): <= 20K chars (~5K prompt tok + up to ~11K thinking/output)
-# - 32K swarm tier: <= 56K chars (~14K prompt tok + up to ~18K thinking/output)
+# - 16K micro tier (GVS5H_WORKER_TOOLS=0): <= 20K chars (22x 4090 + 2x M5 micro + 8x 3080 micro; Basalt max-running=22)
+# - 32K swarm tier: <= 56K chars (22x 4090 + 2x M5 64K + 4x 3080 32K)
 MICRO_16K_PROMPT_CHARS = 20000
 SWARM_32K_PROMPT_CHARS = 56000
 
@@ -400,6 +400,7 @@ def resolve_session_route(
     sticky_4090_tier: str | None = None,
     has_verify_cmd: bool = False,
     prompt_chars: int = 0,
+    typical_prompt_chars: int | None = None,
     task_count: int = 1,
     worker_tools_off: bool | None = None,
     needs_vision: bool = False,
@@ -529,16 +530,19 @@ def resolve_session_route(
         else:
             solve_preset = "home-split"
 
-    # Batch preset in Auto mode (3-tier context autoscaling):
-    # - <= 16K compact single-shot batches (GVS5H_WORKER_TOOLS=0, <= 20K prompt chars): cascade-20 (20 arms: 8x 4090 32K + 4x M5 32K + 8x 3080 16K)
-    # - <= 32K batches (<= 56K prompt chars): cascade-16 (16 arms: 8x 4090 32K + 4x M5 32K + 4x 3080 32K)
+    # Batch preset in Auto mode (aligned to Basalt 0.7.3 max-running=22 + Splash m5_max_lanes=2 + 3080 stock):
+    # - Verified compact single-shot batches (GVS5H_WORKER_TOOLS=0, has_verify_cmd, <= 20K chars):
+    #     cascade-fast-22 (32 arms: 22x 4090 32K + 2x M5 micro + 8x 3080 micro, minimal, gate=null, heavy_single_first)
+    # - Unverified <= 16K compact batches (GVS5H_WORKER_TOOLS=0, <= 20K chars):
+    #     cascade-32 (32 arms: 22x 4090 32K + 2x M5 micro + 8x 3080 micro, medium, gate=jev-decision)
+    # - <= 32K batches (<= 56K chars or tools on):
+    #     cascade-28-32k (28 arms: 22x 4090 32K + 2x M5 64K + 4x 3080 32K)
     # - > 32K batches (up to 256K): cascade-8 (8 arms: 6x 4090 256K + 2x M5 256K)
-    # Note: solver._effective_pool automatically strips unavailable 3080/M5 slots, so cascade-20/cascade-16
-    # still maximize 4090 (8x) + M5 (4x) even when the 3080 is gaming!
+    # Note: solver._effective_pool automatically strips unavailable 3080/M5 slots and caps M5 via Splash governor.
     if tools_off and prompt_chars <= MICRO_16K_PROMPT_CHARS:
-        batch_preset = "cascade-20"
+        batch_preset = "cascade-fast-22" if has_verify_cmd else "cascade-32"
     elif prompt_chars <= SWARM_32K_PROMPT_CHARS:
-        batch_preset = "cascade-16"
+        batch_preset = "cascade-28-32k"
     else:
         batch_preset = "cascade-8"
 
@@ -645,15 +649,17 @@ def resolve_batch_preset(
         return norm, None
     eff_cluster = cluster if cluster is not None else fetch_cluster_availability()
     items = list(tasks or [])
-    max_chars = 0
+    item_chars: list[int] = []
     sample_parts: list[str] = []
     for it in items:
         est = _estimate_item_prompt_chars(it, default_workdir=default_workdir)
-        if est > max_chars:
-            max_chars = est
+        item_chars.append(est)
         txt = str(it.get("task") or "")
         if len(sample_parts) < 3:
             sample_parts.append(txt[:500])
+    max_chars = max(item_chars) if item_chars else 0
+    typical_chars = sorted(item_chars)[len(item_chars) // 2] if item_chars else 0
+    all_verified = bool(items) and all(bool(it.get("verify_cmd")) for it in items)
     cls = {
         "work_type": "bulk_batch" if len(items) >= 2 else "single_code",
         "needs_125b": False,
@@ -668,7 +674,7 @@ def resolve_batch_preset(
         cls_ps5 = classify_work_ps5(
             sample_blob,
             task_count=max(1, len(items)),
-            has_verify_cmd=any(bool(it.get("verify_cmd")) for it in items),
+            has_verify_cmd=all_verified,
             prompt_chars=max_chars,
         )
         cls.update(cls_ps5)
@@ -678,8 +684,9 @@ def resolve_batch_preset(
         norm,
         cls,
         eff_cluster,
-        has_verify_cmd=any(bool(it.get("verify_cmd")) for it in items),
+        has_verify_cmd=all_verified,
         prompt_chars=max_chars,
+        typical_prompt_chars=typical_chars,
         task_count=max(1, len(items)),
         worker_tools_off=worker_tools_off,
     )
