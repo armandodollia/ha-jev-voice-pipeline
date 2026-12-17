@@ -447,9 +447,9 @@ class TestWorkerSandboxAndTools(unittest.TestCase):
             _status(True, 0, "normal", per_lane * 9, max_w=5), now_s=180.0, max_lanes=5
         )
         self.assertEqual(lanes_max, 5)
-        # Default config cap (m5_max_lanes=2) holds M5 at peak 2 lanes even with large headroom to avoid SSD expert thrash
+        # The config cap (m5_max_lanes) holds the M5 at its lane cap even with large headroom
         lanes_capped, meta_cap = gateway.compute_splash_safe_lanes(
-            _status(True, 0, "normal", per_lane * 9, max_w=5), now_s=185.0
+            _status(True, 0, "normal", per_lane * 9, max_w=5), now_s=185.0, max_lanes=2
         )
         self.assertEqual(lanes_capped, 2)
         self.assertEqual(meta_cap["m5_max_lanes_cap"], 2)

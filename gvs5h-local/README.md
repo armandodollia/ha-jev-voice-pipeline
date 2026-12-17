@@ -10,7 +10,7 @@ It runs fresh-context manager/worker loops against your home gateway (RTX 4090 B
 - **Apple M5 Pro (Splash `1.8.1`, 15 GiB cap, 2 profiles via `:8096`, `--idle-release 10m`, `--offline`):** `Private-AI-US/Qwen4-35B-A3B-Abliterated-CodeAgent-v3-GSQ-RCO-GGUF` (abliterated, DFlash2, text only):
   - `qwen4-m5-pro` (default `512x2`): **2x 512K ctx**, `--expert-memory 6656M`, 103 to 109 tok/s total at 1 to 4 streams. `qwen4-m5-pro-512k`, `-swarm` and `-micro` are names for the same profile, so presets that use them never trigger a swap.
   - `qwen4-m5-pro-1m` (`1m`): **1x 1M ctx**, 116.7 tok/s.
-  - `m5_max_lanes: 2` caps M5 arms in every pool (more lanes were slower).
+  - `m5_max_lanes: 1` caps M5 arms in every pool. A second concurrent request waits 14 to 34 s for a Splash memory claim and total throughput doesn't rise (108.8 tok/s with 1 stream, 103.4 with 2), so the extra cluster is better left for a free 4090 or 3080 slot.
 - **RTX 3080 (Strata `0.1.75.2`, 3-mode auto-swap):** `qwen4-3080` (64K ctx, 2x), `qwen4-3080-swarm` (32K ctx, 4x), `qwen4-3080-micro` (16K ctx, 8x) — ThinkingCap Qwen4 35B-A3B `IQ3_XXS`, cyber cvec `project:12-29`, DFlash2, CPU vision (`gemma-3080` kept as legacy alias).
 - **PS5 (`PS5LM` via HomeRouter):** `jev-decision` (4K ctx, `/v1/decision` gate with 4090 fallback).
 
@@ -25,7 +25,7 @@ Edit `presets.json` (or point `GVS5H_PRESETS_FILE` to a custom file) to tune rou
 - `cascade-fast-22` (default for verified compact batches): 22x 4090 32K + 2x M5 Pro micro + 8x 3080 16K (32 arms), `fast_effort: minimal`, no gate model. Auto-selected when the batch has a `verify_cmd`, tools are off and prompt + context <= 20K chars. 22 matches Basalt's `max-running` (see the [slot count sweep](../docs/BENCHMARKS.md#4090-slot-count-sweep)).
 - `cascade-32`: same pool at `medium` effort with the PS5 `jev-decision` gate, auto-selected for unverified compact batches.
 - `cascade-28-32k`: 22x 4090 32K + 2x M5 Pro 64K + 4x 3080 32K (28 arms), auto-selected up to 56K chars or when worker tools are on.
-- `m5_max_lanes: 2` caps M5 Pro lanes in every pool (Splash slows down past 2 concurrent requests), and arms still running on the 3080 or M5 at the wave tail are escalated to the 4090.
+- `m5_max_lanes: 1` caps M5 Pro lanes in every pool (a second request only waits for a Splash memory claim), and arms still running on the 3080 or M5 at the wave tail are escalated to the 4090.
 - `cascade-28` / `swarm-28` / `cascade-24` / `swarm-24`: older 16x 4090 pools, kept for scripts that name them.
 - `cascade-20` / `swarm-20`: 8x 4090 32K + 4x M5 Pro 64K + 8x 3080 16K (20 concurrent arms, legacy)
 - `cascade-16` / `swarm-16`: 8x 4090 32K + 4x M5 Pro 64K + 4x 3080 32K (16 concurrent arms)

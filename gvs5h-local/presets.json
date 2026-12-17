@@ -3,7 +3,7 @@
   "default_gateway_base": "https://llm-api.your-tailnet.ts.net/v1",
   "default_gateway_key_file": "~/.config/opencode/home-gateway.key",
   "min_mac_free_pct": 15,
-  "m5_max_lanes": 2,
+  "m5_max_lanes": 1,
   "auto_batch": {
     "_comment": "Auto batch routing for gvs5h_batch --preset auto. compact = tools off and <= compact_chars (verified batches use compact_verified), mid = <= mid_chars, large = above. The 4090 arm count in these presets should equal Basalt's max-running (22, docs/BENCHMARKS.md#4090-slot-count-sweep).",
     "compact_chars": 20000,
