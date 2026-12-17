@@ -28,6 +28,7 @@ from .presets import (
     build_multiagent_routes,
     build_role_route,
     get_preset,
+    load_config,
 )
 from .router import (
     classify_work_ps5,
@@ -1114,7 +1115,31 @@ def _filter_pool_for_prompt(
         if m in ("qwen4-3080-micro", "qwen4-35b-a3b-micro") and skip_16k:
             continue
         out.append(m)
+    out, _ = _cap_m5_lanes(out, mac_info)
     return out or [_pick_live_model(fallback_model, cluster)]
+
+
+def _cap_m5_lanes(pool: list[str], mac_info: dict[str, Any]) -> tuple[list[str], int | None]:
+    """Keep at most the safe number of M5 entries in a pool.
+
+    The limit is Splash's live safe lane width when known, else the `m5_max_lanes` preset value.
+    A second request on the M5 only waits for a memory claim, so extra entries add no speed.
+    Returns the pool and the lane limit when entries were dropped, else None.
+    """
+    lanes = mac_info.get("splash_safe_lanes")
+    if not (isinstance(lanes, int) and lanes >= 1):
+        lanes = max(1, int(load_config().get("m5_max_lanes", 1)))
+    kept: list[str] = []
+    m5_seen = 0
+    for m in pool:
+        if is_m5_model(m):
+            if m5_seen >= lanes:
+                continue
+            m5_seen += 1
+        kept.append(m)
+    if len(kept) == len(pool) or not kept:
+        return pool, None
+    return kept, lanes
 
 
 def _summarize_pool(models: list[str]) -> str:
@@ -2043,24 +2068,9 @@ def _effective_pool(
                 pool = non_m5
                 mac_info["m5_skipped_fallback_to_4090"] = True
 
-    # Cap M5 Pro arms to Splash memory_governor safe lane width (e.g. 1 lane under macOS memory pressure)
-    safe_m5_lanes = mac_info.get("splash_safe_lanes")
-    if isinstance(safe_m5_lanes, int) and safe_m5_lanes >= 1:
-        m5_seen = 0
-        capped_pool: list[str] = []
-        trimmed = False
-        for m in pool:
-            if is_m5_model(m):
-                if m5_seen < safe_m5_lanes:
-                    capped_pool.append(m)
-                    m5_seen += 1
-                else:
-                    trimmed = True
-            else:
-                capped_pool.append(m)
-        if trimmed and capped_pool:
-            pool = capped_pool
-            mac_info["m5_capped_lanes"] = safe_m5_lanes
+    pool, capped = _cap_m5_lanes(pool, mac_info)
+    if capped is not None:
+        mac_info["m5_capped_lanes"] = capped
     return pool, mac_info
 
 
@@ -2256,6 +2266,7 @@ def solve_task(
                     plan_m, wrk_m,
                     plan_effort=pcfg.get("plan_effort", "high"),
                     worker_effort=pcfg.get("worker_effort", "medium"),
+                    mgr_effort=pcfg.get("mgr_effort"),
                     max_tokens=max_tokens,
                     use_json_mgr=bool(pcfg.get("use_json_mgr", True)),
                     cutoff_model=cutoff_model,

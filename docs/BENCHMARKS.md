@@ -151,7 +151,7 @@ Results:
 - `minimal` effort on the fast arms (`fast_effort: minimal`, no gate model) used about 7x fewer tokens per cluster than `medium`, with a 100% first-pass rate on this batch.
 - The M5 Pro adds little at this scale. Splash on `512x2` runs 103 to 109 tok/s total whether 1, 2 or 4 requests share it, and a 5-lane profile was slower (4 streams 82 tok/s, 5 streams 46), and a second request on `512x2` waits 14 to 34 s for a Splash memory claim, so `m5_max_lanes: 1` caps it at one request. The M5 now runs `1m` (1 lane x 1M) for every model name, and `512x2` only by hand.
 
-The `gvs5h-local` presets follow this: `auto` routes verified compact batches to `cascade-fast-22` (22x 4090 + 2x M5 Pro + 8x 3080, `minimal`, no gate), unverified compact ones to `cascade-32` (same pool, `medium`, PS5 gate), batches up to 56K chars or with tools on to `cascade-28-32k` (22x 4090 + 2x M5 Pro 64K + 4x 3080 32K), and larger ones to `cascade-8`.
+The `gvs5h-local` presets follow this: `auto` routes verified compact batches to `cascade-fast-22` (22x 4090 + 1x M5 Pro + 8x 3080, `minimal`, no gate), unverified compact ones to `cascade-32` (same pool, `medium`, PS5 gate), batches up to 56K chars or with tools on to `cascade-28-32k` (22x 4090 + 1x M5 Pro + 4x 3080 32K), and larger ones to `cascade-8`.
 
 ## Live decision route
 

@@ -97,8 +97,8 @@ def tool_gvs5h_solve(
     name="gvs5h_batch",
     description=(
         "Run a batch of independent tasks in parallel across the preset's GPU slot pool (preset='auto' picks "
-        "12-slot cascade-12 / 8-slot cascade-8 with auto-offload; preset='daily' caps at 1 of 2 4090 home slots "
-        "+ 2x M5 Pro + 2x 3080 64K with zero 4090 swap). Each item in tasks needs: id, task, "
+        "11-slot cascade-12 / 7-slot cascade-8 with auto-offload; preset='daily' caps at 1 of 2 4090 home slots "
+        "+ 1x M5 Pro + 2x 3080 64K with zero 4090 swap). Each item in tasks needs: id, task, "
         "and optional workdir, output_files (must be non-overlapping across parallel items), "
         "context_files, verify_cmd, max_iters. Pass checkpoint_file (JSONL path) for resume."
     ),

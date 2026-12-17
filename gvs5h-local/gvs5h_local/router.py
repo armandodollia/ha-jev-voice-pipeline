@@ -33,8 +33,8 @@ SWIFT_MODEL = "qwen3.8-flash-next"
 _FORCE_SWIFT_RE = re.compile(r"\b(?:use\s+125b|125b|swift\s*1\.5|qwen3\.8[- ]flash[- ]next)\b", re.IGNORECASE)
 
 # Per-slot input char thresholds leaving comfortable headroom for thinking + output tokens:
-# - 16K micro tier (GVS5H_WORKER_TOOLS=0): <= 20K chars (22x 4090 + 2x M5 micro + 8x 3080 micro; Basalt max-running=22)
-# - 32K swarm tier: <= 56K chars (22x 4090 + 2x M5 64K + 4x 3080 32K)
+# - 16K micro tier (GVS5H_WORKER_TOOLS=0): <= 20K chars (22x 4090 + 1x M5 + 8x 3080 micro; Basalt max-running=22)
+# - 32K swarm tier: <= 56K chars (22x 4090 + 1x M5 + 4x 3080 32K)
 MICRO_16K_PROMPT_CHARS = 20000
 SWARM_32K_PROMPT_CHARS = 56000
 
@@ -357,30 +357,30 @@ def _offload_route(
         orch = "qwen4-m5-pro-1m"
         solve_preset = "mbp-1m"
         batch_preset = "mbp-1m"
-        pool_desc = "1x M5 Pro full-ctx + vision"
+        pool_desc = "1x M5 Pro full-ctx"
     elif has_m5 and has_3080:
         orch = "qwen4-m5-pro"
         solve_preset = "daily-race" if not classification.get("needs_manager") and prompt_chars <= 115000 else "daily-split"
         if mode == "auto" and wt == "bulk_batch" and worker_tools_off and prompt_chars <= MICRO_16K_PROMPT_CHARS:
             batch_preset = "cascade-20"
-            pool_desc = "4x M5 Pro 32K + 8x 3080 16K"
+            pool_desc = "1x M5 Pro + 8x 3080 16K"
         elif mode == "auto" and wt == "bulk_batch" and prompt_chars <= SWARM_32K_PROMPT_CHARS:
             batch_preset = "cascade-16"
-            pool_desc = "4x M5 Pro 32K + 4x 3080 32K"
+            pool_desc = "1x M5 Pro + 4x 3080 32K"
         else:
             batch_preset = "daily"
-            pool_desc = "2x M5 Pro + 2x 3080 64K"
+            pool_desc = "1x M5 Pro + 2x 3080 64K"
     elif has_m5:
         if mode == "auto" and wt == "bulk_batch" and prompt_chars <= SWARM_32K_PROMPT_CHARS:
             orch = "qwen4-m5-pro-swarm"
             solve_preset = "mbp-swarm"
             batch_preset = "mbp-swarm"
-            pool_desc = "4x M5 Pro 32K"
+            pool_desc = "1x M5 Pro"
         else:
             orch = "qwen4-m5-pro"
             solve_preset = "mbp-only"
             batch_preset = "mbp-only"
-            pool_desc = "2x M5 Pro"
+            pool_desc = "1x M5 Pro"
     elif has_3080:
         if mode == "auto" and wt == "bulk_batch" and worker_tools_off and prompt_chars <= MICRO_16K_PROMPT_CHARS:
             orch = "qwen4-3080-micro"
@@ -491,7 +491,7 @@ def resolve_session_route(
         batch_preset = "daily"
         active_workers = ["1x 4090 home"]
         if has_m5:
-            active_workers.append("2x M5")
+            active_workers.append("1x M5")
         if has_3080:
             active_workers.append("2x 3080 64K")
         el = classification.get("elapsed_s")
@@ -568,14 +568,14 @@ def resolve_session_route(
         else:
             solve_preset = "home-split"
 
-    # Batch preset in Auto mode (aligned to Basalt 0.7.3 max-running=22 + Splash m5_max_lanes=2 + 3080 stock):
+    # Batch preset in Auto mode (aligned to Basalt 0.7.3 max-running=22 + Splash m5_max_lanes=1 + 3080 stock):
     # - Verified compact single-shot batches (GVS5H_WORKER_TOOLS=0, has_verify_cmd, <= 20K chars):
-    #     cascade-fast-22 (32 arms: 22x 4090 32K + 2x M5 micro + 8x 3080 micro, minimal, gate=null, heavy_single_first)
+    #     cascade-fast-22 (31 arms: 22x 4090 32K + 1x M5 + 8x 3080 micro, minimal, gate=null, heavy_single_first)
     # - Unverified <= 16K compact batches (GVS5H_WORKER_TOOLS=0, <= 20K chars):
-    #     cascade-32 (32 arms: 22x 4090 32K + 2x M5 micro + 8x 3080 micro, medium, gate=jev-decision)
+    #     cascade-32 (31 arms: 22x 4090 32K + 1x M5 + 8x 3080 micro, medium, gate=jev-decision)
     # - <= 32K batches (<= 56K chars or tools on):
-    #     cascade-28-32k (28 arms: 22x 4090 32K + 2x M5 64K + 4x 3080 32K)
-    # - > 32K batches (up to 256K): cascade-8 (8 arms: 6x 4090 256K + 2x M5 256K)
+    #     cascade-28-32k (27 arms: 22x 4090 32K + 1x M5 + 4x 3080 32K)
+    # - > 32K batches (up to 256K): cascade-8 (7 arms: 6x 4090 256K + 1x M5)
     # Note: solver._effective_pool automatically strips unavailable 3080/M5 slots and caps M5 via Splash governor.
     # The table lives in presets.json ("auto_batch"), which clients fetch from the control plane,
     # so slot counts and preset names change in one place. These are the defaults.

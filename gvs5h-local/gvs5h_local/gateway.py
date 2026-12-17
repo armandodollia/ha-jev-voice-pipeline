@@ -238,7 +238,7 @@ def compute_splash_safe_lanes(
     host_headroom = max(0, int(gov.get("host_headroom_bytes") or 0))
     lane_state = max(0, int(budget.get("lane_state_bytes") or _SPLASH_START_CLAIM_BYTES))
     max_width = max(1, int(budget.get("maximum_batch_width") or 4))
-    cfg_cap = max(1, int(max_lanes if max_lanes is not None else load_config().get("m5_max_lanes", 2)))
+    cfg_cap = max(1, int(max_lanes if max_lanes is not None else load_config().get("m5_max_lanes", 1)))
     eff_max_width = min(max_width, cfg_cap)
     active_lanes = max(0, int(state.get("active_lanes") or 0))
 

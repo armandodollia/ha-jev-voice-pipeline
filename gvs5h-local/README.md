@@ -22,18 +22,20 @@ Edit `presets.json` (or point `GVS5H_PRESETS_FILE` to a custom file) to tune rou
 
 **Slow-slot handoff.** In `cascade_pool` batches that have both 4090 and 3080/M5 slots, a 3080 or M5 arm whose fast attempt fails hands the task to the next free 4090 slot (which skips straight to the heavy single-shot with the failed verify output) and takes its next task. The result records `escalated_from` and the combined tokens and time. Before this, the 4090 retry ran inside the slow slot's thread and left that GPU idle.
 
-- `cascade-fast-22` (default for verified compact batches): 22x 4090 32K + 2x M5 Pro micro + 8x 3080 16K (32 arms), `fast_effort: minimal`, no gate model. Auto-selected when the batch has a `verify_cmd`, tools are off and prompt + context <= 20K chars. 22 matches Basalt's `max-running` (see the [slot count sweep](../docs/BENCHMARKS.md#4090-slot-count-sweep)).
+- `cascade-fast-22` (default for verified compact batches): 22x 4090 32K + 1x M5 Pro + 8x 3080 16K (31 arms), `fast_effort: minimal`, no gate model. Auto-selected when the batch has a `verify_cmd`, tools are off and prompt + context <= 20K chars. 22 matches Basalt's `max-running` (see the [slot count sweep](../docs/BENCHMARKS.md#4090-slot-count-sweep)).
 - `cascade-32`: same pool at `medium` effort with the PS5 `jev-decision` gate, auto-selected for unverified compact batches.
-- `cascade-28-32k`: 22x 4090 32K + 2x M5 Pro 64K + 4x 3080 32K (28 arms), auto-selected up to 56K chars or when worker tools are on.
+- `cascade-28-32k`: 22x 4090 32K + 1x M5 Pro + 4x 3080 32K (27 arms), auto-selected up to 56K chars or when worker tools are on.
+- Managers (`primary_plan` and `primary_manage`) run at `xhigh` in every preset (`mgr_effort`, think/max budgets `[10240, 16384]` for plan and `[8192, 12288]` for manage). In `apex-het`, `mgr_effort` covers both manager roles while `plan_effort` still sets ideation and finalize.
+- The M5 appears at most once in any pool. The solver also trims extra M5 entries from every pool (batch, fast race and worker) to Splash's live safe lane count, or `m5_max_lanes` when that is unknown.
 - `m5_max_lanes: 1` caps M5 Pro lanes in every pool (a second request only waits for a Splash memory claim), and arms still running on the 3080 or M5 at the wave tail are escalated to the 4090.
 - `cascade-28` / `swarm-28` / `cascade-24` / `swarm-24`: older 16x 4090 pools, kept for scripts that name them.
-- `cascade-20` / `swarm-20`: 8x 4090 32K + 4x M5 Pro 64K + 8x 3080 16K (20 concurrent arms, legacy)
-- `cascade-16` / `swarm-16`: 8x 4090 32K + 4x M5 Pro 64K + 4x 3080 32K (16 concurrent arms)
-- `swarm-12` / `cascade-12` (legacy 12-slot): 6x 4090 256K + 2x M5 Pro 256K + 4x 3080 32K
-- `swarm-8` / `cascade-8`: 6x 4090 256K + 2x M5 Pro 256K (8x 256K/slot workers; omits 3080 primary workers, still uses `qwen4-3080` for cutoffs)
+- `cascade-20` / `swarm-20`: 8x 4090 32K + 1x M5 Pro + 8x 3080 16K (17 concurrent arms, legacy)
+- `cascade-16` / `swarm-16`: 8x 4090 32K + 1x M5 Pro + 4x 3080 32K (13 concurrent arms)
+- `swarm-12` / `cascade-12` (legacy 12-slot): 6x 4090 256K + 1x M5 Pro + 4x 3080 32K
+- `swarm-8` / `cascade-8`: 6x 4090 256K + 1x M5 Pro (7 workers at 256K/slot; omits 3080 primary workers, still uses `qwen4-3080` for cutoffs)
 - `swarm-parallel`: 3x parallel fresh-perspective workers per round on 4090 swarm (256K/slot) + `qwen4-3080` cutoff
 - `apex-single` / `apex-multi` / `apex-cascade` / `apex-het`: 125B `qwen3.8-flash-next` (256K/slot) on 4090 for peak accuracy (+ `qwen4-3080` cutoff). With `heavy_in_fast_race: true` (on for `apex-cascade`), the 125B single-shot runs at high effort as a fifth branch of the fast race instead of waiting for the 4 fast slots to fail, and the first answer that passes `verify_cmd` wins. If the 4090 is down, the old fast race -> single-shot -> multiagent order applies.
-- `daily` / `home-race` / `home-split` / `home-1m` / `home-cascade`: zero-swap daily drivers on 4090 `home` (2x 512K) + 2x M5 Pro (256K) + 2x 3080 (64K)
+- `daily` / `home-race` / `home-split` / `home-1m` / `home-cascade`: zero-swap daily drivers on 4090 `home` (2x 512K) + 1x M5 Pro + 2x 3080 (64K)
 - `mbp-1m` (1x up to 1M + vision) / `mbp-only` (2x 256K) / `mbp-swarm` (4x 64K) / `mbp-micro` (5x 32K) / `3080-only` (2x 64K) / `3080-swarm` (4x 32K) / `3080-micro` (8x 16K): standalone zero-4090 pools
 
 ## Offline / Away-from-Home Mode (Direct Local Splash)

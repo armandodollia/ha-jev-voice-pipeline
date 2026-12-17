@@ -70,7 +70,7 @@ class TestSolverProgress(unittest.TestCase):
             self.assertTrue(res["passed"])
             joined = "\n".join(events)
             self.assertIn("triage (jev-decision) -> tier=fast_single", joined)
-            self.assertIn("fast-race (5 parallel)", joined)
+            self.assertIn("fast-race (4 parallel)", joined)
             self.assertIn("escalating to multiagent on qwen4-35b-a3b", joined)
             self.assertIn("round 1/2", joined)
             self.assertIn("verify PASSED", joined)
@@ -678,8 +678,8 @@ class TestAcpBridgeLogic(unittest.TestCase):
 
             def fake_chat(model, messages, **kwargs):
                 models_called.append(model)
-                # Fast-race branches (4090 heavy + 4 fast) emit broken code so we exercise escalation too
-                if len(models_called) <= 5:
+                # Fast-race branches (4090 heavy + 3 fast, the M5 listed once) emit broken code so we exercise escalation too
+                if len(models_called) <= 4:
                     return "### FILE: ok.py\n```python\nVAL = 1\n```\n### NOTES\ntried\n"
                 if any("PRIMARY manager" in m.get("content", "") for m in messages):
                     return "### PLAN\nFix VAL\n### TASKS\n- [todo] Set VAL=42\n### STATUS\ncontinue\n### NEXT\nSet VAL=42\n"
@@ -705,7 +705,7 @@ class TestAcpBridgeLogic(unittest.TestCase):
             self.assertIn("qwen4-m5-pro", models_called)
             self.assertIn("qwen4-3080", models_called)
             self.assertIn("qwen4-35b-a3b", models_called)
-            self.assertTrue(any("fast-race (5 parallel)" in p and "qwen4-35b-a3b:high" in p for p in progress_lines))
+            self.assertTrue(any("fast-race (4 parallel)" in p and "qwen4-35b-a3b:high" in p for p in progress_lines))
             # The heavy single-shot ran inside the race, so there is no separate sequential stage
             self.assertFalse(any("heavy single-shot" in p for p in progress_lines))
 

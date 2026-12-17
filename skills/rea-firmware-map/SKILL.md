@@ -3,8 +3,8 @@ name: rea-firmware-map
 description: >-
   Run an end-to-end firmware reverse-engineering, byte-exact source rebuild,
   and behavioral verification campaign using REA/Ghidra plus the `local-gpu-batch`
-  skill across the local 3-GPU GVS5H pool (up to 32 arms: 22x RTX 4090 +
-  2x M5 Pro Splash + 8x RTX 3080 Strata). Minimizes wall-clock time
+  skill across the local 3-GPU GVS5H pool (up to 31 arms: 22x RTX 4090 +
+  1x M5 Pro Splash + 8x RTX 3080 Strata). Minimizes wall-clock time
   and cloud token usage from raw encrypted update binary through 100% byte-exact
   package rebuild and Unicorn-verified semantic mapping. USE FOR: "map this
   firmware with REA", "reverse engineer firmware", "byte-exact firmware rebuild",
@@ -13,7 +13,7 @@ description: >-
 
 # REA Firmware Mapping (Local GPU-Backed)
 
-Run a complete firmware mapping and byte-exact rebuild campaign from a stock firmware binary while keeping frontier cloud context small and offloading mechanical reassembly and emulator verification to the local 3-GPU GVS5H pool (auto-scaling up to **32 arms** on `cascade-32` with 22x RTX 4090 `32K` + 2x M5 Pro Splash `1.8.1` + 8x RTX 3080 `16K` Strata, **28 arms** on `cascade-28-32k` at `32K`/`64K`, or **8 arms** on `cascade-8` at `256K`, plus PS5 `jev-decision` with 4090 fallback).
+Run a complete firmware mapping and byte-exact rebuild campaign from a stock firmware binary while keeping frontier cloud context small and offloading mechanical reassembly and emulator verification to the local 3-GPU GVS5H pool (auto-scaling up to **31 arms** on `cascade-32` with 22x RTX 4090 `32K` + 1x M5 Pro Splash `1.8.1` + 8x RTX 3080 `16K` Strata, **27 arms** on `cascade-28-32k` at `32K`/`64K`, or **7 arms** on `cascade-8` at `256K`, plus PS5 `jev-decision` with 4090 fallback).
 
 Always pair this skill with **`local-gpu-batch`** (`~/.agents/skills/local-gpu-batch/SKILL.md`) for batch sizing, `--max-iters 2` to `3` fast-fail rules, zero-swap preset discipline, and autonomous multi-wave driving.
 
@@ -70,6 +70,6 @@ For one hard case, `swarm-parallel` uses three perspectives on the 4090. For dai
 - **Whole-image open-consumer resolution pass:** Close remaining open-consumer `.rodata` spans with a whole-image ROM+RAM 32-bit pointer, `movw`/`movt`, `adr`, and base+offset consumer scan that separates Unicorn-verified indirect consumers from provably dead or linker-orphaned bytes. Never accept a blanket boot-shadow `memcpy` as semantic consumer proof: register only genuinely consumer-verified spans and document remaining open-consumer storage honestly.
 - **Single-worker deterministic pipeline builders for deep passes:** For post-0-gap symbol reconstruction (`a-symbols.csv` / `b-symbols.csv`) and embedded coprocessor disassembly (for example ARM9 Wi-Fi or FR80/FR81S codec images), spend one worker call building reusable deterministic scripts instead of fanning out per-function shards.
 - Re-run `scripts/inventory_coverage.py`, `scripts/rebuild_firmware.py --assemble --compare-stock`, and the encrypted package repack + `cmp` check, then update `work/inventory.md`, `work/firmware_rebuild.md`, `work/address_index.md`, and `work/<device>_firmware_map.md`.
-> **4090 slot count (Dec 2026 sweep):** Basalt runs `max-running: 22`. More concurrent requests than that slow the 4090 (30 slots: -32% e2e on ~7K-token prompts; 22 arms on a 28-slot engine: -21%). `auto` picks `cascade-fast-22` (22x 4090 + 2x M5 + 8x 3080, `fast_effort: minimal`, no gate). Pools and the auto table live in `presets.json` on the Deck, which every machine fetches (`/v1/gvs5h/presets`, cached, local fallback when the Deck is unreachable). A 3080/M5 arm whose fast attempt fails hands the task to the next free 4090 slot and moves on for verified compact batches, `cascade-32` (same pool, medium effort, PS5 gate) for unverified compact ones, `cascade-28-32k` for <= 32K contexts and `cascade-8` above that.
+> **4090 slot count (Dec 2026 sweep):** Basalt runs `max-running: 22`. More concurrent requests than that slow the 4090 (30 slots: -32% e2e on ~7K-token prompts; 22 arms on a 28-slot engine: -21%). `auto` picks `cascade-fast-22` (22x 4090 + 1x M5 + 8x 3080, `fast_effort: minimal`, no gate). Pools and the auto table live in `presets.json` on the Deck, which every machine fetches (`/v1/gvs5h/presets`, cached, local fallback when the Deck is unreachable). A 3080/M5 arm whose fast attempt fails hands the task to the next free 4090 slot and moves on for verified compact batches, `cascade-32` (same pool, medium effort, PS5 gate) for unverified compact ones, `cascade-28-32k` for <= 32K contexts and `cascade-8` above that.
 > **M5 Pro (Dec 2026):** Splash runs the `1m` profile (1 lane x 1M, ~117 tok/s) for every M5 name (`qwen4-m5-pro`, `-1m`, `-micro`, `-swarm`, `-512k`), so batches never swap it. A second lane (`512x2`, manual only) waits 14 to 34 s for a memory claim and adds no throughput because the M5 streams most experts from SSD.
 

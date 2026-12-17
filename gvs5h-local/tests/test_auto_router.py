@@ -244,7 +244,7 @@ class TestAutoDailyRouter(unittest.TestCase):
         self.assertIn("4090(gaming)", r2["excluded"])
         self.assertIn("M5(low_ram:8%)", r2["excluded"])
 
-        # 3080 gaming -> compact <=32K batch stays on cascade-28-32k so _effective_pool keeps 22x 4090 + 2x M5 = 24 live arms (0 3080 slots)
+        # 3080 gaming -> compact <=32K batch stays on cascade-28-32k so _effective_pool keeps 22x 4090 + 1x M5 = 23 live arms (0 3080 slots)
         c_3080_game = _cluster(r4_state="available", r3_state="gaming", m5_ok=True)
         r3 = router.resolve_session_route(
             "auto",
@@ -257,7 +257,7 @@ class TestAutoDailyRouter(unittest.TestCase):
         self.assertEqual(r3["batch_preset"], "cascade-28-32k")
         self.assertIn("3080(gaming)", r3["excluded"])
         pool16, _ = solver._effective_pool(presets.get_preset("cascade-28-32k")[1], cluster=c_3080_game)
-        self.assertEqual(len(pool16), 24)
+        self.assertEqual(len(pool16), 23)
         self.assertFalse(any(router.is_3080_model(m) for m in pool16))
 
     def test_solver_auto_offloads_gaming_4090_and_3080(self) -> None:

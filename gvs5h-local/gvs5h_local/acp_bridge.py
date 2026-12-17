@@ -523,7 +523,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
             "name": "gvs5h_batch",
             "description": (
                 "Run multiple independent tasks in parallel across the local GPU pool (e.g. preset='swarm-12' or "
-                "'cascade-12' to fan out across all 12 slots on 6x 4090 + 2x M5 Pro + 4x 3080 + PS5). "
+                "'cascade-12' to fan out across all 11 slots on 6x 4090 + 1x M5 Pro + 4x 3080 + PS5). "
                 "Ensure output_files do not overlap across parallel tasks."
             ),
             "parameters": {
@@ -1239,12 +1239,12 @@ def _tool_swarm_explore(sid: str, s: dict[str, Any], tcid: str, args: dict[str, 
     mac_info = {k: v for k, v in (cluster.get("m5_pro") or {}).items() if k not in ("available", "state")}
     has_3080 = bool((cluster.get("rtx3080") or {}).get("available", True))
     has_4090 = bool((cluster.get("rtx4090") or {}).get("available", True))
-    # Interleave available 2x M5 Pro (256K) + 2x RTX 3080 (64K); automatically skip gaming/unavailable GPUs
+    # Interleave the M5 Pro (1 lane) + 2x RTX 3080 (64K); automatically skip gaming/unavailable GPUs
     slots: list[str] = []
     if mac_ok and has_3080:
-        slots = ["qwen4-m5-pro", "qwen4-3080", "qwen4-m5-pro", "qwen4-3080"]
+        slots = ["qwen4-m5-pro", "qwen4-3080", "qwen4-3080"]
     elif mac_ok:
-        slots = ["qwen4-m5-pro", "qwen4-m5-pro"]
+        slots = ["qwen4-m5-pro"]
     elif has_3080:
         slots = ["qwen4-3080", "qwen4-3080"]
     elif has_4090:
@@ -1774,7 +1774,7 @@ def _tool_title(name: str, args: dict[str, Any]) -> str:
         return f"gvs5h_batch ({preset}): {n} task(s)"[:140]
     if name == "swarm_explore":
         n = len(args.get("tasks") or []) if isinstance(args.get("tasks"), list) else 0
-        return f"swarm_explore (2x M5 Pro + 2x 3080 64K): {n} angle(s)"[:140]
+        return f"swarm_explore (M5 Pro + 2x 3080 64K): {n} angle(s)"[:140]
     if name == "ps5lm_watch":
         hrs = f" {args.get('hours', 3)}h" if args.get("action") == "pause" else ""
         return f"ps5lm_watch: {args.get('action', 'status')}{hrs}"[:140]

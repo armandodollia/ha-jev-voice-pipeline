@@ -48,6 +48,10 @@
       "high": [
         8192,
         12288
+      ],
+      "xhigh": [
+        10240,
+        16384
       ]
     },
     "primary_manage": {
@@ -62,6 +66,10 @@
       "high": [
         6144,
         8192
+      ],
+      "xhigh": [
+        8192,
+        12288
       ]
     },
     "ideation": {
@@ -127,7 +135,7 @@
   },
   "presets": {
     "swarm-20": {
-      "desc": "Max 16K compact batch throughput: 8x 4090 Qwen4 swarm-32k (32K) + 4x M5 Pro Qwen4 swarm (64K, auto-swap) + 8x 3080 Strata Qwen4 micro (16K, auto-swap) (20 concurrent arms, best with GVS5H_WORKER_TOOLS=0)",
+      "desc": "Max 16K compact batch throughput: 8x 4090 Qwen4 swarm-32k (32K) + 1x M5 Pro Qwen4 (1M, 1 lane) + 8x 3080 Strata Qwen4 micro (16K, auto-swap) (17 concurrent arms, best with GVS5H_WORKER_TOOLS=0)",
       "slot_4090": "qwen4-35b-a3b-swarm-32k",
       "engine": "multiagent_pool",
       "pool_models": [
@@ -140,9 +148,6 @@
         "qwen4-35b-a3b-swarm-32k",
         "qwen4-35b-a3b-swarm-32k",
         "qwen4-m5-pro-swarm",
-        "qwen4-m5-pro-swarm",
-        "qwen4-m5-pro-swarm",
-        "qwen4-m5-pro-swarm",
         "qwen4-3080-micro",
         "qwen4-3080-micro",
         "qwen4-3080-micro",
@@ -152,10 +157,10 @@
         "qwen4-3080-micro",
         "qwen4-3080-micro"
       ],
-      "max_parallel": 20,
+      "max_parallel": 17,
       "parallel_workers": 1,
       "gate_model": "jev-decision",
-      "mgr_effort": "low",
+      "mgr_effort": "xhigh",
       "wrk_effort": "medium",
       "use_json_mgr": true,
       "cutoff_model": "qwen4-3080-micro",
@@ -163,7 +168,7 @@
       "max_tokens": 12288
     },
     "cascade-20": {
-      "desc": "Compact 16K 20-slot batch: PS5 jev-decision gate -> fast single-shot on 20-slot pool (8x 4090 32K + 4x M5 Pro 64K + 8x 3080 16K) -> escalate on verify fail (best with GVS5H_WORKER_TOOLS=0)",
+      "desc": "Compact 16K 17-slot batch: PS5 jev-decision gate -> fast single-shot on 17-slot pool (8x 4090 32K + 1x M5 Pro + 8x 3080 16K) -> escalate on verify fail (best with GVS5H_WORKER_TOOLS=0)",
       "slot_4090": "qwen4-35b-a3b-swarm-32k",
       "engine": "cascade_pool",
       "pool_models": [
@@ -176,9 +181,6 @@
         "qwen4-35b-a3b-swarm-32k",
         "qwen4-35b-a3b-swarm-32k",
         "qwen4-m5-pro-swarm",
-        "qwen4-m5-pro-swarm",
-        "qwen4-m5-pro-swarm",
-        "qwen4-m5-pro-swarm",
         "qwen4-3080-micro",
         "qwen4-3080-micro",
         "qwen4-3080-micro",
@@ -188,11 +190,11 @@
         "qwen4-3080-micro",
         "qwen4-3080-micro"
       ],
-      "max_parallel": 20,
+      "max_parallel": 17,
       "parallel_workers": 1,
       "gate_model": "jev-decision",
       "fast_effort": "medium",
-      "mgr_effort": "low",
+      "mgr_effort": "xhigh",
       "wrk_effort": "medium",
       "use_json_mgr": true,
       "cutoff_model": "qwen4-3080-micro",
@@ -200,7 +202,7 @@
       "max_tokens": 12288
     },
     "swarm-16": {
-      "desc": "32K 16-slot batch throughput: 8x 4090 Qwen4 swarm-32k (32K) + 4x M5 Pro Qwen4 swarm (64K, auto-swap) + 4x 3080 Strata Qwen4 swarm (32K, auto-swap) (16 concurrent arms)",
+      "desc": "32K 13-slot batch throughput: 8x 4090 Qwen4 swarm-32k (32K) + 1x M5 Pro Qwen4 (1M, 1 lane) + 4x 3080 Strata Qwen4 swarm (32K, auto-swap) (13 concurrent arms)",
       "slot_4090": "qwen4-35b-a3b-swarm-32k",
       "engine": "multiagent_pool",
       "pool_models": [
@@ -213,18 +215,15 @@
         "qwen4-35b-a3b-swarm-32k",
         "qwen4-35b-a3b-swarm-32k",
         "qwen4-m5-pro-swarm",
-        "qwen4-m5-pro-swarm",
-        "qwen4-m5-pro-swarm",
-        "qwen4-m5-pro-swarm",
         "qwen4-3080-swarm",
         "qwen4-3080-swarm",
         "qwen4-3080-swarm",
         "qwen4-3080-swarm"
       ],
-      "max_parallel": 16,
+      "max_parallel": 13,
       "parallel_workers": 1,
       "gate_model": "jev-decision",
-      "mgr_effort": "low",
+      "mgr_effort": "xhigh",
       "wrk_effort": "medium",
       "use_json_mgr": true,
       "cutoff_model": "qwen4-3080-swarm",
@@ -232,7 +231,7 @@
       "max_tokens": 24576
     },
     "cascade-16": {
-      "desc": "Mixed-difficulty 32K 16-slot batch: PS5 jev-decision gate -> fast single-shot on 16-slot 32K pool (8x 4090 32K + 4x M5 Pro 64K + 4x 3080 32K) -> escalate on verify fail",
+      "desc": "Mixed-difficulty 32K 13-slot batch: PS5 jev-decision gate -> fast single-shot on 13-slot 32K pool (8x 4090 32K + 1x M5 Pro + 4x 3080 32K) -> escalate on verify fail",
       "slot_4090": "qwen4-35b-a3b-swarm-32k",
       "engine": "cascade_pool",
       "pool_models": [
@@ -245,19 +244,16 @@
         "qwen4-35b-a3b-swarm-32k",
         "qwen4-35b-a3b-swarm-32k",
         "qwen4-m5-pro-swarm",
-        "qwen4-m5-pro-swarm",
-        "qwen4-m5-pro-swarm",
-        "qwen4-m5-pro-swarm",
         "qwen4-3080-swarm",
         "qwen4-3080-swarm",
         "qwen4-3080-swarm",
         "qwen4-3080-swarm"
       ],
-      "max_parallel": 16,
+      "max_parallel": 13,
       "parallel_workers": 1,
       "gate_model": "jev-decision",
       "fast_effort": "medium",
-      "mgr_effort": "low",
+      "mgr_effort": "xhigh",
       "wrk_effort": "medium",
       "use_json_mgr": true,
       "cutoff_model": "qwen4-3080-swarm",
@@ -281,7 +277,7 @@
       "max_parallel": 8,
       "parallel_workers": 1,
       "gate_model": "jev-decision",
-      "mgr_effort": "low",
+      "mgr_effort": "xhigh",
       "wrk_effort": "medium",
       "use_json_mgr": true,
       "cutoff_model": "qwen4-3080-micro",
@@ -289,19 +285,16 @@
       "max_tokens": 12288
     },
     "mbp-swarm": {
-      "desc": "Apple M5 Pro swarm standalone (4x Splash slots, 64K ctx, auto-swap), zero RTX 4090 usage",
+      "desc": "Apple M5 Pro standalone (1 Splash lane, 1M ctx; same as mbp-only, kept as an alias), zero RTX 4090 usage",
       "slot_4090": null,
       "engine": "multiagent_pool",
       "pool_models": [
-        "qwen4-m5-pro-swarm",
-        "qwen4-m5-pro-swarm",
-        "qwen4-m5-pro-swarm",
         "qwen4-m5-pro-swarm"
       ],
-      "max_parallel": 4,
+      "max_parallel": 1,
       "parallel_workers": 1,
       "gate_model": "jev-decision",
-      "mgr_effort": "low",
+      "mgr_effort": "xhigh",
       "wrk_effort": "medium",
       "use_json_mgr": true,
       "cutoff_model": "qwen4-3080-swarm",
@@ -309,20 +302,16 @@
       "max_tokens": 24576
     },
     "mbp-micro": {
-      "desc": "Apple M5 Pro micro standalone (5x Splash slots, 32K ctx, 287K resident KV, auto-swap), zero RTX 4090 usage",
+      "desc": "Apple M5 Pro standalone (1 Splash lane, 1M ctx; same as mbp-only, kept as an alias), zero RTX 4090 usage",
       "slot_4090": null,
       "engine": "multiagent_pool",
       "pool_models": [
-        "qwen4-m5-pro-micro",
-        "qwen4-m5-pro-micro",
-        "qwen4-m5-pro-micro",
-        "qwen4-m5-pro-micro",
         "qwen4-m5-pro-micro"
       ],
-      "max_parallel": 5,
+      "max_parallel": 1,
       "parallel_workers": 1,
       "gate_model": "jev-decision",
-      "mgr_effort": "low",
+      "mgr_effort": "xhigh",
       "wrk_effort": "medium",
       "use_json_mgr": true,
       "cutoff_model": "qwen4-3080-swarm",
@@ -330,7 +319,7 @@
       "max_tokens": 16384
     },
     "swarm-12": {
-      "desc": "Max batch throughput: 6x 4090 Qwen4 swarm + 2x M5 Pro Qwen4 + 4x 3080 Strata Qwen4 swarm (32K, auto-swap) (12 concurrent arms, 3080-swarm cutoff)",
+      "desc": "Max batch throughput: 6x 4090 Qwen4 swarm + 1x M5 Pro Qwen4 + 4x 3080 Strata Qwen4 swarm (32K, auto-swap) (11 concurrent arms, 3080-swarm cutoff)",
       "slot_4090": "qwen4-35b-a3b-swarm",
       "engine": "multiagent_pool",
       "pool_models": [
@@ -341,16 +330,15 @@
         "qwen4-35b-a3b-swarm",
         "qwen4-35b-a3b-swarm",
         "qwen4-m5-pro",
-        "qwen4-m5-pro",
         "qwen4-3080-swarm",
         "qwen4-3080-swarm",
         "qwen4-3080-swarm",
         "qwen4-3080-swarm"
       ],
-      "max_parallel": 12,
+      "max_parallel": 11,
       "parallel_workers": 1,
       "gate_model": "jev-decision",
-      "mgr_effort": "low",
+      "mgr_effort": "xhigh",
       "wrk_effort": "medium",
       "use_json_mgr": true,
       "cutoff_model": "qwen4-3080-swarm",
@@ -358,7 +346,7 @@
       "max_tokens": 32768
     },
     "cascade-12": {
-      "desc": "Mixed-difficulty 12-slot batch: PS5 jev-decision gate -> fast single-shot on 12-slot Qwen4 pool (6x 4090 + 2x M5 Pro + 4x 3080-swarm 32K) -> escalate on verify fail",
+      "desc": "Mixed-difficulty 11-slot batch: PS5 jev-decision gate -> fast single-shot on 11-slot Qwen4 pool (6x 4090 + 1x M5 Pro + 4x 3080-swarm 32K) -> escalate on verify fail",
       "slot_4090": "qwen4-35b-a3b-swarm",
       "engine": "cascade_pool",
       "pool_models": [
@@ -369,17 +357,16 @@
         "qwen4-35b-a3b-swarm",
         "qwen4-35b-a3b-swarm",
         "qwen4-m5-pro",
-        "qwen4-m5-pro",
         "qwen4-3080-swarm",
         "qwen4-3080-swarm",
         "qwen4-3080-swarm",
         "qwen4-3080-swarm"
       ],
-      "max_parallel": 12,
+      "max_parallel": 11,
       "parallel_workers": 1,
       "gate_model": "jev-decision",
       "fast_effort": "medium",
-      "mgr_effort": "low",
+      "mgr_effort": "xhigh",
       "wrk_effort": "medium",
       "use_json_mgr": true,
       "cutoff_model": "qwen4-3080-swarm",
@@ -397,7 +384,7 @@
       "max_parallel": 2,
       "parallel_workers": 1,
       "gate_model": "jev-decision",
-      "mgr_effort": "low",
+      "mgr_effort": "xhigh",
       "wrk_effort": "medium",
       "use_json_mgr": true,
       "cutoff_model": "qwen4-3080",
@@ -417,7 +404,7 @@
       "max_parallel": 4,
       "parallel_workers": 1,
       "gate_model": "jev-decision",
-      "mgr_effort": "low",
+      "mgr_effort": "xhigh",
       "wrk_effort": "medium",
       "use_json_mgr": true,
       "cutoff_model": "qwen4-3080-swarm",
@@ -425,7 +412,7 @@
       "max_tokens": 16384
     },
     "swarm-8": {
-      "desc": "8-slot 256K batch pool: 6x 4090 Qwen4 swarm + 2x M5 Pro Qwen4 (omits 3080 primary workers, still uses qwen4-3080 for cutoffs; use when input+output exceeds 32K/slot)",
+      "desc": "7-slot 256K batch pool: 6x 4090 Qwen4 swarm + 1x M5 Pro Qwen4 (omits 3080 primary workers, still uses qwen4-3080 for cutoffs; use when input+output exceeds 32K/slot)",
       "slot_4090": "qwen4-35b-a3b-swarm",
       "engine": "multiagent_pool",
       "pool_models": [
@@ -435,13 +422,12 @@
         "qwen4-35b-a3b-swarm",
         "qwen4-35b-a3b-swarm",
         "qwen4-35b-a3b-swarm",
-        "qwen4-m5-pro",
         "qwen4-m5-pro"
       ],
-      "max_parallel": 8,
+      "max_parallel": 7,
       "parallel_workers": 1,
       "gate_model": "jev-decision",
-      "mgr_effort": "low",
+      "mgr_effort": "xhigh",
       "wrk_effort": "medium",
       "use_json_mgr": true,
       "cutoff_model": "qwen4-3080",
@@ -459,14 +445,13 @@
         "qwen4-35b-a3b-swarm",
         "qwen4-35b-a3b-swarm",
         "qwen4-35b-a3b-swarm",
-        "qwen4-m5-pro",
         "qwen4-m5-pro"
       ],
-      "max_parallel": 8,
+      "max_parallel": 7,
       "parallel_workers": 1,
       "gate_model": "jev-decision",
       "fast_effort": "medium",
-      "mgr_effort": "low",
+      "mgr_effort": "xhigh",
       "wrk_effort": "medium",
       "use_json_mgr": true,
       "cutoff_model": "qwen4-3080",
@@ -481,7 +466,7 @@
       "max_parallel": 2,
       "parallel_workers": 3,
       "gate_model": "jev-decision",
-      "mgr_effort": "low",
+      "mgr_effort": "xhigh",
       "wrk_effort": "medium",
       "use_json_mgr": true,
       "cutoff_model": "qwen4-3080",
@@ -509,7 +494,7 @@
       "max_parallel": 1,
       "parallel_workers": 1,
       "gate_model": "jev-decision",
-      "mgr_effort": "medium",
+      "mgr_effort": "xhigh",
       "wrk_effort": "high",
       "use_json_mgr": false,
       "cutoff_model": "qwen4-3080",
@@ -526,7 +511,6 @@
       "fast_model": "qwen4-m5-pro",
       "fast_pool": [
         "qwen4-m5-pro",
-        "qwen4-m5-pro",
         "qwen4-3080",
         "qwen4-3080"
       ],
@@ -537,11 +521,10 @@
       "worker_pool": [
         "qwen4-35b-a3b",
         "qwen4-m5-pro",
-        "qwen4-m5-pro",
         "qwen4-3080",
         "qwen4-3080"
       ],
-      "mgr_effort": "medium",
+      "mgr_effort": "xhigh",
       "wrk_effort": "high",
       "use_json_mgr": false,
       "cutoff_model": "qwen4-3080",
@@ -549,7 +532,7 @@
       "max_tokens": 32768
     },
     "apex-het": {
-      "desc": "Role split (prefer apex-single or apex-cascade for hardest tasks): 4090 CodeAgent-v3 1M plans/ideates/finalizes, 2x M5 Pro manages/executes workers, 3080 cutoff",
+      "desc": "Role split (prefer apex-single or apex-cascade for hardest tasks): 4090 CodeAgent-v3 1M plans/ideates/finalizes, 1x M5 Pro manages/executes workers, 3080 cutoff",
       "slot_4090": "qwen4-35b-a3b",
       "engine": "heterogeneous",
       "max_parallel": 2,
@@ -557,6 +540,7 @@
       "gate_model": "jev-decision",
       "plan_model": "qwen4-35b-a3b",
       "plan_effort": "high",
+      "mgr_effort": "xhigh",
       "worker_model": "qwen4-m5-pro",
       "worker_effort": "medium",
       "use_json_mgr": true,
@@ -565,7 +549,7 @@
       "max_tokens": 32768
     },
     "home-race": {
-      "desc": "Zero-swap managerless 6-slot race: PS5 jev-decision -> 2-slot mini-race or 6-slot parallel race (2x 4090 home + 2x M5 Pro + 2x 3080 64K) with guided+blind retry",
+      "desc": "Zero-swap managerless 5-slot race: PS5 jev-decision -> 2-slot mini-race or 5-slot parallel race (2x 4090 home + 1x M5 Pro + 2x 3080 64K) with guided+blind retry",
       "slot_4090": "qwen4-35b-a3b",
       "engine": "parallel_race",
       "gate_model": "jev-decision",
@@ -577,11 +561,10 @@
         "qwen4-35b-a3b",
         "qwen4-35b-a3b",
         "qwen4-m5-pro",
-        "qwen4-m5-pro",
         "qwen4-3080",
         "qwen4-3080"
       ],
-      "max_parallel": 6,
+      "max_parallel": 5,
       "parallel_workers": 6,
       "wrk_effort": "medium",
       "fallback_preset": "home-split",
@@ -591,14 +574,13 @@
       "max_context_chars": 240000
     },
     "home-split": {
-      "desc": "Zero-swap 4090 2x 512K split: PS5 jev-decision -> 5-slot fast race -> 4090 Slot 0 512K Manager + 5 parallel workers (4090 Slot 1 IQ4_XS + 2x M5 Pro + 2x 3080 64K)",
+      "desc": "Zero-swap 4090 2x 512K split: PS5 jev-decision -> 4-slot fast race -> 4090 Slot 0 512K Manager + 4 parallel workers (4090 Slot 1 IQ4_XS + 1x M5 Pro + 2x 3080 64K)",
       "slot_4090": "qwen4-35b-a3b",
       "engine": "cascade",
       "gate_model": "jev-decision",
       "fast_model": "qwen4-35b-a3b",
       "fast_pool": [
         "qwen4-35b-a3b",
-        "qwen4-m5-pro",
         "qwen4-m5-pro",
         "qwen4-3080",
         "qwen4-3080"
@@ -608,14 +590,13 @@
       "worker_pool": [
         "qwen4-35b-a3b",
         "qwen4-m5-pro",
-        "qwen4-m5-pro",
         "qwen4-3080",
         "qwen4-3080"
       ],
       "pin_slot_sessions": true,
       "max_parallel": 2,
       "parallel_workers": 5,
-      "mgr_effort": "low",
+      "mgr_effort": "xhigh",
       "wrk_effort": "medium",
       "use_json_mgr": true,
       "cutoff_model": "qwen4-3080",
@@ -624,21 +605,20 @@
       "max_context_chars": 300000
     },
     "daily": {
-      "desc": "Hermes-safe PC-friendly daily pool: max 1 of 2 4090 home slots (zero swap) + 2x M5 Pro + 2x 3080 64K + PS5 gate",
+      "desc": "Hermes-safe PC-friendly daily pool: max 1 of 2 4090 home slots (zero swap) + 1x M5 Pro + 2x 3080 64K + PS5 gate",
       "slot_4090": "qwen4-35b-a3b",
       "engine": "cascade_pool",
       "pool_models": [
         "qwen4-35b-a3b",
         "qwen4-m5-pro",
-        "qwen4-m5-pro",
         "qwen4-3080",
         "qwen4-3080"
       ],
-      "max_parallel": 5,
+      "max_parallel": 4,
       "parallel_workers": 1,
       "gate_model": "jev-decision",
       "fast_effort": "medium",
-      "mgr_effort": "low",
+      "mgr_effort": "xhigh",
       "wrk_effort": "medium",
       "use_json_mgr": true,
       "cutoff_model": "qwen4-3080",
@@ -647,7 +627,7 @@
       "max_context_chars": 240000
     },
     "daily-race": {
-      "desc": "Hermes-safe parallel race: max 1 of 2 4090 home slots + 2x M5 Pro + 2x 3080 64K + PS5 gate (zero 4090 swap)",
+      "desc": "Hermes-safe parallel race: max 1 of 2 4090 home slots + 1x M5 Pro + 2x 3080 64K + PS5 gate (zero 4090 swap)",
       "slot_4090": "qwen4-35b-a3b",
       "engine": "parallel_race",
       "gate_model": "jev-decision",
@@ -658,11 +638,10 @@
       "pool_models": [
         "qwen4-35b-a3b",
         "qwen4-m5-pro",
-        "qwen4-m5-pro",
         "qwen4-3080",
         "qwen4-3080"
       ],
-      "max_parallel": 5,
+      "max_parallel": 4,
       "parallel_workers": 5,
       "wrk_effort": "medium",
       "fallback_preset": "daily-split",
@@ -672,13 +651,12 @@
       "max_context_chars": 240000
     },
     "daily-split": {
-      "desc": "Hermes-safe split: 1x 4090 home Manager (leaves 2nd slot free for Hermes) + 4 parallel workers (2x M5 Pro + 2x 3080 64K) + PS5 gate",
+      "desc": "Hermes-safe split: 1x 4090 home Manager (leaves 2nd slot free for Hermes) + 3 parallel workers (1x M5 Pro + 2x 3080 64K) + PS5 gate",
       "slot_4090": "qwen4-35b-a3b",
       "engine": "cascade",
       "gate_model": "jev-decision",
       "fast_model": "qwen4-m5-pro",
       "fast_pool": [
-        "qwen4-m5-pro",
         "qwen4-m5-pro",
         "qwen4-3080",
         "qwen4-3080"
@@ -687,14 +665,13 @@
       "heavy_model": "qwen4-35b-a3b",
       "worker_pool": [
         "qwen4-m5-pro",
-        "qwen4-m5-pro",
         "qwen4-3080",
         "qwen4-3080"
       ],
       "pin_slot_sessions": true,
       "max_parallel": 2,
       "parallel_workers": 4,
-      "mgr_effort": "low",
+      "mgr_effort": "xhigh",
       "wrk_effort": "medium",
       "use_json_mgr": true,
       "cutoff_model": "qwen4-3080",
@@ -703,19 +680,18 @@
       "max_context_chars": 240000
     },
     "home-1m": {
-      "desc": "Zero-swap daily driver: 4090 home Qwen4 (1M ctx, never swaps Hermes) + 2x M5 Pro + 3080 cutoff",
+      "desc": "Zero-swap daily driver: 4090 home Qwen4 (1M ctx, never swaps Hermes) + 1x M5 Pro + 3080 cutoff",
       "slot_4090": "qwen4-35b-a3b",
       "engine": "multiagent_pool",
       "pool_models": [
         "qwen4-35b-a3b",
         "qwen4-35b-a3b",
-        "qwen4-m5-pro",
         "qwen4-m5-pro"
       ],
-      "max_parallel": 4,
+      "max_parallel": 3,
       "parallel_workers": 1,
       "gate_model": "jev-decision",
-      "mgr_effort": "low",
+      "mgr_effort": "xhigh",
       "wrk_effort": "medium",
       "use_json_mgr": true,
       "cutoff_model": "qwen4-3080",
@@ -724,20 +700,19 @@
       "max_context_chars": 240000
     },
     "home-cascade": {
-      "desc": "Zero-swap fast-first: PS5 jev-decision (4090 fallback) -> 4090 home (1M) + 2x M5 Pro fast-first -> escalate to multiagent",
+      "desc": "Zero-swap fast-first: PS5 jev-decision (4090 fallback) -> 4090 home (1M) + 1x M5 Pro fast-first -> escalate to multiagent",
       "slot_4090": "qwen4-35b-a3b",
       "engine": "cascade_pool",
       "pool_models": [
         "qwen4-35b-a3b",
         "qwen4-35b-a3b",
-        "qwen4-m5-pro",
         "qwen4-m5-pro"
       ],
-      "max_parallel": 4,
+      "max_parallel": 3,
       "parallel_workers": 1,
       "gate_model": "jev-decision",
       "fast_effort": "medium",
-      "mgr_effort": "low",
+      "mgr_effort": "xhigh",
       "wrk_effort": "medium",
       "use_json_mgr": true,
       "cutoff_model": "qwen4-3080",
@@ -746,7 +721,7 @@
       "max_context_chars": 240000
     },
     "mbp-1m": {
-      "desc": "Apple M5 Pro full-context + vision standalone (1x up to 1M ctx, auto-swap to 1m profile), zero RTX 4090 usage",
+      "desc": "Apple M5 Pro full-context standalone (1 lane up to 1M ctx, text only), zero RTX 4090 usage",
       "slot_4090": null,
       "engine": "single_retry",
       "model": "qwen4-m5-pro-1m",
@@ -760,17 +735,16 @@
       "max_context_chars": 900000
     },
     "mbp-only": {
-      "desc": "Apple M5 Pro standalone (2x Splash slots + 3080 cutoff), zero RTX 4090 usage",
+      "desc": "Apple M5 Pro standalone (1 Splash lane, 1M ctx + 3080 cutoff), zero RTX 4090 usage",
       "slot_4090": null,
       "engine": "multiagent_pool",
       "pool_models": [
-        "qwen4-m5-pro",
         "qwen4-m5-pro"
       ],
-      "max_parallel": 2,
+      "max_parallel": 1,
       "parallel_workers": 1,
       "gate_model": "jev-decision",
-      "mgr_effort": "low",
+      "mgr_effort": "xhigh",
       "wrk_effort": "medium",
       "use_json_mgr": true,
       "cutoff_model": "qwen4-3080",
@@ -787,7 +761,6 @@
       "fast_model": "qwen4-m5-pro",
       "fast_pool": [
         "qwen4-m5-pro",
-        "qwen4-m5-pro",
         "qwen4-3080",
         "qwen4-3080"
       ],
@@ -798,11 +771,10 @@
       "worker_pool": [
         "qwen3.8-flash-next",
         "qwen4-m5-pro",
-        "qwen4-m5-pro",
         "qwen4-3080",
         "qwen4-3080"
       ],
-      "mgr_effort": "medium",
+      "mgr_effort": "xhigh",
       "wrk_effort": "high",
       "use_json_mgr": false,
       "cutoff_model": "qwen4-3080",
@@ -810,7 +782,7 @@
       "max_tokens": 32768
     },
     "cascade-28": {
-      "desc": "Compact 16K 28-slot batch: PS5 jev-decision gate -> fast single-shot on 28-slot pool (16x 4090 32K + 4x M5 Pro 64K + 8x 3080 16K) -> escalate on verify fail (best with GVS5H_WORKER_TOOLS=0)",
+      "desc": "Compact 16K 25-slot batch: PS5 jev-decision gate -> fast single-shot on 25-slot pool (16x 4090 32K + 1x M5 Pro + 8x 3080 16K) -> escalate on verify fail (best with GVS5H_WORKER_TOOLS=0)",
       "slot_4090": "qwen4-35b-a3b-swarm-32k",
       "engine": "cascade_pool",
       "pool_models": [
@@ -831,9 +803,6 @@
         "qwen4-35b-a3b-swarm-32k",
         "qwen4-35b-a3b-swarm-32k",
         "qwen4-m5-pro-swarm",
-        "qwen4-m5-pro-swarm",
-        "qwen4-m5-pro-swarm",
-        "qwen4-m5-pro-swarm",
         "qwen4-3080-micro",
         "qwen4-3080-micro",
         "qwen4-3080-micro",
@@ -843,11 +812,11 @@
         "qwen4-3080-micro",
         "qwen4-3080-micro"
       ],
-      "max_parallel": 28,
+      "max_parallel": 25,
       "parallel_workers": 1,
       "gate_model": "jev-decision",
       "fast_effort": "medium",
-      "mgr_effort": "low",
+      "mgr_effort": "xhigh",
       "wrk_effort": "medium",
       "use_json_mgr": true,
       "cutoff_model": "qwen4-3080-micro",
@@ -855,7 +824,7 @@
       "max_tokens": 12288
     },
     "swarm-28": {
-      "desc": "Max 16K compact batch throughput: 16x 4090 Qwen4 swarm-32k (32K) + 4x M5 Pro Qwen4 swarm (64K, auto-swap) + 8x 3080 Strata Qwen4 micro (16K, auto-swap) (28 concurrent arms, best with GVS5H_WORKER_TOOLS=0)",
+      "desc": "Max 16K compact batch throughput: 16x 4090 Qwen4 swarm-32k (32K) + 1x M5 Pro Qwen4 (1M, 1 lane) + 8x 3080 Strata Qwen4 micro (16K, auto-swap) (25 concurrent arms, best with GVS5H_WORKER_TOOLS=0)",
       "slot_4090": "qwen4-35b-a3b-swarm-32k",
       "engine": "multiagent_pool",
       "pool_models": [
@@ -876,9 +845,6 @@
         "qwen4-35b-a3b-swarm-32k",
         "qwen4-35b-a3b-swarm-32k",
         "qwen4-m5-pro-swarm",
-        "qwen4-m5-pro-swarm",
-        "qwen4-m5-pro-swarm",
-        "qwen4-m5-pro-swarm",
         "qwen4-3080-micro",
         "qwen4-3080-micro",
         "qwen4-3080-micro",
@@ -888,10 +854,10 @@
         "qwen4-3080-micro",
         "qwen4-3080-micro"
       ],
-      "max_parallel": 28,
+      "max_parallel": 25,
       "parallel_workers": 1,
       "gate_model": "jev-decision",
-      "mgr_effort": "low",
+      "mgr_effort": "xhigh",
       "wrk_effort": "medium",
       "use_json_mgr": true,
       "cutoff_model": "qwen4-3080-micro",
@@ -899,7 +865,7 @@
       "max_tokens": 12288
     },
     "cascade-24": {
-      "desc": "Mixed-difficulty 32K 24-slot batch: PS5 jev-decision gate -> fast single-shot on 24-slot 32K pool (16x 4090 32K + 4x M5 Pro 64K + 4x 3080 32K) -> escalate on verify fail",
+      "desc": "Mixed-difficulty 32K 21-slot batch: PS5 jev-decision gate -> fast single-shot on 21-slot 32K pool (16x 4090 32K + 1x M5 Pro + 4x 3080 32K) -> escalate on verify fail",
       "slot_4090": "qwen4-35b-a3b-swarm-32k",
       "engine": "cascade_pool",
       "pool_models": [
@@ -920,19 +886,16 @@
         "qwen4-35b-a3b-swarm-32k",
         "qwen4-35b-a3b-swarm-32k",
         "qwen4-m5-pro-swarm",
-        "qwen4-m5-pro-swarm",
-        "qwen4-m5-pro-swarm",
-        "qwen4-m5-pro-swarm",
         "qwen4-3080-swarm",
         "qwen4-3080-swarm",
         "qwen4-3080-swarm",
         "qwen4-3080-swarm"
       ],
-      "max_parallel": 24,
+      "max_parallel": 21,
       "parallel_workers": 1,
       "gate_model": "jev-decision",
       "fast_effort": "medium",
-      "mgr_effort": "low",
+      "mgr_effort": "xhigh",
       "wrk_effort": "medium",
       "use_json_mgr": true,
       "cutoff_model": "qwen4-3080-swarm",
@@ -940,7 +903,7 @@
       "max_tokens": 24576
     },
     "swarm-24": {
-      "desc": "32K 24-slot batch throughput: 16x 4090 Qwen4 swarm-32k (32K) + 4x M5 Pro Qwen4 swarm (64K, auto-swap) + 4x 3080 Strata Qwen4 swarm (32K, auto-swap) (24 concurrent arms)",
+      "desc": "32K 21-slot batch throughput: 16x 4090 Qwen4 swarm-32k (32K) + 1x M5 Pro Qwen4 (1M, 1 lane) + 4x 3080 Strata Qwen4 swarm (32K, auto-swap) (21 concurrent arms)",
       "slot_4090": "qwen4-35b-a3b-swarm-32k",
       "engine": "multiagent_pool",
       "pool_models": [
@@ -961,18 +924,15 @@
         "qwen4-35b-a3b-swarm-32k",
         "qwen4-35b-a3b-swarm-32k",
         "qwen4-m5-pro-swarm",
-        "qwen4-m5-pro-swarm",
-        "qwen4-m5-pro-swarm",
-        "qwen4-m5-pro-swarm",
         "qwen4-3080-swarm",
         "qwen4-3080-swarm",
         "qwen4-3080-swarm",
         "qwen4-3080-swarm"
       ],
-      "max_parallel": 24,
+      "max_parallel": 21,
       "parallel_workers": 1,
       "gate_model": "jev-decision",
-      "mgr_effort": "low",
+      "mgr_effort": "xhigh",
       "wrk_effort": "medium",
       "use_json_mgr": true,
       "cutoff_model": "qwen4-3080-swarm",
@@ -980,7 +940,7 @@
       "max_tokens": 24576
     },
     "cascade-32": {
-      "desc": "Compact 16K 32-slot batch: PS5 jev-decision gate -> fast single-shot on 32-slot pool (22x 4090 32K + 2x M5 Pro micro + 8x 3080 micro) -> 4090 heavy single-shot retry on verify fail (best with GVS5H_WORKER_TOOLS=0)",
+      "desc": "Compact 16K 31-slot batch: PS5 jev-decision gate -> fast single-shot on 31-slot pool (22x 4090 32K + 1x M5 Pro + 8x 3080 micro) -> 4090 heavy single-shot retry on verify fail (best with GVS5H_WORKER_TOOLS=0)",
       "slot_4090": "qwen4-35b-a3b-swarm-32k",
       "engine": "cascade_pool",
       "pool_models": [
@@ -1007,7 +967,6 @@
         "qwen4-35b-a3b-swarm-32k",
         "qwen4-35b-a3b-swarm-32k",
         "qwen4-m5-pro-micro",
-        "qwen4-m5-pro-micro",
         "qwen4-3080-micro",
         "qwen4-3080-micro",
         "qwen4-3080-micro",
@@ -1017,12 +976,12 @@
         "qwen4-3080-micro",
         "qwen4-3080-micro"
       ],
-      "max_parallel": 32,
+      "max_parallel": 31,
       "parallel_workers": 1,
       "gate_model": "jev-decision",
       "fast_effort": "medium",
       "heavy_single_first": true,
-      "mgr_effort": "low",
+      "mgr_effort": "xhigh",
       "wrk_effort": "medium",
       "use_json_mgr": true,
       "cutoff_model": "qwen4-3080-micro",
@@ -1030,7 +989,7 @@
       "max_tokens": 12288
     },
     "cascade-28-32k": {
-      "desc": "Mixed-difficulty 32K 28-slot batch: PS5 jev-decision gate -> fast single-shot on 28-slot 32K pool (22x 4090 32K + 2x M5 Pro 64K + 4x 3080 32K) -> escalate on verify fail",
+      "desc": "Mixed-difficulty 32K 27-slot batch: PS5 jev-decision gate -> fast single-shot on 27-slot 32K pool (22x 4090 32K + 1x M5 Pro + 4x 3080 32K) -> escalate on verify fail",
       "slot_4090": "qwen4-35b-a3b-swarm-32k",
       "engine": "cascade_pool",
       "pool_models": [
@@ -1057,18 +1016,17 @@
         "qwen4-35b-a3b-swarm-32k",
         "qwen4-35b-a3b-swarm-32k",
         "qwen4-m5-pro-swarm",
-        "qwen4-m5-pro-swarm",
         "qwen4-3080-swarm",
         "qwen4-3080-swarm",
         "qwen4-3080-swarm",
         "qwen4-3080-swarm"
       ],
-      "max_parallel": 28,
+      "max_parallel": 27,
       "parallel_workers": 1,
       "gate_model": "jev-decision",
       "fast_effort": "medium",
       "heavy_single_first": true,
-      "mgr_effort": "low",
+      "mgr_effort": "xhigh",
       "wrk_effort": "medium",
       "use_json_mgr": true,
       "cutoff_model": "qwen4-3080-swarm",
@@ -1076,7 +1034,7 @@
       "max_tokens": 24576
     },
     "cascade-fast-22": {
-      "desc": "Verified compact 16K 32-slot batch (<=20K chars): no gate -> minimal-effort single-shot on 32-slot pool (22x 4090 32K + 2x M5 Pro micro + 8x 3080 micro) -> 4090 heavy single-shot retry on verify fail (best with GVS5H_WORKER_TOOLS=0)",
+      "desc": "Verified compact 16K 31-slot batch (<=20K chars): no gate -> minimal-effort single-shot on 31-slot pool (22x 4090 32K + 1x M5 Pro + 8x 3080 micro) -> 4090 heavy single-shot retry on verify fail (best with GVS5H_WORKER_TOOLS=0)",
       "slot_4090": "qwen4-35b-a3b-swarm-32k",
       "engine": "cascade_pool",
       "pool_models": [
@@ -1102,7 +1060,6 @@
         "qwen4-35b-a3b-swarm-32k",
         "qwen4-35b-a3b-swarm-32k",
         "qwen4-35b-a3b-swarm-32k",
-        "qwen4-m5-pro-micro",
         "qwen4-m5-pro-micro",
         "qwen4-3080-micro",
         "qwen4-3080-micro",
@@ -1113,12 +1070,12 @@
         "qwen4-3080-micro",
         "qwen4-3080-micro"
       ],
-      "max_parallel": 32,
+      "max_parallel": 31,
       "parallel_workers": 1,
       "gate_model": null,
       "fast_effort": "minimal",
       "heavy_single_first": true,
-      "mgr_effort": "low",
+      "mgr_effort": "xhigh",
       "heavy_single_iters": 2,
       "skip_multiagent": true,
       "wrk_effort": "low",

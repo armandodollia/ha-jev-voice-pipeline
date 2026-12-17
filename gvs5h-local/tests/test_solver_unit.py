@@ -170,14 +170,14 @@ class TestSolverLoops(unittest.TestCase):
         for name in ("swarm-12", "cascade-12", "3080-only", "3080-swarm", "swarm-8", "cascade-8", "swarm-parallel", "apex-single", "apex-multi", "apex-cascade", "apex-het", "home-race", "home-split", "home-1m", "home-cascade", "mbp-1m", "mbp-only", "mbp-swarm", "mbp-micro"):
             self.assertIn(name, all_p)
             self.assertEqual(all_p[name].get("gate_model"), "jev-decision", f"{name} missing gate_model")
-        self.assertEqual(all_p["mbp-micro"]["max_parallel"], 5)
-        self.assertEqual(all_p["mbp-micro"]["pool_models"], ["qwen4-m5-pro-micro"] * 5)
+        self.assertEqual(all_p["mbp-micro"]["max_parallel"], 1)
+        self.assertEqual(all_p["mbp-micro"]["pool_models"], ["qwen4-m5-pro-micro"])
 
-        # Dual-mode 3080 swarm presets: 12 concurrent arms (4x qwen4-3080-swarm) with matching cutoff_model
+        # Dual-mode 3080 swarm presets: 11 concurrent arms (6x 4090 + 1x M5 + 4x qwen4-3080-swarm) with matching cutoff_model
         for name in ("swarm-12", "cascade-12"):
             p = all_p[name]
-            self.assertEqual(p["max_parallel"], 12)
-            self.assertEqual(len(p["pool_models"]), 12)
+            self.assertEqual(p["max_parallel"], 11)
+            self.assertEqual(len(p["pool_models"]), 11)
             self.assertEqual(p["pool_models"].count("qwen4-3080-swarm"), 4)
             self.assertEqual(p["cutoff_model"], "qwen4-3080-swarm")
         self.assertEqual(all_p["3080-only"]["max_parallel"], 2)
@@ -188,14 +188,15 @@ class TestSolverLoops(unittest.TestCase):
 
     def test_filter_pool_for_prompt_3080_profiles(self) -> None:
         models = ["qwen4-m5-pro", "qwen4-m5-pro-swarm", "qwen4-m5-pro-micro", "qwen4-3080", "qwen4-3080-swarm"]
+        lanes = {"splash_safe_lanes": 3}  # context filtering only, not the M5 lane cap
         # 70K chars: exceeds 32K threshold (56K -> drops 3080-swarm and m5-pro-micro), fits 64K (115K -> keeps 3080 and m5-pro-swarm)
-        mid = solver._filter_pool_for_prompt(models, "x" * 70000, {}, "qwen4-m5-pro")
+        mid = solver._filter_pool_for_prompt(models, "x" * 70000, lanes, "qwen4-m5-pro")
         self.assertEqual(mid, ["qwen4-m5-pro", "qwen4-m5-pro-swarm", "qwen4-3080"])
         # 120K chars: exceeds both 64K and 32K profiles
-        big = solver._filter_pool_for_prompt(models, "x" * 120000, {}, "qwen4-m5-pro")
+        big = solver._filter_pool_for_prompt(models, "x" * 120000, lanes, "qwen4-m5-pro")
         self.assertEqual(big, ["qwen4-m5-pro"])
         # 40K chars: fits all
-        small = solver._filter_pool_for_prompt(models, "x" * 40000, {}, "qwen4-m5-pro")
+        small = solver._filter_pool_for_prompt(models, "x" * 40000, lanes, "qwen4-m5-pro")
         self.assertEqual(small, models)
 
     def test_effective_pool_caps_m5_lanes_from_splash_governor(self) -> None:

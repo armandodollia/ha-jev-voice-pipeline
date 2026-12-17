@@ -271,18 +271,25 @@ def build_heterogeneous_routes(
     *,
     plan_effort: str = "high",
     worker_effort: str = "medium",
+    mgr_effort: str | None = None,
     max_tokens: int = 32768,
     use_json_mgr: bool = True,
     cutoff_model: str = "qwen4-3080",
 ) -> dict[str, dict[str, Any]]:
+    """Plan, ideation and finalize run on plan_model, manage and workers on worker_model.
+
+    mgr_effort, when set, applies to both manager roles (primary_plan and primary_manage).
+    """
     pm_extra = {"response_format": PRIMARY_MANAGE_JSON_SCHEMA} if use_json_mgr else None
     wrk = build_role_route(worker_model, worker_effort, "worker", max_tokens)
     return {
         "default": wrk,
-        "primary_plan": build_role_route(plan_model, plan_effort, "primary_plan", max_tokens),
+        "primary_plan": build_role_route(plan_model, mgr_effort or plan_effort, "primary_plan", max_tokens),
         "ideation": build_role_route(plan_model, plan_effort, "ideation", max_tokens),
         "finalize": build_role_route(plan_model, plan_effort, "finalize", max_tokens),
-        "primary_manage": build_role_route(worker_model, worker_effort, "primary_manage", max_tokens, extra=pm_extra),
+        "primary_manage": build_role_route(
+            worker_model, mgr_effort or worker_effort, "primary_manage", max_tokens, extra=pm_extra
+        ),
         "worker": wrk,
         "cutoff_summary": {
             "model": cutoff_model,
