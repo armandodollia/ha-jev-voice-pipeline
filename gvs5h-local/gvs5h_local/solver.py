@@ -2395,9 +2395,10 @@ def solve_task(
 
             if not passed and not ws.is_cancelled() and not deferred and pcfg.get("heavy_single_first") and verify_cmd and not heavy_raced:
                 heavy_effort = pcfg.get("wrk_effort", "high")
+                heavy_iters = max(1, int(pcfg.get("heavy_single_iters", 1)))
                 _emit_progress(
                     on_progress,
-                    f"[{tid_safe}] heavy single-shot on {heavy_model} (effort={heavy_effort}, skipping manager overhead)",
+                    f"[{tid_safe}] heavy single-shot on {heavy_model} (effort={heavy_effort}, iters={heavy_iters}, skipping manager overhead)",
                 )
                 heavy_single_route = build_role_route(heavy_model, heavy_effort, "single", max_tokens)
                 heavy_prompt = full_problem
@@ -2408,7 +2409,7 @@ def solve_task(
                     )
                 passed, h_files, h_text, h_verify = _run_single_retry(
                     ws, heavy_prompt, workdir, norm_outputs, verify_cmd, heavy_single_route, cutoff_route,
-                    max_iters=1, timeout_s=timeout_s, verify_lock=verify_lock,
+                    max_iters=heavy_iters, timeout_s=timeout_s, verify_lock=verify_lock,
                     on_progress=on_progress,
                 )
                 if h_files:
@@ -2420,7 +2421,7 @@ def solve_task(
                 if passed:
                     _emit_progress(on_progress, f"[{tid_safe}] heavy single-shot PASSED on {heavy_model}")
 
-            if not passed and not ws.is_cancelled() and not deferred:
+            if not passed and not ws.is_cancelled() and not deferred and not pcfg.get("skip_multiagent"):
                 raw_worker_pool = list(pcfg.get("worker_pool") or []) if not slot_model_override else []
                 eff_worker_pool = (
                     _filter_pool_for_prompt(raw_worker_pool, full_problem, mac_info, heavy_model, cluster=cluster)
@@ -2622,24 +2623,30 @@ def solve_batch(
     work_lock = threading.Lock()
     next_idx = 0
     # Failed fast attempts from 3080/M5 slots wait here for a 4090 slot, so the slow slot moves on to
-    # its next task instead of idling while the 4090 escalation runs in its thread.
+    # its next task instead of idling while the 4090 escalation runs in its thread. Cap concurrent
+    # escalations on the 4090 while fresh work remains so retries can never starve all 4090 slots.
     escalations: list[tuple[int, dict[str, Any], dict[str, Any]]] = []
     slow_inflight = 0
+    esc_inflight = 0
+    max_esc_inflight = max(1, fast_4090_slots // 2) if fast_4090_slots > 1 else 1
     defer_slow = pcfg["engine"] == "cascade_pool" and fast_4090_slots > 0 and slow_slots > 0
 
     def _slot_worker(slot_model: str) -> None:
-        nonlocal next_idx, completed_count, slow_inflight
+        nonlocal next_idx, completed_count, slow_inflight, esc_inflight
         is_slow = not is_4090_model(slot_model)
         defer = defer_slow and is_slow
         while True:
             if cancel_event is not None and cancel_event.is_set():
                 return
             prior: dict[str, Any] | None = None
+            took_esc = False
             with work_lock:
-                if not is_slow and escalations:
+                rem = len(pending_items) - next_idx
+                if not is_slow and escalations and (rem <= 0 or esc_inflight < max_esc_inflight):
                     idx, item, prior = escalations.pop(0)
+                    esc_inflight += 1
+                    took_esc = True
                 else:
-                    rem = len(pending_items) - next_idx
                     if rem <= 0:
                         if is_slow or (slow_inflight == 0 and not escalations):
                             return
@@ -2658,10 +2665,15 @@ def solve_batch(
             try:
                 res = _run_slot_task(item, tid, slot_model, defer=defer, prior=prior)
             except BaseException:
-                if defer:
-                    with work_lock:
+                with work_lock:
+                    if defer:
                         slow_inflight -= 1
+                    if took_esc:
+                        esc_inflight -= 1
                 raise
+            if took_esc:
+                with work_lock:
+                    esc_inflight -= 1
             if defer:
                 with work_lock:
                     if res.get("deferred_escalation"):

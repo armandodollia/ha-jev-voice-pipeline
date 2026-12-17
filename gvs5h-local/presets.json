@@ -109,10 +109,10 @@
     "single": {
       "minimal": [
         2048,
-        4096
+        6144
       ],
       "low": [
-        6144,
+        4096,
         12288
       ],
       "medium": [
@@ -1119,11 +1119,13 @@
       "fast_effort": "minimal",
       "heavy_single_first": true,
       "mgr_effort": "low",
-      "wrk_effort": "medium",
+      "heavy_single_iters": 2,
+      "skip_multiagent": true,
+      "wrk_effort": "low",
       "use_json_mgr": true,
       "cutoff_model": "qwen4-3080-micro",
       "uses_m5": true,
-      "max_tokens": 12288
+      "max_tokens": 16384
     }
   }
 }

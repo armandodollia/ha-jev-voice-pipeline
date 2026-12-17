@@ -343,6 +343,44 @@ class TestSolverLoops(unittest.TestCase):
             proc.terminate()
             proc.wait(timeout=5)
 
+    def test_cascade_fast_22_skips_multiagent_and_retries_low_effort(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            calls_seen: list[tuple[str, str | None, int | None]] = []
+
+            def fake_chat(model, messages, **kwargs):
+                calls_seen.append((model, kwargs.get("reasoning_effort"), kwargs.get("reasoning_budget_tokens")))
+                meta = kwargs.get("meta")
+                if meta is not None:
+                    meta.update({"completion_tokens": 20, "prompt_tokens": 50, "finish_reason": "stop"})
+                # Always fail verify so we prove heavy_single_iters=2 stops without multiagent
+                return "### FILE: out.py\n```python\nVAL = 0\n```\n### STATUS\nsolved"
+
+            cluster = {
+                "rtx4090": {"available": True, "state": "available", "active_model": "qwen4-35b-a3b-swarm-32k"},
+                "rtx3080": {"available": True, "state": "available", "active_model": "qwen4-3080-micro"},
+                "m5_pro": {"available": True, "state": "available", "free_pct": 60},
+                "ps5": {"available": True, "state": "available"},
+            }
+            with mock.patch.dict("os.environ", {"GVS5H_WORKER_TOOLS": "0", "GVS5H_PRESETS_URL": "off"}), \
+                 mock.patch.object(solver, "gateway_chat", side_effect=fake_chat):
+                res = solver.solve_task(
+                    task="Write VAL = 7 in out.py",
+                    workdir=td,
+                    preset="cascade-fast-22",
+                    output_files=["out.py"],
+                    verify_cmd=f'{sys.executable} -c "import out; assert out.VAL == 7"',
+                    max_iters=3,
+                    slot_model_override="qwen4-35b-a3b-swarm-32k",
+                    cluster_override=cluster,
+                )
+            self.assertFalse(res["passed"])
+            # 1 fast minimal attempt + 2 heavy_single low attempts = 3 calls total (no multiagent!)
+            self.assertEqual(len(calls_seen), 3, calls_seen)
+            self.assertEqual(calls_seen[0][1], "minimal")
+            self.assertEqual(calls_seen[1][1], "low")
+            self.assertEqual(calls_seen[1][2], 4096)
+            self.assertEqual(calls_seen[2][1], "low")
+
 
 if __name__ == "__main__":
     unittest.main()
