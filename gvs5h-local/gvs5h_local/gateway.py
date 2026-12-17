@@ -312,8 +312,18 @@ def check_mac_resources(min_free_pct: int | None = None) -> tuple[bool, dict[str
             info["splash_ready"] = False
             info["splash_error"] = str(e)[:120]
 
-    free_ok = info["free_pct"] is None or info["free_pct"] >= threshold
     splash_ok = info["splash_ready"] is not False
+    if info["splash_ready"] is True and min_free_pct is None:
+        # macOS memory_pressure "free %" counts reclaimable file cache as used and can dip
+        # below 15% while Splash is healthy; trust Splash's own /status governor and keep
+        # free_pct advisory unless the caller explicitly passed min_free_pct.
+        pressure = str(info.get("splash_system_pressure") or "").lower()
+        waiting_mem = int(info.get("splash_waiting_memory") or 0)
+        info["free_pct_advisory"] = True
+        governor_ok = (pressure != "critical") and (waiting_mem <= 0)
+        return (splash_ok and governor_ok), info
+
+    free_ok = info["free_pct"] is None or info["free_pct"] >= threshold
     return (free_ok and splash_ok), info
 
 
@@ -528,11 +538,12 @@ def parse_cluster_availability(
         }
 
     # --- Apple M5 Pro (Splash) ---
-    m5_state = "available" if mac_ok else (
-        "low_ram"
-        if (mac_info.get("free_pct") is not None and mac_info.get("free_pct") < mac_info.get("min_free_pct", 15))
-        else "offline"
+    m5_low_ram = (
+        str(mac_info.get("splash_system_pressure") or "").lower() == "critical"
+        or int(mac_info.get("splash_waiting_memory") or 0) > 0
+        or (mac_info.get("free_pct") is not None and mac_info.get("free_pct") < mac_info.get("min_free_pct", 15))
     )
+    m5_state = "available" if mac_ok else ("low_ram" if m5_low_ram else "offline")
     m5 = {
         "available": bool(mac_ok),
         "state": m5_state,

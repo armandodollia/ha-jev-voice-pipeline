@@ -552,6 +552,60 @@ class TestWorkerSandboxAndTools(unittest.TestCase):
         self.assertEqual(b_4090["reasoning_budget_tokens"], 8192)
         self.assertNotIn("thinking_token_budget", b_4090)
 
+    def test_check_mac_resources_uses_splash_governor_with_advisory_free_pct(self) -> None:
+        from gvs5h_local import gateway
+
+        class _Resp:
+            def __init__(self, payload: dict) -> None:
+                self.status = 200
+                self._raw = json.dumps(payload).encode("utf-8")
+
+            def read(self) -> bytes:
+                return self._raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def _probe(pressure: str, waiting_mem: int, free_pct: int, explicit_min: int | None = None):
+            payload = {
+                "memory_governor": {"growth_allowed": False, "system_pressure": pressure, "host_headroom_bytes": 0},
+                "admission": {"waiting_memory": waiting_mem},
+                "memory_plan": {"budget": {"lane_state_bytes": 141950976, "maximum_batch_width": 1}},
+                "state": {"active_lanes": 0},
+            }
+            with mock.patch.object(gateway.sys, "platform", "darwin"), \
+                 mock.patch.object(gateway.subprocess, "check_output", return_value=f"System-wide memory free percentage: {free_pct}%\n"), \
+                 mock.patch.object(gateway, "local_splash_api_key", return_value="k"), \
+                 mock.patch.object(gateway.urllib.request, "urlopen", return_value=_Resp(payload)):
+                return gateway.check_mac_resources(explicit_min)
+
+        # Low macOS free_pct (13%) is advisory when Splash governor is healthy (normal/warning, waiting_memory=0)
+        ok, info = _probe("normal", 0, 13)
+        self.assertTrue(ok, info)
+        self.assertTrue(info.get("free_pct_advisory"))
+        self.assertEqual(info.get("free_pct"), 13)
+
+        ok_warn, _ = _probe("warning", 0, 13)
+        self.assertTrue(ok_warn)
+
+        # Splash critical pressure or waiting_memory > 0 blocks M5 and maps to low_ram
+        ok_crit, info_crit = _probe("critical", 0, 60)
+        self.assertFalse(ok_crit)
+        cl_crit = gateway.parse_cluster_availability(None, ok_crit, info_crit)
+        self.assertEqual(cl_crit["m5_pro"]["state"], "low_ram")
+
+        ok_wait, info_wait = _probe("normal", 1, 60)
+        self.assertFalse(ok_wait)
+        cl_wait = gateway.parse_cluster_availability(None, ok_wait, info_wait)
+        self.assertEqual(cl_wait["m5_pro"]["state"], "low_ram")
+
+        # Explicit caller min_free_pct still enforces the threshold
+        ok_exp, _ = _probe("normal", 0, 13, explicit_min=15)
+        self.assertFalse(ok_exp)
+
 
 if __name__ == "__main__":
     unittest.main()
