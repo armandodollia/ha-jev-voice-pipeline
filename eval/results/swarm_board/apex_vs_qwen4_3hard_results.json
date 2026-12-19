@@ -1,0 +1,427 @@
+[
+  {
+    "task": "semver_range",
+    "preset": "apex-board",
+    "smoke_passed": true,
+    "hidden_passed": 12,
+    "hidden_total": 15,
+    "hidden_full_pass": false,
+    "hidden_failed": [
+      "caret_zero_x(ValueError: invalid range comparator: '^0.x')",
+      "tilde_partial(ValueError: invalid range comparator: '~1.2')",
+      "hyphen_partial_upper(ValueError: invalid range comparator: '1.2')"
+    ],
+    "import_error": null,
+    "elapsed_s": 380.6,
+    "calls": 5,
+    "prompt_tokens": 292623,
+    "completion_tokens": 104991,
+    "board": {
+      "room_id": "swarm--acc_semver_range_apex-board--2fc1e7a6",
+      "team_size": 4,
+      "total_messages": 3,
+      "messages_by_seat": {
+        "agent-1": 1,
+        "agent-2": 1,
+        "agent-3": 1,
+        "agent-4": 0
+      },
+      "silent_agents": 1,
+      "silent_rate": 0.25,
+      "silent_team": false,
+      "mentions_total": 0,
+      "mentions_replied": 0,
+      "reply_rate": null,
+      "cross_interactions": 1,
+      "shared_files_count": 1,
+      "board_tool_calls": 12,
+      "total_tool_calls": 31,
+      "coordination_share": 0.387,
+      "winner_seat": "agent-1",
+      "agents_passed": 1,
+      "first_pass_s": 320.23,
+      "collect_all": false,
+      "require_peer_check": true,
+      "coach_events": [
+        {
+          "action": "diversify_and_test",
+          "target_seat": "all",
+          "note": "Write and share a standalone adversarial edge-case test script via share_file (boundary values, malformed inputs, spec corner cases), then run teammates' shared tests via read_shared_file(save_as=...)."
+        }
+      ],
+      "trajectories_count": 1,
+      "trajectories_kept": 1
+    },
+    "ps5_events": [
+      {
+        "t": 1797626997.049,
+        "role": "board_coach",
+        "model": "jev-decision",
+        "trigger": "initial_plans",
+        "action": "diversify_and_test",
+        "target_seat": "all",
+        "elapsed_s": 0.368
+      }
+    ]
+  },
+  {
+    "task": "rfc3986_uri",
+    "preset": "apex-board",
+    "smoke_passed": true,
+    "hidden_passed": 15,
+    "hidden_total": 15,
+    "hidden_full_pass": true,
+    "hidden_failed": [],
+    "import_error": null,
+    "elapsed_s": 410.47,
+    "calls": 5,
+    "prompt_tokens": 186550,
+    "completion_tokens": 135437,
+    "board": {
+      "room_id": "swarm--acc_rfc3986_uri_apex-board--b71c3bfc",
+      "team_size": 4,
+      "total_messages": 2,
+      "messages_by_seat": {
+        "agent-1": 1,
+        "agent-2": 1,
+        "agent-3": 0,
+        "agent-4": 0
+      },
+      "silent_agents": 2,
+      "silent_rate": 0.5,
+      "silent_team": false,
+      "mentions_total": 0,
+      "mentions_replied": 0,
+      "reply_rate": null,
+      "cross_interactions": 0,
+      "shared_files_count": 0,
+      "board_tool_calls": 10,
+      "total_tool_calls": 33,
+      "coordination_share": 0.303,
+      "winner_seat": "agent-1",
+      "agents_passed": 1,
+      "first_pass_s": 350.28,
+      "collect_all": false,
+      "require_peer_check": true,
+      "coach_events": [
+        {
+          "action": "diversify_and_test",
+          "target_seat": "all",
+          "note": "Write and share a standalone adversarial edge-case test script via share_file (boundary values, malformed inputs, spec corner cases), then run teammates' shared tests via read_shared_file(save_as=...)."
+        }
+      ],
+      "trajectories_count": 1,
+      "trajectories_kept": 1
+    },
+    "ps5_events": [
+      {
+        "t": 1797627342.585,
+        "role": "board_coach",
+        "model": "jev-decision",
+        "trigger": "initial_plans",
+        "action": "diversify_and_test",
+        "target_seat": "all",
+        "elapsed_s": 0.381
+      }
+    ]
+  },
+  {
+    "task": "http_cache_rfc9111",
+    "preset": "apex-board",
+    "smoke_passed": true,
+    "hidden_passed": 13,
+    "hidden_total": 15,
+    "hidden_full_pass": false,
+    "hidden_failed": [
+      "vary_header_match_and_mismatch(AssertionFalse)",
+      "if_match_rejects_weak_etag(AssertionFalse)"
+    ],
+    "import_error": null,
+    "elapsed_s": 213.35,
+    "calls": 6,
+    "prompt_tokens": 673922,
+    "completion_tokens": 61212,
+    "board": {
+      "room_id": "swarm--acc_http_cache_rfc9111_apex-board--3c51427f",
+      "team_size": 4,
+      "total_messages": 4,
+      "messages_by_seat": {
+        "agent-1": 1,
+        "agent-2": 1,
+        "agent-3": 1,
+        "agent-4": 1
+      },
+      "silent_agents": 0,
+      "silent_rate": 0.0,
+      "silent_team": false,
+      "mentions_total": 0,
+      "mentions_replied": 0,
+      "reply_rate": null,
+      "cross_interactions": 6,
+      "shared_files_count": 2,
+      "board_tool_calls": 17,
+      "total_tool_calls": 73,
+      "coordination_share": 0.233,
+      "winner_seat": "agent-3",
+      "agents_passed": 2,
+      "first_pass_s": 167.58,
+      "collect_all": false,
+      "require_peer_check": true,
+      "coach_events": [
+        {
+          "action": "diversify_and_test",
+          "target_seat": "all",
+          "note": "Write and share a standalone adversarial edge-case test script via share_file (boundary values, malformed inputs, spec corner cases), then run teammates' shared tests via read_shared_file(save_as=...)."
+        }
+      ],
+      "trajectories_count": 2,
+      "trajectories_kept": 2
+    },
+    "ps5_events": [
+      {
+        "t": 1797627664.366,
+        "role": "board_coach",
+        "model": "jev-decision",
+        "trigger": "initial_plans",
+        "action": "diversify_and_test",
+        "target_seat": "all",
+        "elapsed_s": 0.339
+      },
+      {
+        "t": 1797627871.79,
+        "role": "board_decision",
+        "model": "jev-decision",
+        "winner_seat": "agent-3",
+        "candidates": [
+          "agent-3",
+          "agent-4"
+        ],
+        "elapsed_s": 0.435
+      }
+    ]
+  },
+  {
+    "task": "semver_range",
+    "preset": "home-board-v2",
+    "smoke_passed": true,
+    "hidden_passed": 11,
+    "hidden_total": 15,
+    "hidden_full_pass": false,
+    "hidden_failed": [
+      "parse_valid(AssertionFalse)",
+      "cmp_prerelease_chain(AssertionFalse)",
+      "prerelease_opt_in_blocked(ValueError: invalid range part: '=1.0.0')",
+      "or_sets_mixed(ValueError: invalid range part: '=1.0.0')"
+    ],
+    "import_error": null,
+    "elapsed_s": 225.04,
+    "calls": 6,
+    "prompt_tokens": 934516,
+    "completion_tokens": 158129,
+    "board": {
+      "room_id": "swarm--acc_semver_range_home-board--25d29b14",
+      "team_size": 4,
+      "total_messages": 3,
+      "messages_by_seat": {
+        "agent-1": 1,
+        "agent-2": 1,
+        "agent-3": 1,
+        "agent-4": 0
+      },
+      "silent_agents": 1,
+      "silent_rate": 0.25,
+      "silent_team": false,
+      "mentions_total": 0,
+      "mentions_replied": 0,
+      "reply_rate": null,
+      "cross_interactions": 2,
+      "shared_files_count": 1,
+      "board_tool_calls": 9,
+      "total_tool_calls": 65,
+      "coordination_share": 0.138,
+      "winner_seat": "agent-1",
+      "agents_passed": 2,
+      "first_pass_s": 223.92,
+      "collect_all": false,
+      "require_peer_check": true,
+      "coach_events": [
+        {
+          "action": "diversify_and_test",
+          "target_seat": "all",
+          "note": "Write and share a standalone adversarial edge-case test script via share_file (boundary values, malformed inputs, spec corner cases), then run teammates' shared tests via read_shared_file(save_as=...)."
+        }
+      ],
+      "trajectories_count": 2,
+      "trajectories_kept": 2
+    },
+    "ps5_events": [
+      {
+        "t": 1797627975.396,
+        "role": "board_coach",
+        "model": "jev-decision",
+        "trigger": "initial_plans",
+        "action": "diversify_and_test",
+        "target_seat": "all",
+        "elapsed_s": 0.343
+      },
+      {
+        "t": 1797628198.108,
+        "role": "board_decision",
+        "model": "jev-decision",
+        "winner_seat": "agent-1",
+        "candidates": [
+          "agent-1",
+          "agent-2"
+        ],
+        "elapsed_s": 0.403
+      }
+    ]
+  },
+  {
+    "task": "rfc3986_uri",
+    "preset": "home-board-v2",
+    "smoke_passed": true,
+    "hidden_passed": 15,
+    "hidden_total": 15,
+    "hidden_full_pass": true,
+    "hidden_failed": [],
+    "import_error": null,
+    "elapsed_s": 430.86,
+    "calls": 6,
+    "prompt_tokens": 676031,
+    "completion_tokens": 317103,
+    "board": {
+      "room_id": "swarm--acc_rfc3986_uri_home-board--fd74b404",
+      "team_size": 4,
+      "total_messages": 6,
+      "messages_by_seat": {
+        "agent-1": 3,
+        "agent-2": 1,
+        "agent-3": 1,
+        "agent-4": 1
+      },
+      "silent_agents": 0,
+      "silent_rate": 0.0,
+      "silent_team": false,
+      "mentions_total": 3,
+      "mentions_replied": 0,
+      "reply_rate": 0.0,
+      "cross_interactions": 7,
+      "shared_files_count": 3,
+      "board_tool_calls": 20,
+      "total_tool_calls": 61,
+      "coordination_share": 0.328,
+      "winner_seat": "agent-1",
+      "agents_passed": 1,
+      "first_pass_s": 385.7,
+      "collect_all": false,
+      "require_peer_check": true,
+      "coach_events": [
+        {
+          "action": "diversify_and_test",
+          "target_seat": "all",
+          "note": "Write and share a standalone adversarial edge-case test script via share_file (boundary values, malformed inputs, spec corner cases), then run teammates' shared tests via read_shared_file(save_as=...)."
+        },
+        {
+          "action": "continue",
+          "target_seat": "agent-2",
+          "note": ""
+        }
+      ],
+      "trajectories_count": 2,
+      "trajectories_kept": 1
+    },
+    "ps5_events": [
+      {
+        "t": 1797628201.586,
+        "role": "board_coach",
+        "model": "jev-decision",
+        "trigger": "initial_plans",
+        "action": "diversify_and_test",
+        "target_seat": "all",
+        "elapsed_s": 1.509
+      },
+      {
+        "t": 1797628549.513,
+        "role": "board_coach",
+        "model": "jev-decision",
+        "trigger": "agent-2_verify_failed",
+        "action": "continue",
+        "target_seat": "agent-2",
+        "elapsed_s": 0.637
+      }
+    ]
+  },
+  {
+    "task": "http_cache_rfc9111",
+    "preset": "home-board-v2",
+    "smoke_passed": true,
+    "hidden_passed": 15,
+    "hidden_total": 15,
+    "hidden_full_pass": true,
+    "hidden_failed": [],
+    "import_error": null,
+    "elapsed_s": 79.29,
+    "calls": 6,
+    "prompt_tokens": 354673,
+    "completion_tokens": 36185,
+    "board": {
+      "room_id": "swarm--acc_http_cache_rfc9111_home-board--b3f70b73",
+      "team_size": 4,
+      "total_messages": 5,
+      "messages_by_seat": {
+        "agent-1": 1,
+        "agent-2": 3,
+        "agent-3": 0,
+        "agent-4": 1
+      },
+      "silent_agents": 1,
+      "silent_rate": 0.25,
+      "silent_team": false,
+      "mentions_total": 6,
+      "mentions_replied": 4,
+      "reply_rate": 0.667,
+      "cross_interactions": 3,
+      "shared_files_count": 3,
+      "board_tool_calls": 16,
+      "total_tool_calls": 46,
+      "coordination_share": 0.348,
+      "winner_seat": "agent-2",
+      "agents_passed": 2,
+      "first_pass_s": 72.5,
+      "collect_all": false,
+      "require_peer_check": true,
+      "coach_events": [
+        {
+          "action": "diversify_and_test",
+          "target_seat": "all",
+          "note": "Write and share a standalone adversarial edge-case test script via share_file (boundary values, malformed inputs, spec corner cases), then run teammates' shared tests via read_shared_file(save_as=...)."
+        }
+      ],
+      "trajectories_count": 2,
+      "trajectories_kept": 2
+    },
+    "ps5_events": [
+      {
+        "t": 1797628646.709,
+        "role": "board_coach",
+        "model": "jev-decision",
+        "trigger": "initial_plans",
+        "action": "diversify_and_test",
+        "target_seat": "all",
+        "elapsed_s": 0.364
+      },
+      {
+        "t": 1797628708.335,
+        "role": "board_decision",
+        "model": "jev-decision",
+        "winner_seat": "agent-2",
+        "candidates": [
+          "agent-1",
+          "agent-2"
+        ],
+        "elapsed_s": 0.501
+      }
+    ]
+  }
+]

@@ -1,0 +1,1056 @@
+[
+  {
+    "task": "jsonpath_rfc9535",
+    "preset": "home-board",
+    "smoke_passed": true,
+    "hidden_passed": 7,
+    "hidden_total": 20,
+    "hidden_full_pass": false,
+    "hidden_failed": [
+      "slice_neg_step_default_bounds(AssertionFalse)",
+      "existence_vs_falsy_values(AssertionFalse)",
+      "negated_existence(AssertionFalse)",
+      "bool_not_equal_int(AssertionFalse)",
+      "nothing_eq_nothing_not_null(AssertionFalse)",
+      "nothing_lte_nothing_and_null(AssertionFalse)",
+      "strict_lt_rejects_bool_and_mixed(AssertionFalse)",
+      "structural_eq_array_obj(AssertionFalse)",
+      "filter_precedence_and_or_not(AssertionFalse)",
+      "func_length(AssertionFalse)",
+      "func_count(AssertionFalse)",
+      "func_match_vs_search(AssertionFalse)",
+      "func_value_singular_only(AssertionFalse)"
+    ],
+    "import_error": null,
+    "elapsed_s": 469.25,
+    "calls": 11,
+    "prompt_tokens": 1475534,
+    "completion_tokens": 218100,
+    "board": {
+      "room_id": "swarm--hc_jsonpath_rfc9535_home-board--6ca0d926",
+      "team_size": 4,
+      "total_messages": 6,
+      "messages_by_seat": {
+        "agent-1": 2,
+        "agent-2": 2,
+        "agent-3": 0,
+        "agent-4": 2
+      },
+      "silent_agents": 1,
+      "silent_rate": 0.25,
+      "silent_team": false,
+      "mentions_total": 5,
+      "mentions_replied": 1,
+      "reply_rate": 0.2,
+      "cross_interactions": 14,
+      "shared_files_count": 3,
+      "board_tool_calls": 29,
+      "total_tool_calls": 115,
+      "coordination_share": 0.252,
+      "winner_seat": "agent-1",
+      "agents_passed": 1,
+      "first_pass_s": 423.95,
+      "collect_all": false,
+      "require_peer_check": true,
+      "coach_events": [
+        {
+          "action": "diversify_and_test",
+          "target_seat": "all",
+          "note": "Write and share a standalone adversarial edge-case test script via share_file (boundary values, malformed inputs, spec corner cases), then run teammates' shared tests via read_shared_file(save_as=...)."
+        },
+        {
+          "action": "continue",
+          "target_seat": "agent-1",
+          "note": ""
+        },
+        {
+          "action": "diversify_and_test",
+          "target_seat": "agent-2",
+          "note": "Write and share a standalone adversarial edge-case test script via share_file (boundary values, malformed inputs, spec corner cases), then run teammates' shared tests via read_shared_file(save_as=...)."
+        }
+      ],
+      "peer_cross_test": {
+        "scripts_found": 1,
+        "valid_scripts": 1,
+        "best_peer_passed": 0,
+        "best_peer_total": 1,
+        "round2_triggered_by_peer_tests": true
+      },
+      "trajectories_count": 3,
+      "trajectories_kept": 2
+    },
+    "ps5_events": [
+      {
+        "t": 1797630356.221,
+        "role": "board_coach",
+        "model": "jev-decision",
+        "trigger": "initial_plans",
+        "action": "diversify_and_test",
+        "target_seat": "all",
+        "elapsed_s": 0.369
+      },
+      {
+        "t": 1797630434.869,
+        "role": "board_coach",
+        "model": "jev-decision",
+        "trigger": "agent-1_verify_failed",
+        "action": "continue",
+        "target_seat": "agent-1",
+        "elapsed_s": 0.482
+      },
+      {
+        "t": 1797630619.909,
+        "role": "board_coach",
+        "model": "jev-decision",
+        "trigger": "initial_plans",
+        "action": "diversify_and_test",
+        "target_seat": "agent-2",
+        "elapsed_s": 0.618
+      }
+    ]
+  },
+  {
+    "task": "rrule_rfc5545",
+    "preset": "home-board",
+    "smoke_passed": true,
+    "hidden_passed": 16,
+    "hidden_total": 18,
+    "hidden_full_pass": false,
+    "hidden_failed": [
+      "wkst_su_vs_mo_biweekly(AssertionFalse)",
+      "yearly_bymonth_all_mondays(ValueError: year 10000 is out of range)"
+    ],
+    "import_error": null,
+    "elapsed_s": 464.83,
+    "calls": 11,
+    "prompt_tokens": 914492,
+    "completion_tokens": 213914,
+    "board": {
+      "room_id": "swarm--hc_rrule_rfc5545_home-board--abdcb4c1",
+      "team_size": 4,
+      "total_messages": 9,
+      "messages_by_seat": {
+        "agent-1": 4,
+        "agent-2": 2,
+        "agent-3": 0,
+        "agent-4": 3
+      },
+      "silent_agents": 1,
+      "silent_rate": 0.25,
+      "silent_team": false,
+      "mentions_total": 4,
+      "mentions_replied": 1,
+      "reply_rate": 0.25,
+      "cross_interactions": 15,
+      "shared_files_count": 5,
+      "board_tool_calls": 40,
+      "total_tool_calls": 89,
+      "coordination_share": 0.449,
+      "winner_seat": "agent-4",
+      "agents_passed": 1,
+      "first_pass_s": 419.22,
+      "collect_all": false,
+      "require_peer_check": true,
+      "coach_events": [
+        {
+          "action": "diversify_and_test",
+          "target_seat": "all",
+          "note": "Write and share a standalone adversarial edge-case test script via share_file (boundary values, malformed inputs, spec corner cases), then run teammates' shared tests via read_shared_file(save_as=...)."
+        },
+        {
+          "action": "continue",
+          "target_seat": "all",
+          "note": ""
+        }
+      ],
+      "peer_cross_test": {
+        "scripts_found": 2,
+        "valid_scripts": 2,
+        "best_peer_passed": 1,
+        "best_peer_total": 2,
+        "round2_triggered_by_peer_tests": true
+      },
+      "trajectories_count": 3,
+      "trajectories_kept": 3
+    },
+    "ps5_events": [
+      {
+        "t": 1797630779.451,
+        "role": "board_coach",
+        "model": "jev-decision",
+        "trigger": "initial_plans",
+        "action": "diversify_and_test",
+        "target_seat": "all",
+        "elapsed_s": 0.508
+      },
+      {
+        "t": 1797630934.781,
+        "role": "board_decision",
+        "model": "jev-decision",
+        "winner_seat": "agent-1",
+        "candidates": [
+          "agent-1",
+          "agent-4"
+        ],
+        "elapsed_s": 0.64
+      },
+      {
+        "t": 1797630935.484,
+        "role": "board_coach",
+        "model": "jev-decision",
+        "trigger": "initial_plans",
+        "action": "continue",
+        "target_seat": "all",
+        "elapsed_s": 0.697
+      }
+    ]
+  },
+  {
+    "task": "sql_3vl",
+    "preset": "home-board",
+    "smoke_passed": true,
+    "hidden_passed": 16,
+    "hidden_total": 20,
+    "hidden_full_pass": false,
+    "hidden_failed": [
+      "3vl_not_in_empty_subquery(AssertionFalse)",
+      "is_distinct_and_not_distinct(AssertionFalse)",
+      "correlated_scalar_subquery_where(KeyError: \"sql_3vl: unknown column 'e.dept'\")",
+      "correlated_exists_and_not_exists(KeyError: \"sql_3vl: unknown column 'u.id'\")"
+    ],
+    "import_error": null,
+    "elapsed_s": 364.91,
+    "calls": 12,
+    "prompt_tokens": 1611885,
+    "completion_tokens": 163912,
+    "board": {
+      "room_id": "swarm--hc_sql_3vl_home-board--a2270670",
+      "team_size": 4,
+      "total_messages": 5,
+      "messages_by_seat": {
+        "agent-1": 2,
+        "agent-2": 2,
+        "agent-3": 0,
+        "agent-4": 1
+      },
+      "silent_agents": 1,
+      "silent_rate": 0.25,
+      "silent_team": false,
+      "mentions_total": 4,
+      "mentions_replied": 1,
+      "reply_rate": 0.25,
+      "cross_interactions": 11,
+      "shared_files_count": 4,
+      "board_tool_calls": 26,
+      "total_tool_calls": 115,
+      "coordination_share": 0.226,
+      "winner_seat": "agent-2",
+      "agents_passed": 2,
+      "first_pass_s": 354.13,
+      "collect_all": false,
+      "require_peer_check": true,
+      "coach_events": [
+        {
+          "action": "continue",
+          "target_seat": "all",
+          "note": ""
+        },
+        {
+          "action": "continue",
+          "target_seat": "agent-4",
+          "note": ""
+        },
+        {
+          "action": "continue",
+          "target_seat": "agent-1",
+          "note": ""
+        }
+      ],
+      "peer_cross_test": {
+        "scripts_found": 1,
+        "valid_scripts": 1,
+        "best_peer_passed": 0,
+        "best_peer_total": 1,
+        "round2_triggered_by_peer_tests": true
+      },
+      "trajectories_count": 5,
+      "trajectories_kept": 2
+    },
+    "ps5_events": [
+      {
+        "t": 1797632699.709,
+        "role": "board_coach",
+        "model": "jev-decision",
+        "trigger": "initial_plans",
+        "action": "continue",
+        "target_seat": "all",
+        "elapsed_s": 0.375
+      },
+      {
+        "t": 1797632848.392,
+        "role": "board_coach",
+        "model": "jev-decision",
+        "trigger": "agent-4_verify_failed",
+        "action": "continue",
+        "target_seat": "agent-4",
+        "elapsed_s": 0.44
+      },
+      {
+        "t": 1797632906.272,
+        "role": "board_coach",
+        "model": "jev-decision",
+        "trigger": "initial_plans",
+        "action": "continue",
+        "target_seat": "agent-1",
+        "elapsed_s": 0.55
+      },
+      {
+        "t": 1797632943.169,
+        "role": "board_decision",
+        "model": "jev-decision",
+        "winner_seat": "agent-2",
+        "candidates": [
+          "agent-1",
+          "agent-2"
+        ],
+        "elapsed_s": 0.579
+      }
+    ]
+  },
+  {
+    "task": "unified_patch",
+    "preset": "home-board",
+    "smoke_passed": true,
+    "hidden_passed": 13,
+    "hidden_total": 18,
+    "hidden_full_pass": false,
+    "hidden_failed": [
+      "no_newline_removed_from_eof(AssertionFalse)",
+      "no_newline_preserved_on_context(AssertionFalse)",
+      "hunk_fuzz_0_rejects(AssertionFalse)",
+      "reverse_no_newline_roundtrip(AssertionFalse)",
+      "git_rename_pure(AssertionFalse)"
+    ],
+    "import_error": null,
+    "elapsed_s": 327.86,
+    "calls": 3,
+    "prompt_tokens": 210858,
+    "completion_tokens": 80528,
+    "board": {
+      "room_id": "swarm--hc_unified_patch_home-board--cf36a391",
+      "team_size": 3,
+      "total_messages": 2,
+      "messages_by_seat": {
+        "agent-1": 1,
+        "agent-2": 1,
+        "agent-3": 0
+      },
+      "silent_agents": 1,
+      "silent_rate": 0.333,
+      "silent_team": false,
+      "mentions_total": 2,
+      "mentions_replied": 0,
+      "reply_rate": 0.0,
+      "cross_interactions": 1,
+      "shared_files_count": 0,
+      "board_tool_calls": 8,
+      "total_tool_calls": 31,
+      "coordination_share": 0.258,
+      "winner_seat": "agent-1",
+      "agents_passed": 1,
+      "first_pass_s": 278.66,
+      "collect_all": false,
+      "require_peer_check": true,
+      "coach_events": [
+        {
+          "action": "diversify_and_test",
+          "target_seat": "all",
+          "note": "Write and share a standalone adversarial edge-case test script via share_file (boundary values, malformed inputs, spec corner cases), then run teammates' shared tests via read_shared_file(save_as=...)."
+        }
+      ],
+      "peer_cross_test": {
+        "scripts_found": 0,
+        "valid_scripts": 0,
+        "best_peer_passed": 0,
+        "best_peer_total": 0,
+        "round2_triggered_by_peer_tests": false
+      },
+      "trajectories_count": 1,
+      "trajectories_kept": 1
+    },
+    "ps5_events": [
+      {
+        "t": 1797633061.17,
+        "role": "board_coach",
+        "model": "jev-decision",
+        "trigger": "initial_plans",
+        "action": "diversify_and_test",
+        "target_seat": "all",
+        "elapsed_s": 0.343
+      }
+    ]
+  },
+  {
+    "task": "jsonpath_rfc9535",
+    "preset": "home-race",
+    "smoke_passed": true,
+    "hidden_passed": 6,
+    "hidden_total": 20,
+    "hidden_full_pass": false,
+    "hidden_failed": [
+      "slice_neg_step_default_bounds(AssertionFalse)",
+      "existence_vs_falsy_values(AssertionFalse)",
+      "negated_existence(AssertionFalse)",
+      "bool_not_equal_int(AssertionFalse)",
+      "nothing_eq_nothing_not_null(AssertionFalse)",
+      "nothing_lte_nothing_and_null(AssertionFalse)",
+      "strict_lt_rejects_bool_and_mixed(AssertionFalse)",
+      "structural_eq_array_obj(AssertionFalse)",
+      "filter_precedence_and_or_not(AssertionFalse)",
+      "func_length(AssertionFalse)",
+      "func_count(AssertionFalse)",
+      "func_match_vs_search(AssertionFalse)",
+      "func_value_singular_only(AssertionFalse)",
+      "reject_nonsingular_in_cmp(AssertionFalse)"
+    ],
+    "import_error": null,
+    "elapsed_s": 145.79,
+    "calls": 5,
+    "prompt_tokens": 143968,
+    "completion_tokens": 38762,
+    "board": null,
+    "ps5_events": []
+  },
+  {
+    "task": "rrule_rfc5545",
+    "preset": "home-race",
+    "smoke_passed": true,
+    "hidden_passed": 16,
+    "hidden_total": 18,
+    "hidden_full_pass": false,
+    "hidden_failed": [
+      "bysetpos_before_dtstart_filter(AssertionFalse)",
+      "wkst_su_vs_mo_biweekly(AssertionFalse)"
+    ],
+    "import_error": null,
+    "elapsed_s": 119.83,
+    "calls": 6,
+    "prompt_tokens": 125849,
+    "completion_tokens": 39848,
+    "board": null,
+    "ps5_events": []
+  },
+  {
+    "task": "sql_3vl",
+    "preset": "home-race",
+    "smoke_passed": true,
+    "hidden_passed": 8,
+    "hidden_total": 20,
+    "hidden_full_pass": false,
+    "hidden_failed": [
+      "3vl_not_in_empty_subquery(NameError: name 'cmp_to_key' is not defined)",
+      "is_distinct_and_not_distinct(NameError: name 'cmp_to_key' is not defined)",
+      "left_join_preserves_unmatched_nulls(NameError: name 'cmp_to_key' is not defined)",
+      "left_join_count_star_vs_col(NameError: name 'cmp_to_key' is not defined)",
+      "group_by_null_combined(NameError: name 'cmp_to_key' is not defined)",
+      "count_distinct_ignores_null(AssertionFalse)",
+      "empty_agg_without_groupby_returns_one_row(AssertionFalse)",
+      "correlated_scalar_subquery_where(NameError: name 'cmp_to_key' is not defined)",
+      "correlated_exists_and_not_exists(AssertionFalse)",
+      "coalesce_nullif_case(NameError: name 'cmp_to_key' is not defined)",
+      "like_and_between(NameError: name 'cmp_to_key' is not defined)",
+      "distinct_order_nulls_limit_offset(NameError: name 'cmp_to_key' is not defined)"
+    ],
+    "import_error": null,
+    "elapsed_s": 278.76,
+    "calls": 5,
+    "prompt_tokens": 462981,
+    "completion_tokens": 128204,
+    "board": null,
+    "ps5_events": []
+  },
+  {
+    "task": "unified_patch",
+    "preset": "home-race",
+    "smoke_passed": true,
+    "hidden_passed": 15,
+    "hidden_total": 18,
+    "hidden_full_pass": false,
+    "hidden_failed": [
+      "create_new_file(ValueError: Hunk does not match)",
+      "no_newline_added_to_eof(AssertionFalse)",
+      "reverse_create_and_delete(ValueError: Hunk does not match)"
+    ],
+    "import_error": null,
+    "elapsed_s": 261.18,
+    "calls": 5,
+    "prompt_tokens": 115131,
+    "completion_tokens": 104717,
+    "board": null,
+    "ps5_events": []
+  },
+  {
+    "task": "jsonpath_rfc9535",
+    "preset": "apex-board",
+    "smoke_passed": true,
+    "hidden_passed": 18,
+    "hidden_total": 20,
+    "hidden_full_pass": false,
+    "hidden_failed": [
+      "union_preserves_order_and_dups(AssertionFalse)",
+      "func_match_vs_search(AssertionFalse)"
+    ],
+    "import_error": null,
+    "elapsed_s": 1221.23,
+    "calls": 8,
+    "prompt_tokens": 726190,
+    "completion_tokens": 244617,
+    "board": {
+      "room_id": "swarm--hc_jsonpath_rfc9535_apex-board--89b578f8",
+      "team_size": 4,
+      "total_messages": 3,
+      "messages_by_seat": {
+        "agent-1": 1,
+        "agent-2": 0,
+        "agent-3": 1,
+        "agent-4": 1
+      },
+      "silent_agents": 1,
+      "silent_rate": 0.25,
+      "silent_team": false,
+      "mentions_total": 0,
+      "mentions_replied": 0,
+      "reply_rate": null,
+      "cross_interactions": 7,
+      "shared_files_count": 3,
+      "board_tool_calls": 20,
+      "total_tool_calls": 60,
+      "coordination_share": 0.333,
+      "winner_seat": "agent-1",
+      "agents_passed": 1,
+      "first_pass_s": 1160.8,
+      "collect_all": false,
+      "require_peer_check": true,
+      "coach_events": [
+        {
+          "action": "continue",
+          "target_seat": "all",
+          "note": ""
+        },
+        {
+          "action": "continue",
+          "target_seat": "agent-1",
+          "note": ""
+        }
+      ],
+      "peer_cross_test": {
+        "scripts_found": 2,
+        "valid_scripts": 2,
+        "best_peer_passed": 0,
+        "best_peer_total": 2,
+        "round2_triggered_by_peer_tests": true
+      },
+      "trajectories_count": 2,
+      "trajectories_kept": 1
+    },
+    "ps5_events": [
+      {
+        "t": 1797635179.534,
+        "role": "board_coach",
+        "model": "jev-decision",
+        "trigger": "initial_plans",
+        "action": "continue",
+        "target_seat": "all",
+        "elapsed_s": 0.368
+      },
+      {
+        "t": 1797635746.73,
+        "role": "board_coach",
+        "model": "jev-decision",
+        "trigger": "initial_plans",
+        "action": "continue",
+        "target_seat": "agent-1",
+        "elapsed_s": 0.484
+      }
+    ]
+  },
+  {
+    "task": "rrule_rfc5545",
+    "preset": "apex-board",
+    "smoke_passed": true,
+    "hidden_passed": 18,
+    "hidden_total": 18,
+    "hidden_full_pass": true,
+    "hidden_failed": [],
+    "import_error": null,
+    "elapsed_s": 608.46,
+    "calls": 3,
+    "prompt_tokens": 429966,
+    "completion_tokens": 130208,
+    "board": {
+      "room_id": "swarm--hc_rrule_rfc5545_apex-board--d499f37a",
+      "team_size": 4,
+      "total_messages": 1,
+      "messages_by_seat": {
+        "agent-1": 1,
+        "agent-2": 0,
+        "agent-3": 0,
+        "agent-4": 0
+      },
+      "silent_agents": 3,
+      "silent_rate": 0.75,
+      "silent_team": false,
+      "mentions_total": 0,
+      "mentions_replied": 0,
+      "reply_rate": null,
+      "cross_interactions": 0,
+      "shared_files_count": 0,
+      "board_tool_calls": 8,
+      "total_tool_calls": 26,
+      "coordination_share": 0.308,
+      "winner_seat": "agent-1",
+      "agents_passed": 1,
+      "first_pass_s": 548.01,
+      "collect_all": false,
+      "require_peer_check": true,
+      "coach_events": [],
+      "peer_cross_test": {
+        "scripts_found": 0,
+        "valid_scripts": 0,
+        "best_peer_passed": 0,
+        "best_peer_total": 0,
+        "round2_triggered_by_peer_tests": false
+      },
+      "trajectories_count": 1,
+      "trajectories_kept": 0
+    },
+    "ps5_events": []
+  },
+  {
+    "task": "sql_3vl",
+    "preset": "apex-board",
+    "smoke_passed": true,
+    "hidden_passed": 20,
+    "hidden_total": 20,
+    "hidden_full_pass": true,
+    "hidden_failed": [],
+    "import_error": null,
+    "elapsed_s": 684.75,
+    "calls": 10,
+    "prompt_tokens": 1131920,
+    "completion_tokens": 157967,
+    "board": {
+      "room_id": "swarm--hc_sql_3vl_apex-board--021577ac",
+      "team_size": 4,
+      "total_messages": 2,
+      "messages_by_seat": {
+        "agent-1": 1,
+        "agent-2": 0,
+        "agent-3": 1,
+        "agent-4": 0
+      },
+      "silent_agents": 2,
+      "silent_rate": 0.5,
+      "silent_team": false,
+      "mentions_total": 0,
+      "mentions_replied": 0,
+      "reply_rate": null,
+      "cross_interactions": 6,
+      "shared_files_count": 2,
+      "board_tool_calls": 18,
+      "total_tool_calls": 84,
+      "coordination_share": 0.214,
+      "winner_seat": "agent-3",
+      "agents_passed": 2,
+      "first_pass_s": 623.8,
+      "collect_all": false,
+      "require_peer_check": true,
+      "coach_events": [
+        {
+          "action": "continue",
+          "target_seat": "all",
+          "note": ""
+        },
+        {
+          "action": "diversify_and_test",
+          "target_seat": "agent-1",
+          "note": "Write and share a standalone adversarial edge-case test script via share_file (boundary values, malformed inputs, spec corner cases), then run teammates' shared tests via read_shared_file(save_as=...)."
+        }
+      ],
+      "peer_cross_test": {
+        "scripts_found": 1,
+        "valid_scripts": 1,
+        "best_peer_passed": 0,
+        "best_peer_total": 1,
+        "round2_triggered_by_peer_tests": true
+      },
+      "trajectories_count": 3,
+      "trajectories_kept": 1
+    },
+    "ps5_events": [
+      {
+        "t": 1797637149.056,
+        "role": "board_coach",
+        "model": "jev-decision",
+        "trigger": "initial_plans",
+        "action": "continue",
+        "target_seat": "all",
+        "elapsed_s": 0.377
+      },
+      {
+        "t": 1797637219.497,
+        "role": "board_coach",
+        "model": "jev-decision",
+        "trigger": "initial_plans",
+        "action": "diversify_and_test",
+        "target_seat": "agent-1",
+        "elapsed_s": 0.455
+      },
+      {
+        "t": 1797637423.982,
+        "role": "board_decision",
+        "model": "jev-decision",
+        "winner_seat": "agent-3",
+        "candidates": [
+          "agent-4",
+          "agent-3"
+        ],
+        "elapsed_s": 0.56
+      }
+    ]
+  },
+  {
+    "task": "unified_patch",
+    "preset": "apex-board",
+    "smoke_passed": true,
+    "hidden_passed": 18,
+    "hidden_total": 18,
+    "hidden_full_pass": true,
+    "hidden_failed": [],
+    "import_error": null,
+    "elapsed_s": 719.54,
+    "calls": 10,
+    "prompt_tokens": 884190,
+    "completion_tokens": 150246,
+    "board": {
+      "room_id": "swarm--hc_unified_patch_apex-board--28d44f47",
+      "team_size": 4,
+      "total_messages": 2,
+      "messages_by_seat": {
+        "agent-1": 1,
+        "agent-2": 0,
+        "agent-3": 0,
+        "agent-4": 1
+      },
+      "silent_agents": 2,
+      "silent_rate": 0.5,
+      "silent_team": false,
+      "mentions_total": 0,
+      "mentions_replied": 0,
+      "reply_rate": null,
+      "cross_interactions": 7,
+      "shared_files_count": 3,
+      "board_tool_calls": 20,
+      "total_tool_calls": 81,
+      "coordination_share": 0.247,
+      "winner_seat": "agent-3",
+      "agents_passed": 1,
+      "first_pass_s": 659.05,
+      "collect_all": false,
+      "require_peer_check": true,
+      "coach_events": [
+        {
+          "action": "continue",
+          "target_seat": "all",
+          "note": ""
+        },
+        {
+          "action": "share_failure",
+          "target_seat": "agent-4",
+          "note": "Post the exact failing test input, expected vs actual output, and traceback to the board, and never overwrite existing verifier/test files. Pull peer shared tests before re-running."
+        },
+        {
+          "action": "diversify_and_test",
+          "target_seat": "agent-1",
+          "note": "Write and share a standalone adversarial edge-case test script via share_file (boundary values, malformed inputs, spec corner cases), then run teammates' shared tests via read_shared_file(save_as=...)."
+        }
+      ],
+      "peer_cross_test": {
+        "scripts_found": 1,
+        "valid_scripts": 1,
+        "best_peer_passed": 0,
+        "best_peer_total": 1,
+        "round2_triggered_by_peer_tests": true
+      },
+      "trajectories_count": 3,
+      "trajectories_kept": 0
+    },
+    "ps5_events": [
+      {
+        "t": 1797637782.616,
+        "role": "board_coach",
+        "model": "jev-decision",
+        "trigger": "initial_plans",
+        "action": "continue",
+        "target_seat": "all",
+        "elapsed_s": 0.369
+      },
+      {
+        "t": 1797637898.338,
+        "role": "board_coach",
+        "model": "jev-decision",
+        "trigger": "agent-4_verify_failed",
+        "action": "share_failure",
+        "target_seat": "agent-4",
+        "elapsed_s": 0.38
+      },
+      {
+        "t": 1797637995.68,
+        "role": "board_coach",
+        "model": "jev-decision",
+        "trigger": "initial_plans",
+        "action": "diversify_and_test",
+        "target_seat": "agent-1",
+        "elapsed_s": 0.497
+      }
+    ]
+  },
+  {
+    "task": "jsonpath_rfc9535",
+    "preset": "swift-solo",
+    "smoke_passed": true,
+    "hidden_passed": 18,
+    "hidden_total": 20,
+    "hidden_full_pass": false,
+    "hidden_failed": [
+      "structural_eq_array_obj(AssertionFalse)",
+      "func_match_vs_search(AssertionFalse)"
+    ],
+    "import_error": null,
+    "elapsed_s": 379.29,
+    "calls": 1,
+    "prompt_tokens": 215064,
+    "completion_tokens": 56350,
+    "board": null,
+    "ps5_events": []
+  },
+  {
+    "task": "rrule_rfc5545",
+    "preset": "swift-solo",
+    "smoke_passed": true,
+    "hidden_passed": 18,
+    "hidden_total": 18,
+    "hidden_full_pass": true,
+    "hidden_failed": [],
+    "import_error": null,
+    "elapsed_s": 331.5,
+    "calls": 1,
+    "prompt_tokens": 151809,
+    "completion_tokens": 54017,
+    "board": null,
+    "ps5_events": []
+  },
+  {
+    "task": "sql_3vl",
+    "preset": "swift-solo",
+    "smoke_passed": true,
+    "hidden_passed": 19,
+    "hidden_total": 20,
+    "hidden_full_pass": false,
+    "hidden_failed": [
+      "3vl_or_true_beats_unknown(AssertionFalse)"
+    ],
+    "import_error": null,
+    "elapsed_s": 274.32,
+    "calls": 1,
+    "prompt_tokens": 197564,
+    "completion_tokens": 40642,
+    "board": null,
+    "ps5_events": []
+  },
+  {
+    "task": "unified_patch",
+    "preset": "swift-solo",
+    "smoke_passed": true,
+    "hidden_passed": 18,
+    "hidden_total": 18,
+    "hidden_full_pass": true,
+    "hidden_failed": [],
+    "import_error": null,
+    "elapsed_s": 294.62,
+    "calls": 1,
+    "prompt_tokens": 130297,
+    "completion_tokens": 41385,
+    "board": null,
+    "ps5_events": []
+  },
+  {
+    "task": "jsonpath_rfc9535",
+    "preset": "apex-swift",
+    "smoke_passed": true,
+    "hidden_passed": 7,
+    "hidden_total": 20,
+    "hidden_full_pass": false,
+    "hidden_failed": [
+      "slice_neg_step_default_bounds(AssertionFalse)",
+      "existence_vs_falsy_values(AssertionFalse)",
+      "negated_existence(AssertionFalse)",
+      "bool_not_equal_int(AssertionFalse)",
+      "nothing_eq_nothing_not_null(AssertionFalse)",
+      "nothing_lte_nothing_and_null(AssertionFalse)",
+      "strict_lt_rejects_bool_and_mixed(AssertionFalse)",
+      "structural_eq_array_obj(AssertionFalse)",
+      "filter_precedence_and_or_not(AssertionFalse)",
+      "func_length(AssertionFalse)",
+      "func_count(AssertionFalse)",
+      "func_match_vs_search(AssertionFalse)",
+      "func_value_singular_only(AssertionFalse)"
+    ],
+    "import_error": null,
+    "elapsed_s": 264.13,
+    "calls": 5,
+    "prompt_tokens": 137407,
+    "completion_tokens": 63766,
+    "board": null,
+    "ps5_events": []
+  },
+  {
+    "task": "rrule_rfc5545",
+    "preset": "apex-swift",
+    "smoke_passed": true,
+    "hidden_passed": 17,
+    "hidden_total": 18,
+    "hidden_full_pass": false,
+    "hidden_failed": [
+      "yearly_last_sunday_of_year(AssertionFalse)"
+    ],
+    "import_error": null,
+    "elapsed_s": 205.67,
+    "calls": 5,
+    "prompt_tokens": 75330,
+    "completion_tokens": 58517,
+    "board": null,
+    "ps5_events": []
+  },
+  {
+    "task": "sql_3vl",
+    "preset": "apex-swift",
+    "smoke_passed": true,
+    "hidden_passed": 19,
+    "hidden_total": 20,
+    "hidden_full_pass": false,
+    "hidden_failed": [
+      "like_and_between(AssertionFalse)"
+    ],
+    "import_error": null,
+    "elapsed_s": 248.78,
+    "calls": 5,
+    "prompt_tokens": 164148,
+    "completion_tokens": 85640,
+    "board": null,
+    "ps5_events": []
+  },
+  {
+    "task": "unified_patch",
+    "preset": "apex-swift",
+    "smoke_passed": true,
+    "hidden_passed": 16,
+    "hidden_total": 18,
+    "hidden_full_pass": false,
+    "hidden_failed": [
+      "hunk_fuzz_1_preserves_outer(AssertionFalse)",
+      "reverse_no_newline_roundtrip(AssertionFalse)"
+    ],
+    "import_error": null,
+    "elapsed_s": 145.06,
+    "calls": 5,
+    "prompt_tokens": 22079,
+    "completion_tokens": 36125,
+    "board": null,
+    "ps5_events": []
+  },
+  {
+    "task": "jsonpath_rfc9535",
+    "preset": "apex-multi",
+    "smoke_passed": true,
+    "hidden_passed": 14,
+    "hidden_total": 20,
+    "hidden_full_pass": false,
+    "hidden_failed": [
+      "union_preserves_order_and_dups(ValueError: expected index or slice at position 4)",
+      "structural_eq_array_obj(AssertionFalse)",
+      "func_length(AssertionFalse)",
+      "func_count(AssertionFalse)",
+      "func_match_vs_search(AssertionFalse)",
+      "func_value_singular_only(AssertionFalse)"
+    ],
+    "import_error": null,
+    "elapsed_s": 166.03,
+    "calls": 5,
+    "prompt_tokens": 27943,
+    "completion_tokens": 34567,
+    "board": null,
+    "ps5_events": []
+  },
+  {
+    "task": "rrule_rfc5545",
+    "preset": "apex-multi",
+    "smoke_passed": true,
+    "hidden_passed": 17,
+    "hidden_total": 18,
+    "hidden_full_pass": false,
+    "hidden_failed": [
+      "yearly_bymonth_all_mondays(ValueError: year 10000 is out of range)"
+    ],
+    "import_error": null,
+    "elapsed_s": 100.17,
+    "calls": 5,
+    "prompt_tokens": 42162,
+    "completion_tokens": 26167,
+    "board": null,
+    "ps5_events": []
+  },
+  {
+    "task": "sql_3vl",
+    "preset": "apex-multi",
+    "smoke_passed": true,
+    "hidden_passed": 15,
+    "hidden_total": 20,
+    "hidden_full_pass": false,
+    "hidden_failed": [
+      "3vl_not_in_empty_subquery(AssertionFalse)",
+      "is_distinct_and_not_distinct(AssertionFalse)",
+      "correlated_scalar_subquery_where(KeyError: 'e.dept')",
+      "correlated_exists_and_not_exists(KeyError: 'u.id')",
+      "distinct_order_nulls_limit_offset(AssertionFalse)"
+    ],
+    "import_error": null,
+    "elapsed_s": 209.88,
+    "calls": 5,
+    "prompt_tokens": 313185,
+    "completion_tokens": 56695,
+    "board": null,
+    "ps5_events": []
+  },
+  {
+    "task": "unified_patch",
+    "preset": "apex-multi",
+    "smoke_passed": true,
+    "hidden_passed": 14,
+    "hidden_total": 18,
+    "hidden_full_pass": false,
+    "hidden_failed": [
+      "no_newline_added_to_eof(AssertionFalse)",
+      "no_newline_removed_from_eof(AssertionFalse)",
+      "hunk_fuzz_1_preserves_outer(AssertionFalse)",
+      "reverse_no_newline_roundtrip(AssertionFalse)"
+    ],
+    "import_error": null,
+    "elapsed_s": 98.41,
+    "calls": 5,
+    "prompt_tokens": 126065,
+    "completion_tokens": 23188,
+    "board": null,
+    "ps5_events": []
+  }
+]
