@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>GVS5H Local Cluster — Complete Benchmark Campaign (All 4 Suites, 10-Way Hardcore)</title>
+<title>GVS5H Local Cluster — Complete 5-Suite Benchmark Campaign</title>
 <style>
   :root {
     --bg-fallback: #0d1117;
@@ -122,9 +122,10 @@
     border-radius: 2px;
     display: inline-block;
   }
-  .chart-h250 { width: 100%; height: 250px; }
-  .chart-h180 { width: 100%; height: 180px; }
-  .chart-h165 { width: 100%; height: 165px; }
+  .chart-h245 { width: 100%; height: 245px; }
+  .chart-h200 { width: 100%; height: 200px; }
+  .chart-h175 { width: 100%; height: 175px; }
+  .chart-h160 { width: 100%; height: 160px; }
   svg {
     width: 100%;
     height: 100%;
@@ -154,25 +155,30 @@
   tr:last-child td { border-bottom: none; }
   .num { text-align: right; }
   .row-win { background: rgba(34, 197, 94, 0.08); }
+  .footnote {
+    margin-top: 6px;
+    font-size: 10px;
+    color: var(--muted-foreground, var(--muted-fallback));
+  }
 </style>
 </head>
 <body>
 <div class="stack">
   <div class="kpi-grid">
     <div class="kpi">
-      <div class="kpi-label">100% Frontier Winner</div>
+      <div class="kpi-label">Hardcore 100% Winner</div>
       <div class="kpi-val"><span class="good">100.0%</span></div>
-      <div class="kpi-sub">gvs5h-swift-swarm32k: 76/76 (4/4)<br />37.2m, 428K tok (2.6x faster than 4-rd)</div>
+      <div class="kpi-sub">gvs5h-swift-swarm32k: 76/76 (4/4)<br />37.2m (2.6x faster than 4-rd solo)</div>
     </div>
     <div class="kpi">
-      <div class="kpi-label">125B Fast Sweet Spot</div>
-      <div class="kpi-val"><span class="good">96.1%</span></div>
-      <div class="kpi-sub">swift-solo: 73/76 Hardcore (2/4)<br />21.3m, 192K tok (1 call/task)</div>
+      <div class="kpi-label">Ultra-Hard Clean (60)</div>
+      <div class="kpi-val"><span class="good">100.0%</span></div>
+      <div class="kpi-sub">swift-solo (12.8m) &amp; swarm32k (25.6m)<br />60/60 on 70K repo, HM, Raft</div>
     </div>
     <div class="kpi">
-      <div class="kpi-label">35B Sweet Spot</div>
-      <div class="kpi-val"><span class="accent">78.9%</span></div>
-      <div class="kpi-sub">apex-multi: 60/76 Hardcore<br />9.6m, 141K tok (fastest of 10)</div>
+      <div class="kpi-label">All-35B Long-Context</div>
+      <div class="kpi-val"><span class="accent">90.0%</span></div>
+      <div class="kpi-sub">gvs5h-qwen4-256k-board: 54/60<br />20/20 on 70K repo (3.3m) &amp; Raft (2.7m)</div>
     </div>
     <div class="kpi">
       <div class="kpi-label">5-Task Board Savings</div>
@@ -197,11 +203,86 @@
     <div class="two-col-wide">
       <div>
         <div class="panel-tag" style="margin-bottom:3px">10-Way Hidden Accuracy (%) &amp; Wall Time</div>
-        <div class="chart-h250" id="s4-rank"></div>
+        <div class="chart-h245" id="s4-rank"></div>
       </div>
       <div>
         <div class="panel-tag" style="margin-bottom:3px">Pareto Frontier: Wall Time vs Hidden Accuracy</div>
-        <div class="chart-h250" id="s4-pareto"></div>
+        <div class="chart-h245" id="s4-pareto"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- SUITE 5: OVERNIGHT ULTRA-HARD + 70K LONG-CONTEXT -->
+  <div class="panel">
+    <div class="panel-head">
+      <div class="panel-title">Suite 5 (Overnight Ultra-Hard &amp; 70K Long-Context, 80 Hidden Assertions): 5-Way Comparison</div>
+      <div class="panel-tag">repo_bugfix_70k · hm_typecheck · raft_consensus · http2_hpack* · 20 runs</div>
+    </div>
+    <div class="legend">
+      <span class="legend-item"><span class="swatch" style="background:#a855f7"></span>swift-solo (125B)</span>
+      <span class="legend-item"><span class="swatch" style="background:#22c55e"></span>gvs5h-swift-swarm32k</span>
+      <span class="legend-item"><span class="swatch" style="background:#6366f1"></span>gvs5h-swift (4-rd)</span>
+      <span class="legend-item"><span class="swatch" style="background:#f59e0b"></span>swift-2x128k-board</span>
+      <span class="legend-item"><span class="swatch" style="background:#14b8a6"></span>gvs5h-qwen4-256k-board (35B)</span>
+    </div>
+    <div class="two-col-wide">
+      <div>
+        <div class="panel-tag" style="margin-bottom:3px">Per-Task Accuracy &amp; Clean 3-Task Subtotal (%)</div>
+        <div class="chart-h200" id="s5-bars"></div>
+      </div>
+      <div>
+        <div class="panel-tag" style="margin-bottom:3px">Suite 5 Breakdown (Clean 60 vs Raw 80)</div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Preset</th>
+                <th class="num">Clean/60</th>
+                <th class="num">HPACK*</th>
+                <th class="num">Raw/80</th>
+                <th class="num">Time</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr class="row-win">
+                <td><strong>swift-solo</strong></td>
+                <td class="num"><strong class="good">60/60</strong></td>
+                <td class="num">0/20</td>
+                <td class="num">60/80</td>
+                <td class="num">28.2m</td>
+              </tr>
+              <tr class="row-win">
+                <td><strong>swift-swarm32k</strong></td>
+                <td class="num"><strong class="good">60/60</strong></td>
+                <td class="num">0/20</td>
+                <td class="num">60/80</td>
+                <td class="num">56.4m</td>
+              </tr>
+              <tr>
+                <td>gvs5h-swift (4-rd)</td>
+                <td class="num">59/60</td>
+                <td class="num">0/20</td>
+                <td class="num">59/80</td>
+                <td class="num">109.6m</td>
+              </tr>
+              <tr>
+                <td>qwen4-256k-brd</td>
+                <td class="num"><strong class="accent">54/60</strong></td>
+                <td class="num">0/20</td>
+                <td class="num">54/80</td>
+                <td class="num">34.8m</td>
+              </tr>
+              <tr>
+                <td>swift-2x128k-brd</td>
+                <td class="num">45/60</td>
+                <td class="num"><strong class="warn">20/20*</strong></td>
+                <td class="num">65/80</td>
+                <td class="num">72.9m</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="footnote">*On http2_hpack, agent-2 fetched PyPI hpack's 257-code Huffman table while single-coder runs exhausted tool rounds recalling it. On swift-2x128k-board, 35B peers won smoke early on HM (10/20) and Raft (15/20).</div>
       </div>
     </div>
   </div>
@@ -218,7 +299,7 @@
         <span class="legend-item"><span class="swatch" style="background:var(--chart-3, var(--c3-fallback))"></span>apex-brd (89%)</span>
         <span class="legend-item"><span class="swatch" style="background:var(--chart-1, var(--c1-fallback))"></span>home-brd v2 (91%)</span>
       </div>
-      <div class="chart-h180" id="s3-bars"></div>
+      <div class="chart-h175" id="s3-bars"></div>
     </div>
 
     <div class="panel">
@@ -230,7 +311,7 @@
         <span class="legend-item"><span class="swatch" style="background:var(--chart-2, var(--c2-fallback))"></span>race 81/87 (3/6 perf)</span>
         <span class="legend-item"><span class="swatch" style="background:var(--chart-1, var(--c1-fallback))"></span>board v1 82/87 (4/6 perf)</span>
       </div>
-      <div class="chart-h180" id="s2-bars"></div>
+      <div class="chart-h175" id="s2-bars"></div>
     </div>
   </div>
 
@@ -243,11 +324,11 @@
     <div class="two-col">
       <div>
         <div class="panel-tag" style="margin-bottom:3px">Completion Tokens (Thousands, Lower Better)</div>
-        <div class="chart-h165" id="s1-tok"></div>
+        <div class="chart-h160" id="s1-tok"></div>
       </div>
       <div>
         <div class="panel-tag" style="margin-bottom:3px">Wall-Clock Time (Seconds, Lower Better)</div>
-        <div class="chart-h165" id="s1-time"></div>
+        <div class="chart-h160" id="s1-time"></div>
       </div>
     </div>
   </div>
@@ -465,7 +546,7 @@
   // Suite 4: 10-Way Horizontal Ranked Accuracy Chart
   (function() {
     const box = document.getElementById("s4-rank");
-    const W = 370, H = 250;
+    const W = 370, H = 245;
     const pad = { top: 8, right: 66, bottom: 20, left: 118 };
     const cw = W - pad.left - pad.right;
     const ch = H - pad.top - pad.bottom;
@@ -518,10 +599,10 @@
     box.appendChild(svg);
   })();
 
-  // Suite 4: 10-Way Pareto Frontier Scatter (Wall Time 0..105m vs Accuracy 50..103%)
+  // Suite 4: 10-Way Pareto Frontier Scatter
   (function() {
     const box = document.getElementById("s4-pareto");
-    const W = 315, H = 250;
+    const W = 315, H = 245;
     const pad = { top: 18, right: 16, bottom: 28, left: 34 };
     const cw = W - pad.left - pad.right;
     const ch = H - pad.top - pad.bottom;
@@ -543,7 +624,6 @@
     }
     svg.appendChild(el("text", { x: pad.left + cw / 2, y: H - 2, "text-anchor": "middle", fill: "var(--muted-foreground, #8b949e)", "font-size": 8.5 }, "Total Wall Time (4 tasks, bubble ~ comp. tokens)"));
 
-    // True Pareto frontier: apex-multi -> swift-solo -> gvs5h-swift-swarm32k
     const frontier = [[9.6, 78.9], [21.3, 96.1], [37.2, 100.0]];
     svg.appendChild(el("polyline", {
       points: frontier.map(([m, p]) => `${sx(m).toFixed(1)},${sy(p).toFixed(1)}`).join(" "),
@@ -579,6 +659,20 @@
     box.appendChild(svg);
   })();
 
+  // Suite 5: Overnight Ultra-Hard 5-Way Bars (solo, swarm32k, gvs5h-swift, 2x128k-board, qwen4-256k-board)
+  renderBars("s5-bars", [
+    { name: "repo_70k", vals: [100, 100, 100, 100, 100] },
+    { name: "hm_type",  vals: [100, 100, 95,  50,  70] },
+    { name: "raft",     vals: [100, 100, 100, 75,  100] },
+    { name: "Clean/60", vals: [100, 100, 98.3, 75, 90], bold: true },
+    { name: "hpack*",   vals: [0,   0,   0,   100, 0] }
+  ], {
+    width: 375, height: 200, min: 0, max: 100,
+    ticks: [0, 25, 50, 75, 100], tickFmt: (t) => `${t}%`,
+    colors: ["#a855f7", "#22c55e", "#6366f1", "#f59e0b", "#14b8a6"],
+    maxBarW: 11, gap: 2, slotPad: 10, valFont: 7.5, xFont: 9
+  });
+
   // Suite 3: 3-Hard Qwen4 vs 125B
   renderBars("s3-bars", [
     { name: "semver", vals: [73.3, 80.0, 73.3], labels: ["11", "12", "11"] },
@@ -586,7 +680,7 @@
     { name: "cache", vals: [93.3, 86.7, 100], labels: ["14", "13", "15"] },
     { name: "Total", vals: [86.7, 88.9, 91.1], labels: ["87", "89", "91"], bold: true }
   ], {
-    width: 325, height: 180, min: 50, max: 100,
+    width: 325, height: 175, min: 50, max: 100,
     ticks: [50, 75, 100], tickFmt: (t) => `${t}%`,
     colors: ["var(--chart-2, #14b8a6)", "var(--chart-3, #f59e0b)", "var(--chart-1, #3b82f6)"],
     maxBarW: 19, slotPad: 12, valFont: 8.5
@@ -602,7 +696,7 @@
     { name: "cron", vals: [100, 100] },
     { name: "Tot", vals: [93.1, 94.3], labels: ["93", "94"], bold: true }
   ], {
-    width: 325, height: 180, min: 50, max: 100,
+    width: 325, height: 175, min: 50, max: 100,
     ticks: [50, 75, 100], tickFmt: (t) => `${t}%`,
     colors: ["var(--chart-2, #14b8a6)", "var(--chart-1, #3b82f6)"],
     maxBarW: 15, gap: 2, slotPad: 8, valFont: 8.5, xFont: 9
@@ -616,7 +710,7 @@
     { name: "mvcc", vals: [9.2, 20.2], labels: ["9", "20"] },
     { name: "diff3", vals: [24.2, 22.0], labels: ["24", "22"] }
   ], {
-    width: 330, height: 165, min: 0, max: 280,
+    width: 330, height: 160, min: 0, max: 280,
     ticks: [0, 140, 280], tickFmt: (t) => `${t}K`,
     colors: ["var(--chart-2, #14b8a6)", "var(--chart-1, #3b82f6)"],
     maxBarW: 19, slotPad: 12, valFont: 8
@@ -629,7 +723,7 @@
     { name: "mvcc", vals: [26, 39], labels: ["26", "39"] },
     { name: "diff3", vals: [84, 59], labels: ["84", "59"] }
   ], {
-    width: 330, height: 165, min: 0, max: 800,
+    width: 330, height: 160, min: 0, max: 800,
     ticks: [0, 400, 800], tickFmt: (t) => `${t}s`,
     colors: ["var(--chart-2, #14b8a6)", "var(--chart-1, #3b82f6)"],
     maxBarW: 19, slotPad: 12, valFont: 8

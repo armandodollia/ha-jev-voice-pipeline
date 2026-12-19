@@ -1,0 +1,878 @@
+[
+  {
+    "task": "repo_bugfix_70k",
+    "preset": "swift-2x128k-board",
+    "smoke_passed": true,
+    "hidden_passed": 20,
+    "hidden_total": 20,
+    "hidden_full_pass": true,
+    "hidden_failed": [],
+    "import_error": null,
+    "elapsed_s": 266.55,
+    "calls": 11,
+    "prompt_tokens": 2637788,
+    "completion_tokens": 44720,
+    "board": {
+      "room_id": "swarm--uh_repo_bugfix_70k_swift-2x128k-board--98851b6e",
+      "team_size": 4,
+      "total_messages": 9,
+      "messages_by_seat": {
+        "agent-1": 1,
+        "agent-2": 1,
+        "agent-3": 4,
+        "agent-4": 3
+      },
+      "silent_agents": 0,
+      "silent_rate": 0.0,
+      "silent_team": false,
+      "mentions_total": 10,
+      "mentions_replied": 5,
+      "reply_rate": 0.5,
+      "cross_interactions": 13,
+      "shared_files_count": 8,
+      "board_tool_calls": 38,
+      "total_tool_calls": 122,
+      "coordination_share": 0.311,
+      "winner_seat": "agent-3",
+      "agents_passed": 2,
+      "first_pass_s": 205.68,
+      "collect_all": false,
+      "require_peer_check": true,
+      "coach_events": [
+        {
+          "action": "diversify_and_test",
+          "target_seat": "all",
+          "note": "Write and share a standalone adversarial edge-case test script via share_file (boundary values, malformed inputs, spec corner cases), then run teammates' shared tests via read_shared_file(save_as=...)."
+        },
+        {
+          "action": "continue",
+          "target_seat": "all",
+          "note": ""
+        }
+      ],
+      "peer_cross_test": {
+        "scripts_found": 2,
+        "valid_scripts": 2,
+        "best_peer_passed": 0,
+        "best_peer_total": 2,
+        "round2_triggered_by_peer_tests": true
+      },
+      "trajectories_count": 3,
+      "trajectories_kept": 3,
+      "journal_path": "<redacted-path>",
+      "shared_dir": "<redacted-path>",
+      "trajectories_path": "<redacted-path>"
+    },
+    "ps5_events": [
+      {
+        "t": 1797661246.083,
+        "role": "board_coach",
+        "model": "jev-decision",
+        "trigger": "initial_plans",
+        "action": "diversify_and_test",
+        "target_seat": "all",
+        "elapsed_s": 0.371
+      },
+      {
+        "t": 1797661340.19,
+        "role": "board_coach",
+        "model": "jev-decision",
+        "trigger": "initial_plans",
+        "action": "continue",
+        "target_seat": "all",
+        "elapsed_s": 0.689
+      },
+      {
+        "t": 1797661453.492,
+        "role": "board_decision",
+        "model": "jev-decision",
+        "winner_seat": "agent-3",
+        "candidates": [
+          "agent-3",
+          "agent-4"
+        ],
+        "elapsed_s": 0.635
+      }
+    ]
+  },
+  {
+    "task": "hm_typecheck",
+    "preset": "swift-2x128k-board",
+    "smoke_passed": true,
+    "hidden_passed": 10,
+    "hidden_total": 20,
+    "hidden_full_pass": false,
+    "hidden_failed": [
+      "occurs_check_nested_list(AssertionFalse)",
+      "let_rec_factorial(ValueError: syntax error: unexpected token OP '=')",
+      "let_rec_poly_length(ValueError: syntax error: unexpected token OP '=')",
+      "record_sorted_and_projection(TypeCheckError: record mismatch)",
+      "match_option_exhaustive(ValueError: syntax error: bad pattern)",
+      "match_option_nonexhaustive_rejected(AssertionFalse)",
+      "match_option_wildcard_exhaustive(ValueError: syntax error: bad pattern)",
+      "match_either_exhaustive(ValueError: syntax error: bad pattern)",
+      "match_either_nonexhaustive_rejected(AssertionFalse)",
+      "match_arm_type_mismatch_rejected(AssertionFalse)"
+    ],
+    "import_error": null,
+    "elapsed_s": 935.52,
+    "calls": 11,
+    "prompt_tokens": 1197397,
+    "completion_tokens": 229780,
+    "board": {
+      "room_id": "swarm--uh_hm_typecheck_swift-2x128k-board--db7dbe47",
+      "team_size": 4,
+      "total_messages": 5,
+      "messages_by_seat": {
+        "agent-1": 1,
+        "agent-2": 1,
+        "agent-3": 2,
+        "agent-4": 1
+      },
+      "silent_agents": 0,
+      "silent_rate": 0.0,
+      "silent_team": false,
+      "mentions_total": 0,
+      "mentions_replied": 0,
+      "reply_rate": null,
+      "cross_interactions": 16,
+      "shared_files_count": 4,
+      "board_tool_calls": 38,
+      "total_tool_calls": 113,
+      "coordination_share": 0.336,
+      "winner_seat": "agent-4",
+      "agents_passed": 1,
+      "first_pass_s": 875.24,
+      "collect_all": false,
+      "require_peer_check": true,
+      "coach_events": [
+        {
+          "action": "diversify_and_test",
+          "target_seat": "all",
+          "note": "Write and share a standalone adversarial edge-case test script via share_file (boundary values, malformed inputs, spec corner cases), then run teammates' shared tests via read_shared_file(save_as=...)."
+        },
+        {
+          "action": "diversify_and_test",
+          "target_seat": "agent-4",
+          "note": "Write and share a standalone adversarial edge-case test script via share_file (boundary values, malformed inputs, spec corner cases), then run teammates' shared tests via read_shared_file(save_as=...)."
+        },
+        {
+          "action": "continue",
+          "target_seat": "all",
+          "note": ""
+        }
+      ],
+      "peer_cross_test": {
+        "scripts_found": 2,
+        "valid_scripts": 2,
+        "best_peer_passed": 0,
+        "best_peer_total": 2,
+        "round2_triggered_by_peer_tests": true
+      },
+      "trajectories_count": 3,
+      "trajectories_kept": 2,
+      "journal_path": "<redacted-path>",
+      "shared_dir": "<redacted-path>",
+      "trajectories_path": "<redacted-path>"
+    },
+    "ps5_events": [
+      {
+        "t": 1797661529.165,
+        "role": "board_coach",
+        "model": "jev-decision",
+        "trigger": "initial_plans",
+        "action": "diversify_and_test",
+        "target_seat": "all",
+        "elapsed_s": 0.334
+      },
+      {
+        "t": 1797661575.866,
+        "role": "board_coach",
+        "model": "jev-decision",
+        "trigger": "agent-4_verify_failed",
+        "action": "diversify_and_test",
+        "target_seat": "agent-4",
+        "elapsed_s": 0.372
+      },
+      {
+        "t": 1797662239.59,
+        "role": "board_coach",
+        "model": "jev-decision",
+        "trigger": "initial_plans",
+        "action": "continue",
+        "target_seat": "all",
+        "elapsed_s": 0.648
+      }
+    ]
+  },
+  {
+    "task": "http2_hpack",
+    "preset": "swift-2x128k-board",
+    "smoke_passed": true,
+    "hidden_passed": 20,
+    "hidden_total": 20,
+    "hidden_full_pass": true,
+    "hidden_failed": [],
+    "import_error": null,
+    "elapsed_s": 2825.66,
+    "calls": 12,
+    "prompt_tokens": 2678544,
+    "completion_tokens": 697486,
+    "board": {
+      "room_id": "swarm--uh_http2_hpack_swift-2x128k-board--d89b5be1",
+      "team_size": 4,
+      "total_messages": 5,
+      "messages_by_seat": {
+        "agent-1": 1,
+        "agent-2": 2,
+        "agent-3": 1,
+        "agent-4": 1
+      },
+      "silent_agents": 0,
+      "silent_rate": 0.0,
+      "silent_team": false,
+      "mentions_total": 0,
+      "mentions_replied": 0,
+      "reply_rate": null,
+      "cross_interactions": 11,
+      "shared_files_count": 4,
+      "board_tool_calls": 30,
+      "total_tool_calls": 148,
+      "coordination_share": 0.203,
+      "winner_seat": "agent-2",
+      "agents_passed": 1,
+      "first_pass_s": 2765.51,
+      "collect_all": false,
+      "require_peer_check": true,
+      "coach_events": [
+        {
+          "action": "diversify_and_test",
+          "target_seat": "all",
+          "note": "Write and share a standalone adversarial edge-case test script via share_file (boundary values, malformed inputs, spec corner cases), then run teammates' shared tests via read_shared_file(save_as=...)."
+        },
+        {
+          "action": "diversify_and_test",
+          "target_seat": "all",
+          "note": "Write and share a standalone adversarial edge-case test script via share_file (boundary values, malformed inputs, spec corner cases), then run teammates' shared tests via read_shared_file(save_as=...)."
+        },
+        {
+          "action": "continue",
+          "target_seat": "all",
+          "note": ""
+        },
+        {
+          "action": "continue",
+          "target_seat": "all",
+          "note": ""
+        }
+      ],
+      "peer_cross_test": {
+        "scripts_found": 2,
+        "valid_scripts": 2,
+        "best_peer_passed": 0,
+        "best_peer_total": 2,
+        "round2_triggered_by_peer_tests": false
+      },
+      "trajectories_count": 7,
+      "trajectories_kept": 1,
+      "journal_path": "<redacted-path>",
+      "shared_dir": "<redacted-path>",
+      "trajectories_path": "<redacted-path>"
+    },
+    "ps5_events": [
+      {
+        "t": 1797662404.588,
+        "role": "board_coach",
+        "model": "jev-decision",
+        "trigger": "initial_plans",
+        "action": "diversify_and_test",
+        "target_seat": "all",
+        "elapsed_s": 0.369
+      },
+      {
+        "t": 1797662474.399,
+        "role": "board_coach",
+        "model": "jev-decision",
+        "trigger": "agent-1_verify_failed",
+        "action": "diversify_and_test",
+        "target_seat": "all",
+        "elapsed_s": 0.413
+      },
+      {
+        "t": 1797664177.927,
+        "role": "board_coach",
+        "model": "jev-decision",
+        "trigger": "initial_plans",
+        "action": "continue",
+        "target_seat": "all",
+        "elapsed_s": 0.699
+      },
+      {
+        "t": 1797664420.924,
+        "role": "board_coach",
+        "model": "jev-decision",
+        "trigger": "agent-4_verify_failed",
+        "action": "continue",
+        "target_seat": "all",
+        "elapsed_s": 0.638
+      }
+    ]
+  },
+  {
+    "task": "raft_consensus",
+    "preset": "swift-2x128k-board",
+    "smoke_passed": true,
+    "hidden_passed": 15,
+    "hidden_total": 20,
+    "hidden_full_pass": false,
+    "hidden_failed": [
+      "stale_leader_steps_down_on_heal(AssertionFalse)",
+      "uncommitted_minority_entries_overwritten(AssertionFalse)",
+      "figure8_old_term_entry_not_committed_directly(AttributeError: 'tuple' object has no attribute 'setdefault')",
+      "figure8_old_term_commits_indirectly_with_current_term(AttributeError: 'tuple' object has no attribute 'setdefault')",
+      "install_snapshot_catches_up_lagging_follower(AssertionFalse)"
+    ],
+    "import_error": null,
+    "elapsed_s": 349.18,
+    "calls": 11,
+    "prompt_tokens": 1020560,
+    "completion_tokens": 89004,
+    "board": {
+      "room_id": "swarm--uh_raft_consensus_swift-2x128k-board--91e10e4c",
+      "team_size": 4,
+      "total_messages": 3,
+      "messages_by_seat": {
+        "agent-1": 1,
+        "agent-2": 1,
+        "agent-3": 1,
+        "agent-4": 0
+      },
+      "silent_agents": 1,
+      "silent_rate": 0.25,
+      "silent_team": false,
+      "mentions_total": 0,
+      "mentions_replied": 0,
+      "reply_rate": null,
+      "cross_interactions": 12,
+      "shared_files_count": 2,
+      "board_tool_calls": 25,
+      "total_tool_calls": 93,
+      "coordination_share": 0.269,
+      "winner_seat": "agent-3",
+      "agents_passed": 2,
+      "first_pass_s": 288.42,
+      "collect_all": false,
+      "require_peer_check": true,
+      "coach_events": [
+        {
+          "action": "continue",
+          "target_seat": "all",
+          "note": ""
+        },
+        {
+          "action": "diversify_and_test",
+          "target_seat": "agent-4",
+          "note": "Write and share a standalone adversarial edge-case test script via share_file (boundary values, malformed inputs, spec corner cases), then run teammates' shared tests via read_shared_file(save_as=...)."
+        }
+      ],
+      "peer_cross_test": {
+        "scripts_found": 1,
+        "valid_scripts": 1,
+        "best_peer_passed": 0,
+        "best_peer_total": 1,
+        "round2_triggered_by_peer_tests": true
+      },
+      "trajectories_count": 3,
+      "trajectories_kept": 1,
+      "journal_path": "<redacted-path>",
+      "shared_dir": "<redacted-path>",
+      "trajectories_path": "<redacted-path>"
+    },
+    "ps5_events": [
+      {
+        "t": 1797665384.216,
+        "role": "board_coach",
+        "model": "jev-decision",
+        "trigger": "initial_plans",
+        "action": "continue",
+        "target_seat": "all",
+        "elapsed_s": 0.338
+      },
+      {
+        "t": 1797665467.527,
+        "role": "board_coach",
+        "model": "jev-decision",
+        "trigger": "initial_plans",
+        "action": "diversify_and_test",
+        "target_seat": "agent-4",
+        "elapsed_s": 0.478
+      },
+      {
+        "t": 1797665564.006,
+        "role": "board_decision",
+        "model": "jev-decision",
+        "winner_seat": "agent-3",
+        "candidates": [
+          "agent-4",
+          "agent-3"
+        ],
+        "elapsed_s": 0.478
+      }
+    ]
+  },
+  {
+    "task": "repo_bugfix_70k",
+    "preset": "swift-solo",
+    "smoke_passed": true,
+    "hidden_passed": 20,
+    "hidden_total": 20,
+    "hidden_full_pass": true,
+    "hidden_failed": [],
+    "import_error": null,
+    "elapsed_s": 200.93,
+    "calls": 1,
+    "prompt_tokens": 337206,
+    "completion_tokens": 10134,
+    "board": null,
+    "ps5_events": []
+  },
+  {
+    "task": "hm_typecheck",
+    "preset": "swift-solo",
+    "smoke_passed": true,
+    "hidden_passed": 20,
+    "hidden_total": 20,
+    "hidden_full_pass": true,
+    "hidden_failed": [],
+    "import_error": null,
+    "elapsed_s": 279.05,
+    "calls": 1,
+    "prompt_tokens": 144839,
+    "completion_tokens": 41364,
+    "board": null,
+    "ps5_events": []
+  },
+  {
+    "task": "http2_hpack",
+    "preset": "swift-solo",
+    "smoke_passed": false,
+    "hidden_passed": 0,
+    "hidden_total": 20,
+    "hidden_full_pass": false,
+    "hidden_failed": [
+      "huffman_rfc_c41_www_example",
+      "huffman_rfc_c42_no_cache",
+      "huffman_rfc_c43_custom_key_val",
+      "huffman_all_256_bytes_roundtrip",
+      "huffman_reject_zero_bit_padding",
+      "huffman_reject_overlong_padding",
+      "huffman_reject_eos_symbol",
+      "decode_rfc_c21_literal_indexing",
+      "decode_rfc_c22_literal_no_index",
+      "decode_rfc_c23_literal_never_index",
+      "decode_rfc_c24_indexed_static",
+      "decode_rfc_c4_stateful_3_requests",
+      "eviction_fifo_order_and_size",
+      "oversized_entry_clears_dynamic_table",
+      "never_index_keeps_out_of_dyn_table",
+      "dyn_size_update_propagated_and_evicts",
+      "reject_dyn_size_update_above_max",
+      "reject_dyn_size_update_mid_block",
+      "reject_index_zero_and_oob",
+      "multi_block_duplicate_empty_headers"
+    ],
+    "import_error": "no file written",
+    "elapsed_s": 925.81,
+    "calls": 2,
+    "prompt_tokens": 456788,
+    "completion_tokens": 169008,
+    "board": null,
+    "ps5_events": []
+  },
+  {
+    "task": "raft_consensus",
+    "preset": "swift-solo",
+    "smoke_passed": true,
+    "hidden_passed": 20,
+    "hidden_total": 20,
+    "hidden_full_pass": true,
+    "hidden_failed": [],
+    "import_error": null,
+    "elapsed_s": 287.13,
+    "calls": 1,
+    "prompt_tokens": 142026,
+    "completion_tokens": 36636,
+    "board": null,
+    "ps5_events": []
+  },
+  {
+    "task": "repo_bugfix_70k",
+    "preset": "gvs5h-swift",
+    "smoke_passed": true,
+    "hidden_passed": 20,
+    "hidden_total": 20,
+    "hidden_full_pass": true,
+    "hidden_failed": [],
+    "import_error": null,
+    "elapsed_s": 1164.93,
+    "calls": 10,
+    "prompt_tokens": 1808911,
+    "completion_tokens": 103549,
+    "board": null,
+    "ps5_events": []
+  },
+  {
+    "task": "hm_typecheck",
+    "preset": "gvs5h-swift",
+    "smoke_passed": true,
+    "hidden_passed": 19,
+    "hidden_total": 20,
+    "hidden_full_pass": false,
+    "hidden_failed": [
+      "record_sorted_and_projection(HmSyntaxError: unexpected token ':')"
+    ],
+    "import_error": null,
+    "elapsed_s": 1159.0,
+    "calls": 10,
+    "prompt_tokens": 850633,
+    "completion_tokens": 151108,
+    "board": null,
+    "ps5_events": []
+  },
+  {
+    "task": "http2_hpack",
+    "preset": "gvs5h-swift",
+    "smoke_passed": false,
+    "hidden_passed": 0,
+    "hidden_total": 20,
+    "hidden_full_pass": false,
+    "hidden_failed": [
+      "huffman_rfc_c41_www_example",
+      "huffman_rfc_c42_no_cache",
+      "huffman_rfc_c43_custom_key_val",
+      "huffman_all_256_bytes_roundtrip",
+      "huffman_reject_zero_bit_padding",
+      "huffman_reject_overlong_padding",
+      "huffman_reject_eos_symbol",
+      "decode_rfc_c21_literal_indexing",
+      "decode_rfc_c22_literal_no_index",
+      "decode_rfc_c23_literal_never_index",
+      "decode_rfc_c24_indexed_static",
+      "decode_rfc_c4_stateful_3_requests",
+      "eviction_fifo_order_and_size",
+      "oversized_entry_clears_dynamic_table",
+      "never_index_keeps_out_of_dyn_table",
+      "dyn_size_update_propagated_and_evicts",
+      "reject_dyn_size_update_above_max",
+      "reject_dyn_size_update_mid_block",
+      "reject_index_zero_and_oob",
+      "multi_block_duplicate_empty_headers"
+    ],
+    "import_error": "no file written",
+    "elapsed_s": 2162.45,
+    "calls": 11,
+    "prompt_tokens": 752444,
+    "completion_tokens": 361754,
+    "board": null,
+    "ps5_events": []
+  },
+  {
+    "task": "raft_consensus",
+    "preset": "gvs5h-swift",
+    "smoke_passed": true,
+    "hidden_passed": 20,
+    "hidden_total": 20,
+    "hidden_full_pass": true,
+    "hidden_failed": [],
+    "import_error": null,
+    "elapsed_s": 2089.17,
+    "calls": 10,
+    "prompt_tokens": 1024980,
+    "completion_tokens": 241321,
+    "board": null,
+    "ps5_events": []
+  },
+  {
+    "task": "repo_bugfix_70k",
+    "preset": "gvs5h-swift-swarm32k",
+    "smoke_passed": true,
+    "hidden_passed": 20,
+    "hidden_total": 20,
+    "hidden_full_pass": true,
+    "hidden_failed": [],
+    "import_error": null,
+    "elapsed_s": 379.57,
+    "calls": 7,
+    "prompt_tokens": 845444,
+    "completion_tokens": 41320,
+    "board": null,
+    "ps5_events": []
+  },
+  {
+    "task": "hm_typecheck",
+    "preset": "gvs5h-swift-swarm32k",
+    "smoke_passed": true,
+    "hidden_passed": 20,
+    "hidden_total": 20,
+    "hidden_full_pass": true,
+    "hidden_failed": [],
+    "import_error": null,
+    "elapsed_s": 737.7,
+    "calls": 13,
+    "prompt_tokens": 496889,
+    "completion_tokens": 132448,
+    "board": null,
+    "ps5_events": [
+      {
+        "t": 1797674281.986,
+        "role": "test_board_config",
+        "model": "jev-decision",
+        "fanout_tier": "full_pool",
+        "focus_mode": "integration_heavy",
+        "active_peers": 5,
+        "elapsed_s": 0.703
+      },
+      {
+        "t": 1797674584.707,
+        "role": "test_board_triage",
+        "model": "jev-decision",
+        "verdict": "audit_with_lead",
+        "passed": 1,
+        "total": 5,
+        "elapsed_s": 0.354
+      }
+    ]
+  },
+  {
+    "task": "http2_hpack",
+    "preset": "gvs5h-swift-swarm32k",
+    "smoke_passed": false,
+    "hidden_passed": 0,
+    "hidden_total": 20,
+    "hidden_full_pass": false,
+    "hidden_failed": [
+      "huffman_rfc_c41_www_example",
+      "huffman_rfc_c42_no_cache",
+      "huffman_rfc_c43_custom_key_val",
+      "huffman_all_256_bytes_roundtrip",
+      "huffman_reject_zero_bit_padding",
+      "huffman_reject_overlong_padding",
+      "huffman_reject_eos_symbol",
+      "decode_rfc_c21_literal_indexing",
+      "decode_rfc_c22_literal_no_index",
+      "decode_rfc_c23_literal_never_index",
+      "decode_rfc_c24_indexed_static",
+      "decode_rfc_c4_stateful_3_requests",
+      "eviction_fifo_order_and_size",
+      "oversized_entry_clears_dynamic_table",
+      "never_index_keeps_out_of_dyn_table",
+      "dyn_size_update_propagated_and_evicts",
+      "reject_dyn_size_update_above_max",
+      "reject_dyn_size_update_mid_block",
+      "reject_index_zero_and_oob",
+      "multi_block_duplicate_empty_headers"
+    ],
+    "import_error": "no file written",
+    "elapsed_s": 1847.78,
+    "calls": 13,
+    "prompt_tokens": 361391,
+    "completion_tokens": 373078,
+    "board": null,
+    "ps5_events": [
+      {
+        "t": 1797675113.141,
+        "role": "test_board_config",
+        "model": "jev-decision",
+        "fanout_tier": "full_pool",
+        "focus_mode": "integration_heavy",
+        "active_peers": 5,
+        "elapsed_s": 0.635
+      }
+    ]
+  },
+  {
+    "task": "raft_consensus",
+    "preset": "gvs5h-swift-swarm32k",
+    "smoke_passed": true,
+    "hidden_passed": 20,
+    "hidden_total": 20,
+    "hidden_full_pass": true,
+    "hidden_failed": [],
+    "import_error": null,
+    "elapsed_s": 417.27,
+    "calls": 13,
+    "prompt_tokens": 503136,
+    "completion_tokens": 87129,
+    "board": null,
+    "ps5_events": [
+      {
+        "t": 1797676817.888,
+        "role": "test_board_config",
+        "model": "jev-decision",
+        "fanout_tier": "full_pool",
+        "focus_mode": "integration_heavy",
+        "active_peers": 5,
+        "elapsed_s": 0.688
+      },
+      {
+        "t": 1797677060.389,
+        "role": "test_board_triage",
+        "model": "jev-decision",
+        "verdict": "audit_with_lead",
+        "passed": 0,
+        "total": 4,
+        "elapsed_s": 0.387
+      }
+    ]
+  },
+  {
+    "task": "repo_bugfix_70k",
+    "preset": "gvs5h-qwen4-256k-board",
+    "smoke_passed": true,
+    "hidden_passed": 20,
+    "hidden_total": 20,
+    "hidden_full_pass": true,
+    "hidden_failed": [],
+    "import_error": null,
+    "elapsed_s": 200.88,
+    "calls": 10,
+    "prompt_tokens": 629791,
+    "completion_tokens": 31830,
+    "board": null,
+    "ps5_events": [
+      {
+        "t": 1797677291.58,
+        "role": "test_board_config",
+        "model": "jev-decision",
+        "fanout_tier": "full_pool",
+        "focus_mode": "integration_heavy",
+        "active_peers": 3,
+        "elapsed_s": 0.642
+      }
+    ]
+  },
+  {
+    "task": "hm_typecheck",
+    "preset": "gvs5h-qwen4-256k-board",
+    "smoke_passed": true,
+    "hidden_passed": 14,
+    "hidden_total": 20,
+    "hidden_full_pass": false,
+    "hidden_failed": [
+      "let_rec_factorial(TypeCheckError: cannot unify Int with Arrow)",
+      "match_option_exhaustive(AssertionFalse)",
+      "match_option_nonexhaustive_rejected(AssertionFalse)",
+      "match_option_wildcard_exhaustive(AssertionFalse)",
+      "match_either_exhaustive(AssertionFalse)",
+      "match_either_nonexhaustive_rejected(AssertionFalse)"
+    ],
+    "import_error": null,
+    "elapsed_s": 697.97,
+    "calls": 11,
+    "prompt_tokens": 456751,
+    "completion_tokens": 259207,
+    "board": null,
+    "ps5_events": [
+      {
+        "t": 1797677445.18,
+        "role": "test_board_config",
+        "model": "jev-decision",
+        "fanout_tier": "full_pool",
+        "focus_mode": "integration_heavy",
+        "active_peers": 3,
+        "elapsed_s": 0.772
+      },
+      {
+        "t": 1797677801.733,
+        "role": "test_board_triage",
+        "model": "jev-decision",
+        "verdict": "audit_with_lead",
+        "passed": 2,
+        "total": 3,
+        "elapsed_s": 0.258
+      }
+    ]
+  },
+  {
+    "task": "http2_hpack",
+    "preset": "gvs5h-qwen4-256k-board",
+    "smoke_passed": false,
+    "hidden_passed": 0,
+    "hidden_total": 20,
+    "hidden_full_pass": false,
+    "hidden_failed": [
+      "huffman_rfc_c41_www_example",
+      "huffman_rfc_c42_no_cache",
+      "huffman_rfc_c43_custom_key_val",
+      "huffman_all_256_bytes_roundtrip",
+      "huffman_reject_zero_bit_padding",
+      "huffman_reject_overlong_padding",
+      "huffman_reject_eos_symbol",
+      "decode_rfc_c21_literal_indexing",
+      "decode_rfc_c22_literal_no_index",
+      "decode_rfc_c23_literal_never_index",
+      "decode_rfc_c24_indexed_static",
+      "decode_rfc_c4_stateful_3_requests",
+      "eviction_fifo_order_and_size",
+      "oversized_entry_clears_dynamic_table",
+      "never_index_keeps_out_of_dyn_table",
+      "dyn_size_update_propagated_and_evicts",
+      "reject_dyn_size_update_above_max",
+      "reject_dyn_size_update_mid_block",
+      "reject_index_zero_and_oob",
+      "multi_block_duplicate_empty_headers"
+    ],
+    "import_error": "no file written",
+    "elapsed_s": 1027.05,
+    "calls": 11,
+    "prompt_tokens": 856387,
+    "completion_tokens": 387436,
+    "board": null,
+    "ps5_events": [
+      {
+        "t": 1797678149.41,
+        "role": "test_board_config",
+        "model": "jev-decision",
+        "fanout_tier": "full_pool",
+        "focus_mode": "integration_heavy",
+        "active_peers": 3,
+        "elapsed_s": 0.64
+      }
+    ]
+  },
+  {
+    "task": "raft_consensus",
+    "preset": "gvs5h-qwen4-256k-board",
+    "smoke_passed": true,
+    "hidden_passed": 20,
+    "hidden_total": 20,
+    "hidden_full_pass": true,
+    "hidden_failed": [],
+    "import_error": null,
+    "elapsed_s": 163.47,
+    "calls": 11,
+    "prompt_tokens": 217644,
+    "completion_tokens": 51487,
+    "board": null,
+    "ps5_events": [
+      {
+        "t": 1797679160.197,
+        "role": "test_board_config",
+        "model": "jev-decision",
+        "fanout_tier": "full_pool",
+        "focus_mode": "integration_heavy",
+        "active_peers": 3,
+        "elapsed_s": 0.667
+      },
+      {
+        "t": 1797679262.368,
+        "role": "test_board_triage",
+        "model": "jev-decision",
+        "verdict": "audit_with_lead",
+        "passed": 0,
+        "total": 3,
+        "elapsed_s": 0.315
+      }
+    ]
+  }
+]

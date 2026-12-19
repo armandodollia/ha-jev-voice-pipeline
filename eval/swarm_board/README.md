@@ -23,7 +23,19 @@ This folder contains the runnable benchmark suites used to evaluate GVS5H orches
 
 4. **`overnight_ultrahard_bench.py` (Suite 5, 4 ultra-hard & long-context tasks, 80 hidden assertions)**
    - Tasks: `repo_bugfix_70k` (15-file ~70K-token multi-tenant ledger repo with 6 cross-file bugs and invariants spread across the start, middle, and tail of a 258 KB doc), `hm_typecheck` (Hindley-Milner Algorithm W with occurs check, records, and ADT exhaustiveness), `http2_hpack` (RFC 7541 Appendix B Huffman + Appendix C vectors + dynamic table updates), `raft_consensus` (Raft Figure 2, Figure 8 commitment safety, and Section 7 `InstallSnapshot`).
-   - Purpose: Differentiates high-ceiling 125B orchestration modes and tests long-context (>64K) multi-file reasoning.
+   - Results: `../results/swarm_board/overnight_ultrahard_results.json` (5 presets, 20 runs).
+
+## Overnight Ultra-Hard & Long-Context 5-Way Summary (80 Hidden Assertions)
+
+| Preset | Model / Mode | repo_70k (20) | hm_type (20) | raft (20) | Clean/60 | hpack* (20) | Raw/80 | Time | Comp. Tokens |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`swift-solo`** | **Swift 1.5 125B solo (`xhigh`)** | **20/20** | **20/20** | **20/20** | **60/60 (100%)** | 0/20 | 60/80 | **28.2m** | **257.1K** |
+| **`gvs5h-swift-swarm32k`** | **Swift 1.5 GVS5H (2-rd) + PS5 5-peer 32K test swarm** | **20/20** | **20/20** | **20/20** | **60/60 (100%)** | 0/20 | 60/80 | 56.4m | 634.0K |
+| `gvs5h-swift` | Swift 1.5 faithful GVS5H (4-rd solo audit) | 20/20 | 19/20 | 20/20 | 59/60 (98.3%) | 0/20 | 59/80 | 109.6m | 857.7K |
+| `gvs5h-qwen4-256k-board` | All-Qwen4 35B GVS5H + >=256K 3-peer test board | 20/20 | 14/20 | 20/20 | 54/60 (90.0%) | 0/20 | 54/80 | 34.8m | 730.0K |
+| `swift-2x128k-board` | 2x Swift 1.5 128K + M5 Pro 1M + 3080 256K board | 20/20 | 10/20 | 15/20 | 45/60 (75.0%) | 20/20* | 65/80 | 72.9m | 1061.0K |
+
+*Notes on Suite 5: On `http2_hpack`, `swift-2x128k-board` `agent-2` fetched PyPI `hpack`'s 257-code RFC 7541 Appendix B Huffman table into `/tmp/hpdl`, while the 4 single-coder presets exhausted tool rounds trying to recall the 257 binary codes from memory. On `swift-2x128k-board`, faster 35B board peers (`agent-3` M5 Pro / `agent-4` 3080) passed smoke early and were picked as winners over the two 125B peers on `hm_typecheck` and `raft_consensus`.*
 
 ## Hardcore 10-Way Summary (76 Hidden Assertions)
 
