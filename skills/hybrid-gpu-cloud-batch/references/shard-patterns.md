@@ -6,7 +6,7 @@ Provider-agnostic templates for zero-collision head-vs-tail sharding, multi-prov
 
 The local GPU loop (`run_waves.py`) pulls from the **head** (largest items first) without needing to know about cloud shards in real time, as long as:
 1. The cloud shard packer skips any item whose verified output file already exists on disk AND skips any item in the active local wave manifest (`--exclude-manifests`).
-2. The cloud shard packer reserves `--reserve-head 112` (at least 2 full 32-arm local waves of 64 on `cascade-32`, `--reserve-head 112` for 28-arm waves of 56 on `cascade-28-32k`, or `--reserve-head 32` for 8-slot waves of 16 on `cascade-8`/`swarm-8`) at the top and pulls from the **tail** (smallest items first, `available[reserve_head:][::-1]`).
+2. The cloud shard packer reserves `--reserve-head 124` (2 full 31-arm local waves of 62 on `cascade-fast-22` / `cascade-32`, `--reserve-head 108` for 27-arm waves of 54 on `cascade-28-32k`, or `--reserve-head 28` for 7-arm waves of 14 on `cascade-8`) at the top and pulls from the **tail** (smallest items first, `available[reserve_head:][::-1]`).
 3. Excluded or non-uniform tracks (data-table audits, mixed-ISA code, doc-to-code reviews) go to dedicated mid/audit-tier shards with separate output prefixes (`verify_*_audit_*`, `exports/*-audit_*`).
 
 Always run a 1-second overlap assertion across the active local manifest AND every shard manifest before spawning workers across providers:
@@ -96,7 +96,7 @@ Call `orchestrator_capabilities` once per thread, verify every requested provide
   ```
 
 ### Example B: Mix providers by tier (mid/audit + cross-family escalation)
-- Audit shards -> mid/audit tier on chosen provider (e.g., `codex` `gpt-6.1-terra`, `claudeAgent` `claude-sonnet-5-5`, or `antigravity` `gemini-4-neon` with `thought_level: "medium"`):
+- Audit shards -> mid/audit tier on chosen provider (for example, `codex` `gpt-6.1-terra`, `claudeAgent` `claude-sonnet-5-5`, or `antigravity` `gemini-4-neon` with `thought_level: "medium"`):
   ```json
   {
     "title": "Audit shard 1 (mid/audit tier)",
@@ -138,5 +138,5 @@ Never trust any worker's self-reported pass without local re-verification:
 3. For passing items: collect verified `output_files` and deduplicate-append rows into the shared ledger.
 4. For failing items: with `--cleanup-failed`, delete partial output files and append the task JSON to `.local/cloud_hard_queue.jsonl` (deduplicating against already-passed IDs before any escalation pass).
 5. Refresh repo coverage totals and, with `--commit`, stage ONLY the shared ledger plus exact verified `output_files` (never `git add -A`).
-6. **Commit timing guard:** Before calling `--commit`, check the active local GPU wave's checkpoint count (`done=K/N`). Only commit while the local wave is safely mid-batch (e.g., `K <= N - 3`) or right after a local wave finishes (`0/N` on the next wave). If `K >= N - 2`, wait for the local wave's commit to finish first so `.git/index.lock` never races.
+6. **Commit timing guard:** Before calling `--commit`, check the active local GPU wave's checkpoint count (`done=K/N`). Only commit while the local wave is safely mid-batch (for example, `K <= N - 3`) or right after a local wave finishes (`0/N` on the next wave). If `K >= N - 2`, wait for the local wave's commit to finish first so `.git/index.lock` never races.
 7. **Daemon + async delegate heartbeat note:** When orchestrating a background local GPU daemon alongside async cloud delegates, any `schedule` timer with `TimerCondition: "any"` cancels early on incoming task completions, so re-arm a 10-minute heartbeat timer whenever checking status until both the local daemon and all cloud shards exit.

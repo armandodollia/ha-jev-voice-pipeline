@@ -11,8 +11,8 @@
 | RAM | 64 GB tested |
 | Disk | ~60 GB for `CodeAgent-v3-BF16-MTP.basalt`, ~82 GiB for `Swift-FN-IQ3_S.basalt`, plus 50 GB NVMe conversation cache. **Keep the packs on an SSD that stays cool** (see [Pack placement](#pack-placement-ssd-temperature)) |
 | Toolchain | Visual Studio 2022 C++ tools, CUDA 13 toolkit (no-admin redistributable tree works), CMake 3.24+, Ninja, Python 3.10+ with Basalt's `requirements.txt` |
-| Measured CodeAgent-v3 (0.7.3) | **~172 tok/s per stream** at 2 streams, ~107 at 4, ~65 at 8 (~520 aggregate). All experts on the GPU (13.8 GiB), KV capped at ~16.4 GiB. Loads in 16 to 45 s from a cool NVMe |
-| Measured Swift IQ3_S (256K) | **146 tok/s** decode near empty, **125.4 tok/s** at 256K context. Loads in 101 s from a cool NVMe (540 s from a throttling one) |
+| Measured CodeAgent-v3 (0.7.3) | **~172 tok/s per stream** at 2 streams, ~107 at 4, ~57 at 8, **820 tok/s decode / 643 E2E at 22 slots**. All experts on the GPU (13.8 GiB), KV capped at ~16.4 GiB. Loads in 16 to 45 s from a cool NVMe |
+| Measured Swift IQ3_S (256K / 2x 128K) | **146 tok/s** decode near empty, **125.4 tok/s** at 256K context, **94.5 tok/s** aggregate on `2x 128K` (`max-running: 2`). Loads in 101 s from a cool NVMe (540 s from a throttling one) |
 | API | OpenAI and Anthropic, `bin\basalt.exe serve --python <release>\.venv\Scripts\python.exe --config <json>`, host/port from the config's `server` block |
 
 ## Production build: 0.7.3 (`ada-home`)
@@ -23,7 +23,7 @@
 4. **BF16 attention K/V is served natively.** The CodeAgent-v3 GSQ-RCO pack keeps `attn_k`/`attn_v` at BF16. 0.7.3 reads them through its BF16 GEMV in decode and the BF16 product in prefill, so the older build's BF16 K/V patch is not needed.
 5. **Tool-call booleans come back as JSON booleans** (`"on": false`). The older build returned `"False"` strings.
 6. **Thinking-loop guard for repeated phrases** (commit `7997f6d11`). 0.7.3 only ended a thinking loop when one token repeated. The guard from the older build also ends a phrase of 2 to 32 tokens repeating back to back.
-7. **Reasoning effort:** the Qwen4 template knows `xhigh`, `high` and `low` (`off` disables thinking). The server default stays `low`; clients and the gateway send the level per request ([README > Reasoning effort by task](../../README.md#reasoning-effort-by-task)).
+7. **Reasoning effort:** the Qwen4 template knows `xhigh`, `high` and `low` (`off` disables thinking). The server default stays `low`, and clients and the gateway send the level per request ([README > Reasoning effort by task](../../README.md#reasoning-effort-by-task)).
 
 The `v0.5.7`-era work (1M recall, 6-slot `G=8` batching fix, tool-call repair, direct NVMe parking for 256K Swift) is described in [Earlier Basalt Ada builds](../BENCHMARKS.md#earlier-basalt-ada-builds-on-the-4090) and still applies to Swift.
 
@@ -55,7 +55,7 @@ When building for both Qwen4 and Swift Flash-Next, make sure your `-DBASALT_MODE
 
 Private-AI-US `Qwen4-35B-A3B-Abliterated-CodeAgent-v3-GSQ-RCO` (`IQ3_XXS`). It is already abliterated, so no control vector is needed. Convert the GGUF + mmproj into a `.basalt` pack with MTP weights (`CodeAgent-v3-BF16-MTP.basalt`, ~60 GB) and keep its `attn_k`/`attn_v` at BF16 (`--compat-bf16`). IQ3_XXS is the only quant of this fine-tune, and ISTA's GSQ-RCO IQ3_XXS scores 100.2% of BF16, so a bigger quant would not buy accuracy and would not fit.
 
-It replaced ThinkingCap and Swift 1.5 as the apex coding model after an isolated bench ([Benchmarks > CodeAgent-v3 on Basalt 0.7.3](../BENCHMARKS.md#codeagent-v3-on-basalt-073-december-2026)). Every Qwen4 alias points at this one pack through the single `home` entry.
+It replaced ThinkingCap as the default 35B coding model after an isolated bench ([Benchmarks > CodeAgent-v3 on Basalt 0.7.3](../BENCHMARKS.md#codeagent-v3-on-basalt-073-december-2026)). Every Qwen4 alias points at this one pack through the single `home` entry, while `gvs5h-auto` escalates hard coding and reasoning tasks (`needs_125b=true`) to Swift 1.5 125B (`xhigh`).
 
 ### On-demand: Swift 1.5 Flash-Next (`IQ3_S`)
 
@@ -69,66 +69,9 @@ IQ3_S has about 40% less error than IQ3_XXS (KLD 0.145 vs 0.240, from the model 
 
 ## 4. Basalt Config
 
-Start from [`basalt/basalt_home.example.json`](../../basalt/basalt_home.example.json), the production 0.7.3 profile: one CodeAgent-v3 `home` entry (`max-running: 22`, up to 1M per slot, `idle-unload: 1200`) plus the two on-demand Swift entries (`qwen3.8-flash-next`, `qwen3.8-flash-next-uncensored`, 256K, `idle-unload: 600`). [`basalt/qwen4-swift.example.json`](../../basalt/qwen4-swift.example.json) is a minimal 2-model setup.
+Start from [`basalt/basalt_home.example.json`](../../basalt/basalt_home.example.json), the production 0.7.3 profile: one CodeAgent-v3 `home` entry (`max-running: 22`, up to 1M per slot, `idle-unload: 1200`) plus the three on-demand Swift 1.5 125B entries (`qwen3.8-flash-next` 1x 256K, `qwen3.8-flash-next-uncensored` 1x 256K, and `qwen3.8-flash-next-2x128k` `max-running: 2` 2x 128K, `idle-unload: 600`). [`basalt/qwen4-swift.example.json`](../../basalt/qwen4-swift.example.json) is a minimal 2-model setup.
 
-The layout below is the older `v0.5.7` multi-alias form, kept for that build (`parallel` instead of `max-running`). `server.port` must match `cluster.localPorts.llm`, 8081 on an orchestrator:
-
-```json
-{
-  "version": 2,
-  "models": [
-    {
-      "resident-experts": true,
-      "vram-reserve-mib": 1536,
-      "model": "C:/Users/<you>/llm/basalt-models/ThinkingCap-Qwen4-35B-A3B-IQ4_XS-MTP.basalt",
-      "alias": "home",
-      "gpu": "0",
-      "max-context": 1048576,
-      "kv": "int8",
-      "vision": "dynamic",
-      "reasoning-effort": "low",
-      "spec": 8,
-      "mtp-window": 32768
-    },
-    {
-      "resident-experts": true,
-      "vram-reserve-mib": 1536,
-      "model": "C:/Users/<you>/llm/basalt-models/ThinkingCap-Qwen4-35B-A3B-IQ4_XS-MTP-swarm.basalt",
-      "alias": "qwen4-swarm",
-      "gpu": "0",
-      "max-context": 262144,
-      "parallel": 6,
-      "kv": "int8",
-      "vision": "dynamic",
-      "reasoning-effort": "low",
-      "spec": 8,
-      "mtp-window": 32768
-    },
-    {
-      "resident-experts": true,
-      "vram-reserve-mib": 800,
-      "expert-profile-save": "C:/Users/<you>/llm/basalt-models/swift-iq3s-learned.prof",
-      "conversation-cache-disk-mib": 51200,
-      "conversation-cache-dir": "C:/Users/<you>/llm/basalt-models/conv-cache",
-      "model": "C:/Users/<you>/llm/basalt-models/Swift-FN-IQ3_S.basalt",
-      "alias": "qwen3.8-flash-next",
-      "gpu": "0",
-      "kv": "int8",
-      "max-context": 131072,
-      "kv-resident": 32768,
-      "vision": "dynamic",
-      "reasoning-effort": "none"
-    }
-  ],
-  "server": {
-    "host": "127.0.0.1",
-    "port": 8081,
-    "allowed-host": ["*"]
-  }
-}
-```
-
-Replace the `<you>` paths. The learned expert profile (`expert-profile-save`) improves which Swift experts stay in VRAM over the first few sessions. Vision image reads take 1.1 s for the first image and 0.11 s after.
+Replace the `<you>` paths and keep `server.port` matched to `cluster.localPorts.llm` (`8081`). The learned expert profile (`expert-profile-save`) improves which Swift experts stay in VRAM over the first few sessions. Vision image reads take 1.1 s for the first image and 0.11 s after.
 
 ## 5. Point the Kit at It
 
@@ -151,7 +94,7 @@ In `config.json`:
 
 - Put `llm._exampleStrataTier` first in `llm.tiers`. Its `processMatch` already recognizes Basalt's processes, so the supervisor counts Basalt's VRAM as its own instead of treating it like a game.
 - Re-run `install.ps1` to register the `HomeLLM Strata` task for your user.
-- **Gateway aliases:** every Qwen4 name (`qwen4-35b-a3b`, `-swarm`, `-micro`, `-swarm-32k`, the legacy `-uncensored` names, `qwen4-cleanup` with `effort: "low"`) goes to Basalt model `home`. `qwen3.8-flash-next` goes to Swift and is only picked by `gvs5h-auto` when the prompt names Swift or 125B.
+- **Gateway aliases:** every Qwen4 name (`qwen4-35b-a3b`, `-swarm`, `-micro`, `-swarm-32k`, the legacy `-uncensored` names, `qwen4-cleanup` with `effort: "low"`) goes to Basalt model `home`. `qwen3.8-flash-next` (`1x 256K`) and `qwen3.8-flash-next-2x128k` (`2x 128K`) go to Swift 1.5 125B, which `gvs5h-auto` auto-escalates to when PS5 flags `needs_125b=true` plus hard coding or hard reasoning.
 - **Switching builds:** stop Basalt (supervisor override `none`), swap `strata-serve`'s release folder and the config's `max-running` / `parallel` key together (each build refuses the other's), then release the override.
 - **Switching back to Strata:** set `strata.engine` to `"strata"` and run `.\status.ps1 -Mode none` followed by `.\status.ps1 -Mode auto`. Both installs stay intact.
 

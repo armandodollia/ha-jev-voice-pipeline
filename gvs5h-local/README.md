@@ -10,8 +10,8 @@ See [`docs/SWARM_BENCHMARKS.md`](../docs/SWARM_BENCHMARKS.md) for the full 8-cam
 
 ## Live Gateway Models
 
-- **RTX 4090 (Basalt):** `qwen4-35b-a3b` (1M ctx, 2x 512K, cyber cvec), `qwen4-35b-a3b-swarm` (256K ctx, 6x, cyber cvec), `qwen4-35b-a3b-swarm-32k` (32K ctx, up to 22x `max-running`, cyber cvec), `qwen3.8-flash-next` (256K ctx, 125B, 1x, cyber cvec), `qwen3.8-flash-next-2x128k` (128K ctx, 125B, 2x, cyber cvec), plus `-uncensored` aliases and `qwen4-cleanup`.
-- **Apple M5 Pro (Splash, 15 GiB cap, `m5_max_lanes: 1`):** `qwen4-m5-pro` / `qwen4-m5-pro-1m` (1 lane x 1M ctx, ~117 tok/s, text + vision in `1m` profile).
+- **RTX 4090 (Basalt 0.7.3):** one unified `home` entry (`CodeAgent-v3-BF16-MTP`, `max-running: 22`, up to 1M ctx, already abliterated) serving `qwen4-35b-a3b`, `qwen4-35b-a3b-swarm`, `qwen4-35b-a3b-swarm-32k`, `qwen4-35b-a3b-micro`, and `qwen4-cleanup`, plus on-demand Swift 1.5 125B (`qwen3.8-flash-next` 1x 256K, `-uncensored`, and `qwen3.8-flash-next-2x128k` 2x 128K, cyber cvec).
+- **Apple M5 Pro (Splash 1.8.1, `15G` cap, `--kv-format nvfp4`, `m5_max_lanes: 1`):** `CodeAgent-v3` `IQ3_XXS` running `1m` (`1x 1M`, 116.7 tok/s peak, 93.8 live median) for every M5 name (`qwen4-m5-pro`, `-1m`, `-512k`, `-swarm`, `-micro`), governed by Splash's memory governor (`512x2` manual only via `:8096`).
 - **RTX 3080 (Strata, 4-mode auto-swap):** `qwen4-3080-256k` (256K ctx, 1x), `qwen4-3080` (64K ctx, 2x), `qwen4-3080-swarm` (32K ctx, 4x), `qwen4-3080-micro` (16K ctx, 8x).
 - **PS5 (`PS5LM` via HomeRouter):** `jev-decision` (4K ctx, `/v1/decision` router, board coach, test-board config/triage, and winner selection).
 

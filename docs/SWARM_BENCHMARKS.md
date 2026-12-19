@@ -23,19 +23,19 @@ We ran five coding suites totaling over 100 end-to-end runs to figure out when a
 
 ### Hardcore 10-way RFC shootout (Suite 4, 76 hidden assertions)
 
-Workers only saw a 2-case happy-path smoke script per task, then an immutable hidden suite graded four dense spec implementations: JSONPath RFC 9535 (20 tests), iCal RRULE RFC 5545 (18 tests), SQL three-valued logic (20 tests), and unified patch application (18 tests).
+Workers only saw a 2-case happy-path smoke script per task, then an immutable hidden suite graded four dense spec implementations: JSONPath RFC 9535 (20 tests), iCal RRULE RFC 5545 (18 tests), SQL three-valued logic (20 tests), and unified patch application (18 tests). Presets marked `(retired)` below were historical eval configurations removed when the roster was consolidated down to the 25 active presets in `gvs5h-local/presets.json`.
 
 | Preset | Setup | Pass | Wall Time | Comp. Tokens |
 |---|---|---:|---:|---:|
 | **`gvs5h-swift-swarm32k`** | Swift 1.5 125B (2-rd) + 5-peer 32K test swarm | **76/76 (100.0%)** | **37.2m** | **428.1K** |
-| `gvs5h-swift` | Swift 1.5 125B 4-round solo audit | 76/76 (100.0%) | 96.2m | 770.4K |
+| `gvs5h-swift` *(retired)* | Swift 1.5 125B 4-round solo audit | 76/76 (100.0%) | 96.2m | 770.4K |
 | `gvs5h-swift-board` | Swift 1.5 125B (2-rd) + 3-peer 64K test board | 74/76 (97.4%) | 41.7m | 404.4K |
-| `apex-board` | Swift 1.5 125B lead + 35B 64K peer board | 74/76 (97.4%) | 53.9m | 683.0K |
+| `apex-board` *(retired)* | Swift 1.5 125B lead + 35B 64K peer board | 74/76 (97.4%) | 53.9m | 683.0K |
 | `swift-solo` | Swift 1.5 125B solo (`xhigh`) | 73/76 (96.1%) | 21.3m | 192.4K |
 | `apex-multi` | Qwen4 35B GVS5H plan + ledger (fast) | 60/76 (78.9%) | 9.6m | 140.6K |
-| `gvs5h-qwen4` | Qwen4 35B 4-round solo audit | 60/76 (78.9%) | 49.1m | 819.2K |
-| `apex-swift` | 125B cascade with 35B fast race | 59/76 (77.6%) | 14.4m | 244.0K |
-| `home-board` | Qwen4 35B 4-peer board | 52/76 (68.4%) | 27.1m | 676.5K |
+| `gvs5h-qwen4` *(retired)* | Qwen4 35B 4-round solo audit | 60/76 (78.9%) | 49.1m | 819.2K |
+| `apex-swift` *(retired)* | 125B cascade with 35B fast race | 59/76 (77.6%) | 14.4m | 244.0K |
+| `home-board` *(retired)* | Qwen4 35B 4-peer board | 52/76 (68.4%) | 27.1m | 676.5K |
 | `home-race` | Qwen4 35B parallel race baseline | 45/76 (59.2%) | 13.4m | 311.5K |
 
 Two things stood out right away. First, Qwen4 35B hit a hard accuracy ceiling at 78.9% (60/76) even when we gave it 49 minutes and 819K tokens of self-auditing. Second, putting a fast 35B race in front of Swift 1.5 (`apex-swift`) hurt accuracy because the 35B workers passed the tiny smoke test early and returned a 77.6% solution before 125B ever ran. Keeping Swift 1.5 as the sole coder and letting the 35B swarm write adversarial edge-case tests on the shared board (`gvs5h-swift-swarm32k`) got the same 76/76 as 4-round solo auditing in 37.2 minutes instead of 96.2 minutes.
@@ -48,7 +48,7 @@ To push past single-file tasks, Suite 5 added a 15-file, 70K-token multi-tenant 
 |---|---:|---:|---:|---:|---:|---:|
 | **`swift-solo`** | 20/20 | 20/20 | 20/20 | **60/60 (100%)** | **12.8m** | **257.1K** |
 | **`gvs5h-swift-swarm32k`** | 20/20 | 20/20 | 20/20 | **60/60 (100%)** | 25.6m | 634.0K |
-| `gvs5h-swift` | 20/20 | 19/20 | 20/20 | 59/60 (98.3%) | 73.5m | 857.7K |
+| `gvs5h-swift` *(retired)* | 20/20 | 19/20 | 20/20 | 59/60 (98.3%) | 73.5m | 857.7K |
 | `gvs5h-qwen4-256k-board` | 20/20 | 14/20 | 20/20 | 54/60 (90.0%) | 17.7m | 730.0K |
 | `swift-2x128k-board` (pre-fix) | 20/20 | 10/20 | 15/20 | 45/60 (75.0%) | 46.0m | 1,061.0K |
 

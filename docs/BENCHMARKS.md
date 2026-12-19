@@ -16,8 +16,8 @@ Recorded runs for this voice pipeline and its local model stack. Voice accuracy 
 | M5 Pro node | Apple M5 Pro 24 GiB, **Splash 1.8.1** + DFlash2 | `CodeAgent-v3` `IQ3_XXS` (`1m` default / `512x2`, **15G cap**, `nvfp4`) | 116.7 tok/s on `1m` (`nvfp4` 93.8 live vs `int8` 85.5), 103 to 109 tok/s total at 1 to 4 streams on `512x2`, 260K prefill in 130 s then 77 tok/s | [Apple Silicon M5 Pro](#apple-silicon-m5-pro-splash-181-24-gib-unified-ram) |
 | 3080 4-profile Strata worker | RTX 3080 10 GiB, **Strata 0.1.75.2** + DFlash2 | `CodeAgent-v3-Qwen4-35B-A3B-IQ3_XXS` (`1x 256K` / `2x 64K` / `4x 32K` / `8x 16K`) | Auto-swaps in ~12.6 s, `8x 16K` stock micro hits **167 tok/s** aggregate (**3.19 GiB** expert cache) | [Swarm benchmarks](SWARM_BENCHMARKS.md) |
 | PS5 dedicated HA decisions | PlayStation 5, **PS5LM** (`decision_seqs=64`) | `Gemma 4 E4B QAT UD-Q4_K_XL` (tuned) | **143/143** HA voice eval pass, **341 ms** median, 0 fallback actions, 18/18 hard coding, 17/18 `tool_mode` | [Live decision route](#live-decision-route) |
-| Control-plane voice (STT + TTS) | Steam Deck (Linux), Wyoming Whisper + Piper | `faster-whisper` + `piper` | **715 ms** E2E voice pipeline latency, always-on independent of gaming PCs | [20-Arm Cluster & High-Concurrency Tiers](#4-20-arm-cluster-ps5-decisions-and-control-plane-voice) |
-| 3-machine 4-tier cascade | 4090 + M5 Pro + 3080 + Gemini 4 Neon | `qwen4-swarm` + `qwen4-m5-pro` + `gemma-3080` + `jev` | 38.0 s safe / 130.2 s YOLO+Test (-66% cloud tok), real app 10/10 (-89.5%) | [Multi-Tier Swarm Cascades](#3-multi-tier-swarm-cascades-synthetic-jobcraft-spa--real-app-mapping) |
+| Control-plane voice (STT + TTS) | Steam Deck (Linux), Wyoming Whisper + Piper | `faster-whisper` + `piper` | **715 ms** E2E voice pipeline latency, always-on independent of gaming PCs | [Historical 20-Arm Milestone & Voice](#4-historical-20-arm-milestone-ps5-decisions-and-control-plane-voice) |
+| 3-machine 4-tier cascade (historical) | 4090 + M5 Pro + 3080 + Gemini 4 Neon | `qwen4-swarm` + `qwen4-m5-pro` + legacy `gemma-3080` + `jev` | 38.0 s safe / 130.2 s YOLO+Test (-66% cloud tok), real app 10/10 (-89.5%) | [Multi-Tier Swarm Cascades](#3-multi-tier-swarm-cascades-synthetic-jobcraft-spa--real-app-mapping) |
 
 ![GVS5H 4-Machine Local Cluster Complete Benchmark Report](assets/gvs5h-complete-cluster-benchmarks.png)
 
@@ -439,23 +439,23 @@ An initial 4-way `Qwen4-35B-A3B` candidate shootout ran on the M5 Pro MacBook Pr
 | `ThinkingCap-Qwen4-35B-A3B:IQ4_XS` (30.0 GiB) | 36% | 83.8/s | 82.0/s | 86.8/s | 2,256/s | Pass (88/s) | Truncated (hit 900) | 2/2 (51/s) | Pass (669 tok) | 5/5 |
 | `mlx-community/Qwen4-35B-A3B-3bit` Affine (23.5 GiB) | 57% | 110.9/s | 87.7/s | 112.9/s | 2,434/s | Fail (wrong risk) | 0 content (hit 900) | 0/2 | Pass (760 tok) | 5/5 |
 
-### Production Upgrade: `ShortThink-CodeAgent-GSQ-RCO` + 4-Profile Ladder (`13G` Cap)
+### Historical 4-Profile Ladder Sweep (`ShortThink-CodeAgent-GSQ-RCO`, `13G` Cap)
 
-Production upgraded to **Splash `1.8.1`** running **`Private-AI-US/Qwen4-35B-A3B-Abliterated-ShortThink-CodeAgent-GSQ-RCO-GGUF`** (`--max-memory 13G`, `--kv-format nvfp4`, `--idle-release 10m`, `--offline`, LaunchAgent `ThrottleInterval=2`) with reasoning-effort (`medium` -> `low`) and `thinking_token_budget` fixes in both `gateway.py` and `gvs5h-local`. Thinking dropped to 64 to 78 chars on coding tasks and 172 chars on ARM32 security audits (zero refusals), tool turns ran at **93 to 117.5 tok/s**, and `run_python` flipped from +6% ptok / +51% ctok (stock Qwen4) to **-30.0% ptok / -17.8% ctok** vs `standard`.
+Before standardizing on `CodeAgent-v3` with a `15G` cap and single-lane `1m` (`m5_max_lanes: 1`), we tested **Splash `1.8.1`** running **`Private-AI-US/Qwen4-35B-A3B-Abliterated-ShortThink-CodeAgent-GSQ-RCO-GGUF`** (`--max-memory 13G`, `--kv-format nvfp4`, `--idle-release 10m`, `--offline`, LaunchAgent `ThrottleInterval=2`) with reasoning-effort (`medium` -> `low`) and `thinking_token_budget` fixes in both `gateway.py` and `gvs5h-local`. Thinking dropped to 64 to 78 chars on coding tasks and 172 chars on ARM32 security audits (zero refusals), tool turns ran at **93 to 117.5 tok/s**, and `run_python` flipped from +6% ptok / +51% ctok (stock Qwen4) to **-30.0% ptok / -17.8% ctok** vs `standard`.
 
-Live 6-task wave concurrency sweep under `--max-memory 13G`:
+Historical 6-task wave concurrency sweep under `--max-memory 13G`:
 
 | Profile / Config | Slots x context | Vision | Routed experts | Resident KV | Swap s | 6-task wave wall / agg tok/s | Status |
 |---|---|---|---:|---:|---:|---|---|
-| **`1m`** (`qwen4-m5-pro-1m`) | `1x 1,048,576` (`auto`) | **ON** (902 MiB) | 33% | 294,897 (spills to 1M) | 4.66 s | 1.32 s PNG vision test | Active top tier |
-| **`256k`** (`qwen4-m5-pro`) | `2x 262,144` | OFF | **43%** | 172,017 | 4.55 s | 93 to 117.5 tok/s tool turns | Active default |
-| **`swarm`** (`qwen4-m5-pro-swarm`) | `4x 65,536` | OFF | **43%** | 147,441 | 7.14 s | **20.14 s / 91.5 tok/s** (warm) | **Active swarm default** |
-| **`micro`** (`qwen4-m5-pro-micro`) | `5x 32,768` (`--ple-memory 256M --expert-memory 4900M`) | OFF | 39 to 42% | **286,720** (0 spill) | 5.68 s | 18.54 to 23.69 s / 77.3 to 87.9 tok/s | Active standalone (`mbp-micro`) |
+| **`1m`** (`qwen4-m5-pro-1m`) | `1x 1,048,576` (`auto`) | **ON** (902 MiB) | 33% | 294,897 (spills to 1M) | 4.66 s | 1.32 s PNG vision test | Active production profile (now `15G` cap, `CodeAgent-v3`) |
+| `256k` (`qwen4-m5-pro`) | `2x 262,144` | OFF | 43% | 172,017 | 4.55 s | 93 to 117.5 tok/s tool turns | Historical (superseded by `1m`) |
+| `swarm` (`qwen4-m5-pro-swarm`) | `4x 65,536` | OFF | 43% | 147,441 | 7.14 s | 20.14 s / 91.5 tok/s (warm) | Historical (superseded by `1m`) |
+| `micro` (`qwen4-m5-pro-micro`) | `5x 32,768` (`--ple-memory 256M --expert-memory 4900M`) | OFF | 39 to 42% | 286,720 (0 spill) | 5.68 s | 18.54 to 23.69 s / 77.3 to 87.9 tok/s | Historical (legacy `mbp-micro`, retired) |
 | `6x 16K` (tested) | `6x 16,384` | OFF | 35% | resident | - | 26.83 s / 74.2 tok/s | Rejected (expert eviction) |
 | `7x 16K` (tested) | `7x 16,384` | OFF | 33% | resident | - | 33.90 s / 59.5 tok/s | Rejected (expert eviction) |
 | `6x 32K` (tested) | `6x 32,768` | OFF | 38% | resident | - | 44.43 s / 42.1 tok/s | Rejected (slot contention) |
 
-See [splash.md](engines/splash.md) for setup, scripts, and offline direct-local Splash mode.
+Current production runs `CodeAgent-v3` (`15G` cap, `--kv-format nvfp4`, `1m` for every M5 model name, **116.7 tok/s** peak / **93.8 tok/s** live median, `m5_max_lanes: 1`, `512x2` manual only via `:8096`). See [Swarm Benchmarks](SWARM_BENCHMARKS.md#apple-m5-pro-splash-181-scaling-and-kv-format) and [splash.md](engines/splash.md).
 
 ## Multi-Machine Swarm & 6-Slot 4090 Batching
 
@@ -496,9 +496,9 @@ Real multi-page web app mapping progression (YOLO + Test mode):
 | Run 2 | Gemini 4 Neon + Dual-Qwen4 (`qwen4-35b-a3b` 4090 + `qwen4-m5-pro`, x4) + `jev-decision` | 895.1 | 63 | 56 | 9 (112) | 6/10 | 17 / 176,216 |
 | **Run 3** | **4-Tier Cascade (x6):** Gemini 4 Neon + `qwen4-35b-a3b-swarm` (4090) + `qwen4-m5-pro` + `gemma-3080` + `jev-decision` | **578.3** | **77** | **70** | **9 (99)** | **10/10 (100%)** | **3 / 18,541 (-89.5%)** |
 
-### 4. 20-Arm Cluster, PS5 Decisions, and Control-Plane Voice
+### 4. Historical 20-Arm Milestone, PS5 Decisions, and Control-Plane Voice
 
-Upgrading the stack to an always-on Linux/Steam Deck control plane, dedicated PS5 `PS5LM` decision node, Splash `1.8.1` (`13G` 4-profile `ShortThink-CodeAgent`), and RTX 3080 Strata `0.1.75.2` (3-profile) unlocked 20 concurrent local Qwen4 arms (`cascade-20` / `swarm-20`) alongside 16-arm 32K/64K (`cascade-16`) and 8-arm 256K (`cascade-8`) autoscaling:
+Earlier milestone moving the stack to an always-on Linux/Steam Deck control plane, dedicated PS5 `PS5LM` decision node, Splash `1.8.1` (`13G` 4-profile `ShortThink-CodeAgent`), and RTX 3080 Strata `0.1.75.2` (originally 3-profile) verified 20 concurrent local Qwen4 arms (legacy presets `cascade-20` / `swarm-20` and `cascade-16`, later superseded by the 31-arm `cascade-fast-22` / `cascade-32` and 27-arm `cascade-28-32k` presets after the Dec 2026 4090 slot sweep above):
 
 | Component / Profile | Machine & Engine | Verified Measurement |
 | --- | --- | --- |

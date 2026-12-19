@@ -80,10 +80,10 @@ Start from [`basalt/basalt_blackwell.example.json`](../../basalt/basalt_blackwel
 
 ## Gaming
 
-The supervisor unloads Basalt when a game or Apollo/Sunshine stream starts and reloads it afterward ([README > Gaming and Unloading](../../README.md#gaming-and-unloading)). Per-model `idle-unload` (`1200 s` on `home*`, `600 s` on swarm and 125B profiles) is also supported and enabled in [`basalt/basalt_home.example.json`](../../basalt/basalt_home.example.json) so idle GPUs spin down automatically without waiting for a tier switch.
+The supervisor unloads Basalt when a game or Apollo/Sunshine stream starts and reloads it afterward ([README > Gaming and Unloading](../../README.md#gaming-and-unloading)). Per-model `idle-unload` (`1200 s` on `home`, `600 s` on 125B profiles) is also supported and enabled in [`basalt/basalt_home.example.json`](../../basalt/basalt_home.example.json) so idle GPUs spin down automatically without waiting for a tier switch.
 
 ## Caveats
 
 - Blackwell only upstream (sm_120 kernels). RTX 40 cards need [basalt_ada](basalt-ada.md).
 - Windows limits (from Basalt's `docs/platforms.md`): a display-attached GPU can hit the driver TDR timeout (raise `TdrDelay`), large pages require "Lock pages in memory", `idle-sleep` is Linux-only, and greedy output can vary slightly on a display GPU.
-- No `/v1/decision`: keep Jev decisions on a worker ([README > Jev decisions on a worker](../../README.md#jev-decisions-on-a-worker)).
+- No `/v1/decision`: keep Jev decisions on the PS5 or a worker ([README > Jev decisions on PS5 or a worker](../../README.md#jev-decisions-on-ps5-or-a-worker)).

@@ -4,7 +4,7 @@
 
 ![GVS5H Complete Benchmark Campaign](../../docs/assets/gvs5h-swarm-board-benchmarks.png)
 
-This folder contains the runnable benchmark suites used to evaluate GVS5H orchestration modes (`home-race`, `home-board`, `apex-multi`, `apex-swift`, `gvs5h-qwen4`, `swift-solo`, `apex-board`, `gvs5h-swift-board`, `gvs5h-swift`, `gvs5h-swift-swarm32k`, `swift-2x128k-board`, and `gvs5h-qwen4-256k-board`) across the local 4-machine cluster (RTX 4090, Apple M5 Pro, RTX 3080, PS5 `jev-decision`).
+This folder contains the runnable benchmark suites used to evaluate GVS5H orchestration modes across the local 4-machine cluster (RTX 4090, Apple M5 Pro, RTX 3080, PS5 `jev-decision`). Active production presets tested here are `home-race`, `apex-multi`, `gvs5h-qwen4-256k-board`, `swift-solo`, `gvs5h-swift-board`, `gvs5h-swift-swarm32k`, and `swift-2x128k-board`. Presets marked `(retired)` in the historical tables below (`home-board`, `apex-swift`, `gvs5h-qwen4`, `apex-board`, `gvs5h-swift`) were superseded by those winners and removed from `gvs5h-local/presets.json`.
 
 ## Suites
 
@@ -33,7 +33,7 @@ This folder contains the runnable benchmark suites used to evaluate GVS5H orches
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
 | **`swift-solo`** | **Swift 1.5 125B solo (`xhigh`)** | **20/20** | **20/20** | **20/20** | **60/60 (100%)** | 0/20 | 60/80 | **28.2m** | **257.1K** |
 | **`gvs5h-swift-swarm32k`** | **Swift 1.5 GVS5H (2-rd) + PS5 5-peer 32K test swarm** | **20/20** | **20/20** | **20/20** | **60/60 (100%)** | 0/20 | 60/80 | 56.4m | 634.0K |
-| `gvs5h-swift` | Swift 1.5 faithful GVS5H (4-rd solo audit) | 20/20 | 19/20 | 20/20 | 59/60 (98.3%) | 0/20 | 59/80 | 109.6m | 857.7K |
+| `gvs5h-swift` *(retired)* | Swift 1.5 faithful GVS5H (4-rd solo audit) | 20/20 | 19/20 | 20/20 | 59/60 (98.3%) | 0/20 | 59/80 | 109.6m | 857.7K |
 | `gvs5h-qwen4-256k-board` | All-Qwen4 35B GVS5H + >=256K 3-peer test board | 20/20 | 14/20 | 20/20 | 54/60 (90.0%) | 0/20 | 54/80 | 34.8m | 730.0K |
 | `swift-2x128k-board` | 2x Swift 1.5 128K + M5 Pro 1M + 3080 256K board | 20/20 | 10/20 | 15/20 | 45/60 (75.0%) | 20/20* | 65/80 | 72.9m | 1061.0K |
 
@@ -44,14 +44,14 @@ This folder contains the runnable benchmark suites used to evaluate GVS5H orches
 | Preset | Model / Mode | jsonpath (20) | rrule (18) | sql_3vl (20) | patch (18) | Total (76) | Time | Comp. Tokens |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
 | `home-race` | Qwen4 35B parallel race | 6/20 | 16/18 | 8/20 | 15/18 | 45/76 (59.2%) | 13.4m | 311.5K |
-| `home-board` | Qwen4 35B 4-peer board | 7/20 | 16/18 | 16/20 | 13/18 | 52/76 (68.4%) | 27.1m | 676.5K |
-| `apex-swift` | Swift 1.5 cascade (35B fast race) | 7/20 | 17/18 | 19/20 | 16/18 | 59/76 (77.6%) | 14.4m | 244.0K |
+| `home-board` *(retired)* | Qwen4 35B 4-peer board | 7/20 | 16/18 | 16/20 | 13/18 | 52/76 (68.4%) | 27.1m | 676.5K |
+| `apex-swift` *(retired)* | Swift 1.5 cascade (35B fast race) | 7/20 | 17/18 | 19/20 | 16/18 | 59/76 (77.6%) | 14.4m | 244.0K |
 | `apex-multi` | Qwen4 35B GVS5H plan + ledger (fast) | 14/20 | 17/18 | 15/20 | 14/18 | 60/76 (78.9%) | 9.6m | 140.6K |
-| `gvs5h-qwen4` | Qwen4 35B faithful GVS5H (4-rd audit) | 8/20 | 16/18 | 19/20 | 17/18 | 60/76 (78.9%) | 49.1m | 819.2K |
+| `gvs5h-qwen4` *(retired)* | Qwen4 35B faithful GVS5H (4-rd audit) | 8/20 | 16/18 | 19/20 | 17/18 | 60/76 (78.9%) | 49.1m | 819.2K |
 | `swift-solo` | Swift 1.5 125B solo (`xhigh`) | 18/20 | 18/18 | 19/20 | 18/18 | 73/76 (96.1%) | 21.3m | 192.4K |
-| `apex-board` | Swift 1.5 lead + 35B 64K peer board | 18/20 | 18/18 | 20/20 | 18/18 | 74/76 (97.4%) | 53.9m | 683.0K |
+| `apex-board` *(retired)* | Swift 1.5 lead + 35B 64K peer board | 18/20 | 18/18 | 20/20 | 18/18 | 74/76 (97.4%) | 53.9m | 683.0K |
 | `gvs5h-swift-board` | Swift 1.5 GVS5H (2-rd) + 3-peer 64K test board | 18/20 | 18/18 | 20/20 | 18/18 | 74/76 (97.4%) | 41.7m | 404.4K |
-| `gvs5h-swift` | Swift 1.5 faithful GVS5H (4-rd solo audit) | 20/20 | 18/18 | 20/20 | 18/18 | 76/76 (100.0%) | 96.2m | 770.4K |
+| `gvs5h-swift` *(retired)* | Swift 1.5 faithful GVS5H (4-rd solo audit) | 20/20 | 18/18 | 20/20 | 18/18 | 76/76 (100.0%) | 96.2m | 770.4K |
 | **`gvs5h-swift-swarm32k`** | **Swift 1.5 GVS5H (2-rd) + PS5 5-peer 32K test swarm** | **20/20** | **18/18** | **20/20** | **18/18** | **76/76 (100.0%)** | **37.2m** | **428.1K** |
 
 ## Running

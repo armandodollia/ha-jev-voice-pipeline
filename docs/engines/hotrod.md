@@ -90,4 +90,4 @@ HotRod does not support native Windows. Two untested paths exist:
 - Serves one request at a time (concurrent requests queue).
 - The first turn of a chat waits on SSD reads, while follow-ups reuse warm experts.
 - Learned files in `data/` are machine-specific (delete all but `predictor-<id>.bin` when moving an install).
-- No `/v1/decision`: keep Jev decisions on a worker ([README > Jev decisions on a worker](../../README.md#jev-decisions-on-a-worker)).
+- No `/v1/decision`: keep Jev decisions on the PS5 or a worker ([README > Jev decisions on PS5 or a worker](../../README.md#jev-decisions-on-ps5-or-a-worker)).

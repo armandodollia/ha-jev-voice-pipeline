@@ -6,11 +6,13 @@ Live runs comparing three `gvs5h-local` worker execution modes on Qwen4 35B-A3B.
 
 ## Overview and architecture
 
-| Machine | Engine | Model |
+| Machine | Engine | Model (at benchmark time) |
 |---|---|---|
 | RTX 4090 | Basalt | `ThinkingCap-Qwen4-35B-A3B` IQ4_XS + MTP |
 | RTX 3080 | Strata | `ThinkingCap-Qwen4-35B-A3B` IQ3_XXS + DFlash2 |
 | Apple M5 Pro | Splash `1.8.1` | Initially stock Qwen4 35B-A3B (Suite A/C baseline), upgraded to `ShortThink-CodeAgent-GSQ-RCO-GGUF` (follow-up below) |
+
+These historical runs were recorded before the cluster standardized on `CodeAgent-v3` across all three Qwen4 nodes. The resulting `auto` routing rules below remain active in production.
 
 | Mode | Setting | What the worker gets |
 |---|---|---|

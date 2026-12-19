@@ -62,10 +62,10 @@ flowchart LR
 | **Model gateway** (`scripts/gateway.py`) | Authenticated OpenAI endpoint with virtual `gvs5h-auto` PS5 smart router, `gvs5h-daily` zero-125B-swap router, 4-profile `Strata3080Coordinator`, `SplashM5Coordinator`, shared `/v1/gvs5h/presets`, Splash reasoning-effort/budget fixes, Desktop `:8089/status` polling, `/v1/audio/*` proxy, gaming hold queue, HA cache re-warm, and 4-node `/monitor/state` | 8090 (`tsdproxy` HTTPS 443) |
 | **Router & decision profile** (`scripts/router.py`, `scripts/decision_profile.py`) | Owns public LLM/decision/Wyoming ports, routes `/v1/decision` to PS5 first (4090 fallback), applies tuned E4B voice profile and transcript normalizer, exposes `/stats`, and sends Wake-on-LAN | 8079 (control), 8082 (decision), 8088 (LLM), 18182 (decision profile) |
 | **Monitoring PWA** (`monitor/`) | Dockerized live 4-node telemetry dashboard, SQLite usage history, responsive wide/foldable layout, and debounced Web Push alerts | 8080 (`tsdproxy` HTTPS 443) |
-| **Big-model engines** (`basalt_ada`, Strata, Splash) | Serve Qwen4 35B-A3B (`2x 512K/1M`, `6x 256K`, `8x 32K`, `8x 16K`, `4x 32K`, `2x 64K`) and Swift Flash-Next 125B (`256K`) | 8081 (4090), 8080 (3080), 8095/8096 (M5 Pro) |
+| **Big-model engines** (`basalt_ada`, Strata, Splash) | Serve Qwen4 35B-A3B (`22` unified slots up to 1M on 4090, `1x 1M` on M5 Pro, `1x 256K` / `2x 64K` / `4x 32K` / `8x 16K` on 3080) and Swift 1.5 125B (`1x 256K`, `2x 128K`) | 8081 (4090), 8080 (3080), 8095/8096 (M5 Pro) |
 | **VRAM & game supervisors** (`scripts/homellm.ps1`, `scripts/status-server.py`, `engines/strata-3080/game-watch-3080.ps1`) | Unload models immediately on game/stream start, guard against idle-unload/swap counter straddles, and serve `:8089/status` to the control plane | 8089 |
 | **Voice & watch relays** (`scripts/stt_http.py`, `scripts/speech_api.py`, `scripts/ha_relay.py`, `scripts/rebble_asr_server.py`) | Wyoming Whisper/Piper on control plane, OpenAI `/v1/audio/*`, Wristotle Assist relay, and Rebble-ASR Speex dictation server for Pebble | 10300 (STT), 10200 (TTS), 10310 (HTTP audio), 10320 (HA relay, HTTPS 8443), 10330 (Rebble ASR, HTTPS 8447) |
-| **GVS5H local orchestrator & skills** (`gvs5h-local/`, `skills/`) | Multi-machine solver (MCP + CLI + native T3 Code ACP), 32/28/8-arm context autoscaling, COW worker sandboxes with `run_python` programmatic tool-calling, instant cancel/steering, PS5 `tooling_domain` and `tool_mode` routing, and 5 reusable agent skills | stdio (MCP / ACP) |
+| **GVS5H local orchestrator & skills** (`gvs5h-local/`, `skills/`) | Multi-machine solver (MCP + CLI + native T3 Code ACP), 31/27/7-arm context autoscaling, COW worker sandboxes with `run_python` programmatic tool-calling, instant cancel/steering, PS5 `tooling_domain` and `tool_mode` routing, and 5 reusable agent skills | stdio (MCP / ACP) |
 
 ---
 
@@ -77,7 +77,7 @@ Pick the big-model engine that matches your hardware and OS, then follow its ded
 |---|---|---|---|---|---|---|
 | **RTX 40 (sm_89), 24 GB** | 64 GB | [**basalt_ada**](docs/engines/basalt-ada.md) (our 4090 default, `v0.7.3`) | **172 tok/s** per stream x2, ~107 x4, ~57 x8 (CodeAgent-v3 BF16-MTP), **125.4 tok/s** Swift 125B 256K (measured on 0.5.7) (*ours*, RTX 4090) | **1M** per slot (`22` slots, shared KV capped at ~16 GiB), **256K** (125B) | Windows (tested), Linux untested | `strata.engine = "basalt"`, tested |
 | **Apple Silicon (24 GB+ unified)** | 24 GB+ unified | [**Splash 1.8.1**](docs/engines/splash.md) (our M5 Pro node, Homebrew) | **103 to 109 tok/s** total at 1 to 4 streams on `512x2`, **116.7 tok/s** on `1m`, 260K-token prefill in 130 s (*ours*, M5 Pro 20-core) | **1M** x1 (`1m`, default) / **512K** x2 (`512x2`), `15G` cap, `nvfp4` KV | macOS 26+ (arm64) | External backend via `gateway.py` (`qwen4-m5-pro*`) + offline direct local fallback, tested |
-| **RTX 3080 10 GB / multi-GPU** | 32 GB+ | [**Strata 0.1.75.2**](docs/engines/strata.md) (our 3080 worker + prebuilt default) | 3-profile Qwen4 `IQ3_XXS` + DFlash2 (`8x 16K` **3.19 GiB** expert cache, ~12.6 s auto-swap), 105-140 tok/s Swift on 4090 (*ours*) | **64K** (`2x`), **32K** (`4x`), **16K** (`8x`) on 3080 | Windows, Linux, macOS | `engines/strata-3080/` + `strata.engine = "strata"`, tested |
+| **RTX 3080 10 GB / multi-GPU** | 32 GB+ | [**Strata 0.1.75.2**](docs/engines/strata.md) (our 3080 worker + prebuilt default) | 4-profile `CodeAgent-v3` `IQ3_XXS` + DFlash2 (`8x 16K` **3.19 GiB** expert cache, **167 tok/s** agg, ~12.6 s auto-swap), 105-140 tok/s Swift on 4090 (*ours*) | **256K** (`1x`), **64K** (`2x`), **32K** (`4x`), **16K** (`8x`) on 3080 | Windows, Linux, macOS | `engines/strata-3080/` + `strata.engine = "strata"`, tested |
 | **RTX 50 / Blackwell (sm_120)** | ~64 GB+ for experts | [**Basalt**](docs/engines/basalt.md) (prebuilt or source) | IQ3_S 137-187 tok/s on RTX 5060 Ti / 5080 16 GB, ~375 on RTX 5090 (*their hardware*, Basalt community) | 262K | Windows, Linux | `strata.engine = "basalt"`, **untested** (no Blackwell card here) |
 | **<= 12-16 GB VRAM or < 64 GB RAM** | 30 GB+ and ~137 GB free NVMe | [**Strata-HotRod**](docs/engines/hotrod.md) (3-tier VRAM/RAM/NVMe) | IQ3_S 50-70 tok/s short, 34-45 tok/s long (*their hardware*, RTX 3060 12 GB, 30 GB RAM) | 131K (262K fits) | **Linux only** | External backend via `gateway.py` (`hotrod`), **untested** |
 
@@ -105,7 +105,7 @@ The supervisor polls per-process GPU memory from Windows performance counters ev
 
 - **No model loads while a game or stream runs (`llm.noLoadsDuringActivity: true`):** loading a model mid-game on an RTX 4090 caused Windows GPU driver resets (TDR) 9 to 16 s into the load. While a game or Apollo/Sunshine stream is active, the supervisor only unloads. Smaller fallback loads, upgrades, and crash restarts wait until the game ends. Outside games, a downgrade unloads immediately and waits `llm.downgradeLoadDelaySec` (60 s) before loading the smaller tier.
 - **Game-start drop (`llm.activityMaxTier`):** many games size their texture pool from free VRAM at launch. The moment a game or stream starts, the supervisor drops straight to `activityMaxTier` (default `small`) and polls every `llm.activityPollSec` (2 s). With `noLoadsDuringActivity` enabled, the active model unloads immediately (measured: Strata 23.7 GB -> 0.95 GB in 6 s, Basalt gone within 12 s) and nothing loads until the game closes.
-- **What happens to requests mid-game:** Home Assistant voice and decisions continue on the RTX 3080 worker through `router.py`. Through `gateway.py`, short non-tool chats fall back to Gemma on the 3080, agent/tool requests for the 4090 wait cleanly in the hold queue (`whenDown: "hold"`), and `qwen4-m5-pro` on the MacBook Pro keeps serving normally. If the worker's Whisper disappears mid-game, local Whisper (~1.4 GB) starts on the 4090 so voice keeps working.
+- **What happens to requests mid-game:** Home Assistant voice and decisions stay online on the Linux control plane and PS5 (`PS5LM`) through `router.py`. Through `gateway.py`, prompts up to ~60K tokens fall back to `qwen4-3080` on the RTX 3080 (or `qwen4-m5-pro` on the MacBook Pro), and larger requests for the 4090 wait cleanly in the hold queue (`whenDown: "hold"`). On a single-PC or two-PC Windows setup without a dedicated control plane, the worker's Whisper and decision server take over instead.
 
 ### Long GPU Jobs
 
@@ -437,7 +437,7 @@ Press dictation on the watch and say *"Home assistant, turn on the kitchen light
 
 ### Router and Worker Takeover
 
-In a multi-PC setup, the 4090 desktop runs as the **orchestrator** with `scripts/router.py` (`HomeRouter` task) owning the public ports (LLM `8080`, Jev decisions `8082`, Whisper `10300`, Piper `10200`). Its own local services move to `cluster.localPorts` (`127.0.0.1:8081`, `10301`, `10201`). Clients keep talking to the orchestrator and never notice backend transitions.
+On a two-PC Windows setup (before moving routing and voice to the always-on Linux control plane below), the 4090 desktop runs as the **orchestrator** with `scripts/router.py` (`HomeRouter` task) owning the public ports (LLM `8080`, Jev decisions `8082`, Whisper `10300`, Piper `10200`). Its own local services move to `cluster.localPorts` (`127.0.0.1:8081`, `10301`, `10201`). Clients keep talking to the orchestrator and never notice backend transitions.
 
 - **Routing rules:** while a game or stream runs on the 4090 (or during a local model swap plus a 30 s grace window), traffic shifts to a healthy worker. Kinds in `cluster.preferWorkers` (for example `["decision", "stt", "tts"]`) always route to the worker first so the 4090 keeps 100% of its VRAM for Basalt. If no backend is ready yet, new connections wait up to `cluster.waitForBackendSec` (30 s) rather than failing immediately.
 - **Router concurrency and cancellation hardening:** `router.py` enables `TCP_NODELAY` on both client and backend sockets, listens with `backlog=256`, and relays bidirectional streams with `asyncio.wait(..., return_when=asyncio.FIRST_COMPLETED)` so the peer task cancels and both sockets close immediately when either side disconnects.
@@ -481,12 +481,12 @@ Before gaming on the PS5, pause it so the game isn't killed: `ps5lm-watch pause 
 On the RTX 4090 desktop (24 GB VRAM, 64 GB RAM), the top external tier (`strata.engine = "basalt"`) launches `armandodollia/basalt_ada` `0.7.3` (branch `ada-home`) via `scripts/strata-serve.ps1` with that release's `.venv` python, using [`basalt/basalt_home.example.json`](basalt/basalt_home.example.json):
 
 - **One entry for every Qwen4 name (`home`):** `CodeAgent-v3-BF16-MTP.basalt` (Private-AI-US Qwen4 35B-A3B CodeAgent-v3, already abliterated, so no cyber control vector) with `max-running: 22` (fastest in the [slot count sweep](docs/BENCHMARKS.md#4090-slot-count-sweep)), up to **1M** context per slot, `int8` KV, `spec=8` MTP, `idle-unload: 1200`. The gateway sends `qwen4-35b-a3b`, `-swarm`, `-swarm-32k`, `-micro` and the `-uncensored` aliases all to `home`. Separate entries made Basalt load separate copies and swap for 80 to 412 s. All experts stay on the GPU (13.8 GiB), and 0.7.3 caps KV at about 16.4 GiB. Decode is **172 tok/s** per stream with 2 streams, about 107 with 4 and about 57 with 8.
-- **On-demand 125B MoE (`qwen3.8-flash-next`):** `Swift-FN-IQ3_S.basalt` at **256K context** (**125.4 tok/s** measured on 0.5.7, direct NVMe conversation parking, `idle-unload: 600`), plus a `-uncensored` twin. `gvs5h-auto` only escalates to it when the prompt names Swift or 125B, because CodeAgent-v3 beat it on coding (31/36 vs 29/36) at about a tenth of the time.
+- **On-demand 125B MoE (`qwen3.8-flash-next`, `-uncensored`, `-2x128k`):** `Swift-FN-IQ3_S.basalt` at **256K context** (**125.4 tok/s** measured on 0.5.7, direct NVMe conversation parking, `idle-unload: 600`), plus `-uncensored` and `qwen3.8-flash-next-2x128k` (`max-running: 2`, `2x 128K`, **94.5 tok/s** aggregate). `gvs5h-auto` auto-escalates to Swift 1.5 125B (`xhigh`) when PS5 flags `needs_125b=true` plus hard coding or hard reasoning (after the Hardcore and Overnight suites showed 35B capping at 78.9% while Swift 1.5 hit 96.1% to 100%).
 - **Keep the packs on a cool NVMe drive.** Basalt reads n-gram rows from the pack on every decode step. A drive that thermal-throttles next to the 4090 drops decode from ~170 to 30-60 tok/s per stream until a reload. See [pack placement](docs/engines/basalt-ada.md#pack-placement-ssd-temperature) and the [benchmarks](docs/BENCHMARKS.md#codeagent-v3-on-basalt-073-december-2026).
 
-### RTX 3080 3-Profile Worker (`Strata 0.1.75.2`) and Apple M5 Pro (`Splash 1.8.1`)
+### RTX 3080 4-Profile Worker (`Strata 0.1.75.2`) and Apple M5 Pro (`Splash 1.8.1`)
 
-- **RTX 3080 Worker ([docs/engines/strata.md](docs/engines/strata.md)):** runs **Strata `0.1.75.2`** (`engines/strata-3080/`) serving `CodeAgent-v3-Qwen4-35B-A3B-IQ3_XXS` + DFlash2 + CPU vision across three gateway-swapped profiles (`2x 64K` `qwen4-3080`, `4x 32K` `qwen4-3080-swarm`, and `8x 16K` `qwen4-3080-micro` with **3.19 GiB** expert cache), with `idle_unload_s: 600` and `game-watch-3080.ps1` auto-offloading on game launch.
+- **RTX 3080 Worker ([docs/engines/strata.md](docs/engines/strata.md)):** runs **Strata `0.1.75.2`** (`engines/strata-3080/`) serving `CodeAgent-v3-Qwen4-35B-A3B-IQ3_XXS` + DFlash2 + CPU vision across four gateway-swapped profiles (`1x 256K` `qwen4-3080-256k`, `2x 64K` `qwen4-3080`, `4x 32K` `qwen4-3080-swarm`, and `8x 16K` `qwen4-3080-micro` with **3.19 GiB** expert cache and **167 tok/s** aggregate), with `idle_unload_s: 600` and `game-watch-3080.ps1` auto-offloading on game launch.
 - **Apple M5 Pro MacBook Pro ([docs/engines/splash.md](docs/engines/splash.md)):** runs **Splash `1.8.1`** (`Private-AI-US/Qwen4-35B-A3B-Abliterated-CodeAgent-v3-GSQ-RCO-GGUF`, `15G` cap, `--kv-format nvfp4`, `--idle-release 10m`, `--offline`) on the `1m` profile (1 lane x 1M, 116.7 tok/s) for every M5 name, so batch arms never trigger a swap. `clients/splash-m5-control.example.py` (`:8096`) can still switch to `512x2` (2 lanes x 512K, `--expert-memory 6656M`), but it adds nothing: 103 to 109 tok/s total at 1 to 4 streams, a second request waits 14 to 34 s for a Splash memory claim, and more lanes were slower (4 lanes 82 tok/s, 5 lanes 46). Only ~38% of the experts fit in the 24 GB, so extra lanes compete for SSD reads instead of batching.
 - **Remote Linux low-VRAM box ([docs/engines/hotrod.md](docs/engines/hotrod.md)):** runs **Strata-HotRod** on Linux behind `gateway.py`.
 
@@ -508,11 +508,11 @@ If your 24 GB card does not have 64 GB of system RAM for a big MoE tier, you can
 | **`gvs5h-daily`** | **Zero-125B-swap cluster router** -> 4090 / M5 Pro / 3080 | 1,048,576 | Daily and secondary profile endpoint. Skips PS5 classification (always `high` effort) and never swaps the 4090 to 125B, reuses whatever 4090 model is warm when a slot is free, and overflows/offloads to M5 Pro or 3080 |
 | `qwen4-35b-a3b` | RTX 4090 (`basalt_ada` -> `home`) | 1,048,576 | CodeAgent-v3, 22 slots, up to 1M each from a shared ~16 GiB KV. Falls back to `qwen4-3080` up to ~60K tokens while gaming, holds larger requests |
 | `qwen4-35b-a3b-swarm` | RTX 4090 (`basalt_ada` -> `home`) | 262,144 | Same `home` entry, advertised at 256K for multi-agent swarms |
-| `qwen4-35b-a3b-swarm-32k` | RTX 4090 (`basalt_ada` -> `home`) | 32,768 | Same `home` entry, advertised at 32K for the 16-arm and 20-arm GVS5H pools |
+| `qwen4-35b-a3b-swarm-32k` | RTX 4090 (`basalt_ada` -> `home`) | 32,768 | Same `home` entry, advertised at 32K for the 31-arm and 27-arm GVS5H batch pools |
 | `qwen4-35b-a3b-micro` | RTX 4090 (`basalt_ada` -> `home`) | 16,384 | Same `home` entry, advertised at 16K for compact batches |
 | `qwen4-m5-pro-1m` / `qwen4-m5-pro` (+ `-512k`, `-swarm`, `-micro`) | Apple M5 Pro (`Splash 1.8.1`, `:8096` coordinator) | 1,048,576 | `1m` (1 lane) for every name. `512x2` (2 lanes x 512K) only by hand. `SplashM5Coordinator` drains in-flight calls before switching between them. Text only (the CodeAgent-v3 pack has no vision projector). |
 | `qwen4-3080-256k` / `qwen4-3080` / `-swarm` / `-micro` | RTX 3080 (`Strata 0.1.75.2`, SSH coordinator) | 262,144 / 65,536 / 32,768 / 16,384 | `1x 256K`, `2x 64K`, `4x 32K`, and `8x 16K` auto-swapped via `Strata3080Coordinator` with game-watch protection |
-| `qwen3.8-flash-next` (`-uncensored`, `-2x128k`) | RTX 4090 (`basalt_ada`) | 262,144 (131,072 x 2) | Auto-escalated Swift 1.5 Flash-Next 125B MoE (**125.4 tok/s** at 256K; **94.5 tok/s** aggregate at 2x 128K via `max-running: 2`) |
+| `qwen3.8-flash-next` (`-uncensored`, `-2x128k`) | RTX 4090 (`basalt_ada`) | 262,144 (131,072 x 2) | Auto-escalated Swift 1.5 Flash-Next 125B MoE (**125.4 tok/s** at 256K, **94.5 tok/s** aggregate at 2x 128K via `max-running: 2`) |
 | `qwen4-cleanup` | RTX 4090 (`basalt_ada` -> `home`) | 1,048,576 | Keyboard dictation cleanup (`effort: "low"`, `minMaxTokens: 512`, 14/16 pass at 341 ms median) |
 | `jev-decision` | PS5 (`PS5LM` via `router.py` -> `/v1/decision`) | 4,096 | Fixed-choice Jev calls (`options: a \| b`, `[a\|b]`, bullets, or yes/no) with automatic HA cache re-warm |
 
@@ -548,10 +548,10 @@ The classifier answered 18 of 18 test prompts correctly in about 0.5 s, running 
 
 Key capabilities:
 
-- **Context autoscaling (31 / 27 / 7 arms):** in `auto` mode, `gvs5h_batch` inspects prompt + `context_files` sizes and picks **`cascade-fast-22`** (31 arms: `22x 4090 32K + 1x M5 Pro + 8x 3080 16K` at `minimal` effort with no gate, for verified batches with tools off and `<= 20K` chars), **`cascade-32`** (same pool at `medium` with the PS5 gate, for unverified compact batches), **`cascade-28-32k`** (27 arms: `22x 4090 32K + 1x M5 Pro + 4x 3080 32K`, `<= 56K` chars or tools on), or **`cascade-8`** (`6x 4090 256K + 1x M5 Pro`, `> 56K` chars). The M5 Pro is capped at 1 lane (`m5_max_lanes`) and slow nodes escalate their wave tail to the 4090. Slot counts come from the [4090 slot count sweep](docs/BENCHMARKS.md#4090-slot-count-sweep), automatically stripping any gaming GPU or low-RAM Mac (`< 15%` free).
+- **Context autoscaling (31 / 27 / 7 arms):** in `auto` mode, `gvs5h_batch` inspects prompt + `context_files` sizes and picks **`cascade-fast-22`** (31 arms: `22x 4090 32K + 1x M5 Pro + 8x 3080 16K` at `minimal` effort with no gate, for verified batches with tools off and `<= 20K` chars), **`cascade-32`** (same pool at `medium` with the PS5 gate, for unverified compact batches), **`cascade-28-32k`** (27 arms: `22x 4090 32K + 1x M5 Pro + 4x 3080 32K`, `<= 56K` chars or tools on), or **`cascade-8`** (`6x 4090 256K + 1x M5 Pro`, `> 56K` chars). The M5 Pro is capped at 1 lane (`m5_max_lanes: 1`, gated by Splash's own memory governor instead of macOS free %) and slow nodes escalate their wave tail to the 4090. Slot counts come from the [4090 slot count sweep](docs/BENCHMARKS.md#4090-slot-count-sweep), automatically stripping any gaming GPU.
 - **Auto 125B Swift 1.5 escalation & shared SwarmBoard:** in `auto` mode, hard coding/reasoning tasks flagged by PS5 (`needs_125b=true`) swap the RTX 4090 to Swift 1.5 125B (`qwen3.8-flash-next`, `xhigh`): **`swift-solo`** (auto-escalates to **`gvs5h-swift-swarm32k`** on verify failure), **`gvs5h-swift-swarm32k`** (`1x 125B` manager + `4x 3080 32K` + `1x M5 Pro` test board, 100% on Hardcore 76/76 and Overnight 60/60), **`gvs5h-swift-board`** (`1x 125B` lead + `M5 Pro` + `3080-256k` for >120K-char prompts), and **`swift-2x128k-board`** (`2x 128K` 125B leads + 35B testers with `lead_only_winners`). Full unified swarm & cluster report and shareable chart live in [`docs/SWARM_BENCHMARKS.md`](docs/SWARM_BENCHMARKS.md) (runnable SwarmBoard suites in [`eval/swarm_board/README.md`](eval/swarm_board/README.md)).
 - **Shared presets from the control plane:** the Deck gateway serves `presets.json` (`/v1/gvs5h/presets`), and every machine's `gvs5h-local` fetches and caches it, so pools, the auto batch table (`auto_batch`) and lane caps change in one file. Each machine falls back to its cached or local copy when the Deck is down or you're away.
-- **Offline direct-local Splash fallback:** when away from home (or with `GVS5H_DIRECT_SPLASH=1` / `GVS5H_OFFLINE=1`), `gvs5h-local` and `gvs5h-acp` automatically switch to `127.0.0.1:8095` + `:8096/switch` with zero PS5 stalls, auto-routing >240K-char or image prompts to `mbp-1m` (`1x 1M` + vision).
+- **Offline direct-local Splash fallback:** when away from home (or with `GVS5H_DIRECT_SPLASH=1` / `GVS5H_OFFLINE=1`), `gvs5h-local` and `gvs5h-acp` automatically switch to `127.0.0.1:8095` + `:8096/switch` (`mbp-1m`, `1x 1M`) with zero PS5 stalls or profile swaps.
 - **`daily` mode:** Hermes-safe daily driver (`daily`, `daily-race`, `gvs5h-daily`, `gvs5h-daily-256k`, `daily-board`) that never swaps the 4090 off `home` and caps itself to at most 1 of the 2 `home` slots so Hermes always keeps a free slot while parallel exploration/testing runs on M5 Pro and 3080.
 - **COW worker sandboxes:** tool-calling workers run inside an isolated copy-on-write sandbox (`.git` hidden, binaries zero-copy linked, passing edits copied back cleanly).
 - **`run_python` programmatic tool-calling:** one tool that runs a Python script with a pre-imported `ws` helper (`ws.files`, `ws.grep`, `ws.read`, `ws.read_bytes`, `ws.write`, `ws.edit`, `ws.sh`), so a worker can batch reads, filtering, edits, and verification into 1 or 2 rounds. `swarm_explore` scouts get a version with `ws.write` and `ws.edit` disabled. Raw `open()` writes and shell redirects are not blocked, so treat the sandbox as protection against mistakes, not a security boundary.
@@ -633,7 +633,7 @@ voice\stt\Scripts\python.exe scripts\ha_payload.py
 voice\stt\Scripts\python.exe eval\run_eval.py http://<server>:<port> <label> [eval\cases.json]
 ```
 
-`ha_payload.py` requires an admin HA token to read registries. Start `eval\cases.json` from `eval\cases.example.json` using your own devices and areas. On Apple Silicon, run `python3 eval/bench_splash_m5.py` to benchmark Splash 1.8.0 candidates.
+`ha_payload.py` requires an admin HA token to read registries. Start `eval\cases.json` from `eval\cases.example.json` using your own devices and areas. On Apple Silicon, run `python3 eval/bench_splash_m5.py` to benchmark Splash candidates.
 
 ### Activity Detection
 
@@ -698,20 +698,21 @@ control-plane/
   ps5lm-watch/ps5lm_watch.py      PS5LM auto-restart via Payload Manager (pause/resume/status for gaming)
   tsdproxy/*.example.yaml         Tailscale ingress templates (llm-api and llm-monitor)
 monitor/                          Dockerized 4-node telemetry and Web Push alert PWA
-gvs5h-local/                      multi-machine GVS5H auto orchestrator (MCP, CLI, T3 Code ACP, 52 unit tests)
+gvs5h-local/                      multi-machine GVS5H auto orchestrator (MCP, CLI, T3 Code ACP, unit tests)
 skills/                           local-gvs5h, gvs5h-swarm, local-gpu-batch, hybrid-gpu-cloud-batch, rea-firmware-map
 docs/
   BENCHMARKS.md                   full recorded benchmark tables across all machines
+  SWARM_BENCHMARKS.md             unified 4-machine swarm and multi-GPU benchmark report
   engines/
-    basalt-ada.md                 RTX 4090 / sm_89 setup (basalt_ada 0.7.3: CodeAgent-v3 22 slots up to 1M, 256K 125B)
-    splash.md                     Apple Silicon M5 Pro setup (Splash 1.8.1 + DFlash2, 11G cap, :8096 auto-swap)
+    basalt-ada.md                 RTX 4090 / sm_89 setup (basalt_ada 0.7.3: CodeAgent-v3 22 slots up to 1M, 256K / 2x128K 125B)
+    splash.md                     Apple Silicon M5 Pro setup (Splash 1.8.1 + DFlash2, 15G cap, 1m default / 512x2 manual)
     basalt.md                     RTX 50 / Blackwell setup
-    strata.md                     prebuilt multi-GPU Strata and RTX 3080 3-profile worker setup
+    strata.md                     prebuilt multi-GPU Strata and RTX 3080 4-profile worker setup
     hotrod.md                     remote Linux low-VRAM Strata-HotRod setup
 basalt/                           basalt_home.example.json, qwen4-swift.example.json,
                                   basalt_blackwell.example.json, build_ada_local.bat, patches/
 engines/
-  strata-3080/                    RTX 3080 3-profile configs (64k/swarm/micro) + switch/game-watch/launcher scripts
+  strata-3080/                    RTX 3080 4-profile configs (256k/64k/swarm/micro) + switch/game-watch/launcher scripts
   hotrod/                         run-hotrod.example.sh, config-additions.example.json
 clients/                          opencode.example.json, hermes-config.example.yaml,
                                   hermes_acp_bridge.py, t3-code-gvs5h.example.json,
