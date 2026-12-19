@@ -292,7 +292,7 @@
     <div class="sub">RTX 4090 (Basalt 0.7.3) + Apple M5 Pro (Splash 1.8.1) + RTX 3080 (Strata 0.1.75.2) + PS5 (PS5LM Gemma 4 E4B)</div>
   </div>
   <div class="meta">
-    <div>8 benchmark campaigns · 100+ SwarmBoard runs · 5,218 live firmware clusters</div>
+    <div>9 benchmark campaigns · 110+ SwarmBoard runs · 5,218 live firmware clusters</div>
     <div>repo: ha-jev-voice-pipeline · December 2026</div>
   </div>
 </div>
@@ -514,11 +514,91 @@
   </div>
 </div>
 
+<!-- ROW 1B: SUITE 6 FRONTIER EXTREME CEILING TEST -->
+<div class="panel">
+  <div class="panel-head">
+    <div>
+      <div class="panel-title">4. Frontier Extreme Ceiling Test: Local Swift 1.5 vs Claude Opus 5.5 &amp; Sonnet 5.5 (Suite 6, 80 Hidden Assertions)</div>
+      <div class="panel-sub">Three stdlib-only greenfield engines (SSA compiler, Cahill SSI MVCC DB, CDCL+EUF SMT) + one 19-file 100K-token multi-bug repo · Blind evals</div>
+    </div>
+    <span class="pill pill-purple">100K Repo: 20/20 Tie · SSI DB: 19/20</span>
+  </div>
+  <div class="grid-2" style="margin-bottom:0;align-items:center">
+    <div>
+      <div class="legend" style="margin-bottom:8px">
+        <span><i class="sw" style="background:#f472b6"></i>Opus 5.5 High (Cloud)</span>
+        <span><i class="sw" style="background:#38bdf8"></i>Sonnet 5.5 High (Cloud)</span>
+        <span><i class="sw" style="background:var(--green)"></i>gvs5h-swift-swarm32k (100% Local)</span>
+      </div>
+      <div class="bar-table">
+        <div class="bar-row" style="background:rgba(244,114,182,0.09);border:1px solid rgba(244,114,182,0.32)">
+          <div class="bar-name">claude-opus-5.5-high<span class="bar-desc">Cloud frontier ref (blind, Claude sub)</span></div>
+          <div class="track"><div class="fill" style="width:100%;background:#f472b6"></div></div>
+          <div class="bar-pct" style="color:#f472b6">100.0%</div>
+          <div class="bar-meta">80/80 · 11.8m · cloud</div>
+        </div>
+        <div class="bar-row" style="background:rgba(56,189,248,0.09);border:1px solid rgba(56,189,248,0.32)">
+          <div class="bar-name">claude-sonnet-5.5-high<span class="bar-desc">Cloud ref (blind, Claude sub)</span></div>
+          <div class="track"><div class="fill" style="width:100%;background:#38bdf8"></div></div>
+          <div class="bar-pct" style="color:#38bdf8">100.0%</div>
+          <div class="bar-meta">80/80 · 22.6m · cloud</div>
+        </div>
+        <div class="bar-row highlight">
+          <div class="bar-name">gvs5h-swift-swarm32k<span class="bar-desc">Local 125B 2-rd + 5x 32K test swarm</span></div>
+          <div class="track"><div class="fill" style="width:66.25%;background:var(--green)"></div></div>
+          <div class="bar-pct" style="color:var(--green)">66.2%</div>
+          <div class="bar-meta">53/80 · 112.7m · 748K</div>
+        </div>
+      </div>
+      <div class="note"><strong>Ceiling boundary:</strong> On 100K-token brownfield multi-file debugging (<code>dist_ledger_100k</code>), local Swift 1.5 still tied both cloud models at <strong>20/20</strong>. The gap opens on 1,500+ line monolithic greenfield algorithms (<code>ssa_opt_compiler</code> 14/20, <code>cdcl_euf_smt</code> cut off by the pre-fix 24-round turn cap).</div>
+    </div>
+    <div>
+      <table class="clean">
+        <thead>
+          <tr>
+            <th>Suite 6 Task (20 hidden each)</th>
+            <th class="num">Opus 5.5 High</th>
+            <th class="num">Sonnet 5.5 High</th>
+            <th class="num">Local Swift 1.5</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong><code>dist_ledger_100k</code></strong> (19 files, 100K tok)</td>
+            <td class="num">20/20 <span style="color:var(--muted)">(1.0m)</span></td>
+            <td class="num">20/20 <span style="color:var(--muted)">(1.9m)</span></td>
+            <td class="num" style="color:var(--green)"><strong>20/20</strong> <span style="color:var(--muted)">(11.8m)</span></td>
+          </tr>
+          <tr>
+            <td><strong><code>ssi_mvcc_engine</code></strong> (Cahill SSI + WAL)</td>
+            <td class="num">20/20 <span style="color:var(--muted)">(3.7m)</span></td>
+            <td class="num">20/20 <span style="color:var(--muted)">(6.7m)</span></td>
+            <td class="num" style="color:var(--teal)"><strong>19/20</strong> <span style="color:var(--muted)">(39.2m)</span></td>
+          </tr>
+          <tr>
+            <td><strong><code>ssa_opt_compiler</code></strong> (SSA + SCCP + VM)</td>
+            <td class="num">20/20 <span style="color:var(--muted)">(3.9m)</span></td>
+            <td class="num">20/20 <span style="color:var(--muted)">(7.0m)</span></td>
+            <td class="num" style="color:var(--amber)">14/20 <span style="color:var(--muted)">(24.6m)</span></td>
+          </tr>
+          <tr>
+            <td><strong><code>cdcl_euf_smt</code></strong> (CDCL SAT + EUF)</td>
+            <td class="num">20/20 <span style="color:var(--muted)">(3.2m)</span></td>
+            <td class="num">20/20 <span style="color:var(--muted)">(7.0m)</span></td>
+            <td class="num" style="color:var(--rose)">0/20* <span style="color:var(--muted)">(37.1m)</span></td>
+          </tr>
+        </tbody>
+      </table>
+      <div class="note">*<code>cdcl_euf_smt</code> failed smoke after hitting the fixed 24-round cap mid-debug (replaced with unlimited advancing turns + stall detection in <code>worker_agent.py</code>).</div>
+    </div>
+  </div>
+</div>
+
 <!-- ROW 2: MULTI-GPU CONCURRENCY SCALING ACROSS ALL 3 NODES -->
 <div class="panel">
   <div class="panel-head">
     <div>
-      <div class="panel-title">4. Multi-GPU Concurrency &amp; Slot Scaling Across All 3 Nodes (Firmware Pipeline, 3080 &amp; M5 Pro Sweeps)</div>
+      <div class="panel-title">5. Multi-GPU Concurrency &amp; Slot Scaling Across All 3 Nodes (Firmware Pipeline, 3080 &amp; M5 Pro Sweeps)</div>
       <div class="panel-sub">Why production locks 4090 at 22 slots, 3080 at 8x stock micro, and M5 Pro at 1 lane (nvfp4 1m)</div>
     </div>
     <span class="pill pill-blue">31 Active Local Arms</span>
@@ -693,7 +773,7 @@
   <div class="panel">
     <div class="panel-head">
       <div>
-        <div class="panel-title">5. Programmatic Tool-Calling (run_python vs 6-Tool Standard)</div>
+        <div class="panel-title">6. Programmatic Tool-Calling (run_python vs 6-Tool Standard)</div>
         <div class="panel-sub">Prompt-token reduction &amp; wall speedup across all 3 Qwen4 nodes (PS5 router: 17/18 @ 175 ms)</div>
       </div>
       <span class="pill pill-green">48x Faster Fan-Out</span>
@@ -739,7 +819,7 @@
   <div class="panel">
     <div class="panel-head">
       <div>
-        <div class="panel-title">6. Multi-Tier Swarm Cascades &amp; Real Production Waves</div>
+        <div class="panel-title">7. Multi-Tier Swarm Cascades &amp; Real Production Waves</div>
         <div class="panel-sub">Hybrid local-first cascades vs flat baselines + live DC-S9 firmware mapping</div>
       </div>
       <span class="pill pill-amber">-89.5% Cloud Tokens</span>

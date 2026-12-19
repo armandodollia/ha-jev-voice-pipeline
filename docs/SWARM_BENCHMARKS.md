@@ -4,7 +4,7 @@
 
 ![GVS5H 4-Machine Local Cluster Complete Benchmark Report](assets/gvs5h-complete-cluster-benchmarks.png)
 
-I put together every swarm and multi-GPU benchmark we ran across the home cluster (RTX 4090 on Basalt 0.7.3, Apple M5 Pro on Splash 1.8.1, RTX 3080 on Strata 0.1.75.2, and a PlayStation 5 running PS5LM Gemma 4 E4B as the router). The short version: pairing a single Swift 1.5 125B lead with a 5-peer 35B test swarm (`gvs5h-swift-swarm32k`) hit 100% on both the Hardcore RFC suite (76/76) and the clean Overnight Ultra-Hard suite (60/60) in 2.6x less time than solo 4-round auditing. For bulk batch work, tuning each GPU individually put the cluster at 31 concurrent local arms with 820 tok/s decode on the 4090 alone and a 99.8% pass rate across 5,006 real firmware clusters.
+I put together every swarm and multi-GPU benchmark we ran across the home cluster (RTX 4090 on Basalt 0.7.3, Apple M5 Pro on Splash 1.8.1, RTX 3080 on Strata 0.1.75.2, and a PlayStation 5 running PS5LM Gemma 4 E4B as the router). The short version: pairing a single Swift 1.5 125B lead with a 5-peer 35B test swarm (`gvs5h-swift-swarm32k`) hit 100% on both the Hardcore RFC suite (76/76, tying Opus 5.5 `high`) and the clean Overnight Ultra-Hard suite (60/60) in 2.6x less time than solo 4-round auditing. On our harder Suite 6 ceiling test, it still tied Opus 5.5 and Sonnet 5.5 on 100K-token multi-file debugging (20/20) and scored 19/20 on Cahill SSI MVCC before falling behind cloud on monolithic 1,500-line greenfield compiler and SMT builds (53/80 overall vs 80/80). For bulk batch work, tuning each GPU individually put the cluster at 31 concurrent local arms with 820 tok/s decode on the 4090 alone and a 99.8% pass rate across 5,006 real firmware clusters.
 
 ## Hardware lineup
 
@@ -17,9 +17,9 @@ I put together every swarm and multi-GPU benchmark we ran across the home cluste
 
 A Steam Deck runs the always-on control plane (`gateway.py`, `router.py`, and shared `/v1/gvs5h/presets`) so routing stays up even when a Windows PC is gaming.
 
-## 1. SwarmBoard accuracy (Suites 1 to 5)
+## 1. SwarmBoard accuracy (Suites 1 to 6)
 
-We ran five coding suites totaling over 100 end-to-end runs to figure out when a shared message board helps, when a bigger model is required, and where 35B models hit a ceiling.
+We ran six coding suites totaling over 110 end-to-end runs to figure out when a shared message board helps, when a bigger model is required, and where local 35B and 125B models hit a ceiling against frontier cloud baselines.
 
 ### Hardcore 10-way RFC shootout (Suite 4, 76 hidden assertions)
 
@@ -56,6 +56,20 @@ To push past single-file tasks, Suite 5 added a 15-file, 70K-token multi-tenant 
 Two real bugs came out of this run. On `http2_hpack` (excluded from the clean/60 column), `swift-2x128k-board` downloaded PyPI's `hpack` package into `/tmp` to pull the 257-code RFC 7541 Huffman table while the single-coder runs burned through their tool rounds trying to recall all 257 bitstrings from memory. More importantly, `swift-2x128k-board` dropped `hm_typecheck` and `raft_consensus` because the faster 35B peers on the board passed the smoke script first and got picked as winners over the two 125B leads. We fixed that in `solver.py` with `lead_only_winners: true` and a lead-aware grace window, so 35B peers can still post findings and break edge cases without preempting a 125B lead.
 
 The all-35B 256K board (`gvs5h-qwen4-256k-board`) was a nice surprise on long context: it cleared the 70K repo in 3.3 minutes (20/20) and Raft in 2.7 minutes (20/20), only losing ground on Hindley-Milner (14/20).
+
+### Frontier Extreme ceiling test (Suite 6, 80 hidden assertions)
+
+Because `gvs5h-swift-swarm32k` maxed out Suites 4 and 5 at 100%, we built Suite 6 (`frontier_extreme_bench.py`, reference-verified 80/80, Python 3.12 stdlib only) to find where local 125B actually breaks relative to blind cloud baselines: an SSA optimizing compiler + IR VM (`ssa_opt_compiler`), a Cahill Serializable Snapshot Isolation MVCC database with range/index `SIREAD` locks and CRC32 WAL (`ssi_mvcc_engine`), a 2WL/1-UIP CDCL SAT + incremental EUF congruence-closure SMT solver (`cdcl_euf_smt`), and a 19-file ~100K-token distributed ledger repo with 8 interacting cross-file bugs (`dist_ledger_100k`).
+
+| Setup | `dist_ledger_100k` | `ssi_mvcc` | `ssa_opt` | `cdcl_euf_smt` | Total (80) | Wall Time |
+|---|---:|---:|---:|---:|---:|---:|
+| **`claude-opus-5.5-high`** *(cloud ref)* | **20/20** (1.0m) | **20/20** (3.7m) | **20/20** (3.9m) | **20/20** (3.2m) | **80/80 (100.0%)** | **11.8m** |
+| **`claude-sonnet-5.5-high`** *(cloud ref)* | **20/20** (1.9m) | **20/20** (6.7m) | **20/20** (7.0m) | **20/20** (7.0m) | **80/80 (100.0%)** | **22.6m** |
+| **`gvs5h-swift-swarm32k`** *(local 125B)* | **20/20** (11.8m) | **19/20** (39.2m) | 14/20 (24.6m) | 0/20* (37.1m) | **53/80 (66.2%)** | 112.7m |
+
+That splits the real local-vs-cloud boundary cleanly. On 100K-token brownfield multi-file debugging (`dist_ledger_100k`), local Swift 1.5 still tied Opus 5.5 and Sonnet 5.5 at 20/20 (100%) in 11.8 minutes, even with M5 Pro Splash recovering during that task. On monolithic 1,500+ line greenfield systems, it nearly tied on Cahill SSI MVCC (19/20, missing one Fekete 3-txn read-only variant), dropped 6 edge cases on the SSA compiler (14/20), and failed `cdcl_euf_smt` after hitting the old 24-round turn cap mid-debug.
+
+The Suite 6 runs also exposed four harness bottlenecks that we fixed right away in `gvs5h-local`: exposing native `write_file` and `edit_file` alongside `run_python` (eliminating 10-round triple-quoted string chunking), seeding prior `best_files` into Round 2+ and finalize sandboxes, staging failing peer test files read-only inside `_peer_audit/` in Round 2 sandboxes, and replacing the fixed worker turn cap with unlimited advancing turns plus 4-round stall detection.
 
 ### Earlier suites and effort tuning (Suites 1 to 3 + Basalt 0.7.3)
 
@@ -132,3 +146,4 @@ Every default in the current 25-preset zero-legacy `gvs5h-local` setup comes str
 2. **Daily mode stays zero-swap 35B:** `daily`, `daily-race`, `gvs5h-daily`, `gvs5h-daily-256k`, and `daily-board` never swap the 4090 off `home` and leave a free slot for Hermes.
 3. **Batch waves cap each GPU at its measured peak:** `cascade-fast-22` and `cascade-32` run 31 arms (`22x` 4090 + `8x` 3080 + `1x` M5 Pro) with wave-tail handoff and fast-node escalation.
 4. **35B board peers cannot preempt 125B leads:** `swift-2x128k-board` enforces `lead_only_winners: true` so 35B testers break edge cases without winning smoke early.
+5. **Workers never stop mid-fix on a fixed turn count:** `worker_agent.py` defaults to `GVS5H_WORKER_TOOL_ROUNDS=0` (unlimited while files or observations change, stopping automatically after 4 stalled rounds) and gives `python`-mode workers native `write_file` and `edit_file` plus sandboxed Round 2 candidate and `_peer_audit/` seeding.
