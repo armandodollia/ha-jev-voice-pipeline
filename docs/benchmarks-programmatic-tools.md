@@ -128,7 +128,7 @@ Each cell reads `standard -> python`.
 
 | `tool_mode` or case | What `GVS5H_WORKER_TOOLS=auto` does |
 |---|---|
-| `none` | Single-shot, and unlocks the 20-arm `cascade-20` on compact batches |
+| `none` | Single-shot, and unlocks 31-arm `cascade-fast-22` / `cascade-32` on compact batches |
 | `python` on all 3 Qwen4 nodes (4090, 3080, M5 Pro Splash) and 125B | Copy-on-write `run_python` + `ws` helpers (plus read-only `run_python` for `swarm_explore` scouts) |
 | Tiny 1 or 2 lookup tasks and trivial edits | The 6 `standard` JSON tools |
 

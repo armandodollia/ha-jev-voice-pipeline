@@ -8,15 +8,18 @@ Recorded runs for this voice pipeline and its local model stack. Voice accuracy 
 
 | Role / route | Machine & runtime | Model / quant | Key measured result | Details |
 |---|---|---|---|---|
+| **SwarmBoard & 125B test swarm** | 4090 + M5 Pro + 3080 + PS5 | `gvs5h-swift-swarm32k` (`1x 125B` lead + 5-peer 32K test swarm) | **76/76 (100%)** Hardcore RFC in 37.2m (2.6x faster than 4-rd solo), **60/60 (100%)** clean Overnight Ultra-Hard + 70K repo | [Swarm benchmarks](SWARM_BENCHMARKS.md) |
 | 4090 default chat & coding | RTX 4090, `basalt_ada` 0.7.3 | `CodeAgent-v3-BF16-MTP` (`home`, 22 slots, up to 1M each, `idle-unload: 1200`) | **87/108** codebench at `xhigh` (80 at `high`), 38/40 tools, **172 tok/s** per stream with 2 streams | [CodeAgent-v3 on Basalt 0.7.3](#codeagent-v3-on-basalt-073-december-2026) |
 | 4090 parallel streams | RTX 4090, `basalt_ada` 0.7.3 | Same `home` entry (serves the `-swarm`, `-swarm-32k` and `-micro` aliases) | ~107 tok/s per stream with 4 streams, ~57 with 8, **820 tok/s total at 22 slots** (best of 8 to 30), no slowdown over 2 h with the pack on a cool SSD | [4090 slot count sweep](#4090-slot-count-sweep) |
 | 4090 dictation cleanup | RTX 4090, `gateway.py` (`low`, `minMaxTokens: 512`) | `qwen4-cleanup` | 14/16 pass (9/11 Rambler, 5/5 Light), 341 ms median | [Dictation cleanup sweep](#thinkingcap-qwen4-dictation-cleanup-rambler--light-thinking-effort-sweep) |
-| 4090 on-demand 125B MoE | RTX 4090, `basalt_ada` 0.7.3 (speed measured on 0.5.7) | `Swift-FN-IQ3_S` (`qwen3.8-flash-next`, **256K ctx**, `idle-unload: 600`) | 146 tok/s empty, **125.4 tok/s** at 256K, 1.2-1.4 s NVMe restore, loads in 101 s from a cool SSD | [Earlier Basalt Ada builds](#earlier-basalt-ada-builds-on-the-4090) |
-| M5 Pro node | Apple M5 Pro 24 GiB, **Splash 1.8.1** + DFlash2 | `CodeAgent-v3` `IQ3_XXS` (`1m` default / `512x2`, **15G cap**) | 103 to 109 tok/s total at 1 to 4 streams on `512x2`, 116.7 tok/s on `1m`, 260K-token prompt prefilled in 130 s then 77 tok/s, accepts `xhigh` for hard coding | [Apple Silicon M5 Pro](#apple-silicon-m5-pro-splash-181-24-gib-unified-ram) |
-| 3080 3-profile Strata worker | RTX 3080 10 GiB, **Strata 0.1.75.2** + DFlash2 | `CodeAgent-v3-Qwen4-35B-A3B-IQ3_XXS` (`2x 64K` / `4x 32K` / `8x 16K`) | Auto-swaps in ~12.6 s, `8x 16K` micro keeps **3.19 GiB** expert cache | [20-Arm Cluster & High-Concurrency Tiers](#4-20-arm-cluster-ps5-decisions-and-control-plane-voice) |
-| PS5 dedicated HA decisions | PlayStation 5, **PS5LM** (`decision_seqs=64`) | `Gemma 4 E4B QAT UD-Q4_K_XL` (tuned) | **143/143** HA voice eval pass, **341 ms** median, 0 fallback actions | [Live decision route](#live-decision-route) |
+| 4090 on-demand 125B MoE | RTX 4090, `basalt_ada` 0.7.3 | `Swift-FN-IQ3_S` (`qwen3.8-flash-next` **256K** / `-2x128k` `max-running: 2`) | 146 tok/s empty, **125.4 tok/s** at 256K, **94.5 tok/s** agg at 2x 128K, loads in 101 s from a cool SSD | [Swarm benchmarks](SWARM_BENCHMARKS.md) |
+| M5 Pro node | Apple M5 Pro 24 GiB, **Splash 1.8.1** + DFlash2 | `CodeAgent-v3` `IQ3_XXS` (`1m` default / `512x2`, **15G cap**, `nvfp4`) | 116.7 tok/s on `1m` (`nvfp4` 93.8 live vs `int8` 85.5), 103 to 109 tok/s total at 1 to 4 streams on `512x2`, 260K prefill in 130 s then 77 tok/s | [Apple Silicon M5 Pro](#apple-silicon-m5-pro-splash-181-24-gib-unified-ram) |
+| 3080 4-profile Strata worker | RTX 3080 10 GiB, **Strata 0.1.75.2** + DFlash2 | `CodeAgent-v3-Qwen4-35B-A3B-IQ3_XXS` (`1x 256K` / `2x 64K` / `4x 32K` / `8x 16K`) | Auto-swaps in ~12.6 s, `8x 16K` stock micro hits **167 tok/s** aggregate (**3.19 GiB** expert cache) | [Swarm benchmarks](SWARM_BENCHMARKS.md) |
+| PS5 dedicated HA decisions | PlayStation 5, **PS5LM** (`decision_seqs=64`) | `Gemma 4 E4B QAT UD-Q4_K_XL` (tuned) | **143/143** HA voice eval pass, **341 ms** median, 0 fallback actions, 18/18 hard coding, 17/18 `tool_mode` | [Live decision route](#live-decision-route) |
 | Control-plane voice (STT + TTS) | Steam Deck (Linux), Wyoming Whisper + Piper | `faster-whisper` + `piper` | **715 ms** E2E voice pipeline latency, always-on independent of gaming PCs | [20-Arm Cluster & High-Concurrency Tiers](#4-20-arm-cluster-ps5-decisions-and-control-plane-voice) |
 | 3-machine 4-tier cascade | 4090 + M5 Pro + 3080 + Gemini 4 Neon | `qwen4-swarm` + `qwen4-m5-pro` + `gemma-3080` + `jev` | 38.0 s safe / 130.2 s YOLO+Test (-66% cloud tok), real app 10/10 (-89.5%) | [Multi-Tier Swarm Cascades](#3-multi-tier-swarm-cascades-synthetic-jobcraft-spa--real-app-mapping) |
+
+![GVS5H 4-Machine Local Cluster Complete Benchmark Report](assets/gvs5h-complete-cluster-benchmarks.png)
 
 ## Machines
 
@@ -24,7 +27,7 @@ Recorded runs for this voice pipeline and its local model stack. Voice accuracy 
 | --- | --- | --- | --- | --- |
 | Linux / Steam Deck control plane | AMD Custom APU 0405 | AMD RDNA 2 iGPU | 16 GiB unified | Always-on Linux control plane: `gateway.py`, `router.py`, `decision_profile.py`, Wyoming Whisper/Piper, `stt_http.py`, `ha_relay.py`, `rebble_asr_server.py`, `tsdproxy`, `llm-monitor` PWA |
 | 4090 desktop (thin GPU node) | AMD Ryzen 7 7800X3D | NVIDIA RTX 4090, 24 GiB | 64 GiB RAM | Windows, CUDA. `basalt_ada` 0.7.3 on `:8081` + `status-server.py` on `:8089` |
-| 3080 worker | AMD Ryzen 7 5800X | NVIDIA RTX 3080, 10 GiB | 32 GiB RAM | Windows, CUDA. Strata `0.1.75.2` (3-profile auto-swap: `2x 64K` / `4x 32K` / `8x 16K`) + `game-watch-3080.ps1` |
+| 3080 worker | AMD Ryzen 7 5800X | NVIDIA RTX 3080, 10 GiB | 32 GiB RAM | Windows, CUDA. Strata `0.1.75.2` (4-profile auto-swap: `1x 256K` / `2x 64K` / `4x 32K` / `8x 16K`) + `game-watch-3080.ps1` |
 | Mac | Apple M5 Pro | 20-core Apple GPU | 24 GiB unified | macOS. Splash `1.8.1` (Metal + DFlash2, `15G` cap, 2 profiles via `:8096`: `1m` default / `512x2`) |
 | PlayStation 5 | AMD Zen 2 8-core | AMD RDNA 2 iGPU | 16 GiB unified | `PS5LM` dedicated `/v1/decision` node (`Gemma 4 E4B QAT`, `decision_seqs=64`, f16 KV) |
 
@@ -42,7 +45,7 @@ The bench has 18 coding and terminal tasks (each checked by tests or by the resu
 | CodeAgent-v3 Q8_0 attention (Basalt) | 26/36 | 38/40 | about 2.5% faster than BF16 |
 | Swift 1.5 Flash-Next 125B `IQ3_S` (Basalt) | 29/36 | 36/40 | ~193 s |
 
-`gvs5h-auto` now escalates hard reasoning to CodeAgent-v3 and only uses Swift when the prompt names it.
+After the later Hardcore 10-way (76 hidden assertions) and Overnight Ultra-Hard (60 clean assertions) benchmarks showed 35B capping out at 78.9% while Swift 1.5 hit 96.1% to 100%, `gvs5h-auto` was updated to auto-escalate to Swift 1.5 125B (`xhigh`) when PS5 flags `needs_125b=true` plus hard coding or hard reasoning, while `gvs5h-daily` stays zero-swap 35B ([Swarm benchmarks](SWARM_BENCHMARKS.md)).
 
 ### Codebench, 6 seeds (108 runs per row)
 

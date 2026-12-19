@@ -4,6 +4,10 @@ Local multi-machine GVS5H fresh-context solver exposed as an MCP server (`gvs5h-
 
 It runs fresh-context manager/worker loops, parallel adversarial test boards, and high-throughput batch pools across your home gateway (RTX 4090 Basalt + Apple M5 Pro Splash + RTX 3080 Strata + PS5 `jev-decision` with 4090 fallback) with local `verify_cmd` execution, per-role `reasoning_budget_tokens`, `x-session-id` slot spreading, and resumable batch checkpoints.
 
+![GVS5H 4-Machine Local Cluster Complete Benchmark Report](../docs/assets/gvs5h-complete-cluster-benchmarks.png)
+
+See [`docs/SWARM_BENCHMARKS.md`](../docs/SWARM_BENCHMARKS.md) for the full 8-campaign benchmark write-up and [`eval/swarm_board/README.md`](../eval/swarm_board/README.md) for the runnable SwarmBoard suites.
+
 ## Live Gateway Models
 
 - **RTX 4090 (Basalt):** `qwen4-35b-a3b` (1M ctx, 2x 512K, cyber cvec), `qwen4-35b-a3b-swarm` (256K ctx, 6x, cyber cvec), `qwen4-35b-a3b-swarm-32k` (32K ctx, up to 22x `max-running`, cyber cvec), `qwen3.8-flash-next` (256K ctx, 125B, 1x, cyber cvec), `qwen3.8-flash-next-2x128k` (128K ctx, 125B, 2x, cyber cvec), plus `-uncensored` aliases and `qwen4-cleanup`.

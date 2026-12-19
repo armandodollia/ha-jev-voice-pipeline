@@ -61,7 +61,9 @@ Two Splash `1.8.1` quirks were fixed in both `scripts/gateway.py` (`prepare_spla
 | **`swarm`** | `qwen4-m5-pro-swarm` | `4x 65,536` | OFF | **43%** (4,447/10,240) | 147,441 | 7.14 s | **91.5 tok/s** warm agg (6-task wave, 20.14 s) |
 | **`micro`** | `qwen4-m5-pro-micro` | `5x 32,768` (`--ple-memory 256M --expert-memory 4900M`) | OFF | 39 to 42% | **286,720** (0 KV spill) | 5.68 s | 77.3 to 87.9 tok/s agg (6-task wave, 18.54 to 23.69 s) |
 
-Why `4x 64K` (`swarm`) stays the default in `cascade-20` / `cascade-16`: a live 6-task wave sweep tested `4x 64K`, `5x 32K`, `6x 16K`, `7x 16K`, and `6x 32K` under `13G`. Warm `4x 64K` beat `5x 32K` on aggregate throughput (**91.5 vs 77.3 tok/s**) while doubling per-slot context to 64K. `6x 16K` (74.2 tok/s, 35% experts), `7x 16K` (59.5 tok/s, 33% experts), and `6x 32K` (42.1 tok/s, 38% experts) all degraded as extra lanes evicted routed experts. `micro` (`5x 32K`) remains available as `qwen4-m5-pro-micro` (`mbp-micro`) for 5-slot standalone I/O-bound workloads with 100% resident KV.
+> **December 2026 production update:** After switching to `CodeAgent-v3` (`15G` cap, `--kv-format nvfp4`) and measuring live wave concurrency (`1m` at **116.7 tok/s** peak and **93.8 tok/s** live median vs **85.5 tok/s** on `int8` KV, while `512x2` stayed flat at 103 to 109 tok/s total with the second stream waiting 14 to 34s for a memory claim), production runs `1m` (1 lane x 1M) for every M5 model name with `m5_max_lanes: 1` and `512x2` available manually via `:8096`. See [Swarm & cluster benchmarks](../SWARM_BENCHMARKS.md#apple-m5-pro-splash-181-scaling-and-kv-format).
+
+Why `4x 64K` (`swarm`) won the earlier 4-profile sweep under `13G`: warm `4x 64K` beat `5x 32K` on aggregate throughput (**91.5 vs 77.3 tok/s**) while doubling per-slot context to 64K, and `6x 16K` (74.2 tok/s, 35% experts), `7x 16K` (59.5 tok/s, 33% experts), and `6x 32K` (42.1 tok/s, 38% experts) all degraded as extra lanes evicted routed experts.
 
 ## 5. Bearer Key, Scripts, and Control Daemon (`:8096`)
 

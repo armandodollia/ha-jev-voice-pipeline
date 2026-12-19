@@ -1,5 +1,7 @@
 # GVS5H Swarm Board & Accuracy Benchmarks
 
+[Unified 4-Machine Swarm Benchmarks](../../docs/SWARM_BENCHMARKS.md) · [Complete Cluster Chart](../../docs/assets/gvs5h-complete-cluster-benchmarks.png) · [Interactive Poster](../results/swarm_board/complete_cluster_benchmarks.html)
+
 ![GVS5H Complete Benchmark Campaign](../../docs/assets/gvs5h-swarm-board-benchmarks.png)
 
 This folder contains the runnable benchmark suites used to evaluate GVS5H orchestration modes (`home-race`, `home-board`, `apex-multi`, `apex-swift`, `gvs5h-qwen4`, `swift-solo`, `apex-board`, `gvs5h-swift-board`, `gvs5h-swift`, `gvs5h-swift-swarm32k`, `swift-2x128k-board`, and `gvs5h-qwen4-256k-board`) across the local 4-machine cluster (RTX 4090, Apple M5 Pro, RTX 3080, PS5 `jev-decision`).
