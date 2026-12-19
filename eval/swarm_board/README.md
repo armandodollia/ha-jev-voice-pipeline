@@ -2,7 +2,7 @@
 
 ![GVS5H Complete Benchmark Campaign](../../docs/assets/gvs5h-swarm-board-benchmarks.png)
 
-This folder contains the three runnable benchmark suites used to evaluate GVS5H orchestration modes (`home-race`, `home-board`, `apex-multi`, `apex-swift`, `swift-solo`, and `apex-board`) across the local 4-machine cluster (RTX 4090, Apple M5 Pro, RTX 3080, PS5 `jev-decision`).
+This folder contains the runnable benchmark suites used to evaluate GVS5H orchestration modes (`home-race`, `home-board`, `apex-multi`, `apex-swift`, `gvs5h-qwen4`, `swift-solo`, `apex-board`, `gvs5h-swift-board`, `gvs5h-swift`, `gvs5h-swift-swarm32k`, `swift-2x128k-board`, and `gvs5h-qwen4-256k-board`) across the local 4-machine cluster (RTX 4090, Apple M5 Pro, RTX 3080, PS5 `jev-decision`).
 
 ## Suites
 
@@ -19,18 +19,26 @@ This folder contains the three runnable benchmark suites used to evaluate GVS5H 
 3. **`hardcore_4task_bench.py` (Suite 4, 4 dense RFC/spec tasks, 76 hidden edge-case assertions)**
    - Tasks: `jsonpath_rfc9535` (20), `rrule_rfc5545` (18), `sql_3vl` (20), `unified_patch` (18)
    - Purpose: Stress-tests edge-case accuracy where 35B baselines drop into the 59% to 79% range. Smoke scripts run from an immutable sibling directory so workers cannot overwrite them.
-   - Results: `../results/swarm_board/hardcore_4task_6way_results.json`
+   - Results: `../results/swarm_board/hardcore_4task_10way_results.json` (10 presets, 40 runs).
 
-## Hardcore 6-Way Summary (76 Hidden Assertions)
+4. **`overnight_ultrahard_bench.py` (Suite 5, 4 ultra-hard & long-context tasks, 80 hidden assertions)**
+   - Tasks: `repo_bugfix_70k` (15-file ~70K-token multi-tenant ledger repo with 6 cross-file bugs and invariants spread across the start, middle, and tail of a 258 KB doc), `hm_typecheck` (Hindley-Milner Algorithm W with occurs check, records, and ADT exhaustiveness), `http2_hpack` (RFC 7541 Appendix B Huffman + Appendix C vectors + dynamic table updates), `raft_consensus` (Raft Figure 2, Figure 8 commitment safety, and Section 7 `InstallSnapshot`).
+   - Purpose: Differentiates high-ceiling 125B orchestration modes and tests long-context (>64K) multi-file reasoning.
+
+## Hardcore 10-Way Summary (76 Hidden Assertions)
 
 | Preset | Model / Mode | jsonpath (20) | rrule (18) | sql_3vl (20) | patch (18) | Total (76) | Time | Comp. Tokens |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
 | `home-race` | Qwen4 35B parallel race | 6/20 | 16/18 | 8/20 | 15/18 | 45/76 (59.2%) | 13.4m | 311.5K |
 | `home-board` | Qwen4 35B 4-peer board | 7/20 | 16/18 | 16/20 | 13/18 | 52/76 (68.4%) | 27.1m | 676.5K |
 | `apex-swift` | Swift 1.5 cascade (35B fast race) | 7/20 | 17/18 | 19/20 | 16/18 | 59/76 (77.6%) | 14.4m | 244.0K |
-| `apex-multi` | Qwen4 35B GVS5H plan + ledger | 14/20 | 17/18 | 15/20 | 14/18 | 60/76 (78.9%) | 9.6m | 140.6K |
+| `apex-multi` | Qwen4 35B GVS5H plan + ledger (fast) | 14/20 | 17/18 | 15/20 | 14/18 | 60/76 (78.9%) | 9.6m | 140.6K |
+| `gvs5h-qwen4` | Qwen4 35B faithful GVS5H (4-rd audit) | 8/20 | 16/18 | 19/20 | 17/18 | 60/76 (78.9%) | 49.1m | 819.2K |
 | `swift-solo` | Swift 1.5 125B solo (`xhigh`) | 18/20 | 18/18 | 19/20 | 18/18 | 73/76 (96.1%) | 21.3m | 192.4K |
-| `apex-board` | Swift 1.5 lead + 35B peer board | 18/20 | 18/18 | 20/20 | 18/18 | 74/76 (97.4%) | 53.9m | 683.0K |
+| `apex-board` | Swift 1.5 lead + 35B 64K peer board | 18/20 | 18/18 | 20/20 | 18/18 | 74/76 (97.4%) | 53.9m | 683.0K |
+| `gvs5h-swift-board` | Swift 1.5 GVS5H (2-rd) + 3-peer 64K test board | 18/20 | 18/18 | 20/20 | 18/18 | 74/76 (97.4%) | 41.7m | 404.4K |
+| `gvs5h-swift` | Swift 1.5 faithful GVS5H (4-rd solo audit) | 20/20 | 18/18 | 20/20 | 18/18 | 76/76 (100.0%) | 96.2m | 770.4K |
+| **`gvs5h-swift-swarm32k`** | **Swift 1.5 GVS5H (2-rd) + PS5 5-peer 32K test swarm** | **20/20** | **18/18** | **20/20** | **18/18** | **76/76 (100.0%)** | **37.2m** | **428.1K** |
 
 ## Running
 
@@ -39,7 +47,8 @@ Run with your `gvs5h-local` virtualenv active:
 ```bash
 python eval/swarm_board/ab_5task_bench.py
 python eval/swarm_board/accuracy_hidden_bench.py
-python eval/swarm_board/hardcore_4task_bench.py swift-solo apex-multi home-board
+python eval/swarm_board/hardcore_4task_bench.py gvs5h-swift-swarm32k swift-solo apex-multi
+python eval/swarm_board/overnight_ultrahard_bench.py
 ```
 
 Open `eval/results/swarm_board/all_benchmarks_dashboard.html` in a browser for the full interactive HTML version of the chart.

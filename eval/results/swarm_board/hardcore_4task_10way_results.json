@@ -77,7 +77,10 @@
         "round2_triggered_by_peer_tests": true
       },
       "trajectories_count": 3,
-      "trajectories_kept": 2
+      "trajectories_kept": 2,
+      "journal_path": "<redacted-path>",
+      "shared_dir": "<redacted-path>",
+      "trajectories_path": "<redacted-path>"
     },
     "ps5_events": [
       {
@@ -171,7 +174,10 @@
         "round2_triggered_by_peer_tests": true
       },
       "trajectories_count": 3,
-      "trajectories_kept": 3
+      "trajectories_kept": 3,
+      "journal_path": "<redacted-path>",
+      "shared_dir": "<redacted-path>",
+      "trajectories_path": "<redacted-path>"
     },
     "ps5_events": [
       {
@@ -274,7 +280,10 @@
         "round2_triggered_by_peer_tests": true
       },
       "trajectories_count": 5,
-      "trajectories_kept": 2
+      "trajectories_kept": 2,
+      "journal_path": "<redacted-path>",
+      "shared_dir": "<redacted-path>",
+      "trajectories_path": "<redacted-path>"
     },
     "ps5_events": [
       {
@@ -376,7 +385,10 @@
         "round2_triggered_by_peer_tests": false
       },
       "trajectories_count": 1,
-      "trajectories_kept": 1
+      "trajectories_kept": 1,
+      "journal_path": "<redacted-path>",
+      "shared_dir": "<redacted-path>",
+      "trajectories_path": "<redacted-path>"
     },
     "ps5_events": [
       {
@@ -551,7 +563,10 @@
         "round2_triggered_by_peer_tests": true
       },
       "trajectories_count": 2,
-      "trajectories_kept": 1
+      "trajectories_kept": 1,
+      "journal_path": "<redacted-path>",
+      "shared_dir": "<redacted-path>",
+      "trajectories_path": "<redacted-path>"
     },
     "ps5_events": [
       {
@@ -622,7 +637,10 @@
         "round2_triggered_by_peer_tests": false
       },
       "trajectories_count": 1,
-      "trajectories_kept": 0
+      "trajectories_kept": 0,
+      "journal_path": "<redacted-path>",
+      "shared_dir": "<redacted-path>",
+      "trajectories_path": "<redacted-path>"
     },
     "ps5_events": []
   },
@@ -685,7 +703,10 @@
         "round2_triggered_by_peer_tests": true
       },
       "trajectories_count": 3,
-      "trajectories_kept": 1
+      "trajectories_kept": 1,
+      "journal_path": "<redacted-path>",
+      "shared_dir": "<redacted-path>",
+      "trajectories_path": "<redacted-path>"
     },
     "ps5_events": [
       {
@@ -783,7 +804,10 @@
         "round2_triggered_by_peer_tests": true
       },
       "trajectories_count": 3,
-      "trajectories_kept": 0
+      "trajectories_kept": 0,
+      "journal_path": "<redacted-path>",
+      "shared_dir": "<redacted-path>",
+      "trajectories_path": "<redacted-path>"
     },
     "ps5_events": [
       {
@@ -1050,6 +1074,285 @@
     "calls": 5,
     "prompt_tokens": 126065,
     "completion_tokens": 23188,
+    "board": null,
+    "ps5_events": []
+  },
+  {
+    "task": "jsonpath_rfc9535",
+    "preset": "gvs5h-qwen4",
+    "smoke_passed": true,
+    "hidden_passed": 8,
+    "hidden_total": 20,
+    "hidden_full_pass": false,
+    "hidden_failed": [
+      "existence_vs_falsy_values(AssertionFalse)",
+      "negated_existence(AssertionFalse)",
+      "bool_not_equal_int(AssertionFalse)",
+      "nothing_eq_nothing_not_null(AssertionFalse)",
+      "nothing_lte_nothing_and_null(AssertionFalse)",
+      "strict_lt_rejects_bool_and_mixed(AssertionFalse)",
+      "structural_eq_array_obj(AssertionFalse)",
+      "filter_precedence_and_or_not(AssertionFalse)",
+      "func_length(AssertionFalse)",
+      "func_count(AssertionFalse)",
+      "func_match_vs_search(AssertionFalse)",
+      "func_value_singular_only(AssertionFalse)"
+    ],
+    "import_error": null,
+    "elapsed_s": 692.54,
+    "calls": 10,
+    "prompt_tokens": 564705,
+    "completion_tokens": 197106,
+    "board": null,
+    "ps5_events": []
+  },
+  {
+    "task": "rrule_rfc5545",
+    "preset": "gvs5h-qwen4",
+    "smoke_passed": true,
+    "hidden_passed": 16,
+    "hidden_total": 18,
+    "hidden_full_pass": false,
+    "hidden_failed": [
+      "bysetpos_before_dtstart_filter(AssertionFalse)",
+      "wkst_su_vs_mo_biweekly(AssertionFalse)"
+    ],
+    "import_error": null,
+    "elapsed_s": 375.16,
+    "calls": 10,
+    "prompt_tokens": 510422,
+    "completion_tokens": 97817,
+    "board": null,
+    "ps5_events": []
+  },
+  {
+    "task": "sql_3vl",
+    "preset": "gvs5h-qwen4",
+    "smoke_passed": true,
+    "hidden_passed": 19,
+    "hidden_total": 20,
+    "hidden_full_pass": false,
+    "hidden_failed": [
+      "coalesce_nullif_case(SyntaxError: Expected FROM, got Token(kind='kw', text='END', value=None))"
+    ],
+    "import_error": null,
+    "elapsed_s": 575.39,
+    "calls": 10,
+    "prompt_tokens": 1026217,
+    "completion_tokens": 157020,
+    "board": null,
+    "ps5_events": []
+  },
+  {
+    "task": "unified_patch",
+    "preset": "gvs5h-qwen4",
+    "smoke_passed": true,
+    "hidden_passed": 17,
+    "hidden_total": 18,
+    "hidden_full_pass": false,
+    "hidden_failed": [
+      "git_rename_with_edit(ValueError: rename source 'old.py' not found)"
+    ],
+    "import_error": null,
+    "elapsed_s": 1303.23,
+    "calls": 10,
+    "prompt_tokens": 754523,
+    "completion_tokens": 367247,
+    "board": null,
+    "ps5_events": []
+  },
+  {
+    "task": "jsonpath_rfc9535",
+    "preset": "gvs5h-swift",
+    "smoke_passed": true,
+    "hidden_passed": 20,
+    "hidden_total": 20,
+    "hidden_full_pass": true,
+    "hidden_failed": [],
+    "import_error": null,
+    "elapsed_s": 1702.88,
+    "calls": 10,
+    "prompt_tokens": 882786,
+    "completion_tokens": 235346,
+    "board": null,
+    "ps5_events": []
+  },
+  {
+    "task": "rrule_rfc5545",
+    "preset": "gvs5h-swift",
+    "smoke_passed": true,
+    "hidden_passed": 18,
+    "hidden_total": 18,
+    "hidden_full_pass": true,
+    "hidden_failed": [],
+    "import_error": null,
+    "elapsed_s": 1429.34,
+    "calls": 10,
+    "prompt_tokens": 904807,
+    "completion_tokens": 193800,
+    "board": null,
+    "ps5_events": []
+  },
+  {
+    "task": "sql_3vl",
+    "preset": "gvs5h-swift",
+    "smoke_passed": true,
+    "hidden_passed": 20,
+    "hidden_total": 20,
+    "hidden_full_pass": true,
+    "hidden_failed": [],
+    "import_error": null,
+    "elapsed_s": 887.54,
+    "calls": 10,
+    "prompt_tokens": 1007615,
+    "completion_tokens": 126193,
+    "board": null,
+    "ps5_events": []
+  },
+  {
+    "task": "unified_patch",
+    "preset": "gvs5h-swift",
+    "smoke_passed": true,
+    "hidden_passed": 18,
+    "hidden_total": 18,
+    "hidden_full_pass": true,
+    "hidden_failed": [],
+    "import_error": null,
+    "elapsed_s": 1752.81,
+    "calls": 10,
+    "prompt_tokens": 858268,
+    "completion_tokens": 215069,
+    "board": null,
+    "ps5_events": []
+  },
+  {
+    "task": "jsonpath_rfc9535",
+    "preset": "gvs5h-swift-board",
+    "smoke_passed": true,
+    "hidden_passed": 18,
+    "hidden_total": 20,
+    "hidden_full_pass": false,
+    "hidden_failed": [
+      "structural_eq_array_obj(ValueError: a filter expression may only use '@' (the current node) (position 10) in '$[?@.x == $.target]')",
+      "func_match_vs_search(AssertionFalse)"
+    ],
+    "import_error": null,
+    "elapsed_s": 601.04,
+    "calls": 11,
+    "prompt_tokens": 447590,
+    "completion_tokens": 96875,
+    "board": null,
+    "ps5_events": []
+  },
+  {
+    "task": "rrule_rfc5545",
+    "preset": "gvs5h-swift-board",
+    "smoke_passed": true,
+    "hidden_passed": 18,
+    "hidden_total": 18,
+    "hidden_full_pass": true,
+    "hidden_failed": [],
+    "import_error": null,
+    "elapsed_s": 728.95,
+    "calls": 11,
+    "prompt_tokens": 445511,
+    "completion_tokens": 116335,
+    "board": null,
+    "ps5_events": []
+  },
+  {
+    "task": "sql_3vl",
+    "preset": "gvs5h-swift-board",
+    "smoke_passed": true,
+    "hidden_passed": 20,
+    "hidden_total": 20,
+    "hidden_full_pass": true,
+    "hidden_failed": [],
+    "import_error": null,
+    "elapsed_s": 454.17,
+    "calls": 11,
+    "prompt_tokens": 528459,
+    "completion_tokens": 68118,
+    "board": null,
+    "ps5_events": []
+  },
+  {
+    "task": "unified_patch",
+    "preset": "gvs5h-swift-board",
+    "smoke_passed": true,
+    "hidden_passed": 18,
+    "hidden_total": 18,
+    "hidden_full_pass": true,
+    "hidden_failed": [],
+    "import_error": null,
+    "elapsed_s": 719.68,
+    "calls": 11,
+    "prompt_tokens": 460917,
+    "completion_tokens": 123107,
+    "board": null,
+    "ps5_events": []
+  },
+  {
+    "task": "jsonpath_rfc9535",
+    "preset": "gvs5h-swift-swarm32k",
+    "smoke_passed": true,
+    "hidden_passed": 20,
+    "hidden_total": 20,
+    "hidden_full_pass": true,
+    "hidden_failed": [],
+    "import_error": null,
+    "elapsed_s": 552.54,
+    "calls": 13,
+    "prompt_tokens": 577242,
+    "completion_tokens": 120880,
+    "board": null,
+    "ps5_events": []
+  },
+  {
+    "task": "rrule_rfc5545",
+    "preset": "gvs5h-swift-swarm32k",
+    "smoke_passed": true,
+    "hidden_passed": 18,
+    "hidden_total": 18,
+    "hidden_full_pass": true,
+    "hidden_failed": [],
+    "import_error": null,
+    "elapsed_s": 743.55,
+    "calls": 13,
+    "prompt_tokens": 496269,
+    "completion_tokens": 124220,
+    "board": null,
+    "ps5_events": []
+  },
+  {
+    "task": "sql_3vl",
+    "preset": "gvs5h-swift-swarm32k",
+    "smoke_passed": true,
+    "hidden_passed": 20,
+    "hidden_total": 20,
+    "hidden_full_pass": true,
+    "hidden_failed": [],
+    "import_error": null,
+    "elapsed_s": 382.73,
+    "calls": 13,
+    "prompt_tokens": 580447,
+    "completion_tokens": 78635,
+    "board": null,
+    "ps5_events": []
+  },
+  {
+    "task": "unified_patch",
+    "preset": "gvs5h-swift-swarm32k",
+    "smoke_passed": true,
+    "hidden_passed": 18,
+    "hidden_total": 18,
+    "hidden_full_pass": true,
+    "hidden_failed": [],
+    "import_error": null,
+    "elapsed_s": 555.72,
+    "calls": 13,
+    "prompt_tokens": 402952,
+    "completion_tokens": 104331,
     "board": null,
     "ps5_events": []
   }

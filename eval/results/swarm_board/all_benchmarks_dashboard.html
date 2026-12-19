@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>GVS5H Local Cluster — Complete Benchmark Campaign (All 4 Suites)</title>
+<title>GVS5H Local Cluster — Complete Benchmark Campaign (All 4 Suites, 10-Way Hardcore)</title>
 <style>
   :root {
     --bg-fallback: #0d1117;
@@ -24,10 +24,6 @@
     color: var(--foreground, var(--fg-fallback));
     line-height: 1.4;
     font-size: 12px;
-    background: var(--background, var(--bg-fallback));
-    padding: 16px;
-    max-width: 980px;
-    margin: 0 auto;
   }
   .stack {
     display: flex;
@@ -46,7 +42,7 @@
   }
   .two-col-wide {
     display: grid;
-    grid-template-columns: 1.32fr 1fr;
+    grid-template-columns: 1.15fr 1fr;
     gap: 11px;
   }
   @media (max-width: 580px) {
@@ -79,6 +75,7 @@
   }
   .good { color: var(--success, #22c55e); font-weight: 600; }
   .warn { color: var(--warning, #f59e0b); font-weight: 600; }
+  .accent { color: var(--chart-1, #3b82f6); font-weight: 600; }
 
   .panel {
     background: var(--card, var(--card-fallback));
@@ -125,9 +122,9 @@
     border-radius: 2px;
     display: inline-block;
   }
-  .chart-h215 { width: 100%; height: 215px; }
-  .chart-h185 { width: 100%; height: 185px; }
-  .chart-h170 { width: 100%; height: 170px; }
+  .chart-h250 { width: 100%; height: 250px; }
+  .chart-h180 { width: 100%; height: 180px; }
+  .chart-h165 { width: 100%; height: 165px; }
   svg {
     width: 100%;
     height: 100%;
@@ -143,7 +140,7 @@
   }
   th, td {
     text-align: left;
-    padding: 5px 4px;
+    padding: 4.5px 4px;
     border-bottom: 1px solid var(--border, var(--border-fallback));
     white-space: nowrap;
   }
@@ -156,55 +153,55 @@
   }
   tr:last-child td { border-bottom: none; }
   .num { text-align: right; }
+  .row-win { background: rgba(34, 197, 94, 0.08); }
 </style>
 </head>
 <body>
 <div class="stack">
   <div class="kpi-grid">
     <div class="kpi">
-      <div class="kpi-label">125B Sweet Spot</div>
+      <div class="kpi-label">100% Frontier Winner</div>
+      <div class="kpi-val"><span class="good">100.0%</span></div>
+      <div class="kpi-sub">gvs5h-swift-swarm32k: 76/76 (4/4)<br />37.2m, 428K tok (2.6x faster than 4-rd)</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">125B Fast Sweet Spot</div>
       <div class="kpi-val"><span class="good">96.1%</span></div>
-      <div class="kpi-sub">swift-solo: 73/76 Hardcore<br />21.3m, 192K tok (1 call/task)</div>
+      <div class="kpi-sub">swift-solo: 73/76 Hardcore (2/4)<br />21.3m, 192K tok (1 call/task)</div>
     </div>
     <div class="kpi">
       <div class="kpi-label">35B Sweet Spot</div>
-      <div class="kpi-val"><span class="good">78.9%</span></div>
-      <div class="kpi-sub">apex-multi: 60/76 Hardcore<br />9.6m, 141K tok (fastest of 6)</div>
+      <div class="kpi-val"><span class="accent">78.9%</span></div>
+      <div class="kpi-sub">apex-multi: 60/76 Hardcore<br />9.6m, 141K tok (fastest of 10)</div>
     </div>
     <div class="kpi">
-      <div class="kpi-label">Hardcore Ceiling</div>
-      <div class="kpi-val"><span class="good">97.4%</span></div>
-      <div class="kpi-sub">apex-board: 74/76 (3/4 perf)<br />+1 test over solo at 2.5x time</div>
-    </div>
-    <div class="kpi">
-      <div class="kpi-label">5-Task Efficiency</div>
+      <div class="kpi-label">5-Task Board Savings</div>
       <div class="kpi-val"><span class="good">-61.2%</span></div>
       <div class="kpi-sub">Board cut tokens 475K to 184K<br />and wall time -26.8% (5/5 pass)</div>
     </div>
   </div>
 
-  <!-- SUITE 4: HARDCORE 6-WAY HEADLINE -->
+  <!-- SUITE 4: HARDCORE 10-WAY HEADLINE -->
   <div class="panel">
     <div class="panel-head">
-      <div class="panel-title">Suite 4 (Hardcore, 76 Hidden Assertions): 6-Way Accuracy vs Pareto Efficiency Frontier</div>
-      <div class="panel-tag">jsonpath · rrule · sql_3vl · unified_patch</div>
+      <div class="panel-title">Suite 4 (Hardcore, 76 Hidden Assertions): 10-Way Accuracy Ranking vs Pareto Efficiency Frontier</div>
+      <div class="panel-tag">jsonpath · rrule · sql_3vl · unified_patch · 40 runs</div>
     </div>
     <div class="legend">
-      <span class="legend-item"><span class="swatch" style="background:var(--chart-2, var(--c2-fallback))"></span>home-race (35B)</span>
-      <span class="legend-item"><span class="swatch" style="background:var(--chart-1, var(--c1-fallback))"></span>home-board (35B)</span>
-      <span class="legend-item"><span class="swatch" style="background:var(--chart-5, var(--c5-fallback))"></span>apex-swift (cascade)</span>
-      <span class="legend-item"><span class="swatch" style="background:var(--chart-6, var(--c6-fallback))"></span>apex-multi (35B GVS5H)</span>
-      <span class="legend-item"><span class="swatch" style="background:var(--chart-4, var(--c4-fallback))"></span>swift-solo (125B)</span>
-      <span class="legend-item"><span class="swatch" style="background:var(--chart-3, var(--c3-fallback))"></span>apex-board (125B+brd)</span>
+      <span class="legend-item"><span class="swatch" style="background:#14b8a6"></span>35B Qwen4 race/board/GVS5H</span>
+      <span class="legend-item"><span class="swatch" style="background:#ec4899"></span>Mixed cascade</span>
+      <span class="legend-item"><span class="swatch" style="background:#a855f7"></span>125B Swift solo / GVS5H</span>
+      <span class="legend-item"><span class="swatch" style="background:#f59e0b"></span>125B + 64K board</span>
+      <span class="legend-item"><span class="swatch" style="background:#22c55e"></span>125B GVS5H + 5-peer 32K test swarm (100% frontier)</span>
     </div>
     <div class="two-col-wide">
       <div>
-        <div class="panel-tag" style="margin-bottom:3px">Hidden Accuracy by Preset &amp; Task (%)</div>
-        <div class="chart-h215" id="s4-bars"></div>
+        <div class="panel-tag" style="margin-bottom:3px">10-Way Hidden Accuracy (%) &amp; Wall Time</div>
+        <div class="chart-h250" id="s4-rank"></div>
       </div>
       <div>
         <div class="panel-tag" style="margin-bottom:3px">Pareto Frontier: Wall Time vs Hidden Accuracy</div>
-        <div class="chart-h215" id="s4-pareto"></div>
+        <div class="chart-h250" id="s4-pareto"></div>
       </div>
     </div>
   </div>
@@ -221,7 +218,7 @@
         <span class="legend-item"><span class="swatch" style="background:var(--chart-3, var(--c3-fallback))"></span>apex-brd (89%)</span>
         <span class="legend-item"><span class="swatch" style="background:var(--chart-1, var(--c1-fallback))"></span>home-brd v2 (91%)</span>
       </div>
-      <div class="chart-h185" id="s3-bars"></div>
+      <div class="chart-h180" id="s3-bars"></div>
     </div>
 
     <div class="panel">
@@ -233,7 +230,7 @@
         <span class="legend-item"><span class="swatch" style="background:var(--chart-2, var(--c2-fallback))"></span>race 81/87 (3/6 perf)</span>
         <span class="legend-item"><span class="swatch" style="background:var(--chart-1, var(--c1-fallback))"></span>board v1 82/87 (4/6 perf)</span>
       </div>
-      <div class="chart-h185" id="s2-bars"></div>
+      <div class="chart-h180" id="s2-bars"></div>
     </div>
   </div>
 
@@ -246,19 +243,19 @@
     <div class="two-col">
       <div>
         <div class="panel-tag" style="margin-bottom:3px">Completion Tokens (Thousands, Lower Better)</div>
-        <div class="chart-h170" id="s1-tok"></div>
+        <div class="chart-h165" id="s1-tok"></div>
       </div>
       <div>
         <div class="panel-tag" style="margin-bottom:3px">Wall-Clock Time (Seconds, Lower Better)</div>
-        <div class="chart-h170" id="s1-time"></div>
+        <div class="chart-h165" id="s1-time"></div>
       </div>
     </div>
   </div>
 
-  <!-- MASTER SCOREBOARD TABLE -->
+  <!-- MASTER 10-WAY SCOREBOARD TABLE -->
   <div class="panel">
     <div class="panel-head">
-      <div class="panel-title">Hardcore Suite 6-Way Master Scoreboard (76 Hidden Edge-Case Assertions)</div>
+      <div class="panel-title">Hardcore Suite 10-Way Master Scoreboard (76 Hidden Edge-Case Assertions)</div>
     </div>
     <div class="table-wrap">
       <table>
@@ -285,7 +282,7 @@
             <td class="num">45/76 (59.2%)</td>
             <td class="num">13.4m</td>
             <td class="num">312K</td>
-            <td>Fastest 35B smoke race</td>
+            <td>Fast 35B smoke race</td>
           </tr>
           <tr>
             <td>home-board (35B)</td>
@@ -296,7 +293,7 @@
             <td class="num">52/76 (68.4%)</td>
             <td class="num">27.1m</td>
             <td class="num">677K</td>
-            <td>+9.2% over race</td>
+            <td>+9.2% over 35B race</td>
           </tr>
           <tr>
             <td>apex-swift (cascade)</td>
@@ -315,10 +312,21 @@
             <td class="num"><strong>17/18</strong></td>
             <td class="num">15/20</td>
             <td class="num">14/18</td>
-            <td class="num"><strong class="good">60/76 (78.9%)</strong></td>
+            <td class="num"><strong class="accent">60/76 (78.9%)</strong></td>
             <td class="num"><strong class="good">9.6m</strong></td>
             <td class="num"><strong class="good">141K</strong></td>
-            <td><strong>Best 35B (plan+ledger)</strong></td>
+            <td><strong>Best fast 35B (frontier)</strong></td>
+          </tr>
+          <tr>
+            <td>gvs5h-qwen4 (35B 4-rd)</td>
+            <td class="num">8/20</td>
+            <td class="num">16/18</td>
+            <td class="num">19/20</td>
+            <td class="num">17/18</td>
+            <td class="num">60/76 (78.9%)</td>
+            <td class="num">49.1m</td>
+            <td class="num">819K</td>
+            <td>35B ceiling on RFCs</td>
           </tr>
           <tr>
             <td><strong>swift-solo (125B)</strong></td>
@@ -329,18 +337,51 @@
             <td class="num"><strong class="good">73/76 (96.1%)</strong></td>
             <td class="num"><strong class="good">21.3m</strong></td>
             <td class="num"><strong class="good">192K</strong></td>
-            <td><strong>Overall sweet spot</strong></td>
+            <td><strong>Fast 125B sweet spot (frontier)</strong></td>
           </tr>
           <tr>
-            <td><strong>apex-board (125B)</strong></td>
-            <td class="num"><strong>18/20</strong></td>
+            <td>apex-board (125B+64K)</td>
+            <td class="num">18/20</td>
             <td class="num"><strong class="good">18/18</strong></td>
             <td class="num"><strong class="good">20/20</strong></td>
             <td class="num"><strong class="good">18/18</strong></td>
-            <td class="num"><strong class="good">74/76 (97.4%)</strong></td>
+            <td class="num">74/76 (97.4%)</td>
             <td class="num">53.9m</td>
             <td class="num">683K</td>
-            <td>Peak ceiling (3/4 perf)</td>
+            <td>3/4 perf, slow peer board</td>
+          </tr>
+          <tr>
+            <td>gvs5h-swift-board (3p)</td>
+            <td class="num">18/20</td>
+            <td class="num"><strong class="good">18/18</strong></td>
+            <td class="num"><strong class="good">20/20</strong></td>
+            <td class="num"><strong class="good">18/18</strong></td>
+            <td class="num">74/76 (97.4%)</td>
+            <td class="num">41.7m</td>
+            <td class="num">404K</td>
+            <td>3/4 perf, 3x 64K testers</td>
+          </tr>
+          <tr>
+            <td>gvs5h-swift (125B 4-rd)</td>
+            <td class="num"><strong class="good">20/20</strong></td>
+            <td class="num"><strong class="good">18/18</strong></td>
+            <td class="num"><strong class="good">20/20</strong></td>
+            <td class="num"><strong class="good">18/18</strong></td>
+            <td class="num"><strong class="good">76/76 (100%)</strong></td>
+            <td class="num">96.2m</td>
+            <td class="num">770K</td>
+            <td>4/4 perf, 4-round solo audit</td>
+          </tr>
+          <tr class="row-win">
+            <td><strong>gvs5h-swift-swarm32k</strong></td>
+            <td class="num"><strong class="good">20/20</strong></td>
+            <td class="num"><strong class="good">18/18</strong></td>
+            <td class="num"><strong class="good">20/20</strong></td>
+            <td class="num"><strong class="good">18/18</strong></td>
+            <td class="num"><strong class="good">76/76 (100%)</strong></td>
+            <td class="num"><strong class="good">37.2m</strong></td>
+            <td class="num"><strong class="good">428K</strong></td>
+            <td><strong>4/4 perf, 2.6x faster (frontier)</strong></td>
           </tr>
         </tbody>
       </table>
@@ -361,7 +402,7 @@
   function renderBars(containerId, groups, opts) {
     const box = document.getElementById(containerId);
     const W = opts.width, H = opts.height;
-    const pad = { top: 18, right: 8, bottom: 26, left: opts.leftPad || 34 };
+    const pad = { top: 18, right: 8, bottom: 24, left: opts.leftPad || 34 };
     const cw = W - pad.left - pad.right;
     const ch = H - pad.top - pad.bottom;
 
@@ -411,7 +452,7 @@
       });
 
       svg.appendChild(el("text", {
-        x: cx, y: H - 7,
+        x: cx, y: H - 6,
         "text-anchor": "middle", fill: "var(--foreground, #e6edf3)",
         "font-size": opts.xFont || 9.5, "font-weight": g.bold ? 700 : 500,
         "font-family": "var(--font-sans, sans-serif)"
@@ -421,74 +462,119 @@
     box.appendChild(svg);
   }
 
-  // Suite 4: 6-Way Grouped Accuracy Bars
-  renderBars("s4-bars", [
-    { name: "jsonpath", vals: [30, 35, 35, 70, 90, 90] },
-    { name: "rrule", vals: [88.9, 88.9, 94.4, 94.4, 100, 100] },
-    { name: "sql_3vl", vals: [40, 80, 95, 75, 95, 100] },
-    { name: "patch", vals: [83.3, 72.2, 88.9, 77.8, 100, 100] },
-    { name: "Total", vals: [59.2, 68.4, 77.6, 78.9, 96.1, 97.4], labels: ["59", "68", "78", "79", "96", "97"], bold: true }
-  ], {
-    width: 390, height: 215, min: 0, max: 100,
-    ticks: [0, 25, 50, 75, 100], tickFmt: (t) => `${t}%`,
-    colors: [
-      "var(--chart-2, #14b8a6)",
-      "var(--chart-1, #3b82f6)",
-      "var(--chart-5, #ec4899)",
-      "var(--chart-6, #22c55e)",
-      "var(--chart-4, #a855f7)",
-      "var(--chart-3, #f59e0b)"
-    ],
-    maxBarW: 10, gap: 1.5, slotPad: 10, valFont: 7.5, xFont: 9.5
-  });
-
-  // Suite 4: Pareto Frontier Scatter (Wall Time min vs Accuracy %, bubble ~ tokens)
+  // Suite 4: 10-Way Horizontal Ranked Accuracy Chart
   (function() {
-    const box = document.getElementById("s4-pareto");
-    const W = 290, H = 215;
-    const pad = { top: 18, right: 18, bottom: 30, left: 36 };
+    const box = document.getElementById("s4-rank");
+    const W = 370, H = 250;
+    const pad = { top: 8, right: 66, bottom: 20, left: 118 };
     const cw = W - pad.left - pad.right;
     const ch = H - pad.top - pad.bottom;
     const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: "xMidYMid meet" });
 
-    const xMax = 60, yMin = 50, yMax = 102;
+    const rows = [
+      { name: "gvs5h-swift-swarm32k", pct: 100.0, time: "37.2m", color: "#22c55e", bold: true },
+      { name: "gvs5h-swift (4-rd)",   pct: 100.0, time: "96.2m", color: "#a855f7", bold: false },
+      { name: "gvs5h-swift-board",    pct: 97.4,  time: "41.7m", color: "#f59e0b", bold: false },
+      { name: "apex-board",           pct: 97.4,  time: "53.9m", color: "#f59e0b", bold: false },
+      { name: "swift-solo",           pct: 96.1,  time: "21.3m", color: "#a855f7", bold: true },
+      { name: "apex-multi (35B)",     pct: 78.9,  time: "9.6m",  color: "#14b8a6", bold: true },
+      { name: "gvs5h-qwen4 (4-rd)",   pct: 78.9,  time: "49.1m", color: "#14b8a6", bold: false },
+      { name: "apex-swift (casc)",    pct: 77.6,  time: "14.4m", color: "#ec4899", bold: false },
+      { name: "home-board (35B)",     pct: 68.4,  time: "27.1m", color: "#3b82f6", bold: false },
+      { name: "home-race (35B)",      pct: 59.2,  time: "13.4m", color: "#14b8a6", bold: false }
+    ];
+
+    for (const xt of [0, 25, 50, 75, 100]) {
+      const x = pad.left + (xt / 100) * cw;
+      svg.appendChild(el("line", {
+        x1: x, x2: x, y1: pad.top, y2: pad.top + ch,
+        stroke: "var(--border, #30363d)", "stroke-dasharray": xt === 0 ? "" : "3 3"
+      }));
+      svg.appendChild(el("text", {
+        x, y: H - 5, "text-anchor": "middle",
+        fill: "var(--muted-foreground, #8b949e)", "font-size": 8.5
+      }, `${xt}%`));
+    }
+
+    const rowH = ch / rows.length;
+    const barH = Math.min(14, rowH - 6);
+    rows.forEach((r, idx) => {
+      const y = pad.top + idx * rowH + (rowH - barH) / 2;
+      const bw = Math.max(2, (r.pct / 100) * cw);
+      svg.appendChild(el("text", {
+        x: pad.left - 6, y: y + barH - 2.5, "text-anchor": "end",
+        fill: r.bold ? "var(--foreground, #e6edf3)" : "var(--muted-foreground, #8b949e)",
+        "font-size": 9, "font-weight": r.bold ? 700 : 500
+      }, r.name));
+      svg.appendChild(el("rect", {
+        x: pad.left, y, width: bw, height: barH, rx: 2.5, fill: r.color, opacity: r.bold ? 0.96 : 0.8
+      }));
+      svg.appendChild(el("text", {
+        x: pad.left + bw + 5, y: y + barH - 2.5,
+        fill: r.bold ? "var(--foreground, #e6edf3)" : "var(--muted-foreground, #8b949e)",
+        "font-size": 8.5, "font-weight": r.bold ? 700 : 500
+      }, `${r.pct.toFixed(1)}% · ${r.time}`));
+    });
+    box.appendChild(svg);
+  })();
+
+  // Suite 4: 10-Way Pareto Frontier Scatter (Wall Time 0..105m vs Accuracy 50..103%)
+  (function() {
+    const box = document.getElementById("s4-pareto");
+    const W = 315, H = 250;
+    const pad = { top: 18, right: 16, bottom: 28, left: 34 };
+    const cw = W - pad.left - pad.right;
+    const ch = H - pad.top - pad.bottom;
+    const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: "xMidYMid meet" });
+
+    const xMax = 105, yMin = 50, yMax = 104;
     const sx = (m) => pad.left + (m / xMax) * cw;
     const sy = (p) => pad.top + ch * (1 - (p - yMin) / (yMax - yMin));
 
-    for (const yt of [50, 65, 80, 95]) {
+    for (const yt of [50, 65, 80, 95, 100]) {
       const y = sy(yt);
       svg.appendChild(el("line", { x1: pad.left, x2: W - pad.right, y1: y, y2: y, stroke: "var(--border, #30363d)", "stroke-dasharray": "3 3" }));
       svg.appendChild(el("text", { x: pad.left - 5, y: y + 3, "text-anchor": "end", fill: "var(--muted-foreground, #8b949e)", "font-size": 8.5 }, `${yt}%`));
     }
-    for (const xt of [0, 15, 30, 45, 60]) {
+    for (const xt of [0, 20, 40, 60, 80, 100]) {
       const x = sx(xt);
       svg.appendChild(el("line", { x1: x, x2: x, y1: pad.top, y2: pad.top + ch, stroke: "var(--border, #30363d)", "stroke-dasharray": xt === 0 ? "" : "3 3" }));
-      svg.appendChild(el("text", { x, y: H - 14, "text-anchor": "middle", fill: "var(--muted-foreground, #8b949e)", "font-size": 8.5 }, `${xt}m`));
+      svg.appendChild(el("text", { x, y: H - 13, "text-anchor": "middle", fill: "var(--muted-foreground, #8b949e)", "font-size": 8.5 }, `${xt}m`));
     }
-    svg.appendChild(el("text", { x: pad.left + cw / 2, y: H - 2, "text-anchor": "middle", fill: "var(--muted-foreground, #8b949e)", "font-size": 8.5 }, "Total Wall Time (4 tasks)"));
+    svg.appendChild(el("text", { x: pad.left + cw / 2, y: H - 2, "text-anchor": "middle", fill: "var(--muted-foreground, #8b949e)", "font-size": 8.5 }, "Total Wall Time (4 tasks, bubble ~ comp. tokens)"));
 
-    // Pareto frontier polyline: apex-multi -> swift-solo -> apex-board
-    const frontier = [[9.6, 78.9], [21.3, 96.1], [53.9, 97.4]];
+    // True Pareto frontier: apex-multi -> swift-solo -> gvs5h-swift-swarm32k
+    const frontier = [[9.6, 78.9], [21.3, 96.1], [37.2, 100.0]];
     svg.appendChild(el("polyline", {
       points: frontier.map(([m, p]) => `${sx(m).toFixed(1)},${sy(p).toFixed(1)}`).join(" "),
-      fill: "none", stroke: "var(--success, #22c55e)", "stroke-width": 1.6, "stroke-dasharray": "4 3", opacity: 0.75
+      fill: "none", stroke: "#22c55e", "stroke-width": 1.8, "stroke-dasharray": "4 3", opacity: 0.85
     }));
 
     const pts = [
-      { name: "home-race", m: 13.4, p: 59.2, tok: 312, color: "var(--chart-2, #14b8a6)", dx: 8, dy: 3 },
-      { name: "home-board", m: 27.1, p: 68.4, tok: 677, color: "var(--chart-1, #3b82f6)", dx: 9, dy: 3 },
-      { name: "apex-swift", m: 14.4, p: 77.6, tok: 244, color: "var(--chart-5, #ec4899)", dx: 8, dy: 11 },
-      { name: "apex-multi", m: 9.6, p: 78.9, tok: 141, color: "var(--chart-6, #22c55e)", dx: 7, dy: -8 },
-      { name: "swift-solo", m: 21.3, p: 96.1, tok: 192, color: "var(--chart-4, #a855f7)", dx: 8, dy: -4 },
-      { name: "apex-board", m: 53.9, p: 97.4, tok: 683, color: "var(--chart-3, #f59e0b)", dx: -56, dy: 15 }
+      { name: "home-race",      m: 13.4, p: 59.2, tok: 312, color: "#14b8a6", dx: 8,   dy: 3,   anchor: "start" },
+      { name: "home-board",     m: 27.1, p: 68.4, tok: 677, color: "#3b82f6", dx: 10,  dy: 3,   anchor: "start" },
+      { name: "apex-swift",     m: 14.4, p: 77.6, tok: 244, color: "#ec4899", dx: 8,   dy: 10,  anchor: "start" },
+      { name: "apex-multi",     m: 9.6,  p: 78.9, tok: 141, color: "#14b8a6", dx: 8,   dy: -7,  anchor: "start", bold: true },
+      { name: "gvs5h-qwen4",    m: 49.1, p: 78.9, tok: 819, color: "#14b8a6", dx: 10,  dy: 3,   anchor: "start" },
+      { name: "swift-solo",     m: 21.3, p: 96.1, tok: 192, color: "#a855f7", dx: -7,  dy: -7,  anchor: "end",   bold: true },
+      { name: "swift-board",    m: 41.7, p: 97.4, tok: 404, color: "#f59e0b", dx: -7,  dy: 14,  anchor: "end" },
+      { name: "apex-board",     m: 53.9, p: 97.4, tok: 683, color: "#f59e0b", dx: 10,  dy: 2,   anchor: "start" },
+      { name: "gvs5h-swift",    m: 96.2, p: 100.0,tok: 770, color: "#a855f7", dx: -10, dy: 14,  anchor: "end" },
+      { name: "swarm32k (100%)",m: 37.2, p: 100.0,tok: 428, color: "#22c55e", dx: 9,   dy: -5,  anchor: "start", bold: true }
     ];
     pts.forEach((pt) => {
-      const r = 4 + Math.sqrt(pt.tok) * 0.17;
-      svg.appendChild(el("circle", { cx: sx(pt.m), cy: sy(pt.p), r: r.toFixed(1), fill: pt.color, opacity: 0.88, stroke: "var(--card, #161b22)", "stroke-width": 1.2 }));
+      const r = 3.6 + Math.sqrt(pt.tok) * 0.14;
+      svg.appendChild(el("circle", {
+        cx: sx(pt.m), cy: sy(pt.p), r: r.toFixed(1),
+        fill: pt.color, opacity: pt.bold ? 0.96 : 0.78,
+        stroke: "var(--card, #161b22)", "stroke-width": pt.bold ? 1.5 : 1.0
+      }));
       svg.appendChild(el("text", {
         x: sx(pt.m) + pt.dx, y: sy(pt.p) + pt.dy,
-        fill: "var(--foreground, #e6edf3)", "font-size": 8.5, "font-weight": 600
-      }, `${pt.name} (${Math.round(pt.p)}%)`));
+        "text-anchor": pt.anchor || "start",
+        fill: pt.bold ? "var(--foreground, #e6edf3)" : "var(--muted-foreground, #8b949e)",
+        "font-size": pt.bold ? 8.5 : 7.8, "font-weight": pt.bold ? 700 : 500
+      }, pt.name));
     });
     box.appendChild(svg);
   })();
@@ -500,7 +586,7 @@
     { name: "cache", vals: [93.3, 86.7, 100], labels: ["14", "13", "15"] },
     { name: "Total", vals: [86.7, 88.9, 91.1], labels: ["87", "89", "91"], bold: true }
   ], {
-    width: 325, height: 185, min: 50, max: 100,
+    width: 325, height: 180, min: 50, max: 100,
     ticks: [50, 75, 100], tickFmt: (t) => `${t}%`,
     colors: ["var(--chart-2, #14b8a6)", "var(--chart-3, #f59e0b)", "var(--chart-1, #3b82f6)"],
     maxBarW: 19, slotPad: 12, valFont: 8.5
@@ -516,7 +602,7 @@
     { name: "cron", vals: [100, 100] },
     { name: "Tot", vals: [93.1, 94.3], labels: ["93", "94"], bold: true }
   ], {
-    width: 325, height: 185, min: 50, max: 100,
+    width: 325, height: 180, min: 50, max: 100,
     ticks: [50, 75, 100], tickFmt: (t) => `${t}%`,
     colors: ["var(--chart-2, #14b8a6)", "var(--chart-1, #3b82f6)"],
     maxBarW: 15, gap: 2, slotPad: 8, valFont: 8.5, xFont: 9
@@ -530,7 +616,7 @@
     { name: "mvcc", vals: [9.2, 20.2], labels: ["9", "20"] },
     { name: "diff3", vals: [24.2, 22.0], labels: ["24", "22"] }
   ], {
-    width: 330, height: 170, min: 0, max: 280,
+    width: 330, height: 165, min: 0, max: 280,
     ticks: [0, 140, 280], tickFmt: (t) => `${t}K`,
     colors: ["var(--chart-2, #14b8a6)", "var(--chart-1, #3b82f6)"],
     maxBarW: 19, slotPad: 12, valFont: 8
@@ -543,7 +629,7 @@
     { name: "mvcc", vals: [26, 39], labels: ["26", "39"] },
     { name: "diff3", vals: [84, 59], labels: ["84", "59"] }
   ], {
-    width: 330, height: 170, min: 0, max: 800,
+    width: 330, height: 165, min: 0, max: 800,
     ticks: [0, 400, 800], tickFmt: (t) => `${t}s`,
     colors: ["var(--chart-2, #14b8a6)", "var(--chart-1, #3b82f6)"],
     maxBarW: 19, slotPad: 12, valFont: 8
