@@ -27,6 +27,11 @@ This folder contains the runnable benchmark suites used to evaluate GVS5H orches
    - Tasks: `repo_bugfix_70k` (15-file ~70K-token multi-tenant ledger repo with 6 cross-file bugs and invariants spread across the start, middle, and tail of a 258 KB doc), `hm_typecheck` (Hindley-Milner Algorithm W with occurs check, records, and ADT exhaustiveness), `http2_hpack` (RFC 7541 Appendix B Huffman + Appendix C vectors + dynamic table updates), `raft_consensus` (Raft Figure 2, Figure 8 commitment safety, and Section 7 `InstallSnapshot`).
    - Results: `../results/swarm_board/overnight_ultrahard_results.json` (5 presets, 20 runs).
 
+5. **`frontier_extreme_bench.py` (Suite 6, 4 frontier-breaking tasks, 80 hidden assertions, reference-verified 80/80)**
+   - Tasks: `ssa_opt_compiler` (CFG, Cooper-Harvey-Kennedy dominators & dominance frontiers, minimal phi, SCCP + side-effect DCE + copy elim, parallel-phi IR VM with independent SSA verifier), `ssi_mvcc_engine` (Cahill Serializable Snapshot Isolation with `SIREAD` key/range/index locks, Fekete 3-txn read-only anomaly, savepoints, CRC32-framed WAL recovery, and concurrency tests that fail global locking), `cdcl_euf_smt` (2-watched-literal 1-UIP CDCL SAT + incremental Congruence Closure with minimal `explain()` + `CDCL(T)` EUF solver with backjump & theory-learning killers), `dist_ledger_100k` (19-file ~100K-token distributed event-sourced ledger with 8 interacting cross-file bugs and scattered normative invariants at 5%, 30%, 60%, and 95% depth, starter passes smoke and scores 3/20 hidden).
+   - Purpose: Built to find the real ceiling past Hardcore (76/76) and Overnight (60/60) with zero memorized tables and zero external packages.
+   - Results: `../results/swarm_board/frontier_extreme_results.json` (ready to run).
+
 ## Overnight Ultra-Hard & Long-Context 5-Way Summary (80 Hidden Assertions)
 
 | Preset | Model / Mode | repo_70k (20) | hm_type (20) | raft (20) | Clean/60 | hpack* (20) | Raw/80 | Time | Comp. Tokens |
@@ -63,6 +68,7 @@ python eval/swarm_board/ab_5task_bench.py
 python eval/swarm_board/accuracy_hidden_bench.py
 python eval/swarm_board/hardcore_4task_bench.py gvs5h-swift-swarm32k swift-solo apex-multi
 python eval/swarm_board/overnight_ultrahard_bench.py
+python eval/swarm_board/frontier_extreme_bench.py swift-solo gvs5h-swift-swarm32k gvs5h-swift-board swift-2x128k-board gvs5h-qwen4-256k-board
 ```
 
 Open `eval/results/swarm_board/all_benchmarks_dashboard.html` in a browser for the full interactive HTML version of the chart.
