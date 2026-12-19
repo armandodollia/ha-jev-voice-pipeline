@@ -132,28 +132,26 @@ def valid_preset_names() -> set[str]:
 def orchestrator_model_for_preset(preset_name: str) -> str:
     """Choose the outer chat orchestrator model so Basalt 4090 does ZERO unintended swaps."""
     name = (preset_name or DEFAULT_PRESET).strip()
-    if name in ("auto", "daily", "daily-race", "daily-split"):
+    if name in ("auto", "daily", "daily-race", "daily-board", "gvs5h-daily", "gvs5h-daily-256k", "gvs5h-qwen4-256k-board", "home-race", "apex-multi"):
         return "qwen4-35b-a3b"
-    if name == "apex-swift":
+    if name in ("swift-solo", "gvs5h-swift-board", "gvs5h-swift-swarm32k"):
         return "qwen3.8-flash-next"
-    if name.startswith("apex-"):
-        return "qwen4-35b-a3b"
-    if name.startswith("swarm-") or name.startswith("cascade-"):
+    if name == "swift-2x128k-board":
+        return "qwen3.8-flash-next-2x128k"
+    if name in ("swarm-board-32k", "cascade-fast-22", "cascade-32", "cascade-28-32k"):
+        return "qwen4-35b-a3b-swarm-32k"
+    if name == "cascade-8":
         return "qwen4-35b-a3b-swarm"
-    if name.startswith("home-"):
-        return "qwen4-35b-a3b"
-    if name == "mbp-only":
+    if name in ("gvs5h-offload", "offload-batch-16k", "offload-batch-32k"):
         return "qwen4-m5-pro"
     if name == "mbp-1m":
         return "qwen4-m5-pro-1m"
-    if name == "mbp-swarm":
-        return "qwen4-m5-pro-swarm"
-    if name == "mbp-micro":
-        return "qwen4-m5-pro-micro"
-    if name == "3080-only":
-        return "qwen4-3080"
+    if name in ("micro-board-16k", "3080-micro"):
+        return "qwen4-3080-micro"
     if name == "3080-swarm":
         return "qwen4-3080-swarm"
+    if name == "3080-only":
+        return "qwen4-3080"
     presets = list_presets()
     pcfg = presets.get(name) or {}
     if pcfg.get("slot_4090"):
@@ -167,11 +165,6 @@ def orchestrator_model_for_preset(preset_name: str) -> str:
 
 
 def default_effort_for_preset(preset_name: str) -> str:
-    name = (preset_name or DEFAULT_PRESET).strip()
-    if name.startswith("apex-"):
-        return "medium"
-    if name in ("mbp-only", "3080-only"):
-        return "medium"
     return "medium"
 
 
@@ -477,8 +470,9 @@ TOOL_SPECS: list[dict[str, Any]] = [
             "name": "gvs5h_solve",
             "description": (
                 "Dispatch a focused code edit, bug fix, or implementation through the local GVS5H fresh-context "
-                "solver with automatic verify_cmd retries. Uses the session's active preset by default, or pass "
-                "preset to use any specific cluster mode (e.g. apex-cascade, apex-single, swarm-parallel, swarm-12, mbp-only, 3080-only)."
+                "solver with automatic verify_cmd retries. Uses the session's active mode (auto or daily) by default, "
+                "or pass preset to force a specific mode (e.g. gvs5h-swift-swarm32k, swift-solo, swift-2x128k-board, "
+                "gvs5h-qwen4-256k-board, apex-multi, gvs5h-daily, gvs5h-offload, mbp-1m, 3080-only)."
             ),
             "parameters": {
                 "type": "object",
@@ -522,8 +516,9 @@ TOOL_SPECS: list[dict[str, Any]] = [
         "function": {
             "name": "gvs5h_batch",
             "description": (
-                "Run multiple independent tasks in parallel across the local GPU pool (e.g. preset='swarm-12' or "
-                "'cascade-12' to fan out across all 11 slots on 6x 4090 + 1x M5 Pro + 4x 3080 + PS5). "
+                "Run multiple independent tasks in parallel across the local GPU pool (preset='auto' picks "
+                "31-arm cascade-fast-22 / cascade-32, 27-arm cascade-28-32k, or 7-arm cascade-8 with auto-offload; "
+                "preset='daily' caps at 1 of 2 4090 home slots + M5 Pro + 2x 3080 64K with zero swap). "
                 "Ensure output_files do not overlap across parallel tasks."
             ),
             "parameters": {
@@ -548,7 +543,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
                     },
                     "preset": {
                         "type": "string",
-                        "description": "Optional preset override (defaults to session preset; e.g. 'swarm-12' or 'cascade-12').",
+                        "description": "Optional preset override (defaults to session preset; e.g. 'cascade-fast-22', 'cascade-28-32k', or 'cascade-8').",
                     },
                     "max_parallel": {"type": "integer", "description": "Optional concurrency cap."},
                     "max_iters": {"type": "integer", "description": "Default max rounds per task (default 5)."},
@@ -970,8 +965,8 @@ def _tool_cluster_status(s: dict[str, Any]) -> dict[str, Any]:
 
 # The PS5LM watcher runs on the control plane (control-plane/ps5lm-watch). Run it directly when this bridge
 # is on that box, otherwise over ssh.
-PS5LM_WATCH_CMD = os.environ.get("GVS5H_PS5LM_WATCH_CMD", "~/.local/bin/ps5lm-watch")
-PS5LM_WATCH_SSH = os.environ.get("GVS5H_PS5LM_WATCH_SSH", "user@<control-plane-ip>")
+PS5LM_WATCH_CMD = os.environ.get("GVS5H_PS5LM_WATCH_CMD", "/home/user/.local/bin/ps5lm-watch")
+PS5LM_WATCH_SSH = os.environ.get("GVS5H_PS5LM_WATCH_SSH", "user@control-plane")
 
 
 def _tool_ps5lm_watch(args: dict[str, Any]) -> dict[str, Any]:
@@ -1130,7 +1125,7 @@ def _tool_gvs5h_solve(sid: str, s: dict[str, Any], tcid: str, args: dict[str, An
         tool_mode=turn_tool_mode if preset not in ("auto", "daily") else None,
     )
     ver = res.get("verify") or {}
-    # If gvs5h_solve escalated the 4090 (e.g. to 125B apex-cascade) in Auto mode, keep session sticky on it
+    # If gvs5h_solve escalated the 4090 (e.g. to 125B gvs5h-swift-swarm32k) in Auto mode, keep session sticky on it
     if s.get("preset") == "auto":
         used_4090 = tier_for_4090_model(res.get("slot_4090"))
         rank = {"home": 1, "swarm": 2, "apex": 3}
@@ -1797,7 +1792,7 @@ _WORK_TYPE_HINTS: dict[str, str] = {
     ),
     "hard_reasoning": (
         "Use `swarm_explore` first if evidence is missing, then delegate verified coding/crypto/RE work to `gvs5h_solve` "
-        "(which escalates through 125B `apex-cascade` when in Auto mode)."
+        "(which escalates through 125B `gvs5h-swift-swarm32k` / `swift-solo` when in Auto mode)."
     ),
     "bulk_batch": (
         "Split independent files/subtasks and dispatch them in parallel via `gvs5h_batch` across all available cluster slots."

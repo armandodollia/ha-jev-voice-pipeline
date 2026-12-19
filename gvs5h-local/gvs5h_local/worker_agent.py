@@ -22,6 +22,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
+from .board import SwarmBoard
 from .gateway import est_prompt_tokens, gateway_chat_stream
 from .presets import load_config
 
@@ -520,6 +521,123 @@ READONLY_PYTHON_TOOL_SPECS: list[dict[str, Any]] = [
         },
     },
 ]
+
+BOARD_TOOL_SPECS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "post_message",
+            "description": (
+                "Post a short plain message to the shared team board so teammates can see your plan, "
+                "findings, counterexamples, challenges, or verified result. Address teammates as @agent-1, @agent-2, etc."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string", "description": "Concise message (under 4000 chars). Post new facts, not full code dumps."},
+                    "kind": {
+                        "type": "string",
+                        "enum": ["plan", "finding", "check", "challenge", "result", "note"],
+                        "description": "Message category (default 'note').",
+                    },
+                    "reply_to": {"type": "string", "description": "Optional message id (e.g. 'm1') you are replying to."},
+                },
+                "required": ["text"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_messages",
+            "description": (
+                "Read unread messages from teammates on the shared board (or pass since=0 to read from the beginning)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "since": {
+                        "type": "integer",
+                        "description": "Optional sequence number to read after. Omit to read unread messages since your last read.",
+                    },
+                    "limit": {"type": "integer", "description": "Max messages to return (default 30)."},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "wait_for_message",
+            "description": (
+                "Wait briefly for a teammate to post a new message on the board (returns immediately if unread teammate messages exist)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "timeout_s": {"type": "number", "description": "Seconds to wait (0.5 to 20, default 6)."},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "share_file",
+            "description": (
+                "Publish a file from your sandbox (such as an adversarial edge-case test script, reproducer, or candidate "
+                "implementation) onto the shared read-only team shelf and announce it on the board so teammates can read or run it."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Relative file path in your sandbox (e.g. 'edge_tests.py' or 'expr_engine.py')."},
+                    "note": {"type": "string", "description": "Short 1-sentence description of what this file tests or solves."},
+                    "content": {"type": "string", "description": "Optional inline file content if not yet written to your sandbox."},
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_shared_files",
+            "description": "List all files published to the shared team shelf by teammates or from prior rounds.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_shared_file",
+            "description": (
+                "Read a teammate's shared file (by ref like 'agent-3/edge_tests.py' or 'round_1/agent-2/foo.py'). "
+                "Optionally pass save_as (e.g. '_peer_tests.py') to copy it straight into your sandbox so you can run it."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "ref": {"type": "string", "description": "Shared file reference from list_shared_files() or a board message."},
+                    "start_line": {"type": "integer", "description": "1-based start line (default 1)."},
+                    "end_line": {"type": "integer", "description": "1-based inclusive end line."},
+                    "save_as": {"type": "string", "description": "Optional relative path in your sandbox to save a copy for running/testing."},
+                },
+                "required": ["ref"],
+            },
+        },
+    },
+]
+
+_BOARD_TOOL_NAMES = {
+    "post_message",
+    "read_messages",
+    "wait_for_message",
+    "share_file",
+    "list_shared_files",
+    "read_shared_file",
+}
+
 
 _PY_WS_PRELUDE = r'''
 import fnmatch as _fnmatch
@@ -1139,10 +1257,16 @@ def run_tool_worker(
     max_rounds: int | None = None,
     cancel_event: threading.Event | None = None,
     on_step: Callable[[str], None] | None = None,
+    board: SwarmBoard | None = None,
+    seat: str | None = None,
+    wake_prompt: str | None = None,
+    max_wakes: int = 1,
+    capture_messages: bool = False,
 ) -> dict[str, Any]:
     """Execute a full agentic tool-calling loop inside `sbx` until the worker finishes or cancels."""
     use_python = (tool_mode or "standard").strip().lower() in ("python", "codeact", "py")
-    active_specs = PYTHON_WORKER_TOOL_SPECS if use_python else WORKER_TOOL_SPECS
+    base_specs = PYTHON_WORKER_TOOL_SPECS if use_python else WORKER_TOOL_SPECS
+    active_specs = list(base_specs) + (list(BOARD_TOOL_SPECS) if (board is not None and seat) else [])
     rounds_cap = max(1, int(max_rounds if max_rounds is not None else DEFAULT_WORKER_TOOL_ROUNDS))
     sys_msg = {"role": "system", "content": system_prompt}
     msgs: list[dict[str, Any]] = [{"role": "user", "content": user_prompt}]
@@ -1152,6 +1276,7 @@ def run_tool_worker(
     total_ctok = 0
     tool_calls_ran = 0
     rounds_ran = 0
+    wakes_used = 0
     final_text = ""
     finish_reason: str | None = None
     cancelled = False
@@ -1199,6 +1324,24 @@ def run_tool_worker(
         msgs.append(amsg)
 
         if not tcs:
+            if (
+                board is not None
+                and seat
+                and wake_prompt
+                and wakes_used < max(0, int(max_wakes))
+                and r_idx < rounds_cap
+            ):
+                unread_n = board.unread_from_others(seat)
+                not_posted = not board.has_posted(seat)
+                if not_posted or unread_n > 0:
+                    wakes_used += 1
+                    hints: list[str] = []
+                    if not_posted:
+                        hints.append("You have not posted to the board yet.")
+                    if unread_n > 0:
+                        hints.append(f"You have {unread_n} unread message(s) from teammates.")
+                    msgs.append({"role": "user", "content": f"{' '.join(hints)} {wake_prompt}".strip()})
+                    continue
             final_text = content
             break
 
@@ -1211,15 +1354,77 @@ def run_tool_worker(
             targs = _parse_tool_args(fn.get("arguments"))
             tcid = str(tc.get("id") or f"wcall_{uuid.uuid4().hex[:8]}")
             tool_calls_ran += 1
+            if board is not None and seat:
+                board.record_tool_call(seat, is_board=(tname in _BOARD_TOOL_NAMES))
             if on_step is not None:
                 try:
                     code_first = ((targs.get("code") or "").strip().splitlines() or [""])[0]
-                    preview = str(targs.get("path") or targs.get("command") or targs.get("pattern") or code_first)
+                    preview = str(
+                        targs.get("path")
+                        or targs.get("command")
+                        or targs.get("pattern")
+                        or targs.get("text")
+                        or code_first
+                    )
                     on_step(f"{tname}({preview[:60]})")
                 except Exception:
                     pass
             try:
-                if tname == "run_python":
+                if tname == "post_message" and board is not None and seat:
+                    out = board.post_message(
+                        seat,
+                        str(targs.get("text") or ""),
+                        kind=str(targs.get("kind") or "note"),
+                        reply_to=targs.get("reply_to"),
+                    )
+                elif tname == "read_messages" and board is not None and seat:
+                    since_raw = targs.get("since")
+                    since_val = int(since_raw) if since_raw is not None and str(since_raw).strip() != "" else None
+                    out = board.read_messages(
+                        seat,
+                        since=since_val,
+                        limit=int(targs.get("limit") or 30),
+                    )
+                elif tname == "wait_for_message" and board is not None and seat:
+                    out = board.wait_for_message(
+                        seat,
+                        timeout_s=float(targs.get("timeout_s") or 6.0),
+                        cancel_event=cancel_event,
+                    )
+                elif tname == "share_file" and board is not None and seat:
+                    raw_p = str(targs.get("path") or "").strip()
+                    inline_body = targs.get("content")
+                    if inline_body is not None and str(inline_body):
+                        body_to_share = str(inline_body)
+                    else:
+                        rp, _ = sbx.resolve_read(raw_p)
+                        if not rp.exists() or not rp.is_file():
+                            out = {"error": f"File not found in sandbox: {raw_p}"}
+                            body_to_share = None
+                        else:
+                            body_to_share = rp.read_text(encoding="utf-8", errors="replace")
+                    if body_to_share is not None:
+                        out = board.share_file(
+                            seat,
+                            raw_p,
+                            body_to_share,
+                            note=str(targs.get("note") or ""),
+                        )
+                elif tname == "list_shared_files" and board is not None and seat:
+                    out = board.list_shared_files()
+                elif tname == "read_shared_file" and board is not None and seat:
+                    ref_val = str(targs.get("ref") or "").strip()
+                    s_ln = int(targs.get("start_line") or 1)
+                    e_raw = targs.get("end_line")
+                    e_ln = int(e_raw) if e_raw is not None and str(e_raw).strip() != "" else None
+                    res_sh = board.read_shared_file(seat, ref_val, start_line=s_ln, end_line=e_ln)
+                    raw_copy = res_sh.pop("_raw_content", None)
+                    save_as = str(targs.get("save_as") or "").strip()
+                    if save_as and raw_copy is not None and "error" not in res_sh:
+                        wr = sbx.write_file(save_as, raw_copy)
+                        res_sh["saved_as"] = wr.get("path")
+                    out = res_sh
+                elif tname == "run_python":
                     out = _sbx_run_python(sbx, targs, cancel_event=cancel_event)
                 elif tname == "list_files":
                     out = _sbx_list_files(sbx, targs)
@@ -1254,12 +1459,13 @@ def run_tool_worker(
         if not cancelled:
             final_text = f"Reached {rounds_cap} tool rounds ({tool_calls_ran} tool call(s))."
 
-    return {
+    result: dict[str, Any] = {
         "content": final_text,
         "files": sbx.collect_modified_files(),
         "tool_mode": "python" if use_python else "standard",
         "rounds_ran": rounds_ran,
         "tool_calls_ran": tool_calls_ran,
+        "wakes_used": wakes_used,
         "finish_reason": "cancelled" if cancelled else finish_reason,
         "cancelled": cancelled,
         "prompt_tokens": total_ptok,
@@ -1267,3 +1473,6 @@ def run_tool_worker(
         "completion_tokens": total_ctok,
         "elapsed_s": round(time.monotonic() - t0, 3),
     }
+    if capture_messages:
+        result["messages"] = [sys_msg] + list(msgs)
+    return result

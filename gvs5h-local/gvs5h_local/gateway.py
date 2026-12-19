@@ -376,6 +376,7 @@ _BASALT_MODEL_MAP: dict[str, str] = {
     "qwen4-35b-a3b-micro": "qwen4-35b-a3b-micro",
     "qwen3.8-flash-next": "qwen3.8-flash-next",
     "qwen3.8-flash-next-uncensored": "qwen3.8-flash-next-uncensored",
+    "qwen3.8-flash-next-2x128k": "qwen3.8-flash-next-2x128k",
 }
 
 
@@ -392,15 +393,20 @@ def _normalize_3080_model(node: dict[str, Any]) -> str | None:
     raw = node.get("active_model") or node.get("loaded_model") or node.get("model")
     if isinstance(raw, str) and raw.strip() and raw.strip().lower() not in ("none", "null", "unloaded"):
         s = raw.strip()
-        if s in ("qwen4-3080", "qwen4-3080-swarm", "qwen4-3080-micro", "gemma-3080"):
+        if s in ("qwen4-3080", "qwen4-3080-256k", "qwen4-3080-swarm", "qwen4-3080-micro", "gemma-3080"):
             return s
     prof = str(node.get("profile") or "").strip().lower()
+    if prof == "256k":
+        return "qwen4-3080-256k"
     if prof == "micro":
         return "qwen4-3080-micro"
     if prof == "swarm":
         return "qwen4-3080-swarm"
     if prof in ("64k", "default"):
         return "qwen4-3080"
+    n_ctx = node.get("n_ctx")
+    if isinstance(n_ctx, int) and n_ctx >= 131072:
+        return "qwen4-3080-256k"
     slots_total = node.get("slots_total")
     if isinstance(slots_total, int) and slots_total >= 8:
         return "qwen4-3080-micro"

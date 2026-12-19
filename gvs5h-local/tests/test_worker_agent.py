@@ -167,7 +167,7 @@ class TestWorkerSandboxAndTools(unittest.TestCase):
                 res = solver.solve_task(
                     task="Read tools/spec.txt and write tools/gen.py defining MAGIC",
                     workdir=td,
-                    preset="apex-single",
+                    preset="swift-solo",
                     output_files=None,
                     verify_cmd=f'{sys.executable} -c "import sys; sys.path.insert(0, \'tools\'); import gen; assert gen.MAGIC == 777"',
                     max_iters=2,
@@ -287,7 +287,7 @@ class TestWorkerSandboxAndTools(unittest.TestCase):
                 res = solver.solve_task(
                     task="Compute FACTOR*7 + OFFSET from src/cfg.py and write src/answer.py",
                     workdir=td,
-                    preset="apex-single",
+                    preset="swift-solo",
                     output_files=["src/answer.py"],
                     verify_cmd=f'{sys.executable} -c "import src.answer as a; assert a.RESULT == 47"',
                     max_iters=2,
@@ -476,15 +476,15 @@ class TestWorkerSandboxAndTools(unittest.TestCase):
         self.assertTrue(cluster["m5_pro"]["available"])
         self.assertTrue(cluster["direct_local_splash"])
 
-        # Normal single_code offline -> 2x 256K mbp-only
+        # Normal single_code offline -> 1x M5 Pro 1M (mbp-1m)
         r_std = router.resolve_session_route(
             "auto",
             {"work_type": "single_code", "needs_125b": False, "needs_manager": False, "tooling_domain": "none", "tool_mode": "python"},
             cluster,
             prompt_chars=5000,
         )
-        self.assertEqual(r_std["orchestrator_model"], "qwen4-m5-pro")
-        self.assertEqual(r_std["solve_preset"], "mbp-only")
+        self.assertEqual(r_std["orchestrator_model"], "qwen4-m5-pro-1m")
+        self.assertEqual(r_std["solve_preset"], "mbp-1m")
 
         # Large-context (>240K) offline -> 1x full-ctx + vision mbp-1m
         r_big = router.resolve_session_route(
@@ -530,11 +530,11 @@ class TestWorkerSandboxAndTools(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 gateway.gateway_decision("classify", {"type": "object"}, ["hi"])
 
-        # ACP preset mapping covers all 4 M5 Pro Splash profiles
+        # ACP preset mapping covers active M5 Pro & offload presets
         self.assertEqual(acp_bridge.orchestrator_model_for_preset("mbp-1m"), "qwen4-m5-pro-1m")
-        self.assertEqual(acp_bridge.orchestrator_model_for_preset("mbp-only"), "qwen4-m5-pro")
-        self.assertEqual(acp_bridge.orchestrator_model_for_preset("mbp-swarm"), "qwen4-m5-pro-swarm")
-        self.assertEqual(acp_bridge.orchestrator_model_for_preset("mbp-micro"), "qwen4-m5-pro-micro")
+        self.assertEqual(acp_bridge.orchestrator_model_for_preset("gvs5h-offload"), "qwen4-m5-pro")
+        self.assertEqual(acp_bridge.orchestrator_model_for_preset("offload-batch-16k"), "qwen4-m5-pro")
+        self.assertEqual(acp_bridge.orchestrator_model_for_preset("offload-batch-32k"), "qwen4-m5-pro")
 
         # ACP image prompt extraction
         txt, imgs = acp_bridge._extract_prompt_parts([

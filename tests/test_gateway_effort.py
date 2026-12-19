@@ -48,6 +48,10 @@ class AutoEffort(unittest.TestCase):
     def test_swift_untouched(self):
         self.assertEqual(self.apply(gateway.FLASH_NEXT_MODEL, True, reasoning_effort="max")["reasoning_effort"], "max")
 
+    def test_swift_defaults_to_xhigh_on_hard_when_unset(self):
+        self.assertEqual(effort(self.apply(gateway.FLASH_NEXT_MODEL, True)), ("xhigh", "xhigh"))
+        self.assertEqual(effort(self.apply(gateway.FLASH_NEXT_MODEL, False)), ("high", "high"))
+
 
 @unittest.skipIf(gateway is None, SKIP)
 class Clamp(unittest.TestCase):

@@ -13,23 +13,40 @@ from .tooling import TOOLING_DOMAINS
 
 WORK_TYPES = ("quick_chat", "research", "single_code", "hard_reasoning", "bulk_batch")
 TOOL_MODES = ("none", "python", "standard")
+BOARD_MODES = ("off", "peer_board", "file_shelf_only")
 
 _TIER_RANK = {"home": 1, "swarm": 2, "apex": 3}
 
 _FORCE_125B_RE = re.compile(
-    r"\b(?:use\s+125b|125b|swift\s*1\.5|qwen3\.8[- ]flash[- ]next|apex[- ]cascade|apex[- ]single|apex[- ]multi)\b",
+    r"\b(?:use\s+125b|125b|swift\s*1\.5|qwen3\.8[- ]flash[- ]next|swift[- ]solo|gvs5h[- ]swift)\b",
+    re.IGNORECASE,
+)
+_FORCE_2X128K_RE = re.compile(
+    r"\b(?:2x128k|dual[- ]?125b|swift[- ]?2x128k|qwen3\.8[- ]flash[- ]next[- ]2x128k)\b",
     re.IGNORECASE,
 )
 _FORCE_BATCH_RE = re.compile(
-    r"\b(?:swarm[- ]?(?:12|16|20)|cascade[- ]?(?:12|16|20)|(?:12|16|20)[- ]?slot|bulk\s+batch|batch\s+of\s+\d+|gvs5h[_-]batch)\b",
+    r"\b(?:cascade[- ]?(?:fast[- ]?22|32|28[- ]?32k|8)|(?:22|27|31)[- ]?slot|bulk\s+batch|batch\s+of\s+\d+|gvs5h[_-]batch)\b",
     re.IGNORECASE,
 )
 _SWARM_EXPLORE_RE = re.compile(r"\bswarm[_ ]explore\b", re.IGNORECASE)
+_FORCE_BOARD_RE = re.compile(
+    r"\b(?:use\s+(?:the\s+)?board|swarm[- ]?board|peer[- ]?board|daily[- ]board|micro[- ]board|2x128k[- ]?board|peer\s+cross[- ]?test|cross[- ]?check\s+with\s+peers)\b",
+    re.IGNORECASE,
+)
+_DISABLE_BOARD_RE = re.compile(
+    r"\b(?:no\s+board|disable\s+board|without\s+(?:a\s+)?board|skip\s+board|board\s*=\s*off)\b",
+    re.IGNORECASE,
+)
+_SHARED_DISCOVERY_RE = re.compile(
+    r"\b(?:shared\s+(?:shelf|discover|notes|struct)|sibling\s+functions|firmware\s+(?:map|mapping|re)|rea\s+firmware|multi[- ]file\s+refactor)\b",
+    re.IGNORECASE,
+)
 
-# Apex = CodeAgent-v3 (BF16 attn) at full context on the 4090: it beat Swift 1.5 125B on the 2026-12-15
-# coding/tool benchmarks at ~10x the speed. Swift stays available only when the user asks for it by name.
-APEX_MODEL = "qwen4-35b-a3b"
+# Apex = Swift 1.5 125B (qwen3.8-flash-next, 256K xhigh) on 4090: verified 96.1% solo / 100% with 5-peer 32K test swarm.
+APEX_MODEL = "qwen3.8-flash-next"
 SWIFT_MODEL = "qwen3.8-flash-next"
+SWIFT_2X128K_MODEL = "qwen3.8-flash-next-2x128k"
 _FORCE_SWIFT_RE = re.compile(r"\b(?:use\s+125b|125b|swift\s*1\.5|qwen3\.8[- ]flash[- ]next)\b", re.IGNORECASE)
 
 # Per-slot input char thresholds leaving comfortable headroom for thinking + output tokens:
@@ -126,13 +143,14 @@ def is_4090_model(model: str | None) -> bool:
         "qwen4-35b-a3b-micro",
         "qwen3.8-flash-next",
         "qwen3.8-flash-next-uncensored",
+        "qwen3.8-flash-next-2x128k",
         "swift-1.5-125b-strata",
     )
 
 
 def is_3080_model(model: str | None) -> bool:
     m = (model or "").strip()
-    return m in ("qwen4-3080", "qwen4-3080-swarm", "qwen4-3080-micro", "gemma-3080")
+    return m in ("qwen4-3080", "qwen4-3080-256k", "qwen4-3080-swarm", "qwen4-3080-micro", "gemma-3080")
 
 
 def is_m5_model(model: str | None) -> bool:
@@ -147,7 +165,7 @@ def is_m5_model(model: str | None) -> bool:
 
 def tier_for_4090_model(model: str | None) -> str | None:
     m = (model or "").strip()
-    if m in ("qwen3.8-flash-next", "qwen3.8-flash-next-uncensored", "swift-1.5-125b-strata"):
+    if m in ("qwen3.8-flash-next", "qwen3.8-flash-next-uncensored", "qwen3.8-flash-next-2x128k", "swift-1.5-125b-strata"):
         return "apex"
     if m in (
         "qwen4-35b-a3b-swarm",
@@ -203,7 +221,7 @@ def _extract_decision_fields(out: Any) -> dict[str, Any]:
                 if isinstance(nested, dict):
                     for nk, nv in nested.items():
                         extracted.setdefault(nk, nv)
-            for k in ("work_type", "needs_125b", "needs_manager", "tooling_domain", "tool_mode"):
+            for k in ("work_type", "needs_125b", "needs_manager", "tooling_domain", "tool_mode", "board_mode"):
                 if k in first and k not in extracted:
                     extracted[k] = first[k]
             if extracted:
@@ -231,6 +249,7 @@ def classify_work_ps5(
         "needs_manager": (not has_verify_cmd) or (eff_chars > 64000),
         "tooling_domain": "none",
         "tool_mode": fallback_tool_mode,
+        "board_mode": "off",
         "elapsed_s": None,
         "source": "fallback",
     }
@@ -255,8 +274,12 @@ def classify_work_ps5(
                 "type": "string",
                 "enum": list(TOOL_MODES),
             },
+            "board_mode": {
+                "type": "string",
+                "enum": list(BOARD_MODES),
+            },
         },
-        "required": ["work_type", "needs_125b", "needs_manager", "tooling_domain", "tool_mode"],
+        "required": ["work_type", "needs_125b", "needs_manager", "tooling_domain", "tool_mode", "board_mode"],
     }
     instructions = (
         "Classify this user engineering request for a 4-machine local AI cluster: "
@@ -274,7 +297,11 @@ def classify_work_ps5(
         "Set tool_mode to the best worker execution mode: "
         "'none' when the prompt is self-contained (Q&A, inline data/disassembly transform, writing a snippet with no workspace files to read or run); "
         "'python' when the task needs reading/searching 3+ files, parallel 3+ endpoint/API fan-out or graph walks, parsing binaries/logs/CSVs, multi-file edits, or compiling/running verification commands (batching work into 1-2 Python scripts saves context and rounds); "
-        "'standard' for trivial single-file text edits (fixing a typo, bumping a single constant, adding one line to .gitignore) OR tiny 1-2 file/service lookups."
+        "'standard' for trivial single-file text edits (fixing a typo, bumping a single constant, adding one line to .gitignore) OR tiny 1-2 file/service lookups. "
+        "Set board_mode for peer message-board + shared file shelf coordination: "
+        "'peer_board' for hard spec/algorithm/debugging tasks, weak-verify code review/test-gen/bug-triage where peer edge-case cross-testing helps, or explicit board request; "
+        "'file_shelf_only' for sibling shared-discovery batches (firmware RE functions, multi-file refactors sharing structs/helpers) or tight 16K slots; "
+        "'off' for quick_chat, simple single-file edits, or independent high-throughput verified batch items."
     )
 
     meta: dict[str, Any] = {}
@@ -300,9 +327,12 @@ def classify_work_ps5(
     tool_mode = str(extracted.get("tool_mode") or "").strip().lower()
     if tool_mode not in TOOL_MODES:
         tool_mode = "none" if wt == "quick_chat" else "python"
+    board_mode = str(extracted.get("board_mode") or "").strip().lower()
+    if board_mode not in BOARD_MODES:
+        board_mode = "off"
 
     # Explicit user steering overrides
-    if _FORCE_125B_RE.search(clean):
+    if _FORCE_125B_RE.search(clean) or _FORCE_2X128K_RE.search(clean):
         needs_125b = True
         if wt in ("quick_chat", "single_code"):
             wt = "hard_reasoning"
@@ -311,15 +341,222 @@ def classify_work_ps5(
     elif wt == "bulk_batch" and task_count == 1 and _SWARM_EXPLORE_RE.search(clean):
         wt = "research"
 
+    board_explicit: str | None = None
+    if _DISABLE_BOARD_RE.search(clean):
+        board_mode = "off"
+        board_explicit = "off"
+    elif _FORCE_BOARD_RE.search(clean):
+        board_mode = "peer_board"
+        board_explicit = "peer_board"
+    elif _SHARED_DISCOVERY_RE.search(clean) and (wt == "bulk_batch" or task_count >= 2):
+        board_mode = "file_shelf_only"
+
     return {
         "work_type": wt,
         "needs_125b": needs_125b,
         "needs_manager": needs_manager,
         "tooling_domain": tooling_domain,
         "tool_mode": tool_mode,
-        "wants_swift": bool(_FORCE_SWIFT_RE.search(clean)),
+        "board_mode": board_mode,
+        "board_explicit": board_explicit,
+        "wants_swift": bool(_FORCE_SWIFT_RE.search(clean) or _FORCE_2X128K_RE.search(clean)),
+        "wants_2x128k": bool(_FORCE_2X128K_RE.search(clean)),
         "elapsed_s": meta.get("elapsed_s"),
         "source": source,
+    }
+
+
+def resolve_board_policy(
+    mode: str,
+    classification: dict[str, Any],
+    cluster: dict[str, Any],
+    *,
+    chosen_tier: str | None = None,
+    has_verify_cmd: bool = False,
+    prompt_chars: int = 0,
+    task_count: int = 1,
+    tools_off: bool = False,
+) -> dict[str, Any]:
+    """Decide whether to enable/disable the peer board and configure swarm settings for Auto and Daily.
+
+    Encodes measured cluster rules:
+    1. Independent verified bulk batches: keep main board OFF for throughput, enable hard-tail board escalation.
+    2. Shared-discovery batches (binary_re / file_shelf_only): enable read-only shared shelf without chat rounds.
+    3. Tight 16K slots (3080-micro or <=20K tools_off micro): cap board to 2-seat micro-board-16k (2 short posts).
+    4. Weak-verify / complex / explicit board requests: use gvs5h-qwen4-256k-board (Auto 35B), gvs5h-daily / daily-board
+       (Daily, Hermes-safe 1x 4090 cap), swarm-board-32k (32K warm swarm), gvs5h-swift-swarm32k / gvs5h-swift-board (125B),
+       or swift-2x128k-board (explicit dual-125B).
+    5. Everyday verified single_code and quick_chat: keep board OFF on fast race/single paths.
+    """
+    norm_mode = "daily" if (mode or "").strip().lower() == "daily" else "auto"
+    wt = str(classification.get("work_type") or "single_code")
+    dom = str(classification.get("tooling_domain") or "none")
+    req_bm = str(classification.get("board_mode") or "off").strip().lower()
+    explicit = classification.get("board_explicit")
+    wants_swift = bool(classification.get("wants_swift"))
+
+    has_4090 = bool((cluster.get("rtx4090") or {}).get("available", True))
+    has_3080 = bool((cluster.get("rtx3080") or {}).get("available", True))
+    has_m5 = bool((cluster.get("m5_pro") or {}).get("available", True))
+    live_nodes = int(has_4090) + int(has_3080) + int(has_m5)
+    tight_16k = (
+        (not has_4090 and not has_m5 and has_3080 and tools_off and prompt_chars <= MICRO_16K_PROMPT_CHARS)
+        or (tools_off and prompt_chars <= MICRO_16K_PROMPT_CHARS and chosen_tier == "micro")
+    )
+
+    if explicit == "off":
+        return {
+            "board_enabled": False,
+            "board_mode": "off",
+            "board_preset": None,
+            "escalate_board_preset": None,
+            "shared_shelf_batch": False,
+            "max_posts_per_seat": None,
+            "reason": "explicit_board_off",
+        }
+
+    # Helper to pick the right hard-tail rescue preset for the active mode/context tier
+    def _rescue_preset() -> str | None:
+        if norm_mode == "daily":
+            if has_4090:
+                return "gvs5h-daily-256k" if prompt_chars > 180000 else "gvs5h-daily"
+            if has_m5 and has_3080:
+                return "gvs5h-offload"
+            return "micro-board-16k" if has_3080 else None
+        if not has_4090:
+            if has_m5 and has_3080:
+                return "gvs5h-offload"
+            if has_3080:
+                return "micro-board-16k" if (tools_off and prompt_chars <= MICRO_16K_PROMPT_CHARS) else None
+            return None
+        if prompt_chars <= MICRO_16K_PROMPT_CHARS and tools_off:
+            return "micro-board-16k"
+        if prompt_chars <= SWARM_32K_PROMPT_CHARS:
+            return "swarm-board-32k"
+        return "gvs5h-qwen4-256k-board"
+
+    # Rule 1 & 2: Bulk batches (never put 4-seat chat board in front of all items)
+    if wt == "bulk_batch" or task_count >= 3:
+        shared_shelf = (req_bm == "file_shelf_only") or (dom == "binary_re")
+        rescue = _rescue_preset()
+        if shared_shelf:
+            return {
+                "board_enabled": False,
+                "board_mode": "file_shelf_only",
+                "board_preset": None,
+                "escalate_board_preset": rescue,
+                "shared_shelf_batch": True,
+                "max_posts_per_seat": 0,
+                "reason": "shared_discovery_file_shelf",
+            }
+        return {
+            "board_enabled": False,
+            "board_mode": "escalate_only" if rescue else "off",
+            "board_preset": None,
+            "escalate_board_preset": rescue,
+            "shared_shelf_batch": False,
+            "max_posts_per_seat": None,
+            "reason": "batch_hard_tail_escalate_only" if rescue else "batch_independent_throughput",
+        }
+
+    # Rule 5: quick_chat never uses a peer board unless explicitly forced
+    if wt == "quick_chat" and explicit != "peer_board":
+        return {
+            "board_enabled": False,
+            "board_mode": "off",
+            "board_preset": None,
+            "escalate_board_preset": None,
+            "shared_shelf_batch": False,
+            "max_posts_per_seat": None,
+            "reason": "quick_chat_fast_path",
+        }
+
+    # Determine whether single-task board should activate
+    want_board = (explicit == "peer_board") or (req_bm == "peer_board")
+    if not want_board:
+        return {
+            "board_enabled": False,
+            "board_mode": "file_shelf_only" if req_bm == "file_shelf_only" else "off",
+            "board_preset": None,
+            "escalate_board_preset": _rescue_preset() if has_verify_cmd else None,
+            "shared_shelf_batch": req_bm == "file_shelf_only",
+            "max_posts_per_seat": 2 if tight_16k else None,
+            "reason": "single_fast_path",
+        }
+
+    # Single-task board requested/triggered: need >=2 peers available (4090 has 2+ slots; 3080 has 2+ slots)
+    if not has_4090 and not has_3080:
+        # Only M5 Pro (1 lane) is available — cannot run multi-peer board
+        return {
+            "board_enabled": False,
+            "board_mode": "off",
+            "board_preset": None,
+            "escalate_board_preset": None,
+            "shared_shelf_batch": False,
+            "max_posts_per_seat": None,
+            "reason": "single_lane_m5_only",
+        }
+
+    # Rule 3: Tight 16K cap (2 seats, max 2 short posts)
+    if tight_16k:
+        return {
+            "board_enabled": True,
+            "board_mode": "peer_board",
+            "board_preset": "micro-board-16k",
+            "escalate_board_preset": None,
+            "shared_shelf_batch": False,
+            "max_posts_per_seat": 2,
+            "reason": "tight_16k_micro_cap",
+        }
+
+    # Rule 4: Mode- and tier-appropriate board / parallel-test-board preset
+    if norm_mode == "daily" or not has_4090:
+        if has_4090:
+            preset_name = "daily-board" if explicit == "peer_board" else ("gvs5h-daily-256k" if prompt_chars > 180000 else "gvs5h-daily")
+            reason = "daily_explicit_board" if explicit == "peer_board" else "daily_gvs5h_test_board"
+        elif has_m5 and has_3080:
+            preset_name = "daily-board" if explicit == "peer_board" else "gvs5h-offload"
+            reason = "offload_explicit_board" if explicit == "peer_board" else "offload_gvs5h_test_board"
+        else:
+            preset_name = "micro-board-16k"
+            reason = "offload_3080_2seat_board"
+        return {
+            "board_enabled": True,
+            "board_mode": "peer_board",
+            "board_preset": preset_name,
+            "escalate_board_preset": None,
+            "shared_shelf_batch": False,
+            "max_posts_per_seat": 2 if preset_name == "micro-board-16k" else 8,
+            "reason": reason,
+        }
+
+    # Auto mode with 4090 available
+    wants_2x128k = bool(classification.get("wants_2x128k"))
+    if wants_2x128k:
+        preset_name = "swift-2x128k-board"
+        reason = "explicit_swift_2x128k_board"
+    elif chosen_tier == "apex" or wants_swift:
+        if prompt_chars <= 120000 and has_3080:
+            preset_name = "gvs5h-swift-swarm32k"
+            reason = "swift_125b_gvs5h_5peer_32k_swarm"
+        else:
+            preset_name = "gvs5h-swift-board"
+            reason = "swift_125b_gvs5h_256k_board"
+    elif chosen_tier == "swarm" and prompt_chars <= SWARM_32K_PROMPT_CHARS:
+        preset_name = "swarm-board-32k"
+        reason = "swarm_32k_context_split_board"
+    else:
+        preset_name = "gvs5h-qwen4-256k-board"
+        reason = "all_qwen4_gvs5h_256k_board"
+
+    return {
+        "board_enabled": True,
+        "board_mode": "peer_board",
+        "board_preset": preset_name,
+        "escalate_board_preset": None,
+        "shared_shelf_batch": False,
+        "max_posts_per_seat": 4 if preset_name == "swarm-board-32k" else 8,
+        "reason": reason,
     }
 
 
@@ -347,11 +584,24 @@ def _offload_route(
     excluded: list[str],
     worker_tools_off: bool = False,
     needs_vision: bool = False,
+    has_verify_cmd: bool = False,
+    task_count: int = 1,
 ) -> dict[str, Any]:
     """Route when RTX 4090 is gaming/vram_blocked/offline (automatic offload)."""
     has_3080 = bool((cluster.get("rtx3080") or {}).get("available", True))
     has_m5 = bool((cluster.get("m5_pro") or {}).get("available", True))
     wt = classification.get("work_type", "single_code")
+
+    board_policy = resolve_board_policy(
+        mode,
+        classification,
+        cluster,
+        chosen_tier=None,
+        has_verify_cmd=has_verify_cmd,
+        prompt_chars=prompt_chars,
+        task_count=task_count,
+        tools_off=worker_tools_off,
+    )
 
     if has_m5 and (needs_vision or prompt_chars > 240000):
         orch = "qwen4-m5-pro-1m"
@@ -360,29 +610,33 @@ def _offload_route(
         pool_desc = "1x M5 Pro full-ctx"
     elif has_m5 and has_3080:
         orch = "qwen4-m5-pro"
-        solve_preset = "daily-race" if not classification.get("needs_manager") and prompt_chars <= 115000 else "daily-split"
+        if board_policy["board_enabled"] and board_policy["board_preset"]:
+            solve_preset = board_policy["board_preset"]
+        elif has_verify_cmd and not classification.get("needs_manager") and prompt_chars <= 115000:
+            solve_preset = "daily-race"
+        else:
+            solve_preset = "gvs5h-offload"
         if mode == "auto" and wt == "bulk_batch" and worker_tools_off and prompt_chars <= MICRO_16K_PROMPT_CHARS:
-            batch_preset = "cascade-20"
+            batch_preset = "offload-batch-16k"
             pool_desc = "1x M5 Pro + 8x 3080 16K"
         elif mode == "auto" and wt == "bulk_batch" and prompt_chars <= SWARM_32K_PROMPT_CHARS:
-            batch_preset = "cascade-16"
+            batch_preset = "offload-batch-32k"
             pool_desc = "1x M5 Pro + 4x 3080 32K"
         else:
             batch_preset = "daily"
-            pool_desc = "1x M5 Pro + 2x 3080 64K"
+            pool_desc = "1x M5 Pro + 3080 offload"
     elif has_m5:
-        if mode == "auto" and wt == "bulk_batch" and prompt_chars <= SWARM_32K_PROMPT_CHARS:
-            orch = "qwen4-m5-pro-swarm"
-            solve_preset = "mbp-swarm"
-            batch_preset = "mbp-swarm"
-            pool_desc = "1x M5 Pro"
-        else:
-            orch = "qwen4-m5-pro"
-            solve_preset = "mbp-only"
-            batch_preset = "mbp-only"
-            pool_desc = "1x M5 Pro"
+        orch = "qwen4-m5-pro-1m"
+        solve_preset = "mbp-1m"
+        batch_preset = "mbp-1m"
+        pool_desc = "1x M5 Pro 1M"
     elif has_3080:
-        if mode == "auto" and wt == "bulk_batch" and worker_tools_off and prompt_chars <= MICRO_16K_PROMPT_CHARS:
+        if board_policy["board_enabled"] and board_policy["board_preset"]:
+            orch = "qwen4-3080-micro" if board_policy["board_preset"] == "micro-board-16k" else "qwen4-3080"
+            solve_preset = board_policy["board_preset"]
+            batch_preset = "3080-micro" if worker_tools_off and prompt_chars <= MICRO_16K_PROMPT_CHARS else "3080-only"
+            pool_desc = "2x 3080-micro 16K board" if solve_preset == "micro-board-16k" else "2x 3080 64K"
+        elif mode == "auto" and wt == "bulk_batch" and worker_tools_off and prompt_chars <= MICRO_16K_PROMPT_CHARS:
             orch = "qwen4-3080-micro"
             solve_preset = "3080-micro"
             batch_preset = "3080-micro"
@@ -398,11 +652,11 @@ def _offload_route(
             batch_preset = "3080-only"
             pool_desc = "2x 3080 64K"
     else:
-        # Everything reported down; fail safe to M5 Pro so caller gets a clear error rather than crashing
-        orch = "qwen4-m5-pro"
-        solve_preset = "mbp-only"
-        batch_preset = "mbp-only"
-        pool_desc = "M5 Pro (fallback)"
+        # Everything reported down; fail safe to M5 Pro 1M so caller gets a clear error rather than crashing
+        orch = "qwen4-m5-pro-1m"
+        solve_preset = "mbp-1m"
+        batch_preset = "mbp-1m"
+        pool_desc = "M5 Pro 1M (fallback)"
 
     el = classification.get("elapsed_s")
     el_s = f" {el}s" if el is not None else ""
@@ -410,9 +664,11 @@ def _offload_route(
     dom_s = f" tools={dom}" if dom != "none" else ""
     tm = str(classification.get("tool_mode") or "python")
     tm_s = f" tm={tm}"
+    bm = board_policy["board_mode"]
+    bm_s = f" board={bm}" if bm != "off" else ""
     excl_s = f" skip=[{', '.join(excluded)}]" if excluded else ""
     tag = "ps5-daily" if mode == "daily" else "ps5-auto"
-    summary = f"[{tag}] work={wt}{dom_s}{tm_s}{el_s}{excl_s} -> {orch} / {solve_preset} ({pool_desc})"
+    summary = f"[{tag}] work={wt}{dom_s}{tm_s}{bm_s}{el_s}{excl_s} -> {orch} / {solve_preset} ({pool_desc})"
     return {
         "mode": mode,
         "orchestrator_model": orch,
@@ -424,6 +680,7 @@ def _offload_route(
         "needs_manager": bool(classification.get("needs_manager")),
         "tooling_domain": dom,
         "tool_mode": tm,
+        "board_policy": board_policy,
         "excluded": excluded,
         "cluster": cluster,
         "summary": summary,
@@ -473,6 +730,8 @@ def resolve_session_route(
             excluded=excluded,
             worker_tools_off=tools_off,
             needs_vision=needs_vision,
+            has_verify_cmd=has_verify_cmd,
+            task_count=task_count,
         )
 
     wt = str(classification.get("work_type") or "single_code")
@@ -484,10 +743,24 @@ def resolve_session_route(
     # --- DAILY MODE: zero 4090 swap, always home, max 1 of 2 home slots (Hermes-safe) ---
     if norm_mode == "daily":
         orch = "qwen4-35b-a3b"
-        if has_verify_cmd and not needs_manager and prompt_chars <= 115000:
+        board_policy = resolve_board_policy(
+            "daily",
+            classification,
+            cluster,
+            chosen_tier="home",
+            has_verify_cmd=has_verify_cmd,
+            prompt_chars=prompt_chars,
+            task_count=task_count,
+            tools_off=tools_off,
+        )
+        if board_policy["board_enabled"] and board_policy["board_preset"]:
+            solve_preset = board_policy["board_preset"]
+        elif has_verify_cmd and not needs_manager and prompt_chars <= 115000:
             solve_preset = "daily-race"
+        elif prompt_chars > 180000:
+            solve_preset = "gvs5h-daily-256k"
         else:
-            solve_preset = "daily-split"
+            solve_preset = "gvs5h-daily"
         batch_preset = "daily"
         active_workers = ["1x 4090 home"]
         if has_m5:
@@ -500,9 +773,11 @@ def resolve_session_route(
         dom_s = f" tools={dom}" if dom != "none" else ""
         tm = str(classification.get("tool_mode") or "python")
         tm_s = f" tm={tm}"
+        bm = board_policy["board_mode"]
+        bm_s = f" board={bm}" if bm != "off" else ""
         excl_s = f" skip=[{', '.join(excluded)}]" if excluded else ""
         summary = (
-            f"[ps5-daily] work={wt} mgr={int(needs_manager)}{dom_s}{tm_s}{el_s}{excl_s} "
+            f"[ps5-daily] work={wt} mgr={int(needs_manager)}{dom_s}{tm_s}{bm_s}{el_s}{excl_s} "
             f"-> {orch} / {solve_preset} ({' + '.join(active_workers)})"
         )
         return {
@@ -516,6 +791,7 @@ def resolve_session_route(
             "needs_manager": needs_manager,
             "tooling_domain": dom,
             "tool_mode": tm,
+            "board_policy": board_policy,
             "excluded": excluded,
             "cluster": cluster,
             "summary": summary,
@@ -551,34 +827,52 @@ def resolve_session_route(
         chosen_tier = sticky_4090_tier
 
     orch = model_for_4090_tier(chosen_tier)
-    wants_swift = chosen_tier == "apex" and bool(classification.get("wants_swift"))
-    if wants_swift:
+    wants_2x128k = bool(classification.get("wants_2x128k"))
+    if wants_2x128k:
+        orch = SWIFT_2X128K_MODEL
+
+    board_policy = resolve_board_policy(
+        "auto",
+        classification,
+        cluster,
+        chosen_tier=chosen_tier,
+        has_verify_cmd=has_verify_cmd,
+        prompt_chars=prompt_chars,
+        task_count=task_count,
+        tools_off=tools_off,
+    )
+
+    # Pick concrete solve_preset + batch_preset from benchmark-proven Auto matrix
+    if wants_2x128k:
+        solve_preset = "swift-2x128k-board"
+        orch = SWIFT_2X128K_MODEL
+    elif board_policy["board_enabled"] and board_policy["board_preset"]:
+        solve_preset = board_policy["board_preset"]
+        if solve_preset in ("gvs5h-swift-swarm32k", "gvs5h-swift-board", "swift-solo"):
+            orch = SWIFT_MODEL
+        elif solve_preset == "swift-2x128k-board":
+            orch = SWIFT_2X128K_MODEL
+        elif solve_preset == "swarm-board-32k":
+            orch = "qwen4-35b-a3b-swarm-32k"
+    elif chosen_tier == "apex":
         orch = SWIFT_MODEL
-
-    # Pick concrete solve_preset + batch_preset
-    if chosen_tier == "apex":
-        solve_preset = "apex-swift" if wants_swift else "apex-cascade"
-    elif chosen_tier == "swarm":
-        solve_preset = "swarm-parallel"
-    else:
-        if has_verify_cmd and not needs_manager and prompt_chars <= 64000:
-            solve_preset = "home-race"
-        elif has_verify_cmd and not needs_manager and prompt_chars <= 115000:
-            solve_preset = "home-race"
+        if has_verify_cmd and not needs_manager and prompt_chars <= 220000:
+            solve_preset = "swift-solo"
+        elif prompt_chars <= 120000 and has_3080:
+            solve_preset = "gvs5h-swift-swarm32k"
         else:
-            solve_preset = "home-split"
+            solve_preset = "gvs5h-swift-board"
+    elif chosen_tier == "swarm" and prompt_chars <= SWARM_32K_PROMPT_CHARS:
+        solve_preset = "swarm-board-32k"
+        orch = "qwen4-35b-a3b-swarm-32k"
+    else:
+        if has_verify_cmd and not needs_manager and prompt_chars <= 115000:
+            solve_preset = "home-race"
+        elif has_verify_cmd and needs_manager and prompt_chars <= 180000:
+            solve_preset = "apex-multi"
+        else:
+            solve_preset = "gvs5h-qwen4-256k-board"
 
-    # Batch preset in Auto mode (aligned to Basalt 0.7.3 max-running=22 + Splash m5_max_lanes=1 + 3080 stock):
-    # - Verified compact single-shot batches (GVS5H_WORKER_TOOLS=0, has_verify_cmd, <= 20K chars):
-    #     cascade-fast-22 (31 arms: 22x 4090 32K + 1x M5 + 8x 3080 micro, minimal, gate=null, heavy_single_first)
-    # - Unverified <= 16K compact batches (GVS5H_WORKER_TOOLS=0, <= 20K chars):
-    #     cascade-32 (31 arms: 22x 4090 32K + 1x M5 + 8x 3080 micro, medium, gate=jev-decision)
-    # - <= 32K batches (<= 56K chars or tools on):
-    #     cascade-28-32k (27 arms: 22x 4090 32K + 1x M5 + 4x 3080 32K)
-    # - > 32K batches (up to 256K): cascade-8 (7 arms: 6x 4090 256K + 1x M5)
-    # Note: solver._effective_pool automatically strips unavailable 3080/M5 slots and caps M5 via Splash governor.
-    # The table lives in presets.json ("auto_batch"), which clients fetch from the control plane,
-    # so slot counts and preset names change in one place. These are the defaults.
     ab = auto_batch_table()
     if tools_off and prompt_chars <= ab["compact_chars"]:
         batch_preset = ab["compact_verified"] if has_verify_cmd else ab["compact"]
@@ -588,11 +882,15 @@ def resolve_session_route(
         batch_preset = ab["large"]
 
     pool_note = {
-        "apex-cascade": "4090 v3 1M + M5 + 3080",
-        "apex-swift": "4090 Swift 125B + M5 + 3080",
-        "swarm-parallel": "4090 6x swarm + 3080",
+        "swift-solo": "4090 Swift 125B xhigh solo (auto-escalates -> swarm32k)",
+        "gvs5h-swift-swarm32k": "4090 Swift 125B GVS5H + PS5 5-peer 32K test swarm",
+        "gvs5h-swift-board": "4090 Swift 125B GVS5H + >=256K test board",
+        "swift-2x128k-board": "2x 4090 Swift 128K leads + M5/3080 testers",
+        "apex-multi": "4090 Qwen4 1M fast GVS5H",
+        "gvs5h-qwen4-256k-board": "4090 Qwen4 1M GVS5H + >=256K 3-peer test board",
+        "swarm-board-32k": "2x 4090 32K + 3080 32K board",
+        "micro-board-16k": "2x 3080 16K micro board",
         "home-race": "2x 4090 home + M5 + 3080 race",
-        "home-split": "4090 512K split + M5 + 3080",
     }.get(solve_preset, solve_preset)
     if wt == "bulk_batch":
         pool_note = f"batch={batch_preset}"
@@ -603,10 +901,12 @@ def resolve_session_route(
     dom_s = f" tools={dom}" if dom != "none" else ""
     tm = str(classification.get("tool_mode") or "python")
     tm_s = f" tm={tm}"
+    bm = board_policy["board_mode"]
+    bm_s = f" board={bm}" if bm != "off" else ""
     warm_s = f" warm={warm_4090_tier}" if warm_4090_tier else (" warm=idle" if r4.get("wakeable") else "")
     excl_s = f" skip=[{', '.join(excluded)}]" if excluded else ""
     summary = (
-        f"[ps5-auto] work={wt} 125b={int(needs_125b)} mgr={int(needs_manager)}{dom_s}{tm_s}{el_s}{warm_s}{excl_s} "
+        f"[ps5-auto] work={wt} 125b={int(needs_125b)} mgr={int(needs_manager)}{dom_s}{tm_s}{bm_s}{el_s}{warm_s}{excl_s} "
         f"-> {orch} / {solve_preset} ({pool_note})"
     )
     return {
@@ -620,6 +920,7 @@ def resolve_session_route(
         "needs_manager": needs_manager,
         "tooling_domain": dom,
         "tool_mode": tm,
+        "board_policy": board_policy,
         "excluded": excluded,
         "cluster": cluster,
         "summary": summary,

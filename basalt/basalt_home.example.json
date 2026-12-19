@@ -64,6 +64,31 @@
       "cvec-mode": "project",
       "cvec-dir": "per-layer",
       "experimental-speed-projection": false
+    },
+    {
+      "resident-experts": true,
+      "vram-reserve-mib": 800,
+      "expert-profile-save": "C:/Users/<you>/llm/basalt-models/swift-iq3s-learned.prof",
+      "conversation-cache-disk-mib": 51200,
+      "conversation-cache-dir": "C:/Users/<you>/llm/basalt-models/conv-cache-2x128k",
+      "model": "D:/llm-models/Swift-FN-IQ3_S-2x128k.basalt",
+      "alias": "qwen3.8-flash-next-2x128k",
+      "idle-unload": 600,
+      "gpu": "0",
+      "kv": "int8",
+      "max-running": 2,
+      "max-context": 131072,
+      "kv-resident": 32768,
+      "vision": "dynamic",
+      "reasoning-effort": "none",
+      "control-vector-scaled": "C:/Users/<you>/llm/basalt-models/cvec/qwen3.8-flash-next-cyber-projection.gguf:1",
+      "control-vector-layer-range": [
+        4,
+        44
+      ],
+      "cvec-mode": "project",
+      "cvec-dir": "per-layer",
+      "experimental-speed-projection": true
     }
   ],
   "server": {

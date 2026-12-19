@@ -23,7 +23,7 @@ def main_presets(argv: list[str] | None = None) -> None:
     cfg = load_config()
     presets = list_presets()
     out: dict[str, Any] = {
-        "default_preset": cfg.get("default_preset", "swarm-12"),
+        "default_preset": cfg.get("default_preset", "auto"),
         "presets_file": str(presets_path()),
         "presets": presets,
     }

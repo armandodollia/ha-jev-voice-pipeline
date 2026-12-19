@@ -16,9 +16,9 @@ mcp = MCPServer(
     name="gvs5h-local",
     instructions=(
         "Local multi-machine GVS5H fresh-context solver backed by RTX 4090 (Basalt), "
-        "Apple M5 Pro (Splash), PS5 (jev-decision), and RTX 3080 (Strata qwen4-3080 2x 64K / qwen4-3080-swarm 4x 32K). "
+        "Apple M5 Pro (Splash), PS5 (jev-decision), and RTX 3080 (Strata). "
         "Use gvs5h_presets to check live health and presets, gvs5h_solve for one verified task, "
-        "and gvs5h_batch to drain multiple independent tasks in parallel across up to 12 GPU slots "
+        "and gvs5h_batch to drain multiple independent tasks in parallel across up to 31 GPU arms "
         "without swapping the 4090 model mid-batch."
     ),
 )
@@ -27,9 +27,11 @@ mcp = MCPServer(
 @mcp.tool(
     name="gvs5h_presets",
     description=(
-        "List available local GVS5H modes (auto, daily) and legacy presets (swarm-12, cascade-12, 3080-only, 3080-swarm, "
-        "swarm-8, cascade-8, swarm-parallel, apex-single, apex-multi, apex-cascade, apex-het, home-race, home-split, "
-        "home-1m, home-cascade, mbp-only) along with live home gateway health and Mac M5 Pro memory status."
+        "List available local GVS5H modes (auto, daily) and active presets (swift-solo, gvs5h-swift-swarm32k, "
+        "gvs5h-swift-board, swift-2x128k-board, home-race, apex-multi, gvs5h-qwen4-256k-board, swarm-board-32k, "
+        "cascade-fast-22, cascade-32, cascade-28-32k, cascade-8, daily, daily-race, gvs5h-daily, gvs5h-daily-256k, "
+        "daily-board, gvs5h-offload, offload-batch-16k, offload-batch-32k, 3080-micro, 3080-swarm, 3080-only, "
+        "micro-board-16k, mbp-1m) along with live home gateway health and Mac M5 Pro memory status."
     ),
 )
 def tool_gvs5h_presets(check_health: bool = True) -> dict[str, Any]:
@@ -46,7 +48,7 @@ def tool_gvs5h_presets(check_health: bool = True) -> dict[str, Any]:
         for name, p in presets.items()
     }
     out: dict[str, Any] = {
-        "default_preset": cfg.get("default_preset", "swarm-12"),
+        "default_preset": cfg.get("default_preset", "auto"),
         "presets_file": str(presets_path()),
         "presets": summary,
     }
@@ -64,7 +66,7 @@ def tool_gvs5h_presets(check_health: bool = True) -> dict[str, Any]:
         "fresh-context loop across your 4090 + M5 Pro + 3080 GPUs. Provide output_files and "
         "verify_cmd whenever possible so the loop retries with real compiler/test feedback until "
         "exit code 0. Primary modes: auto (default: PS5 smart cluster + auto-offload), daily (Hermes-safe zero-swap). "
-        "All explicit preset IDs (apex-cascade, home-race, home-split, swarm-12, cascade-12, etc.) also work."
+        "All explicit preset IDs (gvs5h-swift-swarm32k, swift-solo, gvs5h-qwen4-256k-board, gvs5h-daily, etc.) also work."
     ),
 )
 def tool_gvs5h_solve(
@@ -97,8 +99,8 @@ def tool_gvs5h_solve(
     name="gvs5h_batch",
     description=(
         "Run a batch of independent tasks in parallel across the preset's GPU slot pool (preset='auto' picks "
-        "11-slot cascade-12 / 7-slot cascade-8 with auto-offload; preset='daily' caps at 1 of 2 4090 home slots "
-        "+ 1x M5 Pro + 2x 3080 64K with zero 4090 swap). Each item in tasks needs: id, task, "
+        "31-arm cascade-fast-22 / cascade-32, 27-arm cascade-28-32k, or 7-arm cascade-8 with auto-offload; "
+        "preset='daily' caps at 1 of 2 4090 home slots + 1x M5 Pro + 2x 3080 64K with zero 4090 swap). Each item in tasks needs: id, task, "
         "and optional workdir, output_files (must be non-overlapping across parallel items), "
         "context_files, verify_cmd, max_iters. Pass checkpoint_file (JSONL path) for resume."
     ),

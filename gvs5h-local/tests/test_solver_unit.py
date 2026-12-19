@@ -84,7 +84,7 @@ class TestSolverLoops(unittest.TestCase):
                 res = solver.solve_task(
                     task="Implement add(a, b) in add.py",
                     workdir=td,
-                    preset="swarm-8",
+                    preset="apex-multi",
                     output_files=["add.py"],
                     verify_cmd=f'{sys.executable} -c "import add; assert add.add(2, 3) == 5"',
                     max_iters=3,
@@ -110,7 +110,7 @@ class TestSolverLoops(unittest.TestCase):
                 res = solver.solve_task(
                     task="Set ORIG = 2",
                     workdir=td,
-                    preset="apex-single",
+                    preset="mbp-1m",
                     output_files=["mod.py"],
                     verify_cmd=f'{sys.executable} -c "import mod; assert mod.ORIG == 2"',
                     max_iters=1,
@@ -168,19 +168,39 @@ class TestSolverLoops(unittest.TestCase):
 
     def test_all_presets_valid(self) -> None:
         all_p = presets.list_presets()
-        for name in ("swarm-12", "cascade-12", "3080-only", "3080-swarm", "swarm-8", "cascade-8", "swarm-parallel", "apex-single", "apex-multi", "apex-cascade", "apex-het", "home-race", "home-split", "home-1m", "home-cascade", "mbp-1m", "mbp-only", "mbp-swarm", "mbp-micro"):
-            self.assertIn(name, all_p)
-            self.assertEqual(all_p[name].get("gate_model"), "jev-decision", f"{name} missing gate_model")
-        self.assertEqual(all_p["mbp-micro"]["max_parallel"], 1)
-        self.assertEqual(all_p["mbp-micro"]["pool_models"], ["qwen4-m5-pro-micro"])
-
-        # Dual-mode 3080 swarm presets: 11 concurrent arms (6x 4090 + 1x M5 + 4x qwen4-3080-swarm) with matching cutoff_model
-        for name in ("swarm-12", "cascade-12"):
-            p = all_p[name]
-            self.assertEqual(p["max_parallel"], 11)
-            self.assertEqual(len(p["pool_models"]), 11)
-            self.assertEqual(p["pool_models"].count("qwen4-3080-swarm"), 4)
-            self.assertEqual(p["cutoff_model"], "qwen4-3080-swarm")
+        expected = (
+            "swift-solo",
+            "gvs5h-swift-swarm32k",
+            "gvs5h-swift-board",
+            "swift-2x128k-board",
+            "home-race",
+            "apex-multi",
+            "gvs5h-qwen4-256k-board",
+            "swarm-board-32k",
+            "cascade-fast-22",
+            "cascade-32",
+            "cascade-28-32k",
+            "cascade-8",
+            "daily",
+            "daily-race",
+            "gvs5h-daily",
+            "gvs5h-daily-256k",
+            "daily-board",
+            "gvs5h-offload",
+            "offload-batch-16k",
+            "offload-batch-32k",
+            "3080-micro",
+            "3080-swarm",
+            "3080-only",
+            "micro-board-16k",
+            "mbp-1m",
+        )
+        self.assertEqual(set(all_p.keys()), set(expected))
+        self.assertEqual(all_p["cascade-fast-22"]["max_parallel"], 31)
+        self.assertEqual(all_p["cascade-28-32k"]["max_parallel"], 27)
+        self.assertEqual(all_p["cascade-8"]["max_parallel"], 7)
+        self.assertTrue(all_p["swift-2x128k-board"]["lead_only_winners"])
+        self.assertEqual(all_p["swift-solo"]["fallback_preset"], "gvs5h-swift-swarm32k")
         self.assertEqual(all_p["3080-only"]["max_parallel"], 2)
         self.assertEqual(all_p["3080-only"]["pool_models"], ["qwen4-3080", "qwen4-3080"])
         self.assertEqual(all_p["3080-swarm"]["max_parallel"], 4)
@@ -255,7 +275,7 @@ class TestSolverLoops(unittest.TestCase):
                 res = solver.solve_task(
                     task="Write VAL = 7 in out.py",
                     workdir=td,
-                    preset="cascade-28",
+                    preset="cascade-32",
                     output_files=["out.py"],
                     verify_cmd=f'{sys.executable} -c "import out; assert out.VAL == 7"',
                     max_iters=2,
@@ -290,10 +310,10 @@ class TestSolverLoops(unittest.TestCase):
                 "m5_pro": {"available": False, "state": "low_ram", "free_pct": 10},
                 "ps5": {"available": True, "state": "available"},
             }
-            # 6 tasks on cascade-28 (16x 4090 + 8x 3080): all 6 <= fast_4090_slots (16), so 3080 retires cleanly
+            # 6 tasks on cascade-32 (22x 4090 + 8x 3080): all 6 <= fast_4090_slots (22), so 3080 retires cleanly
             tasks = [{"id": f"t{i}", "task": f"task {i}"} for i in range(6)]
             with mock.patch.object(solver, "solve_task", side_effect=fake_solve_task):
-                res = solver.solve_batch(tasks=tasks, preset="cascade-28", default_workdir=td, cluster_override=cluster)
+                res = solver.solve_batch(tasks=tasks, preset="cascade-32", default_workdir=td, cluster_override=cluster)
             self.assertEqual(res["passed"], 6)
             self.assertTrue(all(m == "qwen4-35b-a3b-swarm-32k" for _, m in assigned), assigned)
 
@@ -340,7 +360,7 @@ class TestSolverLoops(unittest.TestCase):
             proc.stdin.flush()
             call_resp = json.loads(proc.stdout.readline())
             self.assertFalse(call_resp["result"].get("isError", False))
-            self.assertIn("swarm-8", json.dumps(call_resp["result"]))
+            self.assertIn("gvs5h-swift-swarm32k", json.dumps(call_resp["result"]))
         finally:
             proc.terminate()
             proc.wait(timeout=5)

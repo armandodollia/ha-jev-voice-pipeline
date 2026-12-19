@@ -102,6 +102,7 @@ QWEN4_SWARM_32K_MODEL = "qwen4-35b-a3b-swarm-32k"
 QWEN4_3080_MODEL = "qwen4-3080"
 QWEN4_3080_SWARM_MODEL = "qwen4-3080-swarm"
 QWEN4_3080_MICRO_MODEL = "qwen4-3080-micro"
+QWEN4_3080_256K_MODEL = "qwen4-3080-256k"
 QWEN4_M5_MODEL = "qwen4-m5-pro"
 QWEN4_M5_1M_MODEL = "qwen4-m5-pro-1m"
 QWEN4_M5_512K_MODEL = "qwen4-m5-pro-512k"
@@ -117,6 +118,7 @@ STRATA_3080_SSH_KNOWN_HOSTS = str(ROOT.parent / "ssh" / "known_hosts_3080")
 STRATA_3080_SWITCH_SCRIPT = r"C:\HomeLLM\scripts\switch-strata-3080.ps1"
 STRATA_3080_SWAP_TIMEOUT_SEC = 110
 STRATA_3080_PROFILES = {
+    "256k": {"slots_total": 1, "n_ctx": 262144},
     "64k": {"slots_total": 2, "n_ctx": 65536},
     "swarm": {"slots_total": 4, "n_ctx": 32768},
     "micro": {"slots_total": 8, "n_ctx": 16384},
@@ -193,6 +195,8 @@ MODELS = {
     "qwen3.8-flash-next-uncensored": {"kind": "strata", "basalt_model": "qwen3.8-flash-next-uncensored", "effort": None, "ctx": 262144,
                                       "experimental_speed_projection": True,
                                       "name": "Qwen3.8 Flash-Next / Swift IQ3_S Uncensored (Basalt cvec, 4090)"},
+    "qwen3.8-flash-next-2x128k": {"kind": "strata", "basalt_model": "qwen3.8-flash-next-2x128k", "effort": None, "ctx": 131072,
+                                  "name": "Qwen3.8 Flash-Next / Swift IQ3_S 2x128K (Basalt, 4090)"},
     **{f"strata-swift-{lvl}": {"kind": "strata", "effort": lvl, "ctx": 1048576,
                                "name": f"Legacy alias -> CodeAgent-v3 Qwen4 35B-A3B (Basalt, 4090) - thinking {lvl}"}
        for lvl in ("none", "low", "medium", "high")},
@@ -207,6 +211,9 @@ MODELS = {
     QWEN4_3080_MICRO_MODEL: {"kind": "strata3080", "backend_model": QWEN4_3080_MODEL, "ctx": 16384,
                              "strata_profile": "micro",
                              "name": "CodeAgent-v3 Qwen4 35B-A3B IQ3_XXS Micro (Strata, 3080, 8x 16K)"},
+    QWEN4_3080_256K_MODEL: {"kind": "strata3080", "backend_model": QWEN4_3080_MODEL, "ctx": 262144,
+                            "strata_profile": "256k",
+                            "name": "CodeAgent-v3 Qwen4 35B-A3B IQ3_XXS Long (Strata, 3080, 1x 256K)"},
     "gemma-3080": {"kind": "strata3080", "backend_model": QWEN4_3080_MODEL, "ctx": 65536,
                    "strata_profile": "64k",
                    "name": "Legacy alias -> qwen4-3080 (CodeAgent-v3 Qwen4 35B-A3B IQ3_XXS, Strata 3080, 2x 64K)"},
@@ -861,7 +868,7 @@ async def hold(request, body, m, t, est, wait_for_alt=False):
     return resp
 
 
-FLASH_NEXT_MODELS = {FLASH_NEXT_MODEL, "qwen3.8-flash-next-uncensored"}
+FLASH_NEXT_MODELS = {FLASH_NEXT_MODEL, "qwen3.8-flash-next-uncensored", "qwen3.8-flash-next-2x128k"}
 
 
 def clamp_reasoning_effort(body, mid, m):
@@ -1206,6 +1213,8 @@ def _detect_strata_3080_profile(slots, n_ctx):
     for pname, spec in STRATA_3080_PROFILES.items():
         if slots == spec["slots_total"] and n_ctx == spec["n_ctx"]:
             return pname
+    if n_ctx >= 131072 or (slots == 1 and n_ctx > 65536):
+        return "256k"
     if slots >= 8 or (0 < n_ctx <= 16384):
         return "micro"
     if slots >= 4 or (0 < n_ctx <= 32768):
@@ -1588,6 +1597,7 @@ _AUTO_BASALT_TO_GATEWAY = {
     "qwen4-micro": QWEN4_MICRO_MODEL,
     "qwen3.8-flash-next": FLASH_NEXT_MODEL,
     "qwen3.8-flash-next-uncensored": "qwen3.8-flash-next-uncensored",
+    "qwen3.8-flash-next-2x128k": "qwen3.8-flash-next-2x128k",
 }
 
 
@@ -1634,16 +1644,21 @@ async def _ps5_hard_coding(app, user_text):
 
 
 def apply_auto_effort(body, mid, m, hard):
-    """Auto-routed v3 requests: xhigh for hard coding (Basalt and M5), high for everything else.
-    The 3080 (64K) stays on high; a client that asked for less thinking keeps it; Swift keeps its own."""
-    if mid in FLASH_NEXT_MODELS or m.get("kind") not in ("strata", "strata3080", "external"):
+    """Auto-routed requests: xhigh for hard coding (Basalt, M5, and Swift 1.5 when unset), high otherwise.
+    The 3080 stays on high; a client that asked for explicit Swift effort or less thinking keeps it."""
+    if m.get("kind") not in ("strata", "strata3080", "external"):
         return body
     if m.get("effort") is not None:   # fixed-effort entries (e.g. qwen4-cleanup) keep theirs
         return body
-    eff = "xhigh" if hard and m.get("kind") in ("strata", "external") else "high"
     cur = str(body.get("reasoning_effort") or "").strip().lower()
-    if not hard and cur in ("none", "off", "minimal", "low"):
-        return body
+    if mid in FLASH_NEXT_MODELS:
+        if cur:
+            return body
+        eff = "xhigh" if hard else "high"
+    else:
+        eff = "xhigh" if hard and m.get("kind") in ("strata", "external") else "high"
+        if not hard and cur in ("none", "off", "minimal", "low"):
+            return body
     body = dict(body)
     body["reasoning_effort"] = eff
     ctk = dict(body.get("chat_template_kwargs") or {})
@@ -1705,10 +1720,14 @@ async def _ps5_classify_auto(app, user_text):
                     first = arr[0]
                     fields = first.get("fields") if isinstance(first.get("fields"), dict) else first
                     break
-    wt = str(fields.get("work_type") or "single_code").strip().lower()
+    def _val(k):
+        v = fields.get(k)
+        return v.get("value") if isinstance(v, dict) else v
+
+    wt = str(_val("work_type") or "single_code").strip().lower()
     if wt not in ("quick_chat", "research", "single_code", "hard_reasoning"):
         wt = "single_code"
-    raw_125 = fields.get("needs_125b")
+    raw_125 = _val("needs_125b")
     if isinstance(raw_125, bool):
         needs_125b = raw_125
     elif isinstance(raw_125, str):
@@ -1757,6 +1776,7 @@ async def _probe_3080_live(app):
         return {"available": False}
     prof_name = prof if prof in STRATA_3080_PROFILES else "64k"
     model_id = {
+        "256k": QWEN4_3080_256K_MODEL,
         "micro": QWEN4_3080_MICRO_MODEL,
         "swarm": QWEN4_3080_SWARM_MODEL,
         "64k": QWEN4_3080_MODEL,
@@ -1824,9 +1844,10 @@ async def resolve_gvs5h_auto(app, body, *, allow_125b=True):
         w_ctx = b4090.get("n_ctx", 0)
         w_busy = w_tot > 0 and w_act >= w_tot
 
-        # Escalate to 125B on hard reasoning if 4090 is not actively busy with another workload
-        if allow_125b and (needs_125b or wt == "hard_reasoning") and _AUTO_SWIFT_RE.search(user_text) and toks <= 230000 and (not w_busy or warm == FLASH_NEXT_MODEL):
-            return FLASH_NEXT_MODEL, f"ps5({src_tag}):{wt}/125b toks={toks}"
+        # Escalate to Swift 1.5 125B in Auto mode when PS5 flags needs_125b + hard_coding (or explicit keyword)
+        want_125b = bool(_AUTO_SWIFT_RE.search(user_text)) or (needs_125b and (hard or wt == "hard_reasoning"))
+        if allow_125b and want_125b and toks <= 230000 and (not w_busy or warm in FLASH_NEXT_MODELS):
+            return FLASH_NEXT_MODEL, f"ps5({src_tag}):{wt}/125b(hard={int(hard)}) toks={toks}"
         if allow_125b and (needs_125b or wt == "hard_reasoning") and (not w_busy or warm == QWEN4_MODEL):
             return QWEN4_MODEL, f"ps5({src_tag}):{wt}/apex-v3 toks={toks}"
 
@@ -2354,6 +2375,7 @@ def _build_rtx3080_node(s_status, s_metrics, s_slots, s_models, game_watch=None)
     is_loaded = bool(st.get("loaded", False))
     profile_str = _detect_strata_3080_profile(slots_total, n_ctx) or "" if ok else ""
     active_model = ({
+        "256k": QWEN4_3080_256K_MODEL,
         "micro": QWEN4_3080_MICRO_MODEL,
         "swarm": QWEN4_3080_SWARM_MODEL,
         "64k": QWEN4_3080_MODEL,

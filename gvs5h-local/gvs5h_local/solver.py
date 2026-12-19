@@ -10,12 +10,14 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from pathlib import Path
 from typing import Any, Callable
 
+from .board import SwarmBoard, evaluate_smolswarm_trajectory, write_trajectories_jsonl
 from .gateway import (
     check_mac_resources,
     fetch_monitor_state,
@@ -75,6 +77,13 @@ def _execute_tool_worker_attempt(
     timeout_s: int,
     cancel_event: threading.Event | None = None,
     on_progress: Callable[[str], None] | None = None,
+    board: SwarmBoard | None = None,
+    seat: str | None = None,
+    wake_prompt: str | None = None,
+    max_wakes: int = 1,
+    max_rounds: int | None = None,
+    force_tool_mode: str | None = None,
+    capture_messages: bool = False,
 ) -> dict[str, Any]:
     """Run a full tool-calling worker inside an isolated copy-on-write sandbox and verify its result."""
     eff_cancel = cancel_event if cancel_event is not None else ws.cancel_event
@@ -88,7 +97,9 @@ def _execute_tool_worker_attempt(
             "verify": {"ran": False, "passed": False, "returncode": -1, "output": "CANCELLED"},
         }
 
-    tool_mode = _worker_tool_mode(ws, model=model)
+    tool_mode = force_tool_mode or _worker_tool_mode(ws, model=model)
+    if tool_mode == "off" and board is not None:
+        tool_mode = "standard"
     sbx = WorkerSandbox(workdir, output_files=output_files, tag=f"{ws.task_id}_{session_suffix}")
     try:
         if tool_mode == "python":
@@ -103,10 +114,17 @@ def _execute_tool_worker_attempt(
                 if verify_cmd
                 else ""
             )
+            board_tool_line = (
+                "You also have shared team board & file-shelf tools: `post_message`, `read_messages`, "
+                "`wait_for_message`, `share_file`, `list_shared_files`, and `read_shared_file`.\n"
+                if (board is not None and seat)
+                else ""
+            )
             tool_sys = (
                 f"{system_intro}\n\n"
-                "You have ONE agentic tool inside an isolated copy-on-write sandbox of the workspace: `run_python`.\n"
-                "A pre-imported `ws` helper is already in scope (no import needed): "
+                "You have an agentic tool inside an isolated copy-on-write sandbox of the workspace: `run_python`.\n"
+                + board_tool_line
+                + "A pre-imported `ws` helper is already in scope (no import needed): "
                 "`ws.files(subdir='.', glob='')`, `ws.grep(pattern, subdir='.', glob='')`, "
                 "`ws.read(path, start=1, end=None)`, `ws.read_bytes(path)`, "
                 "`ws.write(path, content)`, `ws.edit(path, old, new)`, and `ws.sh(cmd, timeout=60)`.\n"
@@ -131,11 +149,18 @@ def _execute_tool_worker_attempt(
                 if verify_cmd
                 else ""
             )
+            board_tool_line = (
+                "You also have shared team board & file-shelf tools: `post_message`, `read_messages`, "
+                "`wait_for_message`, `share_file`, `list_shared_files`, and `read_shared_file`.\n"
+                if (board is not None and seat)
+                else ""
+            )
             tool_sys = (
                 f"{system_intro}\n\n"
                 "You have full agentic tools inside an isolated copy-on-write sandbox of the workspace: "
                 "`list_files`, `search_text`, `read_file`, `write_file`, `edit_file`, and `run_command`.\n"
-                "Inspect any files you need, write/edit code directly with `write_file`/`edit_file`, run compilers/tests/Python "
+                + board_tool_line
+                + "Inspect any files you need, write/edit code directly with `write_file`/`edit_file`, run compilers/tests/Python "
                 "scripts with `run_command`, fix any errors you observe, and finish with a short factual summary."
                 + ws.tooling_suffix()
                 + "\n\n"
@@ -157,17 +182,24 @@ def _execute_tool_worker_attempt(
             temperature=temperature,
             session_id=session_id,
             flow_id=flow_id,
+            max_rounds=max_rounds,
             cancel_event=eff_cancel,
             on_step=(
-                (lambda step: _emit_progress(on_progress, f"[{ws.task_id}] ({model}) {step}"))
+                (lambda step: _emit_progress(on_progress, f"[{ws.task_id}] ({seat or model}) {step}"))
                 if on_progress is not None
                 else None
             ),
+            board=board,
+            seat=seat,
+            wake_prompt=wake_prompt,
+            max_wakes=max_wakes,
+            capture_messages=capture_messages,
         )
         ws.record_call({
             "t": round(time.time(), 3),
             "role": role,
             "model": model,
+            "seat": seat,
             "session_id": session_id,
             "tool_mode": res.get("tool_mode", tool_mode),
             "reasoning_effort": route.get("reasoning_effort"),
@@ -179,18 +211,23 @@ def _execute_tool_worker_attempt(
             "elapsed_s": res.get("elapsed_s"),
             "rounds_ran": res.get("rounds_ran", 0),
             "tool_calls_ran": res.get("tool_calls_ran", 0),
+            "wakes_used": res.get("wakes_used", 0),
             "infra_exhausted": False,
         })
 
         if res.get("cancelled") or (eff_cancel is not None and eff_cancel.is_set()):
-            return {
+            out_cancelled: dict[str, Any] = {
                 "files": {},
                 "answer": "",
                 "notes": "",
                 "status": "cancelled",
                 "cancelled": True,
+                "finish_reason": "cancelled",
                 "verify": {"ran": False, "passed": False, "returncode": -1, "output": "CANCELLED"},
             }
+            if capture_messages:
+                out_cancelled["messages"] = res.get("messages") or []
+            return out_cancelled
 
         files = dict(res.get("files") or {})
         reply_text = res.get("content") or ""
@@ -225,16 +262,28 @@ def _execute_tool_worker_attempt(
         else:
             ver = {"ran": False, "passed": bool(files or reply_text.strip()), "returncode": 0, "elapsed_s": 0.0, "output": ""}
 
+        if board is not None and seat:
+            board.record_verify(
+                seat,
+                passed=bool(ver.get("passed")),
+                returncode=int(ver.get("returncode", -1)),
+                summary=(ver.get("output") or "")[:500],
+            )
+
         clean_summary = strip_think(reply_text)[:3000]
-        return {
+        attempt_out: dict[str, Any] = {
             "files": files,
             "answer": clean_summary,
             "notes": clean_summary[:2000],
             "status": "solved" if ver.get("passed") else "progress",
             "cancelled": False,
+            "finish_reason": res.get("finish_reason"),
             "tool_calls_ran": res.get("tool_calls_ran", 0),
             "verify": ver,
         }
+        if capture_messages:
+            attempt_out["messages"] = res.get("messages") or []
+        return attempt_out
     finally:
         sbx.cleanup()
 
@@ -874,7 +923,7 @@ def _ledger_prompt(ws: LedgerWorkspace, full_problem: str, current_files: dict[s
     if current_files:
         file_snips = []
         for rel, body in current_files.items():
-            snip = body if len(body) <= 8000 else body[:8000] + "\n...[truncated]..."
+            snip = body if len(body) <= 24000 else body[:24000] + "\n...[truncated]..."
             file_snips.append(f"=== CURRENT CANDIDATE FILE: {rel} ===\n{snip}")
         parts.append("\n\n".join(file_snips))
     if last_verify and last_verify.get("ran"):
@@ -964,6 +1013,7 @@ def _run_single_retry(
     for it in range(1, max(1, max_iters) + 1):
         if ws.is_cancelled():
             return False, best_files, final_text, last_verify
+
         _emit_progress(
             on_progress,
             f"[{ws.task_id}] single attempt {it}/{max(1, max_iters)} on {route['model']} (effort={route.get('reasoning_effort') or 'default'})",
@@ -994,6 +1044,7 @@ def _run_single_retry(
             )
             if ws.is_cancelled() or tr.get("cancelled"):
                 return False, best_files, final_text, last_verify
+
             if tr["files"]:
                 best_files = tr["files"]
                 ws.save_candidate(tr["files"])
@@ -1033,6 +1084,7 @@ def _run_single_retry(
         )
         if ws.is_cancelled() or meta.get("cancelled"):
             return False, best_files, final_text, last_verify
+
         if meta.get("finish_reason") == "length" and not parse_file_blocks(reply, output_files):
             _emit_progress(
                 on_progress,
@@ -1086,6 +1138,7 @@ def _run_single_retry(
                 return True, {}, final_text, last_verify
 
     return False, best_files, final_text, last_verify
+
 
 
 def _is_model_available(model: str | None, cluster: dict[str, Any] | None) -> bool:
@@ -1382,6 +1435,7 @@ def _run_parallel_race(
     for it in range(1, max(1, max_iters) + 1):
         if ws.is_cancelled():
             return False, best_files, final_text, last_verify
+
         round_models = (
             list(fast_pool)
             if (it == 1 and gate_tier == "fast_single" and fast_pool and len(fast_pool) >= 1)
@@ -1490,9 +1544,14 @@ def _run_parallel_race(
                     race_cancel.set()
                     pool.shutdown(wait=False, cancel_futures=True)
                     return False, best_files, final_text, last_verify
+
                 done_futs, pending = wait(pending, timeout=0.2, return_when=FIRST_COMPLETED)
                 for f in done_futs:
-                    r = f.result()
+                    try:
+                        r = f.result()
+                    except Exception as exc:
+                        _emit_progress(on_progress, f"[{ws.task_id}] race branch error (continuing): {str(exc)[:180]}")
+                        continue
                     results.append(r)
                     if r["verify"].get("passed") and (r["files"] or not output_files):
                         race_cancel.set()
@@ -1521,6 +1580,7 @@ def _run_parallel_race(
         if ws.is_cancelled() or not results:
             return False, best_files, final_text, last_verify
 
+
         results.sort(key=lambda x: x["branch"])
         chosen = next((r for r in results if r["files"]), results[0])
         if chosen["files"]:
@@ -1540,6 +1600,958 @@ def _run_parallel_race(
     return False, best_files, final_text, last_verify
 
 
+
+# ---------------------------------------------------------------------------
+# SmolSwarm-style peer message-board strategy (_run_swarm_board)
+# ---------------------------------------------------------------------------
+
+SWARM_BOARD_WAKE_PROMPT = (
+    "Read the board (`read_messages()`) and check shared files (`list_shared_files()`). "
+    "If you have not posted your plan/findings or shared a test/candidate file yet, do so now. "
+    "If a teammate shared an edge-case test script, copy it into your sandbox via "
+    "`read_shared_file(ref=..., save_as='_peer_tests.py')`, run it against your code, fix any failure, "
+    "and post your concrete verified result before finishing."
+)
+
+
+def _swarm_board_system_intro(seat: str, teammates: list[str], *, seat_idx: int = 1) -> str:
+    peers = ", ".join(teammates) if teammates else "your teammates"
+    if seat_idx >= 3:
+        role_angle = (
+            "- Your primary angle (adversarial tester + independent solver): FIRST write a compact adversarial "
+            "edge-case test script (e.g. `edge_tests.py`) targeting subtle corner cases, error conditions, and tricky "
+            "spec interactions, and publish it with `share_file('edge_tests.py', note='...')` so all teammates can "
+            "run it. THEN implement and verify your own independent solution, inspect shared files if helpful, and "
+            "challenge any teammate whose approach misses an edge case.\n"
+        )
+    else:
+        role_angle = (
+            "- Your primary angle (core implementer + cross-checker): post a 1-2 sentence plan with `post_message(kind='plan')`, "
+            "implement cleanly in your sandbox, and publish your candidate or reproducer with `share_file(...)`. "
+            "Check `list_shared_files()` and pull any teammate's shared test script into your sandbox with "
+            "`read_shared_file(ref=..., save_as='_peer_tests.py')` to stress-test your own code before finishing.\n"
+        )
+    return (
+        f"You are {seat}, one of {len(teammates) + 1} peer engineers ({peers}) solving this same task "
+        "in parallel. Each seat has its own isolated copy-on-write sandbox plus a shared message board and "
+        "read-only shared file shelf.\n"
+        "Work like a sharp engineering study group focused on maximum accuracy:\n"
+        + role_angle
+        + "- Share concrete artifacts, not giant chat dumps: keep board posts to 1-3 sentences and put test scripts, "
+        "reproducers, or candidate code on the shared shelf via `share_file()`.\n"
+        "- Verify independently: never blindly agree with a teammate. Run their shared tests or a different check in "
+        "your own sandbox, and change your code only when a concrete failing input or bug is proven.\n"
+        "- Communicate directly: address teammates by name (e.g. @agent-2), post failing assertions or tricky spec "
+        "gotchas immediately, and call `read_messages()` + `list_shared_files()` before posting your final `kind='result'`."
+    )
+
+
+def _extract_decision_obj(out: Any, keys: tuple[str, ...]) -> dict[str, Any]:
+    if not isinstance(out, dict):
+        return {}
+    found: dict[str, Any] = {}
+    for k in keys:
+        if k in out and out[k] is not None:
+            found[k] = out[k]
+    for nested_key in ("output", "decision"):
+        nested = out.get(nested_key)
+        if isinstance(nested, dict):
+            for k in keys:
+                if k in nested and nested[k] is not None and k not in found:
+                    found[k] = nested[k]
+    for res_item in out.get("results") or []:
+        if isinstance(res_item, dict):
+            fields = res_item.get("fields") or {}
+            for k in keys:
+                if k in fields and k not in found:
+                    fv = fields[k]
+                    found[k] = fv.get("value") if isinstance(fv, dict) else fv
+    return found
+
+
+_COACH_DIRECTIVES: dict[str, str] = {
+    "diversify_and_test": (
+        "Write and share a standalone adversarial edge-case test script via share_file "
+        "(boundary values, malformed inputs, spec corner cases), then run teammates' shared tests "
+        "via read_shared_file(save_as=...)."
+    ),
+    "share_failure": (
+        "Post the exact failing test input, expected vs actual output, and traceback to the board, "
+        "and never overwrite existing verifier/test files. Pull peer shared tests before re-running."
+    ),
+    "challenge_consensus": (
+        "Do not stop after passing only smoke tests. Independently write a counterexample test "
+        "targeting subtle spec corner cases, share it via share_file, and verify against all peer tests."
+    ),
+}
+
+
+def _coach_board_with_decision(
+    ws: LedgerWorkspace,
+    board: SwarmBoard,
+    seats: list[str],
+    *,
+    trigger: str,
+    gate_model: str = "jev-decision",
+) -> dict[str, Any] | None:
+    """Ask PS5 jev-decision (~250ms, pure-enum schema) whether to post a targeted coaching nudge."""
+    if not gate_model:
+        return None
+    schema = {
+        "type": "object",
+        "properties": {
+            "action": {
+                "type": "string",
+                "enum": ["continue", "diversify_and_test", "share_failure", "challenge_consensus"],
+            },
+            "target_seat": {"type": "string", "enum": ["all"] + list(seats)},
+        },
+        "required": ["action", "target_seat"],
+    }
+    sh = board.list_shared_files()
+    sh_list = ", ".join(f["ref"] for f in (sh.get("files") or [])[:12]) or "(none yet)"
+    digest = board.compact_digest(max_chars=2100)
+    instructions = (
+        "You monitor a 4-agent coding swarm board to maximize accuracy. "
+        "Choose action='continue' if peers are already exploring distinct angles, sharing edge-case tests, and verifying. "
+        "Choose 'diversify_and_test' if plans look identical or no edge-case test file has been shared yet. "
+        "Choose 'share_failure' if a seat failed verification without posting the failing input/assertion to teammates. "
+        "Choose 'challenge_consensus' if peers agreed without independent testing. "
+        "Pick target_seat='all' or the specific seat that needs the nudge."
+    )
+    ctx = f"TRIGGER: {trigger}\nSHARED FILES: {sh_list}\nBOARD:\n{digest}"[:3400]
+    meta: dict[str, Any] = {}
+    try:
+        out = gateway_decision(instructions, [ctx], schema, model=gate_model, meta=meta)
+        parsed = _extract_decision_obj(out, ("action", "target_seat", "note"))
+        action = str(parsed.get("action") or "continue").strip().lower()
+        target = str(parsed.get("target_seat") or "all").strip()
+        note = str(parsed.get("note") or _COACH_DIRECTIVES.get(action, "")).strip()[:300]
+        ws.record_call({
+            "t": round(time.time(), 3),
+            "role": "board_coach",
+            "model": gate_model,
+            "trigger": trigger,
+            "action": action,
+            "target_seat": target,
+            "elapsed_s": meta.get("elapsed_s"),
+        })
+        if action in ("diversify_and_test", "share_failure", "challenge_consensus") and note:
+            tag = f"@{target}" if target in seats else "@all"
+            board.post_system_note(f"[coach {tag} | {action}] {note}", kind="challenge")
+            return {"action": action, "target_seat": target, "note": note}
+        return {"action": "continue", "target_seat": target, "note": note}
+    except Exception as exc:
+        ws.record_call({
+            "t": round(time.time(), 3),
+            "role": "board_coach",
+            "model": gate_model,
+            "trigger": trigger,
+            "error": str(exc)[:200],
+            "elapsed_s": meta.get("elapsed_s"),
+        })
+        return None
+
+
+_PEER_TEST_NAME_RE = re.compile(r"(?:test|edge|check|verify|spec|suite|assert)", re.I)
+_PEER_SOFT_FAIL_RE = re.compile(
+    r"(?:^\s*(?:FAIL(?:ED)?\b|-\s+FAIL\b|❌)|FAILS:\s*[1-9]\d*|AssertionError:|Traceback \(most recent call last\))",
+    re.M,
+)
+
+
+def _discover_peer_test_scripts(
+    board: SwarmBoard,
+    output_files: list[str],
+) -> list[tuple[str, str]]:
+    """Collect syntactically valid shared Python test scripts published on the board file shelf."""
+    out_set = {normalize_rel_path(p) for p in (output_files or [])}
+    out_names = {Path(p).name for p in out_set}
+    listing = board.list_shared_files()
+    scripts: list[tuple[str, str]] = []
+    for entry in listing.get("files") or []:
+        ref = str(entry.get("ref") or "")
+        name = str(entry.get("name") or "")
+        if not ref or ref.startswith("round_") or not name.endswith(".py"):
+            continue
+        norm_name = normalize_rel_path(name)
+        if norm_name in out_set or Path(norm_name).name in out_names:
+            continue
+        src = board.get_shared_file_content(ref) or ""
+        if not src.strip():
+            continue
+        if not (_PEER_TEST_NAME_RE.search(Path(name).name) or "assert " in src or "unittest" in src):
+            continue
+        try:
+            compile(src, ref, "exec")
+        except SyntaxError:
+            continue
+        scripts.append((ref, src))
+    return scripts
+
+
+def _evaluate_peer_cross_tests(
+    workdir: str,
+    board: SwarmBoard,
+    passing: list[dict[str, Any]],
+    output_files: list[str],
+    *,
+    timeout_s: int = 15,
+) -> dict[str, Any]:
+    """Run every shared peer test script against every passing candidate in isolated temp dirs."""
+    scripts = _discover_peer_test_scripts(board, output_files)
+    if not scripts or not passing:
+        for r in passing:
+            r["peer_cross"] = {"passed": 0, "total": 0, "failed_refs": [], "fail_snippets": []}
+        return {"scripts_found": len(scripts), "valid_scripts": 0, "scores": {}}
+
+    # Run matrix: script_ref -> {seat: (status, snippet)} where status in ("pass", "fail", "invalid")
+    matrix: dict[str, dict[str, tuple[str, str]]] = {ref: {} for ref, _ in scripts}
+    wd_path = Path(workdir)
+
+    for r in passing:
+        seat = r["seat"]
+        files = r.get("files") or {}
+        with tempfile.TemporaryDirectory(prefix=f"peer_xt_{seat}_") as td:
+            td_path = Path(td)
+            # Symlink top-level read-only context from workdir (excluding files overwritten by candidate)
+            cand_top = {Path(normalize_rel_path(k)).parts[0] for k in files}
+            if wd_path.exists():
+                for child in wd_path.iterdir():
+                    if child.name == ".git" or child.name in cand_top:
+                        continue
+                    try:
+                        os.symlink(child, td_path / child.name)
+                    except OSError:
+                        pass
+            _write_files_to_workdir(td, files)
+            env = dict(os.environ)
+            env["PYTHONPATH"] = td + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+            for ref, src in scripts:
+                tfile = td_path / "_peer_xtest.py"
+                tfile.write_text(src, encoding="utf-8")
+                try:
+                    proc = subprocess.run(
+                        [sys.executable, str(tfile)],
+                        cwd=td,
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=timeout_s,
+                    )
+                    combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+                    if proc.returncode == 0 and not _PEER_SOFT_FAIL_RE.search(combined):
+                        matrix[ref][seat] = ("pass", "")
+                    else:
+                        # Exclude peer tests that crash with missing third-party modules or syntax errors.
+                        if "SyntaxError:" in combined or "IndentationError:" in combined:
+                            matrix[ref][seat] = ("invalid", combined[-240:])
+                        else:
+                            lines = [ln.strip() for ln in combined.splitlines() if ln.strip()]
+                            snip = " | ".join(lines[-3:])[:280] if lines else f"rc={proc.returncode}"
+                            matrix[ref][seat] = ("fail", snip)
+                except subprocess.TimeoutExpired:
+                    matrix[ref][seat] = ("fail", f"timeout after {timeout_s}s")
+                except Exception as exc:
+                    matrix[ref][seat] = ("invalid", str(exc)[:200])
+
+    # Keep scripts that are not invalid on all candidates
+    valid_refs = [
+        ref for ref, _ in scripts
+        if any(st != "invalid" for st, _ in matrix[ref].values())
+    ]
+    scores: dict[str, dict[str, Any]] = {}
+    for r in passing:
+        seat = r["seat"]
+        passed_n = 0
+        failed_refs: list[str] = []
+        fail_snippets: list[str] = []
+        for ref in valid_refs:
+            st, snip = matrix[ref].get(seat, ("invalid", ""))
+            if st == "pass":
+                passed_n += 1
+            elif st == "fail":
+                failed_refs.append(ref)
+                fail_snippets.append(f"[{ref}] {snip}")
+        info = {
+            "passed": passed_n,
+            "total": len(valid_refs),
+            "failed_refs": failed_refs,
+            "fail_snippets": fail_snippets,
+        }
+        r["peer_cross"] = info
+        scores[seat] = {"passed": passed_n, "total": len(valid_refs), "failed_refs": failed_refs}
+    return {"scripts_found": len(scripts), "valid_scripts": len(valid_refs), "scores": scores}
+
+
+def _pick_board_winner_with_decision(
+    ws: LedgerWorkspace,
+    board: SwarmBoard,
+    results: list[dict[str, Any]],
+    gate_model: str = "jev-decision",
+) -> str | None:
+    """Ask PS5 jev-decision (~250ms, pure-enum schema) to pick the best-verified seat."""
+    valid_seats = [r["seat"] for r in results if not r.get("cancelled") and (r.get("files") or r.get("answer"))]
+    if len(valid_seats) <= 1 or not gate_model:
+        return valid_seats[0] if valid_seats else None
+    schema = {
+        "type": "object",
+        "properties": {
+            "winner_seat": {"type": "string", "enum": valid_seats},
+        },
+        "required": ["winner_seat"],
+    }
+    sum_lines = []
+    for r in results:
+        if r["seat"] not in valid_seats:
+            continue
+        pc = r.get("peer_cross") or {}
+        pc_txt = f"peer_tests={pc.get('passed', 0)}/{pc.get('total', 0)}" if pc.get("total") else "peer_tests=none"
+        if pc.get("failed_refs"):
+            pc_txt += f" failed={','.join(pc['failed_refs'][:3])}"
+        sum_lines.append(
+            f"- {r['seat']} ({r['model']}, {pc_txt}, posts={board.seat_stats(r['seat'])['posts']}): "
+            f"{(r.get('answer') or r.get('notes') or '(no summary)')[:360]}"
+        )
+    summaries = "\n".join(sum_lines)
+    digest = board.compact_digest(max_chars=1600)
+    instructions = (
+        "Pick the seat whose solution is best verified. Prioritize the highest peer_tests pass count above all else; "
+        "break ties by independent edge-case testing, addressing challenges on the board, and model strength."
+    )
+    ctx = f"BOARD:\n{digest}\n\nCANDIDATES:\n{summaries}"[:3400]
+    meta: dict[str, Any] = {}
+    try:
+        out = gateway_decision(instructions, [ctx], schema, model=gate_model, meta=meta)
+        parsed = _extract_decision_obj(out, ("winner_seat",))
+        w = parsed.get("winner_seat")
+        ws.record_call({
+            "t": round(time.time(), 3),
+            "role": "board_decision",
+            "model": gate_model,
+            "winner_seat": w if isinstance(w, str) else None,
+            "candidates": valid_seats,
+            "elapsed_s": meta.get("elapsed_s"),
+        })
+        if isinstance(w, str) and w in valid_seats:
+            return w
+    except Exception as exc:
+        ws.record_call({
+            "t": round(time.time(), 3),
+            "role": "board_decision",
+            "model": gate_model,
+            "candidates": valid_seats,
+            "error": str(exc)[:200],
+            "elapsed_s": meta.get("elapsed_s"),
+        })
+    return None
+
+
+def _run_swarm_board(
+    ws: LedgerWorkspace,
+    full_problem: str,
+    workdir: str,
+    output_files: list[str],
+    verify_cmd: str | None,
+    board_pool: list[str],
+    *,
+    effort: str = "xhigh",
+    lead_effort: str | None = None,
+    max_tokens: int = 40960,
+    max_iters: int = 2,
+    max_tool_rounds: int = 18,
+    max_wakes: int = 1,
+    max_posts_per_seat: int = 8,
+    max_msg_len: int = 1200,
+    collect_all: bool = False,
+    collect_tail_grace_s: float = 60.0,
+    require_peer_check: bool = False,
+    peer_check_grace_s: float = 45.0,
+    coach_model: str | None = "jev-decision",
+    decision_model: str | None = "jev-decision",
+    lead_only_winners: bool = False,
+    timeout_s: int = 120,
+    verify_lock: threading.Lock | None = None,
+    on_progress: Callable[[str], None] | None = None,
+) -> tuple[bool, dict[str, str], str, dict[str, Any] | None, dict[str, Any]]:
+    """Run N peer workers concurrently with an in-process shared message board, file shelf, and ledger rounds."""
+    models = list(board_pool)
+    n_agents = len(models)
+    seats = [f"agent-{i + 1}" for i in range(n_agents)]
+    journal_path = ws.dir / "board_journal.jsonl"
+    trajectories_path = ws.dir / "swarm_trajectories.jsonl"
+    board = SwarmBoard(
+        task_id=ws.task_id,
+        seats=seats,
+        journal_path=journal_path,
+        max_posts_per_seat=max_posts_per_seat,
+        max_msg_len=max_msg_len,
+    )
+
+    env_collect = os.environ.get("GVS5H_SWARM_BOARD_COLLECT_ALL", "").strip().lower() in ("1", "true", "yes", "on")
+    eff_collect_all = bool(collect_all or env_collect)
+    best_files: dict[str, str] = {}
+    final_text = ""
+    last_verify: dict[str, Any] | None = None
+    winner_seat: str | None = None
+    passed_any = False
+    all_trajectories: list[dict[str, Any]] = []
+    agents_passed = 0
+    t_board_start = time.monotonic()
+    first_pass_s: float | None = None
+    coach_events: list[dict[str, Any]] = []
+    prev_ledger = ""
+    best_overall: dict[str, Any] | None = None
+    peer_cross_summary: dict[str, Any] = {
+        "scripts_found": 0,
+        "valid_scripts": 0,
+        "best_peer_passed": 0,
+        "best_peer_total": 0,
+        "round2_triggered_by_peer_tests": False,
+    }
+    has_distinct_lead = n_agents >= 2 and models[0] != models[-1]
+    lead_seats = {s for s, m in zip(seats, models) if m == models[0]}
+
+    try:
+        for it in range(1, max(1, max_iters) + 1):
+            if ws.is_cancelled():
+                break
+            _emit_progress(
+                on_progress,
+                f"[{ws.task_id}] swarm_board round {it}/{max(1, max_iters)} ({n_agents} peers, effort={effort}, "
+                f"peer_check={int(require_peer_check)}, collect_all={int(eff_collect_all)}): {_summarize_pool(models)}",
+            )
+            round_cancel, stop_link = _link_cancel_event(ws.cancel_event)
+
+            def _run_seat(seat_idx: int, seat_name: str, model_name: str) -> dict[str, Any]:
+                if round_cancel.is_set():
+                    return {
+                        "seat": seat_name,
+                        "branch": seat_idx,
+                        "model": model_name,
+                        "files": {},
+                        "answer": "",
+                        "notes": "",
+                        "cancelled": True,
+                        "finish_reason": "cancelled",
+                        "messages": [],
+                        "verify": {"ran": False, "passed": False, "returncode": -1, "output": "CANCELLED"},
+                    }
+                seat_eff = lead_effort if (model_name == models[0] and lead_effort) else effort
+                route = build_role_route(model_name, seat_eff, "worker", max_tokens)
+                temp = round(0.25 + 0.08 * ((seat_idx - 1) % 4), 2)
+                teammates = [s for s in seats if s != seat_name]
+                sys_intro = _swarm_board_system_intro(seat_name, teammates, seat_idx=seat_idx)
+                if it == 1:
+                    if lead_only_winners and has_distinct_lead and seat_name not in lead_seats:
+                        start_hint = (
+                            f"You are {seat_name}, a dedicated adversarial edge-case tester supporting the primary lead(s). "
+                            "Do NOT spend rounds competing to author the main solution — instead, write a sharp, spec-strict "
+                            "edge-case test script covering tricky boundaries, error cases, and RFC/spec invariants, publish it "
+                            "with `share_file`, and post concrete findings to `@agent-1` via `post_message`."
+                        )
+                    elif seat_idx >= 3:
+                        start_hint = (
+                            f"You are {seat_name}. Start by reading the board (`read_messages`) and writing a focused "
+                            "adversarial edge-case test script, then publish it with `share_file('edge_tests.py', note=...)` "
+                            "before implementing and verifying your own solution."
+                        )
+                    else:
+                        start_hint = (
+                            f"You are {seat_name}. Start by reading the board (`read_messages`), posting a 1-2 sentence "
+                            "plan (`post_message(kind='plan')`), implementing cleanly, and running any shared teammate tests "
+                            "from `list_shared_files()` via `read_shared_file(ref=..., save_as='_peer_tests.py')`."
+                        )
+                    user_msg = f"PROBLEM & CONTEXT:\n{full_problem}\n\n{start_hint}"
+                else:
+                    user_msg = (
+                        f"PROBLEM & CONTEXT:\n{full_problem}\n\n"
+                        f"FRESH-CONTEXT ROUND {it} LEDGER (Round {it - 1} candidate files are saved on the shared shelf):\n"
+                        f"{prev_ledger}\n"
+                        f"You are {seat_name}. Inspect the best prior candidate or shared tests via `list_shared_files()` "
+                        "and `read_shared_file(ref='round_1/...')`, coordinate on the board, fix the remaining bugs, "
+                        "and verify thoroughly."
+                    )
+                tr = _execute_tool_worker_attempt(
+                    ws,
+                    role=f"board:{it}.{seat_name}",
+                    model=model_name,
+                    route=route,
+                    workdir=workdir,
+                    output_files=output_files,
+                    verify_cmd=verify_cmd,
+                    system_intro=sys_intro,
+                    user_prompt=user_msg,
+                    temperature=temp,
+                    session_suffix=f"b{it}_{seat_name}",
+                    timeout_s=timeout_s,
+                    cancel_event=round_cancel,
+                    on_progress=on_progress,
+                    board=board,
+                    seat=seat_name,
+                    wake_prompt=SWARM_BOARD_WAKE_PROMPT,
+                    max_wakes=max_wakes,
+                    max_rounds=max_tool_rounds,
+                    capture_messages=True,
+                )
+                return {
+                    "seat": seat_name,
+                    "branch": seat_idx,
+                    "model": model_name,
+                    "files": tr.get("files") or {},
+                    "answer": tr.get("answer") or "",
+                    "notes": tr.get("notes") or "",
+                    "cancelled": bool(tr.get("cancelled")),
+                    "finish_reason": tr.get("finish_reason"),
+                    "messages": tr.get("messages") or [],
+                    "verify": tr.get("verify") or {"ran": False, "passed": False, "returncode": -1, "output": ""},
+                }
+
+            results: list[dict[str, Any]] = []
+            first_winner: dict[str, Any] | None = None
+            first_win_mono: float | None = None
+            passing_count = 0
+            coached_plans = False
+            coached_fail = False
+            pool = ThreadPoolExecutor(max_workers=n_agents)
+            try:
+                pending = {
+                    pool.submit(_run_seat, i + 1, seats[i], models[i])
+                    for i in range(n_agents)
+                }
+                while pending:
+                    if ws.is_cancelled():
+                        round_cancel.set()
+                        pool.shutdown(wait=False, cancel_futures=True)
+                        break
+
+                    # Mid-run PS5 jev-decision coach once >=2 plans exist (at most once per round).
+                    if coach_model and not coached_plans and board.metrics()["total_messages"] >= min(2, n_agents):
+                        coached_plans = True
+                        ev = _coach_board_with_decision(ws, board, seats, trigger="initial_plans", gate_model=coach_model)
+                        if ev:
+                            coach_events.append(ev)
+
+                    now_m = time.monotonic()
+                    if first_win_mono is not None:
+                        elapsed_since_win = now_m - first_win_mono
+                        if eff_collect_all:
+                            if collect_tail_grace_s > 0 and elapsed_since_win >= collect_tail_grace_s:
+                                round_cancel.set()
+                                _emit_progress(
+                                    on_progress,
+                                    f"[{ws.task_id}] swarm_board collect_all tail grace ({int(collect_tail_grace_s)}s) elapsed; cancelling {len(pending)} straggler(s)",
+                                )
+                                break
+                        elif not verify_cmd:
+                            # Unverified task: wait until >=2 seats finish + peer check/grace before deciding.
+                            m_now = board.metrics()
+                            enough_peers = passing_count >= min(2, n_agents) and (
+                                m_now["cross_interactions"] > 0 or m_now["shared_files_count"] > 0
+                            )
+                            if (enough_peers and elapsed_since_win >= peer_check_grace_s) or (
+                                collect_tail_grace_s > 0 and elapsed_since_win >= collect_tail_grace_s
+                            ):
+                                round_cancel.set()
+                                _emit_progress(
+                                    on_progress,
+                                    f"[{ws.task_id}] swarm_board unverified peer window done ({passing_count}/{n_agents} ready); selecting winner",
+                                )
+                                break
+                        elif require_peer_check:
+                            m_now = board.metrics()
+                            has_collab = m_now["cross_interactions"] > 0 or m_now["shared_files_count"] > 0
+                            if lead_only_winners and has_distinct_lead:
+                                lead_done = any(
+                                    r.get("seat") in lead_seats
+                                    and r["verify"].get("passed")
+                                    and (r["files"] or not output_files)
+                                    for r in results
+                                )
+                            else:
+                                lead_done = any(r.get("seat") in lead_seats for r in results)
+                            lead_ready = (not has_distinct_lead) or lead_done
+                            peer_checked = passing_count >= min(2, n_agents) and has_collab and lead_ready
+                            if peer_checked or elapsed_since_win >= peer_check_grace_s:
+                                round_cancel.set()
+                                _emit_progress(
+                                    on_progress,
+                                    f"[{ws.task_id}] swarm_board verified + peer check satisfied ({passing_count} passed, {m_now['shared_files_count']} shared files)",
+                                )
+                                break
+
+                    done_futs, pending = wait(pending, timeout=0.2, return_when=FIRST_COMPLETED)
+                    for f in done_futs:
+                        try:
+                            r = f.result()
+                        except Exception as exc:
+                            _emit_progress(on_progress, f"[{ws.task_id}] swarm_board seat error (continuing): {str(exc)[:180]}")
+                            continue
+                        results.append(r)
+                        seat_ok = bool(r["verify"].get("passed")) and (bool(r["files"]) or not output_files)
+                        if seat_ok:
+                            passing_count += 1
+                            if first_winner is None:
+                                first_winner = r
+                                first_win_mono = time.monotonic()
+                                first_pass_s = round(first_win_mono - t_board_start, 2)
+                                if not eff_collect_all and verify_cmd and not require_peer_check:
+                                    round_cancel.set()
+                                    _emit_progress(
+                                        on_progress,
+                                        f"[{ws.task_id}] swarm_board round {it} PASSED on {r['seat']} ({r['model']}, "
+                                        f"{r['verify'].get('elapsed_s', 0)}s)",
+                                    )
+                        elif verify_cmd and coach_model and not coached_fail and pending:
+                            coached_fail = True
+                            ev = _coach_board_with_decision(
+                                ws,
+                                board,
+                                seats,
+                                trigger=f"{r['seat']}_verify_failed",
+                                gate_model=coach_model,
+                            )
+                            if ev:
+                                coach_events.append(ev)
+            finally:
+                if first_winner is not None and (verify_cmd or not pending or round_cancel.is_set()):
+                    if not eff_collect_all or round_cancel.is_set():
+                        round_cancel.set()
+                stop_link()
+                pool.shutdown(wait=not round_cancel.is_set(), cancel_futures=round_cancel.is_set())
+
+            if ws.is_cancelled() or not results:
+                break
+
+            results.sort(key=lambda x: x["branch"])
+            passing = [
+                r for r in results
+                if not r.get("cancelled") and r["verify"].get("passed") and (r["files"] or not output_files)
+            ]
+            agents_passed = len(passing)
+            team_passed = len(passing) > 0
+
+            cur_metrics = board.metrics()
+            for r in results:
+                if r.get("messages"):
+                    st = board.seat_stats(r["seat"])
+                    all_trajectories.append(
+                        evaluate_smolswarm_trajectory(
+                            seat=r["seat"],
+                            model=r["model"],
+                            task_id=ws.task_id,
+                            messages=r["messages"],
+                            agent_passed=r in passing,
+                            team_passed=team_passed,
+                            board_metrics=cur_metrics,
+                            seat_posts=st["posts"],
+                            saw_teammates=st["saw_teammates"],
+                            finish_reason=r.get("finish_reason"),
+                        )
+                    )
+
+            if team_passed:
+                xt = _evaluate_peer_cross_tests(workdir, board, passing, output_files)
+                valid_xt = int(xt.get("valid_scripts") or 0)
+                if valid_xt > 0:
+                    score_str = ", ".join(
+                        f"{r['seat']}={r['peer_cross']['passed']}/{valid_xt}" for r in passing
+                    )
+                    _emit_progress(
+                        on_progress,
+                        f"[{ws.task_id}] peer cross-test matrix (round {it}): {score_str}",
+                    )
+                # If lead_only_winners is enabled on a mixed-model board (e.g. 125B leads + 35B testers),
+                # never let a faster 35B peer preempt a passing 125B lead.
+                eligible_passing = passing
+                if lead_only_winners and has_distinct_lead:
+                    lead_passing = [r for r in passing if r.get("seat") in lead_seats]
+                    if lead_passing:
+                        eligible_passing = lead_passing
+                # Rank by peer cross-test score first (preferring lead seats, then first_winner on ties)
+                passing_ranked = sorted(
+                    eligible_passing,
+                    key=lambda r: (
+                        (r.get("peer_cross") or {}).get("passed", 0),
+                        1 if r.get("seat") in lead_seats else 0,
+                        1 if r is first_winner else 0,
+                        -r["branch"],
+                    ),
+                    reverse=True,
+                )
+                top_score = (passing_ranked[0].get("peer_cross") or {}).get("passed", 0)
+                top_tied = [
+                    r for r in passing_ranked
+                    if (r.get("peer_cross") or {}).get("passed", 0) == top_score
+                ]
+                chosen = top_tied[0]
+                if (not verify_cmd or require_peer_check) and len(top_tied) > 1 and decision_model:
+                    decided = _pick_board_winner_with_decision(ws, board, top_tied, gate_model=decision_model)
+                    if decided:
+                        chosen = next((r for r in top_tied if r["seat"] == decided), chosen)
+
+                # Track best candidate across rounds (strictly non-regressing on peer cross-tests)
+                def _cand_key(c: dict[str, Any]) -> tuple[int, int]:
+                    pc = c.get("peer_cross") or {}
+                    tot = int(pc.get("total") or 0)
+                    pas = int(pc.get("passed") or 0)
+                    return (1 if (tot > 0 and pas == tot) else 0, pas)
+
+                if best_overall is None or _cand_key(chosen) >= _cand_key(best_overall):
+                    best_overall = chosen
+                    peer_cross_summary["scripts_found"] = max(
+                        peer_cross_summary["scripts_found"], int(xt.get("scripts_found") or 0)
+                    )
+                    peer_cross_summary["valid_scripts"] = max(peer_cross_summary["valid_scripts"], valid_xt)
+                    peer_cross_summary["best_peer_passed"] = int((chosen.get("peer_cross") or {}).get("passed") or 0)
+                    peer_cross_summary["best_peer_total"] = valid_xt
+
+                # Round 2 fix gate: if valid peer tests caught bugs in EVERY passing candidate, run Round 2 to fix them.
+                if (
+                    require_peer_check
+                    and valid_xt > 0
+                    and top_score < valid_xt
+                    and it < max(1, max_iters)
+                ):
+                    peer_cross_summary["round2_triggered_by_peer_tests"] = True
+                    board.snapshot_round(it, results)
+                    ledger_body = board.build_round_ledger(it, results)
+                    fail_block = "\n".join(
+                        f"- {r['seat']} ({(r.get('peer_cross') or {}).get('passed', 0)}/{valid_xt}): "
+                        + " ; ".join((r.get("peer_cross") or {}).get("fail_snippets") or [])[:400]
+                        for r in passing_ranked
+                    )
+                    prev_ledger = (
+                        ledger_body
+                        + f"\n\n### PEER CROSS-TEST FAILURES TO FIX (best was {chosen['seat']} at {top_score}/{valid_xt})\n"
+                        + f"Start from `round_{it}/{chosen['seat']}/...` via `read_shared_file(save_as=...)` and fix EVERY failing peer test below:\n"
+                        + fail_block
+                    )
+                    ws.write(f"ledger_r{it}.md", prev_ledger)
+                    board.post_system_note(
+                        f"Round {it} candidates passed smoke but failed peer cross-tests (best {chosen['seat']}: {top_score}/{valid_xt}). "
+                        f"Pull `round_{it}/{chosen['seat']}/...` and fix these peer failures in Round {it + 1}:\n{fail_block[:900]}",
+                        kind="challenge",
+                    )
+                    _emit_progress(
+                        on_progress,
+                        f"[{ws.task_id}] peer cross-tests caught bugs (best {chosen['seat']}={top_score}/{valid_xt}); launching Round {it + 1} fix",
+                    )
+                    continue
+
+                final_chosen = best_overall or chosen
+                passed_any = True
+                winner_seat = final_chosen["seat"]
+                best_files = dict(final_chosen["files"])
+                final_text = final_chosen["answer"] or final_chosen["notes"] or "Passed verification."
+                last_verify = final_chosen["verify"]
+                if best_files:
+                    ws.save_candidate(best_files)
+                    if verify_lock is not None:
+                        with verify_lock:
+                            _write_files_to_workdir(workdir, best_files)
+                    else:
+                        _write_files_to_workdir(workdir, best_files)
+                break
+
+            chosen_fail = next((r for r in results if r["files"]), results[0])
+            if chosen_fail["files"]:
+                best_files = dict(chosen_fail["files"])
+                ws.save_candidate(best_files)
+            if chosen_fail["answer"]:
+                final_text = chosen_fail["answer"]
+            last_verify = chosen_fail["verify"]
+            _emit_progress(
+                on_progress,
+                f"[{ws.task_id}] swarm_board round {it} 0/{n_agents} passed (best rc={last_verify.get('returncode')})",
+            )
+            if it < max(1, max_iters):
+                # GVS5H fresh-context handoff: snapshot all Round N candidates onto the shared shelf + write ledger.md
+                board.snapshot_round(it, results)
+                prev_ledger = board.build_round_ledger(it, results)
+                ws.write(f"ledger_r{it}.md", prev_ledger)
+                fail_lines = []
+                for r in results:
+                    vout = (r["verify"].get("output") or "").strip().splitlines()
+                    tail = " | ".join(vout[-3:])[:240] if vout else f"rc={r['verify'].get('returncode')}"
+                    fail_lines.append(f"{r['seat']}: {tail}")
+                board.post_system_note(
+                    f"Round {it} verify failed (0/{n_agents} passed). All Round {it} files saved to shared shelf (`round_{it}/...`).\n"
+                    + "\n".join(fail_lines),
+                    kind="finding",
+                )
+    finally:
+        reason = "cancelled" if ws.is_cancelled() else ("solved" if passed_any else "finished")
+        board.close(reason, winner=winner_seat)
+
+    # If Round 2 had 0 passes after a Round 1 pass triggered peer-test fixing, keep Round 1's best passing candidate.
+    if not passed_any and best_overall is not None:
+        passed_any = True
+        winner_seat = best_overall["seat"]
+        best_files = dict(best_overall["files"])
+        final_text = best_overall["answer"] or best_overall["notes"] or "Passed verification."
+        last_verify = best_overall["verify"]
+        if best_files:
+            ws.save_candidate(best_files)
+            if verify_lock is not None:
+                with verify_lock:
+                    _write_files_to_workdir(workdir, best_files)
+            else:
+                _write_files_to_workdir(workdir, best_files)
+
+    if all_trajectories:
+        write_trajectories_jsonl(trajectories_path, all_trajectories)
+
+    metrics = board.metrics()
+    kept_traces = sum(1 for t in all_trajectories if (t.get("filter") or {}).get("keep"))
+    board_summary: dict[str, Any] = {
+        **metrics,
+        "winner_seat": winner_seat,
+        "agents_passed": agents_passed,
+        "first_pass_s": first_pass_s,
+        "collect_all": eff_collect_all,
+        "require_peer_check": require_peer_check,
+        "coach_events": coach_events,
+        "peer_cross_test": peer_cross_summary,
+        "trajectories_count": len(all_trajectories),
+        "trajectories_kept": kept_traces,
+        "journal_path": str(journal_path),
+        "shared_dir": str(board.shared_dir) if board.shared_dir else None,
+        "trajectories_path": str(trajectories_path) if all_trajectories else None,
+    }
+    digest = board.compact_digest(max_chars=2500)
+    ws.append("notes.md", f"\n## swarm_board ({winner_seat or 'no-pass'})\n{digest}\n")
+    return passed_any, best_files, final_text, last_verify, board_summary
+
+_TEST_BOARD_SLICES: tuple[tuple[str, str], ...] = (
+    (
+        "parser_syntax",
+        "Focus ONLY on input parsing, grammar syntax, escaping, malformed/invalid inputs, and ValueError rejection cases.",
+    ),
+    (
+        "boundaries_types",
+        "Focus ONLY on boundary values, empty inputs, None/NULL/boolean/int type distinctions, negative indices, and zero/empty collections.",
+    ),
+    (
+        "spec_precedence",
+        "Focus ONLY on subtle RFC/spec precedence rules, abnormal examples, DST/timezone/leap-year or operator-order traps.",
+    ),
+    (
+        "roundtrip_fuzz",
+        "Focus ONLY on multi-step/multi-hunk/reverse roundtrips, idempotency, atomic rollback/non-mutation, and randomized/fuzz edge cases.",
+    ),
+    (
+        "cross_integration",
+        "Focus ONLY on combined cross-feature queries/scenarios that exercise multiple spec features interacting together.",
+    ),
+)
+
+
+def _configure_test_board_with_decision(
+    ws: LedgerWorkspace,
+    full_problem: str,
+    pool_size: int,
+    *,
+    gate_model: str = "jev-decision",
+) -> dict[str, Any]:
+    """Ask PS5 jev-decision (~200ms, pure-enum) how many parallel small-context test specialists to launch."""
+    default = {"active_peers": pool_size, "focus_mode": "spec_slices", "source": "default"}
+    if not gate_model or pool_size <= 2:
+        return default
+    schema = {
+        "type": "object",
+        "properties": {
+            "fanout_tier": {"type": "string", "enum": ["compact_2", "wide_4", "full_pool"]},
+            "focus_mode": {"type": "string", "enum": ["spec_slices", "fuzz_heavy", "integration_heavy"]},
+        },
+        "required": ["fanout_tier", "focus_mode"],
+    }
+    instructions = (
+        "Choose how many parallel small-context adversarial test writers (3080 + M5) to run alongside a 125B "
+        "lead implementer: 'compact_2' for simple/narrow tasks, 'wide_4' for complex multi-rule specs, "
+        "'full_pool' for dense RFC/grammar/parser/database specs with many interacting edge cases."
+    )
+    meta: dict[str, Any] = {}
+    try:
+        out = gateway_decision(instructions, [full_problem[:2600]], schema, model=gate_model, meta=meta)
+        parsed = _extract_decision_obj(out, ("fanout_tier", "focus_mode"))
+        tier = str(parsed.get("fanout_tier") or "full_pool").strip()
+        focus = str(parsed.get("focus_mode") or "spec_slices").strip()
+        active = 2 if tier == "compact_2" else (min(4, pool_size) if tier == "wide_4" else pool_size)
+        ws.record_call({
+            "t": round(time.time(), 3),
+            "role": "test_board_config",
+            "model": gate_model,
+            "fanout_tier": tier,
+            "focus_mode": focus,
+            "active_peers": active,
+            "elapsed_s": meta.get("elapsed_s"),
+        })
+        return {"active_peers": max(1, min(pool_size, active)), "focus_mode": focus, "fanout_tier": tier, "source": "ps5"}
+    except Exception as exc:
+        ws.record_call({
+            "t": round(time.time(), 3),
+            "role": "test_board_config",
+            "model": gate_model,
+            "error": str(exc)[:200],
+            "elapsed_s": meta.get("elapsed_s"),
+        })
+        return default
+
+
+def _triage_test_board_with_decision(
+    ws: LedgerWorkspace,
+    passed_n: int,
+    total_n: int,
+    fail_snippets: list[str],
+    *,
+    gate_model: str = "jev-decision",
+) -> str:
+    """Ask PS5 jev-decision (~200ms, pure-enum) whether peer test failures warrant a 125B audit round."""
+    if total_n <= 0 or passed_n >= total_n:
+        return "accept_done"
+    if not gate_model:
+        return "audit_with_lead"
+    schema = {
+        "type": "object",
+        "properties": {
+            "verdict": {"type": "string", "enum": ["audit_with_lead", "accept_done"]},
+        },
+        "required": ["verdict"],
+    }
+    instructions = (
+        "Small-context peer test scripts ran against the 125B lead's candidate solution. "
+        "Choose 'audit_with_lead' if failures show real assertion mismatches, ValueError/KeyError/TypeError bugs, "
+        "or missing spec behavior that the 125B manager should inspect. "
+        "Choose 'accept_done' ONLY if failures are clearly broken test-script bugs (like missing helper imports)."
+    )
+    ctx = f"PEER TEST SCORE: {passed_n}/{total_n}\nFAILURES:\n" + "\n".join(fail_snippets[:8])
+    meta: dict[str, Any] = {}
+    try:
+        out = gateway_decision(instructions, [ctx[:3000]], schema, model=gate_model, meta=meta)
+        parsed = _extract_decision_obj(out, ("verdict",))
+        verdict = str(parsed.get("verdict") or "audit_with_lead").strip()
+        ws.record_call({
+            "t": round(time.time(), 3),
+            "role": "test_board_triage",
+            "model": gate_model,
+            "verdict": verdict,
+            "passed": passed_n,
+            "total": total_n,
+            "elapsed_s": meta.get("elapsed_s"),
+        })
+        return verdict if verdict in ("audit_with_lead", "accept_done") else "audit_with_lead"
+    except Exception as exc:
+        ws.record_call({
+            "t": round(time.time(), 3),
+            "role": "test_board_triage",
+            "model": gate_model,
+            "error": str(exc)[:200],
+            "elapsed_s": meta.get("elapsed_s"),
+        })
+        return "audit_with_lead"
+
+
 def _run_multiagent(
     ws: LedgerWorkspace,
     full_problem: str,
@@ -1554,6 +2566,12 @@ def _run_multiagent(
     pin_slot_sessions: bool = False,
     initial_files: dict[str, str] | None = None,
     initial_verify: dict[str, Any] | None = None,
+    manager_decides_done: bool = False,
+    test_board_pool: list[str] | None = None,
+    test_board_effort: str = "medium",
+    test_board_max_tokens: int = 12288,
+    test_board_grace_s: float = 20.0,
+    test_board_decision_model: str | None = "jev-decision",
     timeout_s: int = 120,
     verify_lock: threading.Lock | None = None,
     on_progress: Callable[[str], None] | None = None,
@@ -1743,18 +2761,107 @@ def _run_multiagent(
             "verify": ver,
         }
 
+    # 2b. Optional parallel non-gating adversarial test board (runs alongside Round 1 lead coder)
+    bg_test_board: SwarmBoard | None = None
+    bg_test_cancel: threading.Event | None = None
+    bg_test_stop_link: Callable[[], None] | None = None
+    bg_test_pool: ThreadPoolExecutor | None = None
+    bg_test_futs: set[Any] = set()
+    bg_test_evaluated = False
+    if test_board_pool and output_files:
+        tb_cfg = _configure_test_board_with_decision(
+            ws, full_problem, len(test_board_pool), gate_model=test_board_decision_model or ""
+        )
+        tb_models = list(test_board_pool)[: int(tb_cfg["active_peers"])]
+        tb_seats = [f"tester-{i + 1}" for i in range(len(tb_models))]
+        bg_test_board = SwarmBoard(
+            task_id=ws.task_id,
+            seats=tb_seats,
+            journal_path=ws.dir / "test_board_journal.jsonl",
+            max_posts_per_seat=3,
+            max_msg_len=500,
+        )
+        bg_test_cancel, bg_test_stop_link = _link_cancel_event(ws.cancel_event)
+        plan_snap = ws.read("plan.md")[:2500]
+        notes_snap = ws.read("notes.md")[:2500]
+        _emit_progress(
+            on_progress,
+            f"[{ws.task_id}] launching parallel test board ({len(tb_models)} peers, mode={tb_cfg['focus_mode']}): {_summarize_pool(tb_models)}",
+        )
+
+        def _run_bg_tester(idx: int, seat: str, tmodel: str) -> None:
+            slice_name, slice_guide = _TEST_BOARD_SLICES[idx % len(_TEST_BOARD_SLICES)]
+            t_route = build_role_route(tmodel, test_board_effort, "worker", test_board_max_tokens)
+            t_sys = (
+                f"You are adversarial test specialist `{seat}` on a parallel small-context test board "
+                f"(focus slice: `{slice_name}`). Do NOT implement the target module. "
+                f"{slice_guide}\n"
+                f"Write ONE clean, self-contained Python test file named `{slice_name}_tests.py` importing "
+                f"the target module from current directory (`sys.path.insert(0, os.getcwd())`), testing 10-20 "
+                f"sharp, strictly-spec-compliant assertions (exit non-zero on any failure, never guess ambiguous "
+                f"behavior outside the spec), then publish it via `share_file('{slice_name}_tests.py', ...)` "
+                f"and post a 1-line summary on the board."
+            )
+            t_prompt = (
+                f"PROBLEM SPEC:\n{full_problem[:5000]}\n\n"
+                f"LEAD PLAN:\n{plan_snap}\n\n"
+                f"IDEATION NOTES:\n{notes_snap}\n\n"
+                f"YOUR SLICE: `{slice_name}` — {slice_guide}\n"
+                f"Publish `{slice_name}_tests.py` via `share_file` quickly and concisely."
+            )
+            try:
+                _execute_tool_worker_attempt(
+                    ws,
+                    role=f"test_board:{seat}",
+                    model=tmodel,
+                    route=t_route,
+                    workdir=workdir,
+                    output_files=[],
+                    verify_cmd=None,
+                    system_intro=t_sys,
+                    user_prompt=t_prompt,
+                    temperature=0.3,
+                    session_suffix=f"tb_{seat}",
+                    timeout_s=min(45, timeout_s),
+                    max_rounds=8,
+                    cancel_event=bg_test_cancel,
+                    on_progress=on_progress,
+                    board=bg_test_board,
+                    seat=seat,
+                    max_wakes=0,
+                )
+            except Exception as exc:
+                _emit_progress(on_progress, f"[{ws.task_id}] test_board {seat} error (non-blocking): {str(exc)[:140]}")
+
+        bg_test_pool = ThreadPoolExecutor(max_workers=len(tb_models))
+        bg_test_futs = {
+            bg_test_pool.submit(_run_bg_tester, i, tb_seats[i], tb_models[i])
+            for i in range(len(tb_models))
+        }
+
     # 3. Manager <-> fresh worker loop
     eff_worker_pool = list(worker_pool) if (worker_pool and len(worker_pool) > 1 and verify_cmd) else None
     wrk_label = _summarize_pool(eff_worker_pool) if eff_worker_pool else base_worker_model
+    last_passed_candidate: tuple[dict[str, str], str, dict[str, Any]] | None = None
+    prev_next_instr: str | None = None
     for it in range(1, max(1, max_iters) + 1):
         if ws.is_cancelled():
             return False, best_files, final_text, last_verify
+
         mgr_route = _resolve_route("primary_manage", role_routes)
         mgr_model = mgr_route.get("model", "unknown")
         branch_count = len(eff_worker_pool) if eff_worker_pool else max(1, int(parallel_workers))
         _emit_progress(
             on_progress,
             f"[{ws.task_id}] round {it}/{max(1, max_iters)}: manager ({mgr_model}) -> {branch_count} worker(s) ({wrk_label})",
+        )
+        review_rule = (
+            " Passing a smoke/sample verify command is necessary but NOT sufficient: once a candidate passes smoke, "
+            "audit CURRENT CANDIDATE FILE line-by-line against EVERY requirement and subtle edge case in PROBLEM & CONTEXT. "
+            "Only set status='done' after a fresh worker has written and run thorough edge-case tests and all spec traps "
+            "are verified; otherwise set status='continue' and dispatch a fresh worker to audit/test/fix specific edge cases."
+            if manager_decides_done
+            else ""
         )
         use_json = bool(mgr_route.get("response_format"))
         if use_json:
@@ -1763,11 +2870,12 @@ def _run_multiagent(
                 "Review the ledger and latest verification output. "
                 "Return JSON matching the schema: status='done' ONLY if the solution is complete and passed verification (or no verify_cmd exists and output is complete), "
                 "otherwise status='continue' with a sharp, concrete 'next' instruction for the next fresh worker."
+                + review_rule
             )
         else:
             mgr_sys = (
                 "You are the PRIMARY manager coordinating fresh-context workers. "
-                "Review the ledger and latest verification output. Respond with EXACTLY:\n"
+                "Review the ledger and latest verification output." + review_rule + " Respond with EXACTLY:\n"
                 "### STATUS\ndone | continue\n"
                 "### NEXT\n<concrete next instruction for a fresh worker>\n"
                 "### TASKS\n<updated bullet list with [done] or [todo]>"
@@ -1818,7 +2926,22 @@ def _run_multiagent(
             (last_verify and last_verify.get("passed"))
             or (not verify_cmd and (best_files or final_text.strip()))
         ):
+            if bg_test_cancel is not None:
+                bg_test_cancel.set()
+            if bg_test_stop_link is not None:
+                bg_test_stop_link()
+            if bg_test_pool is not None:
+                bg_test_pool.shutdown(wait=False, cancel_futures=True)
+            if bg_test_board is not None:
+                bg_test_board.close("solved")
+            if last_passed_candidate is not None and not (last_verify and last_verify.get("passed")):
+                return True, last_passed_candidate[0], last_passed_candidate[1], last_passed_candidate[2]
             return True, best_files, final_text or ws.read("notes.md")[-2000:], last_verify
+
+        if manager_decides_done and prev_next_instr is not None and next_instr.strip().lower() == prev_next_instr:
+            _emit_progress(on_progress, f"[{ws.task_id}] manager repeated identical task at round {it}; stopping")
+            break
+        prev_next_instr = next_instr.strip().lower()
 
         # Dispatch 1 or N parallel fresh-perspective workers (optionally across heterogeneous worker_pool)
         n_branches = len(eff_worker_pool) if eff_worker_pool else max(1, int(parallel_workers))
@@ -1828,6 +2951,7 @@ def _run_multiagent(
             r0 = _run_one_worker(it, 1, next_instr, fresh_blind=False, branch_model=eff_worker_pool[0] if eff_worker_pool else None)
             if ws.is_cancelled():
                 return False, best_files, final_text, last_verify
+
             results.append(r0)
             if r0["verify"].get("passed") and (r0["files"] or not output_files):
                 winner = r0
@@ -1852,9 +2976,14 @@ def _run_multiagent(
                         round_cancel.set()
                         pool.shutdown(wait=False, cancel_futures=True)
                         return False, best_files, final_text, last_verify
+
                     done_futs, pending = wait(pending, timeout=0.2, return_when=FIRST_COMPLETED)
                     for f in done_futs:
-                        r = f.result()
+                        try:
+                            r = f.result()
+                        except Exception as exc:
+                            _emit_progress(on_progress, f"[{ws.task_id}] worker branch error (continuing): {str(exc)[:180]}")
+                            continue
                         results.append(r)
                         if r["verify"].get("passed") and (r["files"] or not output_files):
                             winner = r
@@ -1868,6 +2997,7 @@ def _run_multiagent(
                 pool.shutdown(wait=False, cancel_futures=True)
             if ws.is_cancelled() or not results:
                 return False, best_files, final_text, last_verify
+
             results.sort(key=lambda r: r["branch"])
 
         # Check if any branch passed verification immediately!
@@ -1889,6 +3019,75 @@ def _run_multiagent(
             if winner["notes"]:
                 ws.append("notes.md", f"\n## iter {it} (branch {winner['branch']} PASSED)\n{winner['notes']}\n")
             final_text = winner["answer"] or winner["notes"] or "Passed verification."
+            last_verify = winner["verify"]
+            last_passed_candidate = (dict(best_files), final_text, last_verify)
+            if not manager_decides_done:
+                if bg_test_cancel is not None:
+                    bg_test_cancel.set()
+                if bg_test_stop_link is not None:
+                    bg_test_stop_link()
+                if bg_test_pool is not None:
+                    bg_test_pool.shutdown(wait=False, cancel_futures=True)
+                if bg_test_board is not None:
+                    bg_test_board.close("solved")
+                return True, best_files, final_text, winner["verify"]
+
+            # Harvest parallel test board scripts once after first passing candidate, run against lead, and triage with PS5!
+            if bg_test_board is not None and not bg_test_evaluated:
+                bg_test_evaluated = True
+                if bg_test_futs:
+                    _done, _still = wait(bg_test_futs, timeout=max(1.0, float(test_board_grace_s)))
+                if bg_test_cancel is not None:
+                    bg_test_cancel.set()
+                if bg_test_stop_link is not None:
+                    bg_test_stop_link()
+                if bg_test_pool is not None:
+                    bg_test_pool.shutdown(wait=False, cancel_futures=True)
+                lead_probe = [{"seat": "lead", "branch": 1, "model": winner.get("model", base_worker_model), "files": best_files}]
+                xt = _evaluate_peer_cross_tests(workdir, bg_test_board, lead_probe, output_files)
+                pc = lead_probe[0].get("peer_cross") or {}
+                p_ok = int(pc.get("passed") or 0)
+                p_tot = int(pc.get("total") or 0)
+                fails = list(pc.get("fail_snippets") or [])
+                bg_test_board.close("harvested")
+                _emit_progress(
+                    on_progress,
+                    f"[{ws.task_id}] parallel test board harvested: {p_ok}/{p_tot} peer test files passed against lead",
+                )
+                if p_tot > 0:
+                    verdict = _triage_test_board_with_decision(
+                        ws, p_ok, p_tot, fails, gate_model=test_board_decision_model or ""
+                    )
+                    report_lines = [
+                        f"\n## parallel test board report ({p_ok}/{p_tot} passed, ps5_triage={verdict})"
+                    ]
+                    for ref, _ in _discover_peer_test_scripts(bg_test_board, output_files):
+                        src = bg_test_board.get_shared_file_content(ref) or ""
+                        if ref in (pc.get("failed_refs") or []):
+                            # Save failing peer test into artifact ledger (never pollute user's git workdir)
+                            audit_p = ws.dir / "peer_audit" / ref.replace("/", "_")
+                            audit_p.parent.mkdir(parents=True, exist_ok=True)
+                            audit_p.write_text(src, encoding="utf-8")
+                            report_lines.append(f"- FAILED `{ref}` (saved to `{audit_p}`)")
+                    for sn in fails[:8]:
+                        report_lines.append(f"  detail: {sn}")
+                    report_lines.append(
+                        "NOTE FOR 125B MANAGER: Inspect these peer-reported failures against the exact spec. "
+                        "Fix real bugs; ignore any buggy/over-strict peer test assertion."
+                    )
+                    ws.append("notes.md", "\n".join(report_lines) + "\n")
+                    if verdict == "accept_done" and p_ok == p_tot:
+                        _emit_progress(
+                            on_progress,
+                            f"[{ws.task_id}] all {p_tot} parallel peer test scripts passed -> handing to manager for quick done check",
+                        )
+
+            if it < max(1, max_iters):
+                _emit_progress(
+                    on_progress,
+                    f"[{ws.task_id}] round {it} passed verify; handing back to GVS5H manager for audit/done decision",
+                )
+                continue
             return True, best_files, final_text, winner["verify"]
 
         # Record feedback from best non-passing attempt for next fresh worker
@@ -1914,9 +3113,32 @@ def _run_multiagent(
         if not verify_cmd and (best_files or final_text.strip()) and chosen.get("status") == "solved":
             return True, best_files, final_text, last_verify
 
+    # Ensure any background parallel test board is torn down cleanly before returning/finalizing
+    if bg_test_cancel is not None:
+        bg_test_cancel.set()
+    if bg_test_stop_link is not None:
+        bg_test_stop_link()
+    if bg_test_pool is not None:
+        bg_test_pool.shutdown(wait=False, cancel_futures=True)
+    if bg_test_board is not None:
+        bg_test_board.close("finished")
+
+    # If manager_decides_done ran out of rounds after a passing candidate, return the latest passing candidate cleanly.
+    if last_passed_candidate is not None:
+        p_files, p_text, p_ver = last_passed_candidate
+        if p_files:
+            ws.save_candidate(p_files)
+            if verify_lock is not None:
+                with verify_lock:
+                    _write_files_to_workdir(workdir, p_files)
+            else:
+                _write_files_to_workdir(workdir, p_files)
+        return True, p_files, p_text, p_ver
+
     # 4. Finalize pass if still unpassed and we have notes
     if ws.is_cancelled():
         return False, best_files, final_text, last_verify
+
     fin_route = _resolve_route("finalize", role_routes)
     fin_model = fin_route.get("model", "unknown")
     _emit_progress(on_progress, f"[{ws.task_id}] finalize pass via {fin_model}")
@@ -1952,6 +3174,7 @@ def _run_multiagent(
         if not verify_cmd and (best_files or tr["answer"].strip()):
             return True, best_files, tr["answer"], last_verify
         return False, best_files, final_text, last_verify
+
 
     fin_sys = (
         "You are the FINALIZER. Synthesize the best verified findings from the ledger and fix the remaining failure.\n\n"
@@ -1989,6 +3212,7 @@ def _run_multiagent(
             return True, {}, final_text, None
 
     return False, best_files, final_text, last_verify
+
 
 
 # ---------------------------------------------------------------------------
@@ -2127,6 +3351,8 @@ def solve_task(
     defer_escalation: bool = False,
     skip_fast: bool = False,
     prior_verify: dict[str, Any] | None = None,
+    board_escalate_preset: str | None = None,
+    shared_shelf_dir: str | None = None,
 ) -> dict[str, Any]:
     """Solve one task using a named GVS5H local preset (or 'auto' / 'daily' smart router).
 
@@ -2184,6 +3410,13 @@ def solve_task(
     full_problem = task.strip()
     if ctx_blob:
         full_problem = f"{full_problem}\n\n{ctx_blob}"
+    if shared_shelf_dir:
+        full_problem = (
+            f"{full_problem}\n\n"
+            f"SHARED DISCOVERY SHELF (file-only, no peer chat): read/append verified struct layouts, "
+            f"constants, or helper notes in `{Path(shared_shelf_dir) / 'discoveries.md'}` so sibling "
+            f"batch workers reuse verified findings without re-deriving them."
+        )
     ws.write("task.md", full_problem)
 
     originals = _snapshot_originals(workdir, norm_outputs) if norm_outputs else {}
@@ -2207,6 +3440,7 @@ def solve_task(
         int(pcfg.get("parallel_workers", 1)) > 1
         or len(pcfg.get("fast_pool") or []) > 1
         or len(pcfg.get("worker_pool") or []) > 1
+        or engine == "swarm_board"
         or not norm_outputs
     )
     verify_lock = _get_verify_lock(workdir) if needs_lock else None
@@ -2217,6 +3451,7 @@ def solve_task(
     final_text = ""
     last_verify: dict[str, Any] | None = None
     gate_tier: str | None = None
+    board_summary: dict[str, Any] | None = None
 
     _emit_progress(
         on_progress,
@@ -2246,6 +3481,24 @@ def solve_task(
                     max_iters=max_iters, timeout_s=timeout_s, verify_lock=verify_lock,
                     on_progress=on_progress,
                 )
+            if not passed and verify_cmd and pcfg.get("fallback_preset") and not ws.is_cancelled():
+                fb = str(pcfg["fallback_preset"])
+                _emit_progress(on_progress, f"[{tid_safe}] single_retry verify failed -> auto-escalating {preset_name} to {fb}")
+                return solve_task(
+                    task=task,
+                    workdir=workdir,
+                    preset=fb,
+                    output_files=output_files,
+                    context_files=context_files,
+                    verify_cmd=verify_cmd,
+                    max_iters=max_iters,
+                    timeout_s=timeout_s,
+                    apply_on_pass_only=apply_on_pass_only,
+                    task_id=tid_safe,
+                    slot_model_override=slot_model_override,
+                    min_mac_free_pct=min_mac_free_pct,
+                    on_progress=on_progress,
+                )
         elif engine in ("multiagent", "multiagent_pool"):
             if gate_tier == "fast_single" and verify_cmd:
                 fast_route = build_role_route(primary_model, pcfg.get("wrk_effort", "medium"), "single", max_tokens)
@@ -2266,12 +3519,36 @@ def solve_task(
                     use_json_mgr=bool(pcfg.get("use_json_mgr", True)),
                     cutoff_model=cutoff_model,
                 )
+                tb_by_size = pcfg.get("test_board_pool_by_size")
+                if isinstance(tb_by_size, dict):
+                    p_len = len(full_problem)
+                    if p_len <= 56000 and tb_by_size.get("compact_32k"):
+                        tb_raw = list(tb_by_size["compact_32k"])
+                    elif p_len <= 180000 and tb_by_size.get("mid_64k"):
+                        tb_raw = list(tb_by_size["mid_64k"])
+                    elif tb_by_size.get("large_256k"):
+                        tb_raw = list(tb_by_size["large_256k"])
+                    else:
+                        tb_raw = list(pcfg.get("test_board_pool") or [])
+                else:
+                    tb_raw = list(pcfg.get("test_board_pool") or [])
+                tb_live = (
+                    _filter_pool_for_prompt(tb_raw, full_problem, mac_info, primary_model, cluster=cluster)
+                    if tb_raw
+                    else None
+                )
                 passed, best_files, final_text, last_verify = _run_multiagent(
                     ws, full_problem, workdir, norm_outputs, verify_cmd, routes,
-                    max_iters=max_iters,
+                    max_iters=int(pcfg.get("multi_max_iters") or max_iters),
                     parallel_workers=int(pcfg.get("parallel_workers", 1)),
                     initial_files=best_files or None,
                     initial_verify=last_verify,
+                    manager_decides_done=bool(pcfg.get("manager_decides_done", False)),
+                    test_board_pool=tb_live or None,
+                    test_board_effort=str(pcfg.get("test_board_effort", "medium")),
+                    test_board_max_tokens=int(pcfg.get("test_board_max_tokens", 12288)),
+                    test_board_grace_s=float(pcfg.get("test_board_grace_s", 20.0)),
+                    test_board_decision_model=pcfg.get("test_board_decision_model", "jev-decision"),
                     timeout_s=timeout_s,
                     verify_lock=verify_lock,
                     on_progress=on_progress,
@@ -2311,6 +3588,37 @@ def solve_task(
                     verify_lock=verify_lock,
                     on_progress=on_progress,
                 )
+        elif engine == "swarm_board":
+            raw_board_pool = list(pcfg.get("pool_models") or [primary_model] * max(2, int(pcfg.get("parallel_workers", 4))))
+            eff_board_pool = _filter_pool_for_prompt(
+                raw_board_pool, full_problem, mac_info, primary_model, cluster=cluster
+            )
+            passed, best_files, final_text, last_verify, board_summary = _run_swarm_board(
+                ws,
+                full_problem,
+                workdir,
+                norm_outputs,
+                verify_cmd,
+                eff_board_pool,
+                effort=pcfg.get("wrk_effort", "xhigh"),
+                lead_effort=pcfg.get("lead_effort"),
+                max_tokens=max_tokens,
+                max_iters=max(1, min(max_iters, int(pcfg.get("board_max_iters", 2)))),
+                max_tool_rounds=int(pcfg.get("max_tool_rounds", 18)),
+                max_wakes=int(pcfg.get("max_wakes", 1)),
+                max_posts_per_seat=int(pcfg.get("max_posts_per_seat", 8)),
+                max_msg_len=int(pcfg.get("max_msg_len", 1200)),
+                collect_all=bool(pcfg.get("collect_all", False)),
+                collect_tail_grace_s=float(pcfg.get("collect_tail_grace_s", 60.0)),
+                require_peer_check=bool(pcfg.get("require_peer_check", False)),
+                peer_check_grace_s=float(pcfg.get("peer_check_grace_s", 35.0)),
+                coach_model=pcfg.get("coach_model", "jev-decision"),
+                decision_model=pcfg.get("decision_model", "jev-decision"),
+                lead_only_winners=bool(pcfg.get("lead_only_winners", False)),
+                timeout_s=timeout_s,
+                verify_lock=verify_lock,
+                on_progress=on_progress,
+            )
         elif engine == "parallel_race":
             if not verify_cmd and pcfg.get("fallback_preset"):
                 fb = str(pcfg["fallback_preset"])
@@ -2499,6 +3807,60 @@ def solve_task(
                     verify_lock=verify_lock,
                     on_progress=on_progress,
                 )
+
+            eff_board_esc = board_escalate_preset or pcfg.get("board_escalate_preset")
+            if (
+                not passed
+                and not ws.is_cancelled()
+                and not deferred
+                and eff_board_esc
+                and verify_cmd
+            ):
+                try:
+                    _, esc_cfg = get_preset(str(eff_board_esc))
+                    esc_pool, _ = _effective_pool(esc_cfg, min_mac_free_pct, cluster=cluster)
+                    esc_pool = _filter_pool_for_prompt(
+                        esc_pool, full_problem, mac_info, heavy_model, cluster=cluster
+                    )
+                    if len(esc_pool) >= 2:
+                        _emit_progress(
+                            on_progress,
+                            f"[{tid_safe}] hard-tail board rescue via {eff_board_esc} ({len(esc_pool)} peers)",
+                        )
+                        b_ok, b_files, b_text, b_verify, b_summary = _run_swarm_board(
+                            ws,
+                            full_problem,
+                            workdir,
+                            norm_outputs,
+                            verify_cmd,
+                            esc_pool,
+                            effort=str(esc_cfg.get("wrk_effort", "high")),
+                            lead_effort=esc_cfg.get("lead_effort"),
+                            max_tokens=int(esc_cfg.get("max_tokens", max_tokens)),
+                            max_iters=1,
+                            max_tool_rounds=int(esc_cfg.get("max_tool_rounds", 14)),
+                            max_wakes=int(esc_cfg.get("max_wakes", 1)),
+                            max_posts_per_seat=int(esc_cfg.get("max_posts_per_seat", 4)),
+                            max_msg_len=int(esc_cfg.get("max_msg_len", 600)),
+                            require_peer_check=bool(esc_cfg.get("require_peer_check", True)),
+                            peer_check_grace_s=float(esc_cfg.get("peer_check_grace_s", 30.0)),
+                            coach_model=esc_cfg.get("coach_model", "jev-decision"),
+                            decision_model=esc_cfg.get("decision_model", "jev-decision"),
+                            timeout_s=timeout_s,
+                            verify_lock=verify_lock,
+                            on_progress=on_progress,
+                        )
+                        board_summary = dict(b_summary, hard_tail_rescue_preset=str(eff_board_esc))
+                        if b_ok:
+                            passed = True
+                            if b_files:
+                                best_files = b_files
+                            if b_text:
+                                final_text = b_text
+                            if b_verify is not None:
+                                last_verify = b_verify
+                except Exception:
+                    pass
         else:
             raise ValueError(f"Unsupported engine '{engine}' in preset '{preset_name}'")
     finally:
@@ -2547,6 +3909,8 @@ def solve_task(
     }
     if deferred:
         result["deferred_escalation"] = True
+    if board_summary is not None:
+        result["board"] = board_summary
     ws.write("result.json", json.dumps(result, indent=2))
     return result
 
@@ -2586,6 +3950,13 @@ def solve_batch(
 
     batch_tooling_domain = str((route_info or {}).get("tooling_domain") or "none")
     batch_tool_mode = (route_info or {}).get("tool_mode")
+    batch_board_policy = (route_info or {}).get("board_policy") or {}
+    batch_escalate_board = batch_board_policy.get("escalate_board_preset")
+    batch_shared_shelf_dir: str | None = None
+    if batch_board_policy.get("shared_shelf_batch"):
+        shelf_path = DEFAULT_ARTIFACT_ROOT / f"batch_shelf_{time.strftime('%Y%m%d-%H%M%S')}"
+        shelf_path.mkdir(parents=True, exist_ok=True)
+        batch_shared_shelf_dir = str(shelf_path)
     if (batch_tooling_domain == "none" or not batch_tool_mode) and tasks:
         sample_blob = "\n---\n".join(str(it.get("task") or "")[:600] for it in tasks[:3] if it.get("task"))
         if sample_blob.strip():
@@ -2832,6 +4203,8 @@ def solve_batch(
                 defer_escalation=defer and prior is None,
                 skip_fast=prior is not None,
                 prior_verify=(prior or {}).get("verify"),
+                board_escalate_preset=item.get("board_escalate_preset") or batch_escalate_board,
+                shared_shelf_dir=item.get("shared_shelf_dir") or batch_shared_shelf_dir,
             )
 
     def _record(res: dict[str, Any]) -> None:
@@ -2887,6 +4260,8 @@ def solve_batch(
         "preset": preset_name,
         "slot_4090": pcfg.get("slot_4090"),
         "tooling_domain": batch_tooling_domain,
+        "board_policy": batch_board_policy or None,
+        "shared_shelf_dir": batch_shared_shelf_dir,
         "concurrency": concurrency,
         "total": len(results),
         "passed": passed_count,

@@ -59,7 +59,7 @@ class TestSolverProgress(unittest.TestCase):
                 res = solver.solve_task(
                     task="Fix mul(a, b) in calc.py",
                     workdir=td,
-                    preset="apex-cascade",
+                    preset="apex-multi",
                     output_files=["calc.py"],
                     verify_cmd=f'{sys.executable} -c "import calc; assert calc.mul(3, 4) == 12"',
                     max_iters=2,
@@ -70,8 +70,6 @@ class TestSolverProgress(unittest.TestCase):
             self.assertTrue(res["passed"])
             joined = "\n".join(events)
             self.assertIn("triage (jev-decision) -> tier=fast_single", joined)
-            self.assertIn("fast-race (4 parallel)", joined)
-            self.assertIn("escalating to multiagent on qwen4-35b-a3b", joined)
             self.assertIn("round 1/2", joined)
             self.assertIn("verify PASSED", joined)
 
@@ -97,7 +95,7 @@ class TestSolverProgress(unittest.TestCase):
                  mock.patch.object(solver, "check_mac_resources", return_value=(True, {"free_pct": 60})):
                 res = solver.solve_batch(
                     tasks=tasks,
-                    preset="cascade-12",
+                    preset="cascade-28-32k",
                     default_workdir=td,
                     on_progress=events.append,
                 )
@@ -154,26 +152,26 @@ class TestAcpBridgeLogic(unittest.TestCase):
         self.assertIn("auto", all_valid)
         self.assertIn("daily", all_valid)
 
-        # Verify zero-swap mapping across all preset families
+        # Verify zero-swap mapping across all active preset families
         self.assertEqual(acp_bridge.orchestrator_model_for_preset("auto"), "qwen4-35b-a3b")
         self.assertEqual(acp_bridge.orchestrator_model_for_preset("daily"), "qwen4-35b-a3b")
         self.assertEqual(acp_bridge.orchestrator_model_for_preset("daily-race"), "qwen4-35b-a3b")
-        self.assertEqual(acp_bridge.orchestrator_model_for_preset("daily-split"), "qwen4-35b-a3b")
-        self.assertEqual(acp_bridge.orchestrator_model_for_preset("apex-cascade"), "qwen4-35b-a3b")
-        self.assertEqual(acp_bridge.orchestrator_model_for_preset("apex-single"), "qwen4-35b-a3b")
+        self.assertEqual(acp_bridge.orchestrator_model_for_preset("gvs5h-daily"), "qwen4-35b-a3b")
+        self.assertEqual(acp_bridge.orchestrator_model_for_preset("gvs5h-daily-256k"), "qwen4-35b-a3b")
         self.assertEqual(acp_bridge.orchestrator_model_for_preset("apex-multi"), "qwen4-35b-a3b")
-        self.assertEqual(acp_bridge.orchestrator_model_for_preset("apex-het"), "qwen4-35b-a3b")
-        self.assertEqual(acp_bridge.orchestrator_model_for_preset("apex-swift"), "qwen3.8-flash-next")
-        self.assertEqual(acp_bridge.orchestrator_model_for_preset("swarm-12"), "qwen4-35b-a3b-swarm")
-        self.assertEqual(acp_bridge.orchestrator_model_for_preset("cascade-12"), "qwen4-35b-a3b-swarm")
-        self.assertEqual(acp_bridge.orchestrator_model_for_preset("swarm-8"), "qwen4-35b-a3b-swarm")
+        self.assertEqual(acp_bridge.orchestrator_model_for_preset("gvs5h-qwen4-256k-board"), "qwen4-35b-a3b")
+        self.assertEqual(acp_bridge.orchestrator_model_for_preset("swift-solo"), "qwen3.8-flash-next")
+        self.assertEqual(acp_bridge.orchestrator_model_for_preset("gvs5h-swift-swarm32k"), "qwen3.8-flash-next")
+        self.assertEqual(acp_bridge.orchestrator_model_for_preset("gvs5h-swift-board"), "qwen3.8-flash-next")
+        self.assertEqual(acp_bridge.orchestrator_model_for_preset("swift-2x128k-board"), "qwen3.8-flash-next-2x128k")
+        self.assertEqual(acp_bridge.orchestrator_model_for_preset("cascade-fast-22"), "qwen4-35b-a3b-swarm-32k")
+        self.assertEqual(acp_bridge.orchestrator_model_for_preset("cascade-28-32k"), "qwen4-35b-a3b-swarm-32k")
         self.assertEqual(acp_bridge.orchestrator_model_for_preset("cascade-8"), "qwen4-35b-a3b-swarm")
-        self.assertEqual(acp_bridge.orchestrator_model_for_preset("swarm-parallel"), "qwen4-35b-a3b-swarm")
-        self.assertEqual(acp_bridge.orchestrator_model_for_preset("home-1m"), "qwen4-35b-a3b")
-        self.assertEqual(acp_bridge.orchestrator_model_for_preset("home-cascade"), "qwen4-35b-a3b")
-        self.assertEqual(acp_bridge.orchestrator_model_for_preset("mbp-only"), "qwen4-m5-pro")
+        self.assertEqual(acp_bridge.orchestrator_model_for_preset("gvs5h-offload"), "qwen4-m5-pro")
+        self.assertEqual(acp_bridge.orchestrator_model_for_preset("mbp-1m"), "qwen4-m5-pro-1m")
         self.assertEqual(acp_bridge.orchestrator_model_for_preset("3080-only"), "qwen4-3080")
         self.assertEqual(acp_bridge.orchestrator_model_for_preset("3080-swarm"), "qwen4-3080-swarm")
+        self.assertEqual(acp_bridge.orchestrator_model_for_preset("3080-micro"), "qwen4-3080-micro")
 
     def test_parse_tool_arguments_and_xml_fallback(self) -> None:
         self.assertEqual(acp_bridge.parse_tool_arguments('{"path": "foo.py",}'), {"path": "foo.py"})
@@ -395,14 +393,14 @@ class TestAcpBridgeLogic(unittest.TestCase):
                             "jsonrpc": "2.0",
                             "id": 3,
                             "method": "session/set_config_option",
-                            "params": {"sessionId": sid, "configId": "model", "value": "swarm-12"},
+                            "params": {"sessionId": sid, "configId": "model", "value": "cascade-28-32k"},
                         }
                     )
                     + "\n"
                 )
                 proc.stdin.flush()
                 r3 = json.loads(proc.stdout.readline())
-                self.assertEqual(r3["result"]["configOptions"][0]["currentValue"], "swarm-12")
+                self.assertEqual(r3["result"]["configOptions"][0]["currentValue"], "cascade-28-32k")
 
                 proc.stdin.write(
                     json.dumps(
@@ -668,115 +666,48 @@ class TestAcpBridgeLogic(unittest.TestCase):
             self.assertLess(len(s["messages"]), 25)
             self.assertIn("Compacted", s["messages"][1]["content"])
 
-    def test_apex_cascade_fast_race_and_4gpu_escalation(self) -> None:
+    def test_swift_solo_auto_escalates_to_swarm32k_on_verify_fail(self) -> None:
         from gvs5h_local import solver
 
         with tempfile.TemporaryDirectory() as workdir:
             Path(workdir, "ok.py").write_text("VAL = 0\n", encoding="utf-8")
-            models_called: list[str] = []
             progress_lines: list[str] = []
+            calls = {"n": 0}
 
             def fake_chat(model, messages, **kwargs):
-                models_called.append(model)
-                # Fast-race branches (4090 heavy + 3 fast, the M5 listed once) emit broken code so we exercise escalation too
-                if len(models_called) <= 4:
-                    return "### FILE: ok.py\n```python\nVAL = 1\n```\n### NOTES\ntried\n"
-                if any("PRIMARY manager" in m.get("content", "") for m in messages):
-                    return "### PLAN\nFix VAL\n### TASKS\n- [todo] Set VAL=42\n### STATUS\ncontinue\n### NEXT\nSet VAL=42\n"
-                if any("FIRST WORKER" in m.get("content", "") for m in messages):
-                    return "### NOTES\nNeed VAL=42\n### NEXT\n- update ok.py\n"
-                # One of the escalation workers returns the passing fix
+                calls["n"] += 1
+                sys_txt = messages[0].get("content", "") if messages else ""
+                # First call (swift-solo single_retry) fails verify -> triggers auto-escalation to gvs5h-swift-swarm32k
+                if calls["n"] == 1:
+                    return "### FILE: ok.py\n```python\nVAL = 1\n```\n### NOTES\nwrong\n"
+                if "Write a tight strategy" in sys_txt:
+                    return "### PLAN\nSet VAL=42\n### TASKS\n- [todo] Set VAL=42"
+                if "FIRST WORKER" in sys_txt:
+                    return "### NOTES\nNeed VAL=42\n### NEXT\n- update ok.py"
+                if "PRIMARY manager" in sys_txt:
+                    return "### STATUS\ncontinue\n### NEXT\nSet VAL=42\n### TASKS\n- [todo] Set VAL=42"
                 return "### FILE: ok.py\n```python\nVAL = 42\n```\n### STATUS\nsolved\n### NOTES\nfixed\n"
 
-            with mock.patch.object(solver, "check_mac_resources", return_value=(True, {"free_pct": 40})), \
-                 mock.patch.object(solver, "gateway_decision", return_value={"tier": "fast_single"}), \
+            with mock.patch.dict(os.environ, {"GVS5H_PRESETS_URL": "off", "GVS5H_WORKER_TOOLS": "0"}), \
+                 mock.patch.object(solver, "check_mac_resources", return_value=(True, {"free_pct": 40})), \
+                 mock.patch.object(solver, "gateway_decision", return_value={"fanout_tier": "tight_2", "focus_mode": "edge_cases", "verdict": "accept_lead"}), \
                  mock.patch.object(solver, "fetch_monitor_state", return_value=None), \
+                 mock.patch.object(solver, "_execute_tool_worker_attempt", return_value={"answer": "done", "files": {}, "notes": "", "cancelled": False}), \
                  mock.patch.object(solver, "gateway_chat", side_effect=fake_chat):
                 res = solver.solve_task(
                     task="Set VAL to 42 in ok.py",
                     workdir=workdir,
-                    preset="apex-cascade",
+                    preset="swift-solo",
                     output_files=["ok.py"],
                     verify_cmd=f'{sys.executable} -c "import ok; assert ok.VAL == 42"',
-                    max_iters=2,
+                    max_iters=1,
                     on_progress=progress_lines.append,
                 )
             self.assertTrue(res["passed"])
-            self.assertIn("qwen4-m5-pro", models_called)
-            self.assertIn("qwen4-3080", models_called)
-            self.assertIn("qwen4-35b-a3b", models_called)
-            self.assertTrue(any("fast-race (4 parallel)" in p and "qwen4-35b-a3b:high" in p for p in progress_lines))
-            # The heavy single-shot ran inside the race, so there is no separate sequential stage
-            self.assertFalse(any("heavy single-shot" in p for p in progress_lines))
+            self.assertEqual(res["preset"], "gvs5h-swift-swarm32k")
+            self.assertTrue(any("auto-escalating swift-solo to gvs5h-swift-swarm32k" in p for p in progress_lines))
 
-    def test_apex_cascade_heavy_races_and_wins_without_escalation(self) -> None:
-        from gvs5h_local import solver
-
-        with tempfile.TemporaryDirectory() as workdir:
-            Path(workdir, "ok.py").write_text("VAL = 0\n", encoding="utf-8")
-            models_called: list[str] = []
-            progress_lines: list[str] = []
-            lock = threading.Lock()
-
-            def fake_chat(model, messages, **kwargs):
-                with lock:
-                    models_called.append(model)
-                if model == "qwen4-35b-a3b":
-                    return "### FILE: ok.py\n```python\nVAL = 42\n```\n### NOTES\nheavy fix\n"
-                return "### FILE: ok.py\n```python\nVAL = 1\n```\n### NOTES\nwrong\n"
-
-            with mock.patch.object(solver, "check_mac_resources", return_value=(True, {"free_pct": 40})), \
-                 mock.patch.object(solver, "gateway_decision", return_value={"tier": "fast_single"}), \
-                 mock.patch.object(solver, "fetch_monitor_state", return_value=None), \
-                 mock.patch.object(solver, "gateway_chat", side_effect=fake_chat):
-                res = solver.solve_task(
-                    task="Set VAL to 42 in ok.py",
-                    workdir=workdir,
-                    preset="apex-cascade",
-                    output_files=["ok.py"],
-                    verify_cmd=f'{sys.executable} -c "import ok; assert ok.VAL == 42"',
-                    max_iters=2,
-                    on_progress=progress_lines.append,
-                )
-            self.assertTrue(res["passed"])
-            self.assertEqual(Path(workdir, "ok.py").read_text(encoding="utf-8").strip(), "VAL = 42")
-            self.assertTrue(any("fast-race PASSED on qwen4-35b-a3b" in p for p in progress_lines))
-            self.assertFalse(any("escalating to multiagent" in p for p in progress_lines))
-            self.assertFalse(any("heavy single-shot" in p for p in progress_lines))
-            self.assertEqual(models_called.count("qwen4-35b-a3b"), 1)
-
-    def test_apex_cascade_keeps_sequential_heavy_when_4090_down(self) -> None:
-        from gvs5h_local import solver
-
-        with tempfile.TemporaryDirectory() as workdir:
-            Path(workdir, "ok.py").write_text("VAL = 0\n", encoding="utf-8")
-            progress_lines: list[str] = []
-            monitor = {"nodes": {"rtx4090": {"state": "offline", "available": False, "ok": False}}}
-
-            def fake_chat(model, messages, **kwargs):
-                return "### FILE: ok.py\n```python\nVAL = 42\n```\n### NOTES\nok\n"
-
-            with mock.patch.object(solver, "check_mac_resources", return_value=(True, {"free_pct": 40})), \
-                 mock.patch.object(solver, "gateway_decision", return_value={"tier": "fast_single"}), \
-                 mock.patch.object(solver, "fetch_monitor_state", return_value=monitor), \
-                 mock.patch.object(solver, "gateway_chat", side_effect=fake_chat):
-                res = solver.solve_task(
-                    task="Set VAL to 42 in ok.py",
-                    workdir=workdir,
-                    preset="apex-cascade",
-                    output_files=["ok.py"],
-                    verify_cmd=f'{sys.executable} -c "import ok; assert ok.VAL == 42"',
-                    max_iters=2,
-                    on_progress=progress_lines.append,
-                )
-            self.assertTrue(res["passed"])
-            race = [p for p in progress_lines if "fast-race (" in p]
-            self.assertTrue(race)
-            # With the 4090 offline the heavy model falls back to a pool model, so it is not added as an extra branch
-            self.assertNotIn("qwen4-35b-a3b", race[0])
-            self.assertNotIn("efforts=", race[0])
-
-    def test_home_race_managerless_and_home_split_pinned_sessions(self) -> None:
+    def test_home_race_managerless_and_gvs5h_offload_dynamic_3080_tiers(self) -> None:
         from gvs5h_local import solver
 
         with tempfile.TemporaryDirectory() as workdir:
@@ -786,12 +717,12 @@ class TestAcpBridgeLogic(unittest.TestCase):
 
             def fake_race_chat(model, messages, **kwargs):
                 seen_models.append(model)
-                # First round (mini-race on fast_single) fails; second round (6-slot race) passes
                 if len(seen_models) <= 2:
                     return "### FILE: x.py\n```python\nX = 1\n```\n### NOTES\nwrong\n"
                 return "### FILE: x.py\n```python\nX = 7\n```\n### NOTES\nfixed\n"
 
-            with mock.patch.object(solver, "check_mac_resources", return_value=(True, {"free_pct": 50})), \
+            with mock.patch.dict(os.environ, {"GVS5H_PRESETS_URL": "off", "GVS5H_WORKER_TOOLS": "0"}), \
+                 mock.patch.object(solver, "check_mac_resources", return_value=(True, {"free_pct": 50})), \
                  mock.patch.object(solver, "gateway_decision", return_value={"tier": "fast_single"}), \
                  mock.patch.object(solver, "fetch_monitor_state", return_value=None), \
                  mock.patch.object(solver, "gateway_chat", side_effect=fake_race_chat):
@@ -800,7 +731,7 @@ class TestAcpBridgeLogic(unittest.TestCase):
                     workdir=workdir,
                     preset="home-race",
                     output_files=["x.py"],
-                    verify_cmd='python3 -c "import x; assert x.X == 7"',
+                    verify_cmd=f'{sys.executable} -c "import x; assert x.X == 7"',
                     max_iters=2,
                     on_progress=progress.append,
                 )
@@ -810,35 +741,14 @@ class TestAcpBridgeLogic(unittest.TestCase):
             self.assertTrue(any("managerless" in p for p in progress))
             self.assertFalse(any("planning via" in p for p in progress))
 
-            # Verify home-split pins manager to 'mgr' and Slot 1 worker to 'wrk1'
-            headers_seen: list[str] = []
-
-            def fake_split_chat(model, messages, **kwargs):
-                hdrs = kwargs.get("headers") or {}
-                headers_seen.append(str(hdrs.get("x-session-id") or ""))
-                sys_txt = messages[0].get("content", "")
-                if "Write a tight strategy" in sys_txt:
-                    return "### PLAN\nSet X=9\n### TASKS\n- Set X=9"
-                if "FIRST WORKER" in sys_txt:
-                    return "### NOTES\nSimple\n### NEXT\n- edit x.py"
-                if "PRIMARY manager coordinating" in sys_txt:
-                    return json.dumps({"status": "continue", "next": "Set X=9", "tasks": [{"status": "todo", "desc": "Set X=9"}]})
-                return "### FILE: x.py\n```python\nX = 9\n```\n### STATUS\nsolved"
-
-            with mock.patch.object(solver, "check_mac_resources", return_value=(True, {"free_pct": 50})), \
-                 mock.patch.object(solver, "gateway_decision", return_value={"tier": "multiagent_standard"}), \
-                 mock.patch.object(solver, "gateway_chat", side_effect=fake_split_chat):
-                res2 = solver.solve_task(
-                    task="Set X = 9 in x.py",
-                    workdir=workdir,
-                    preset="home-split",
-                    output_files=["x.py"],
-                    verify_cmd=None,
-                    max_iters=2,
-                )
-            self.assertTrue(res2["passed"])
-            self.assertTrue(any(h.endswith("-mgr") for h in headers_seen))
-            self.assertTrue(any(h.endswith("-wrk1") for h in headers_seen))
+            # Verify gvs5h-offload carries size-tiered 3080 test board pools (32K / 64K / 256K)
+            with mock.patch.dict(os.environ, {"GVS5H_PRESETS_URL": "off"}):
+                _, off_cfg = presets.get_preset("gvs5h-offload")
+            by_sz = off_cfg["test_board_pool_by_size"]
+            self.assertEqual(len(by_sz["compact_32k"]), 4)
+            self.assertEqual(by_sz["compact_32k"][0], "qwen4-3080-swarm")
+            self.assertEqual(by_sz["mid_64k"], ["qwen4-3080", "qwen4-3080"])
+            self.assertEqual(by_sz["large_256k"], ["qwen4-3080-256k"])
 
 
 class TestPs5lmWatchTool(unittest.TestCase):

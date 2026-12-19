@@ -76,25 +76,45 @@ class TestAutoDailyRouter(unittest.TestCase):
         self.assertEqual(r1["sticky_4090_tier"], "home")
         self.assertIn("[ps5-auto]", r1["summary"])
 
-        # Unverified or manager-needed single_code -> home-split
+        # Unverified or weak-verify single_code -> gvs5h-qwen4-256k-board (zero 4090 swap)
         r2 = router.resolve_session_route(
             "auto",
             {"work_type": "single_code", "needs_125b": False, "needs_manager": True},
             c_home,
             has_verify_cmd=False,
         )
-        self.assertEqual(r2["solve_preset"], "home-split")
+        self.assertEqual(r2["solve_preset"], "gvs5h-qwen4-256k-board")
 
-        # hard_reasoning -> escalates to 125B apex-cascade
+        # Verified manager-needed 35B single_code -> apex-multi (fast 35B GVS5H)
+        r2b = router.resolve_session_route(
+            "auto",
+            {"work_type": "single_code", "needs_125b": False, "needs_manager": True},
+            c_home,
+            has_verify_cmd=True,
+        )
+        self.assertEqual(r2b["solve_preset"], "apex-multi")
+
+        # hard_reasoning -> auto-escalates to 125B gvs5h-swift-swarm32k (peak 100% frontier)
         r3 = router.resolve_session_route(
             "auto",
             {"work_type": "hard_reasoning", "needs_125b": True, "needs_manager": True},
             c_home,
             sticky_4090_tier="home",
         )
-        self.assertEqual(r3["orchestrator_model"], "qwen4-35b-a3b")
-        self.assertEqual(r3["solve_preset"], "apex-cascade")
+        self.assertEqual(r3["orchestrator_model"], "qwen3.8-flash-next")
+        self.assertEqual(r3["solve_preset"], "gvs5h-swift-swarm32k")
         self.assertEqual(r3["sticky_4090_tier"], "apex")
+
+        # hard_reasoning with strong verify & no manager -> fast 125B swift-solo
+        r3b = router.resolve_session_route(
+            "auto",
+            {"work_type": "hard_reasoning", "needs_125b": True, "needs_manager": False},
+            c_home,
+            has_verify_cmd=True,
+            prompt_chars=12000,
+        )
+        self.assertEqual(r3b["orchestrator_model"], "qwen3.8-flash-next")
+        self.assertEqual(r3b["solve_preset"], "swift-solo")
 
         # Next turn is quick_chat -> stays sticky on apex (never thrashes back down mid-chat)
         r4 = router.resolve_session_route(
@@ -103,7 +123,7 @@ class TestAutoDailyRouter(unittest.TestCase):
             c_home,
             sticky_4090_tier=r3["sticky_4090_tier"],
         )
-        self.assertEqual(r4["orchestrator_model"], "qwen4-35b-a3b")
+        self.assertEqual(r4["orchestrator_model"], "qwen3.8-flash-next")
         self.assertEqual(r4["sticky_4090_tier"], "apex")
 
         # bulk_batch context autoscaling (aligned to Basalt max-running=22 + Splash m5_max_lanes=2):
@@ -197,7 +217,7 @@ class TestAutoDailyRouter(unittest.TestCase):
             {"work_type": "quick_chat", "needs_125b": False, "needs_manager": False},
             c_warm_125b,
         )
-        self.assertEqual(r["orchestrator_model"], "qwen4-35b-a3b")
+        self.assertEqual(r["orchestrator_model"], "qwen3.8-flash-next")
         self.assertEqual(r["sticky_4090_tier"], "apex")
 
     def test_daily_mode_never_swaps_4090_and_caps_home_to_one_slot(self) -> None:
@@ -208,17 +228,26 @@ class TestAutoDailyRouter(unittest.TestCase):
             c_home,
         )
         self.assertEqual(r["orchestrator_model"], "qwen4-35b-a3b")
-        self.assertEqual(r["solve_preset"], "daily-split")
+        self.assertEqual(r["solve_preset"], "gvs5h-daily")
         self.assertEqual(r["batch_preset"], "daily")
         self.assertFalse(r["needs_125b"])
         self.assertIn("[ps5-daily]", r["summary"])
+
+        # Long-context Daily (>180K chars) -> gvs5h-daily-256k (zero swap, 1 slot)
+        r_big = router.resolve_session_route(
+            "daily",
+            {"work_type": "hard_reasoning", "needs_125b": True, "needs_manager": True},
+            c_home,
+            prompt_chars=210000,
+        )
+        self.assertEqual(r_big["solve_preset"], "gvs5h-daily-256k")
 
         # Verify daily presets cap 4090 home to at most 1 of 2 slots (leaving 2nd slot free for Hermes)
         all_p = presets.list_presets()
         self.assertEqual(all_p["daily"]["pool_models"].count("qwen4-35b-a3b"), 1)
         self.assertEqual(all_p["daily-race"]["pool_models"].count("qwen4-35b-a3b"), 1)
-        self.assertNotIn("qwen4-35b-a3b", all_p["daily-split"]["worker_pool"])
-        self.assertNotIn("qwen4-35b-a3b", all_p["daily-split"]["fast_pool"])
+        self.assertNotIn("qwen4-35b-a3b", all_p["gvs5h-daily"]["test_board_pool"])
+        self.assertNotIn("qwen4-35b-a3b", all_p["gvs5h-daily-256k"]["test_board_pool"])
 
     def test_automatic_offload_when_4090_or_3080_is_gaming(self) -> None:
         # 4090 gaming -> offloads to M5 Pro + 3080, zero 4090 models
@@ -287,7 +316,7 @@ class TestAutoDailyRouter(unittest.TestCase):
             self.assertTrue(res["passed"])
             self.assertTrue(seen_models)
             for m in seen_models:
-                self.assertEqual(m, "qwen4-m5-pro")
+                self.assertEqual(m, "qwen4-m5-pro-1m")
 
     def test_explicit_swift_request_routes_to_swift(self) -> None:
         r = router.resolve_session_route(
@@ -296,7 +325,16 @@ class TestAutoDailyRouter(unittest.TestCase):
             _cluster(),
         )
         self.assertEqual(r["orchestrator_model"], "qwen3.8-flash-next")
-        self.assertEqual(r["solve_preset"], "apex-swift")
+        self.assertEqual(r["solve_preset"], "gvs5h-swift-swarm32k")
+
+        # Explicit 2x128k request -> swift-2x128k-board
+        r2x = router.resolve_session_route(
+            "auto",
+            {"work_type": "hard_reasoning", "needs_125b": True, "wants_2x128k": True},
+            _cluster(),
+        )
+        self.assertEqual(r2x["orchestrator_model"], "qwen3.8-flash-next-2x128k")
+        self.assertEqual(r2x["solve_preset"], "swift-2x128k-board")
 
     def test_classify_work_ps5_parses_ps5lm_fields_and_125b_steering(self) -> None:
         fake_ps5_resp = {
@@ -349,7 +387,7 @@ class TestAutoDailyRouter(unittest.TestCase):
             fake_solve_res = {
                 "task_id": "t1",
                 "passed": True,
-                "preset": "apex-cascade",
+                "preset": "gvs5h-swift-swarm32k",
                 "slot_4090": "qwen3.8-flash-next",
                 "primary_model": "qwen3.8-flash-next",
                 "gate_tier": "multiagent_standard",
@@ -362,7 +400,7 @@ class TestAutoDailyRouter(unittest.TestCase):
                  mock.patch.object(acp_bridge, "solve_task", return_value=fake_solve_res):
                 acp_bridge._tool_gvs5h_solve("s_esc", s, "tc1", {"task": "Solve hard crypto", "output_files": ["a.py"]})
             self.assertEqual(s["sticky_4090_tier"], "apex")
-            self.assertEqual(s["_turn_route"]["orchestrator_model"], "qwen4-35b-a3b")
+            self.assertEqual(s["_turn_route"]["orchestrator_model"], "qwen3.8-flash-next")
 
     def test_steering_cancel_aborts_parallel_gvs5h_solve_fast(self) -> None:
         import threading
@@ -398,7 +436,7 @@ class TestAutoDailyRouter(unittest.TestCase):
                 res = solver.solve_task(
                     task="Slow parallel task",
                     workdir=td,
-                    preset="apex-cascade",
+                    preset="home-race",
                     output_files=["out.py"],
                     verify_cmd="true",
                     max_iters=3,
@@ -510,7 +548,7 @@ class TestAutoDailyRouter(unittest.TestCase):
                  mock.patch.object(solver, "gateway_chat", side_effect=fake_chat):
                 res = solver.solve_batch(
                     tasks=tasks,
-                    preset="cascade-12",
+                    preset="cascade-28-32k",
                     default_workdir=td,
                     cluster_override=_cluster(),
                 )
@@ -547,6 +585,111 @@ class TestAutoDailyRouter(unittest.TestCase):
                 )
             self.assertEqual(out["succeeded"], 2)
             self.assertEqual(set(seen_models), {"qwen4-m5-pro"})
+
+    def test_auto_and_daily_board_routing_rules(self) -> None:
+        c_home = _cluster(r4_state="available", r4_model="qwen4-35b-a3b")
+        c_swarm = _cluster(r4_state="available", r4_model="qwen4-35b-a3b-swarm-32k")
+        c_3080_only = _cluster(r4_state="gaming", r3_state="available", m5_ok=False, m5_free=8)
+
+        # 1. Auto + peer_board on hard_reasoning -> gvs5h-swift-swarm32k (100% 125B frontier)
+        r_auto_b = router.resolve_session_route(
+            "auto",
+            {"work_type": "hard_reasoning", "needs_125b": True, "needs_manager": True, "board_mode": "peer_board"},
+            c_home,
+            has_verify_cmd=False,
+        )
+        self.assertEqual(r_auto_b["solve_preset"], "gvs5h-swift-swarm32k")
+        self.assertEqual(r_auto_b["orchestrator_model"], "qwen3.8-flash-next")
+        self.assertTrue(r_auto_b["board_policy"]["board_enabled"])
+        self.assertIn("board=peer_board", r_auto_b["summary"])
+
+        # 2. Auto + peer_board on long-context (>120K) hard_reasoning -> gvs5h-swift-board (>=256K testers)
+        r_swift_b = router.resolve_session_route(
+            "auto",
+            {"work_type": "hard_reasoning", "needs_125b": True, "wants_swift": True, "board_mode": "peer_board"},
+            c_home,
+            prompt_chars=150000,
+        )
+        self.assertEqual(r_swift_b["solve_preset"], "gvs5h-swift-board")
+        self.assertEqual(r_swift_b["orchestrator_model"], "qwen3.8-flash-next")
+
+        # 3. Auto warm on 32K swarm + peer_board (<=56K chars) -> swarm-board-32k (3x 32K seats, zero swap)
+        r_sw32 = router.resolve_session_route(
+            "auto",
+            {"work_type": "single_code", "needs_125b": False, "needs_manager": True, "board_mode": "peer_board"},
+            c_swarm,
+            prompt_chars=12000,
+        )
+        self.assertEqual(r_sw32["solve_preset"], "swarm-board-32k")
+        self.assertEqual(r_sw32["board_policy"]["max_posts_per_seat"], 4)
+
+        # 4. Daily + peer_board -> gvs5h-daily (default) or daily-board (explicit "use board"), max 1 4090 slot
+        r_daily_b = router.resolve_session_route(
+            "daily",
+            {"work_type": "hard_reasoning", "needs_125b": True, "needs_manager": True, "board_mode": "peer_board"},
+            c_home,
+        )
+        self.assertEqual(r_daily_b["solve_preset"], "gvs5h-daily")
+        self.assertEqual(r_daily_b["orchestrator_model"], "qwen4-35b-a3b")
+        r_daily_exp = router.resolve_session_route(
+            "daily",
+            {"work_type": "hard_reasoning", "needs_125b": True, "needs_manager": True, "board_mode": "peer_board", "board_explicit": "peer_board"},
+            c_home,
+        )
+        self.assertEqual(r_daily_exp["solve_preset"], "daily-board")
+        all_p = presets.list_presets()
+        self.assertEqual(all_p["daily-board"]["pool_models"].count("qwen4-35b-a3b"), 1)
+
+        # 5. High-throughput verified bulk_batch -> main board OFF, hard-tail escalate_only ON
+        r_batch = router.resolve_session_route(
+            "auto",
+            {"work_type": "bulk_batch", "needs_125b": False, "needs_manager": False, "board_mode": "off"},
+            c_home,
+            has_verify_cmd=True,
+            prompt_chars=10000,
+            task_count=10,
+            worker_tools_off=False,
+        )
+        self.assertFalse(r_batch["board_policy"]["board_enabled"])
+        self.assertEqual(r_batch["board_policy"]["board_mode"], "escalate_only")
+        self.assertEqual(r_batch["board_policy"]["escalate_board_preset"], "swarm-board-32k")
+        self.assertEqual(r_batch["batch_preset"], "cascade-28-32k")
+
+        # 6. Shared-discovery binary_re batch -> file_shelf_only, no chat rounds
+        r_re = router.resolve_session_route(
+            "auto",
+            {"work_type": "bulk_batch", "tooling_domain": "binary_re", "board_mode": "off"},
+            c_home,
+            has_verify_cmd=True,
+            prompt_chars=12000,
+            task_count=12,
+        )
+        self.assertFalse(r_re["board_policy"]["board_enabled"])
+        self.assertEqual(r_re["board_policy"]["board_mode"], "file_shelf_only")
+        self.assertTrue(r_re["board_policy"]["shared_shelf_batch"])
+        self.assertEqual(r_re["board_policy"]["max_posts_per_seat"], 0)
+
+        # 7. Tight 16K 3080-micro offload with board requested -> capped at micro-board-16k (2 posts/seat)
+        r_16k = router.resolve_session_route(
+            "auto",
+            {"work_type": "single_code", "board_mode": "peer_board"},
+            c_3080_only,
+            prompt_chars=6000,
+            worker_tools_off=True,
+        )
+        self.assertEqual(r_16k["solve_preset"], "micro-board-16k")
+        self.assertEqual(r_16k["board_policy"]["max_posts_per_seat"], 2)
+        self.assertEqual(all_p["micro-board-16k"]["max_posts_per_seat"], 2)
+        self.assertEqual(all_p["micro-board-16k"]["max_msg_len"], 280)
+
+        # 8. Explicit steering overrides ("no board" -> swift-solo when verified/no-mgr or gvs5h-swift-swarm32k)
+        fake_on = {"work_type": "hard_reasoning", "needs_125b": True, "needs_manager": False, "board_mode": "peer_board"}
+        cls_off = router.classify_work_ps5("Solve this with no board", decision_fn=lambda *a, **kw: fake_on)
+        self.assertEqual(cls_off["board_mode"], "off")
+        self.assertEqual(cls_off["board_explicit"], "off")
+        r_off = router.resolve_session_route("auto", cls_off, c_home, has_verify_cmd=True)
+        self.assertFalse(r_off["board_policy"]["board_enabled"])
+        self.assertEqual(r_off["solve_preset"], "swift-solo")
 
 
 if __name__ == "__main__":
