@@ -27,6 +27,7 @@ Workers only saw a 2-case happy-path smoke script per task, then an immutable hi
 
 | Preset | Setup | Pass | Wall Time | Comp. Tokens |
 |---|---|---:|---:|---:|
+| **`claude-opus-5.5-high`** *(cloud ref)* | Claude Opus 5.5 `high` blind baseline (Claude sub) | **76/76 (100.0%)** | **11.1m** | cloud |
 | **`gvs5h-swift-swarm32k`** | Swift 1.5 125B (2-rd) + 5-peer 32K test swarm | **76/76 (100.0%)** | **37.2m** | **428.1K** |
 | `gvs5h-swift` *(retired)* | Swift 1.5 125B 4-round solo audit | 76/76 (100.0%) | 96.2m | 770.4K |
 | `gvs5h-swift-board` | Swift 1.5 125B (2-rd) + 3-peer 64K test board | 74/76 (97.4%) | 41.7m | 404.4K |
@@ -38,7 +39,7 @@ Workers only saw a 2-case happy-path smoke script per task, then an immutable hi
 | `home-board` *(retired)* | Qwen4 35B 4-peer board | 52/76 (68.4%) | 27.1m | 676.5K |
 | `home-race` | Qwen4 35B parallel race baseline | 45/76 (59.2%) | 13.4m | 311.5K |
 
-Two things stood out right away. First, Qwen4 35B hit a hard accuracy ceiling at 78.9% (60/76) even when we gave it 49 minutes and 819K tokens of self-auditing. Second, putting a fast 35B race in front of Swift 1.5 (`apex-swift`) hurt accuracy because the 35B workers passed the tiny smoke test early and returned a 77.6% solution before 125B ever ran. Keeping Swift 1.5 as the sole coder and letting the 35B swarm write adversarial edge-case tests on the shared board (`gvs5h-swift-swarm32k`) got the same 76/76 as 4-round solo auditing in 37.2 minutes instead of 96.2 minutes.
+Three things stood out right away. First, 100% local `gvs5h-swift-swarm32k` matched a blind Claude Opus 5.5 (`high`) cloud baseline at 76/76 (100%), trading 3.3x wall time (37.2m vs 11.1m) for zero cloud quota. Second, Qwen4 35B hit a hard accuracy ceiling at 78.9% (60/76) even when we gave it 49 minutes and 819K tokens of self-auditing. Third, putting a fast 35B race in front of Swift 1.5 (`apex-swift`) hurt accuracy because the 35B workers passed the tiny smoke test early and returned a 77.6% solution before 125B ever ran. Keeping Swift 1.5 as the sole coder and letting the 35B swarm write adversarial edge-case tests on the shared board (`gvs5h-swift-swarm32k`) got the same 76/76 as 4-round solo auditing in 37.2 minutes instead of 96.2 minutes.
 
 ### Overnight ultra-hard and 70K long-context (Suite 5, 60 clean assertions)
 

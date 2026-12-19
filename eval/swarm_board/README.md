@@ -58,6 +58,7 @@ This folder contains the runnable benchmark suites used to evaluate GVS5H orches
 | `gvs5h-swift-board` | Swift 1.5 GVS5H (2-rd) + 3-peer 64K test board | 18/20 | 18/18 | 20/20 | 18/18 | 74/76 (97.4%) | 41.7m | 404.4K |
 | `gvs5h-swift` *(retired)* | Swift 1.5 faithful GVS5H (4-rd solo audit) | 20/20 | 18/18 | 20/20 | 18/18 | 76/76 (100.0%) | 96.2m | 770.4K |
 | **`gvs5h-swift-swarm32k`** | **Swift 1.5 GVS5H (2-rd) + PS5 5-peer 32K test swarm** | **20/20** | **18/18** | **20/20** | **18/18** | **76/76 (100.0%)** | **37.2m** | **428.1K** |
+| **`claude-opus-5.5-high`** *(cloud ref)* | **Claude Opus 5.5 `high` blind baseline (Claude sub)** | **20/20** | **18/18** | **20/20** | **18/18** | **76/76 (100.0%)** | **11.1m** | **cloud** |
 
 ## Running
 

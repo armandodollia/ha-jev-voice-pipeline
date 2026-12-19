@@ -327,18 +327,25 @@
   <div class="panel">
     <div class="panel-head">
       <div>
-        <div class="panel-title">1. Hardcore 10-Way RFC/Spec Shootout (Suite 4, 76 Hidden Assertions)</div>
+        <div class="panel-title">1. Hardcore 10-Way + Cloud Reference RFC Shootout (Suite 4, 76 Hidden Assertions)</div>
         <div class="panel-sub">JSONPath RFC 9535 (20) + iCal RRULE RFC 5545 (18) + SQL 3VL (20) + Unified Patch (18) · Workers saw only 2-case smoke tests</div>
       </div>
-      <span class="pill pill-green">Winner: gvs5h-swift-swarm32k</span>
+      <span class="pill pill-green">Local 100% Ties Opus 5.5</span>
     </div>
     <div class="legend">
       <span><i class="sw" style="background:var(--green)"></i>125B + 32K Test Swarm (100%)</span>
+      <span><i class="sw" style="background:#f472b6"></i>Cloud Reference (Opus 5.5 High)</span>
       <span><i class="sw" style="background:var(--purple)"></i>Swift 1.5 125B Solo / Board</span>
-      <span><i class="sw" style="background:var(--blue)"></i>Qwen4 35B GVS5H / Cascade</span>
+      <span><i class="sw" style="background:var(--blue)"></i>Qwen4 35B GVS5H</span>
       <span><i class="sw" style="background:var(--slate)"></i>Qwen4 35B Race / Board</span>
     </div>
     <div class="bar-table">
+      <div class="bar-row" style="background:rgba(244,114,182,0.09);border:1px solid rgba(244,114,182,0.32)">
+        <div class="bar-name">claude-opus-5.5-high<span class="bar-desc">Cloud frontier ref (blind, Claude sub)</span></div>
+        <div class="track"><div class="fill" style="width:100%;background:#f472b6"></div></div>
+        <div class="bar-pct" style="color:#f472b6">100.0%</div>
+        <div class="bar-meta">76/76 · 11.1m · cloud</div>
+      </div>
       <div class="bar-row highlight">
         <div class="bar-name">gvs5h-swift-swarm32k<span class="bar-desc">125B 2-rd + 5x 32K test swarm</span></div>
         <div class="track"><div class="fill" style="width:100%;background:var(--green)"></div></div>
@@ -400,7 +407,7 @@
         <div class="bar-meta">45/76 · 13.4m · 312K</div>
       </div>
     </div>
-    <div class="note"><strong>Key finding:</strong> All-Qwen4 35B hits a hard ceiling at 78.9% (60/76) even after 49m of 4-round auditing. Adding a 5-peer 32K test swarm under Swift 1.5 hits <strong>76/76 in 37.2m</strong>, matching 4-rd solo audit in <strong>2.6x less time</strong> and <strong>44% fewer tokens</strong>.</div>
+    <div class="note"><strong>Key finding:</strong> 100% local <code>gvs5h-swift-swarm32k</code> ties frontier <code>claude-opus-5.5-high</code> at <strong>76/76 (100%)</strong> with zero cloud quota (37.2m vs 11.1m, 2.6x faster than 4-rd solo audit). All-Qwen4 35B caps out at 78.9% (60/76).</div>
   </div>
 
   <!-- Panel 2: Overnight 5-Way + Suites 1-3 -->
