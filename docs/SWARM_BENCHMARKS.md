@@ -4,7 +4,7 @@
 
 ![GVS5H 4-Machine Local Cluster Complete Benchmark Report](assets/gvs5h-complete-cluster-benchmarks.png)
 
-I put together every swarm and multi-GPU benchmark we ran across the home cluster (RTX 4090 on Basalt 0.7.3, Apple M5 Pro on Splash 1.8.1, RTX 3080 on Strata 0.1.75.2, and a PlayStation 5 running PS5LM Gemma 4 E4B as the router). The short version: pairing a single Swift 1.5 125B lead with a 5-peer 35B test swarm (`gvs5h-swift-swarm32k`) hit 100% on both the Hardcore RFC suite (76/76, tying Opus 5.5 `high`) and the clean Overnight Ultra-Hard suite (60/60) in 2.6x less time than solo 4-round auditing. On our harder Suite 6 ceiling test, it still tied Opus 5.5 and Sonnet 5.5 on 100K-token multi-file debugging (20/20) and scored 19/20 on Cahill SSI MVCC before falling behind cloud on monolithic 1,500-line greenfield compiler and SMT builds (53/80 overall vs 80/80). For bulk batch work, tuning each GPU individually put the cluster at 31 concurrent local arms with 820 tok/s decode on the 4090 alone and a 99.8% pass rate across 5,006 real firmware clusters.
+I put together every swarm and multi-GPU benchmark we ran across the home cluster (RTX 4090 on Basalt 0.7.3, Apple M5 Pro on Splash 1.8.1, RTX 3080 on Strata 0.1.75.2, and a PlayStation 5 running PS5LM Gemma 4 E4B as the router). The short version: pairing a single Swift 1.5 125B lead with a 5-peer 35B test swarm (`gvs5h-swift-swarm32k`) hit 100% on both the Hardcore RFC suite (76/76, tying Opus 5.5 `high`) and the clean Overnight Ultra-Hard suite (60/60) in 2.6x less time than solo 4-round auditing. On our harder Suite 6 Frontier Extreme benchmark, removing the fixed worker turn cap and staging peer tests inside `_peer_audit/` pushed local `gvs5h-swift-swarm32k` to 78/80 (97.5%), beating Claude Haiku 5.5 `high` (73/80) and finishing just 2 assertions shy of Opus 5.5 `high` and Sonnet 5.5 `high` (80/80). For bulk batch work, tuning each GPU individually put the cluster at 31 concurrent local arms with 820 tok/s decode on the 4090 alone and a 99.8% pass rate across 5,006 real firmware clusters.
 
 ## Hardware lineup
 
@@ -57,19 +57,18 @@ Two real bugs came out of this run. On `http2_hpack` (excluded from the clean/60
 
 The all-35B 256K board (`gvs5h-qwen4-256k-board`) was a nice surprise on long context: it cleared the 70K repo in 3.3 minutes (20/20) and Raft in 2.7 minutes (20/20), only losing ground on Hindley-Milner (14/20).
 
-### Frontier Extreme ceiling test (Suite 6, 80 hidden assertions)
+### Frontier Extreme shootout (Suite 6, 80 hidden assertions)
 
 Because `gvs5h-swift-swarm32k` maxed out Suites 4 and 5 at 100%, we built Suite 6 (`frontier_extreme_bench.py`, reference-verified 80/80, Python 3.12 stdlib only) to find where local 125B actually breaks relative to blind cloud baselines: an SSA optimizing compiler + IR VM (`ssa_opt_compiler`), a Cahill Serializable Snapshot Isolation MVCC database with range/index `SIREAD` locks and CRC32 WAL (`ssi_mvcc_engine`), a 2WL/1-UIP CDCL SAT + incremental EUF congruence-closure SMT solver (`cdcl_euf_smt`), and a 19-file ~100K-token distributed ledger repo with 8 interacting cross-file bugs (`dist_ledger_100k`).
 
-| Setup | `dist_ledger_100k` | `ssi_mvcc` | `ssa_opt` | `cdcl_euf_smt` | Total (80) | Wall Time |
+| Setup | `dist_ledger_100k` | `ssa_opt` | `ssi_mvcc` | `cdcl_euf_smt` | Total (80) | Wall Time |
 |---|---:|---:|---:|---:|---:|---:|
-| **`claude-opus-5.5-high`** *(cloud ref)* | **20/20** (1.0m) | **20/20** (3.7m) | **20/20** (3.9m) | **20/20** (3.2m) | **80/80 (100.0%)** | **11.8m** |
-| **`claude-sonnet-5.5-high`** *(cloud ref)* | **20/20** (1.9m) | **20/20** (6.7m) | **20/20** (7.0m) | **20/20** (7.0m) | **80/80 (100.0%)** | **22.6m** |
-| **`gvs5h-swift-swarm32k`** *(local 125B)* | **20/20** (11.8m) | **19/20** (39.2m) | 14/20 (24.6m) | 0/20* (37.1m) | **53/80 (66.2%)** | 112.7m |
+| **`claude-opus-5.5-high`** *(cloud ref)* | **20/20** (1.0m) | **20/20** (3.9m) | **20/20** (3.7m) | **20/20** (3.2m) | **80/80 (100.0%)** | **11.8m** |
+| **`claude-sonnet-5.5-high`** *(cloud ref)* | **20/20** (1.9m) | **20/20** (7.0m) | **20/20** (6.7m) | **20/20** (7.0m) | **80/80 (100.0%)** | **22.6m** |
+| **`gvs5h-swift-swarm32k`** *(local 125B)* | **20/20** (11.8m) | **20/20** (38.5m) | **19/20** (39.2m) | **19/20** (50.3m) | **78/80 (97.5%)** | 139.8m |
+| **`claude-haiku-5.5-high`** *(cloud ref)* | **20/20** (3.1m) | **20/20** (7.5m) | 13/20 (3.0m) | **20/20** (4.6m) | **73/80 (91.2%)** | 18.2m |
 
-That splits the real local-vs-cloud boundary cleanly. On 100K-token brownfield multi-file debugging (`dist_ledger_100k`), local Swift 1.5 still tied Opus 5.5 and Sonnet 5.5 at 20/20 (100%) in 11.8 minutes, even with M5 Pro Splash recovering during that task. On monolithic 1,500+ line greenfield systems, it nearly tied on Cahill SSI MVCC (19/20, missing one Fekete 3-txn read-only variant), dropped 6 edge cases on the SSA compiler (14/20), and failed `cdcl_euf_smt` after hitting the old 24-round turn cap mid-debug.
-
-The Suite 6 runs also exposed four harness bottlenecks that we fixed right away in `gvs5h-local`: exposing native `write_file` and `edit_file` alongside `run_python` (eliminating 10-round triple-quoted string chunking), seeding prior `best_files` into Round 2+ and finalize sandboxes, staging failing peer test files read-only inside `_peer_audit/` in Round 2 sandboxes, and replacing the fixed worker turn cap with unlimited advancing turns plus 4-round stall detection.
+The first local pass on Suite 6 scored 53/80 (66.2%) because four harness bottlenecks got in the model's way: workers lacked native `write_file`/`edit_file` in `python` mode (forcing 10-round triple-quoted string chunks), Round 2 sandboxes started without prior `best_files` on disk, failing peer tests pointed at blocked host paths outside the sandbox, and a fixed 24-round turn cap cut off `cdcl_euf_smt` mid-debug. Fixing all four in `gvs5h-local` (including unlimited advancing turns with 4-round stall detection and `_peer_audit/` sandbox staging) lifted `ssa_opt_compiler` from 14/20 to **20/20** and `cdcl_euf_smt` from 0/20 to **19/20**, taking the local cluster to **78/80 (97.5%)**. That beat Claude Haiku 5.5 `high` (73/80, which dropped 7 write-skew and anomaly checks in `ssi_mvcc_engine`) and came within 2 assertions of Opus 5.5 and Sonnet 5.5 (80/80), trading roughly 6x to 12x wall time for zero cloud quota.
 
 ### Earlier suites and effort tuning (Suites 1 to 3 + Basalt 0.7.3)
 

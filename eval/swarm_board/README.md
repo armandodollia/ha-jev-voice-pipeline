@@ -30,17 +30,18 @@ This folder contains the runnable benchmark suites used to evaluate GVS5H orches
 5. **`frontier_extreme_bench.py` (Suite 6, 4 frontier-breaking tasks, 80 hidden assertions, reference-verified 80/80)**
    - Tasks: `ssa_opt_compiler` (CFG, Cooper-Harvey-Kennedy dominators & dominance frontiers, minimal phi, SCCP + side-effect DCE + copy elim, parallel-phi IR VM with independent SSA verifier), `ssi_mvcc_engine` (Cahill Serializable Snapshot Isolation with `SIREAD` key/range/index locks, Fekete 3-txn read-only anomaly, savepoints, CRC32-framed WAL recovery, and concurrency tests that fail global locking), `cdcl_euf_smt` (2-watched-literal 1-UIP CDCL SAT + incremental Congruence Closure with minimal `explain()` + `CDCL(T)` EUF solver with backjump & theory-learning killers), `dist_ledger_100k` (19-file ~100K-token distributed event-sourced ledger with 8 interacting cross-file bugs and scattered normative invariants at 5%, 30%, 60%, and 95% depth, starter passes smoke and scores 3/20 hidden).
    - Purpose: Built to find the real ceiling past Hardcore (76/76) and Overnight (60/60) with zero memorized tables and zero external packages.
-   - Results: `../results/swarm_board/frontier_extreme_results.json` (`gvs5h-swift-swarm32k` 53/80 vs blind `claude-opus-5.5-high` 80/80 in 11.8m and `claude-sonnet-5.5-high` 80/80 in 22.6m).
+   - Results: `../results/swarm_board/frontier_extreme_results.json` (`gvs5h-swift-swarm32k` 78/80 vs blind `claude-opus-5.5-high` 80/80 in 11.8m, `claude-sonnet-5.5-high` 80/80 in 22.6m, and `claude-haiku-5.5-high` 73/80 in 18.2m).
 
 ## Frontier Extreme Summary (Suite 6, 80 Hidden Assertions)
 
-| Preset | Model / Mode | `dist_ledger_100k` (20) | `ssi_mvcc` (20) | `ssa_opt` (20) | `cdcl_euf_smt` (20) | Total (80) | Time |
+| Preset | Model / Mode | `dist_ledger_100k` (20) | `ssa_opt` (20) | `ssi_mvcc` (20) | `cdcl_euf_smt` (20) | Total (80) | Time |
 |---|---|---:|---:|---:|---:|---:|---:|
 | **`claude-opus-5.5-high`** *(cloud ref)* | Claude Opus 5.5 `high` blind baseline | **20/20** | **20/20** | **20/20** | **20/20** | **80/80 (100.0%)** | **11.8m** |
 | **`claude-sonnet-5.5-high`** *(cloud ref)* | Claude Sonnet 5.5 `high` blind baseline | **20/20** | **20/20** | **20/20** | **20/20** | **80/80 (100.0%)** | **22.6m** |
-| **`gvs5h-swift-swarm32k`** | Local Swift 1.5 125B (2-rd) + 5-peer 32K test swarm | **20/20** | **19/20** | 14/20 | 0/20* | **53/80 (66.2%)** | 112.7m |
+| **`gvs5h-swift-swarm32k`** | Local Swift 1.5 125B (2-rd) + 5-peer 32K test swarm | **20/20** | **20/20** | **19/20** | **19/20** | **78/80 (97.5%)** | 139.8m |
+| **`claude-haiku-5.5-high`** *(cloud ref)* | Claude Haiku 5.5 `high` blind baseline | **20/20** | **20/20** | 13/20 | **20/20** | **73/80 (91.2%)** | 18.2m |
 
-*`cdcl_euf_smt` hit the old fixed 24-round worker cap mid-debug; `worker_agent.py` now uses unlimited advancing turns + stall detection.*
+*Local `gvs5h-swift-swarm32k` jumped from 53/80 to 78/80 after adding native `write_file`/`edit_file` in python mode, Round 2 sandbox seeding + `_peer_audit/` staging, and unlimited advancing turns with 4-round stall detection.*
 
 ## Overnight Ultra-Hard & Long-Context 5-Way Summary (80 Hidden Assertions)
 

@@ -300,9 +300,9 @@
 <!-- KPI ROW -->
 <div class="kpi-row">
   <div class="kpi">
-    <div class="label">Hardcore + Overnight Peak</div>
-    <div class="val" style="color:var(--green)">100.0% <span style="font-size:13px;font-weight:500;color:var(--muted)">(136/136 clean)</span></div>
-    <div class="detail">gvs5h-swift-swarm32k: 76/76 RFC + 60/60 ultra-hard, 2.6x faster than 4-rd solo</div>
+    <div class="label">Hardcore + Overnight + Extreme</div>
+    <div class="val" style="color:var(--green)">99.1% <span style="font-size:13px;font-weight:500;color:var(--muted)">(214/216 local)</span></div>
+    <div class="detail">gvs5h-swift-swarm32k: 76/76 RFC + 60/60 Ultra-Hard + 78/80 Extreme (beats Haiku 5.5)</div>
   </div>
   <div class="kpi">
     <div class="label">Cluster Batch Throughput</div>
@@ -518,10 +518,10 @@
 <div class="panel">
   <div class="panel-head">
     <div>
-      <div class="panel-title">4. Frontier Extreme Ceiling Test: Local Swift 1.5 vs Claude Opus 5.5 &amp; Sonnet 5.5 (Suite 6, 80 Hidden Assertions)</div>
+      <div class="panel-title">4. Frontier Extreme Shootout: Local Swift 1.5 vs Claude Opus 5.5, Sonnet 5.5 &amp; Haiku 5.5 (Suite 6, 80 Hidden Assertions)</div>
       <div class="panel-sub">Three stdlib-only greenfield engines (SSA compiler, Cahill SSI MVCC DB, CDCL+EUF SMT) + one 19-file 100K-token multi-bug repo · Blind evals</div>
     </div>
-    <span class="pill pill-purple">100K Repo: 20/20 Tie · SSI DB: 19/20</span>
+    <span class="pill pill-green">Local 97.5% Beats Haiku 5.5</span>
   </div>
   <div class="grid-2" style="margin-bottom:0;align-items:center">
     <div>
@@ -529,6 +529,7 @@
         <span><i class="sw" style="background:#f472b6"></i>Opus 5.5 High (Cloud)</span>
         <span><i class="sw" style="background:#38bdf8"></i>Sonnet 5.5 High (Cloud)</span>
         <span><i class="sw" style="background:var(--green)"></i>gvs5h-swift-swarm32k (100% Local)</span>
+        <span><i class="sw" style="background:var(--amber)"></i>Haiku 5.5 High (Cloud)</span>
       </div>
       <div class="bar-table">
         <div class="bar-row" style="background:rgba(244,114,182,0.09);border:1px solid rgba(244,114,182,0.32)">
@@ -545,51 +546,62 @@
         </div>
         <div class="bar-row highlight">
           <div class="bar-name">gvs5h-swift-swarm32k<span class="bar-desc">Local 125B 2-rd + 5x 32K test swarm</span></div>
-          <div class="track"><div class="fill" style="width:66.25%;background:var(--green)"></div></div>
-          <div class="bar-pct" style="color:var(--green)">66.2%</div>
-          <div class="bar-meta">53/80 · 112.7m · 748K</div>
+          <div class="track"><div class="fill" style="width:97.5%;background:var(--green)"></div></div>
+          <div class="bar-pct" style="color:var(--green)">97.5%</div>
+          <div class="bar-meta">78/80 · 139.8m · local</div>
+        </div>
+        <div class="bar-row" style="background:rgba(245,158,11,0.08);border:1px solid rgba(245,158,11,0.28)">
+          <div class="bar-name">claude-haiku-5.5-high<span class="bar-desc">Cloud fast ref (blind, Claude sub)</span></div>
+          <div class="track"><div class="fill" style="width:91.25%;background:var(--amber)"></div></div>
+          <div class="bar-pct" style="color:var(--amber)">91.2%</div>
+          <div class="bar-meta">73/80 · 18.2m · cloud</div>
         </div>
       </div>
-      <div class="note"><strong>Ceiling boundary:</strong> On 100K-token brownfield multi-file debugging (<code>dist_ledger_100k</code>), local Swift 1.5 still tied both cloud models at <strong>20/20</strong>. The gap opens on 1,500+ line monolithic greenfield algorithms (<code>ssa_opt_compiler</code> 14/20, <code>cdcl_euf_smt</code> cut off by the pre-fix 24-round turn cap).</div>
+      <div class="note"><strong>Key finding:</strong> Removing the fixed 24-round turn cap and staging peer tests in <code>_peer_audit/</code> lifted local Swift 1.5 from <strong>53/80 to 78/80 (97.5%)</strong>, beating Claude Haiku 5.5 <code>high</code> (73/80) and landing 2 assertions shy of Opus 5.5 and Sonnet 5.5 (80/80).</div>
     </div>
     <div>
       <table class="clean">
         <thead>
           <tr>
-            <th>Suite 6 Task (20 hidden each)</th>
-            <th class="num">Opus 5.5 High</th>
-            <th class="num">Sonnet 5.5 High</th>
-            <th class="num">Local Swift 1.5</th>
+            <th>Suite 6 Task (20 each)</th>
+            <th class="num">Opus 5.5</th>
+            <th class="num">Sonnet 5.5</th>
+            <th class="num">Local 125B</th>
+            <th class="num">Haiku 5.5</th>
           </tr>
         </thead>
         <tbody>
           <tr>
-            <td><strong><code>dist_ledger_100k</code></strong> (19 files, 100K tok)</td>
+            <td><strong><code>dist_ledger_100k</code></strong> (100K)</td>
             <td class="num">20/20 <span style="color:var(--muted)">(1.0m)</span></td>
             <td class="num">20/20 <span style="color:var(--muted)">(1.9m)</span></td>
             <td class="num" style="color:var(--green)"><strong>20/20</strong> <span style="color:var(--muted)">(11.8m)</span></td>
+            <td class="num">20/20 <span style="color:var(--muted)">(3.1m)</span></td>
           </tr>
           <tr>
-            <td><strong><code>ssi_mvcc_engine</code></strong> (Cahill SSI + WAL)</td>
+            <td><strong><code>ssa_opt_compiler</code></strong> (SSA)</td>
+            <td class="num">20/20 <span style="color:var(--muted)">(3.9m)</span></td>
+            <td class="num">20/20 <span style="color:var(--muted)">(7.0m)</span></td>
+            <td class="num" style="color:var(--green)"><strong>20/20</strong> <span style="color:var(--muted)">(38.5m)</span></td>
+            <td class="num">20/20 <span style="color:var(--muted)">(7.5m)</span></td>
+          </tr>
+          <tr>
+            <td><strong><code>ssi_mvcc_engine</code></strong> (SSI)</td>
             <td class="num">20/20 <span style="color:var(--muted)">(3.7m)</span></td>
             <td class="num">20/20 <span style="color:var(--muted)">(6.7m)</span></td>
             <td class="num" style="color:var(--teal)"><strong>19/20</strong> <span style="color:var(--muted)">(39.2m)</span></td>
+            <td class="num" style="color:var(--amber)">13/20 <span style="color:var(--muted)">(3.0m)</span></td>
           </tr>
           <tr>
-            <td><strong><code>ssa_opt_compiler</code></strong> (SSA + SCCP + VM)</td>
-            <td class="num">20/20 <span style="color:var(--muted)">(3.9m)</span></td>
-            <td class="num">20/20 <span style="color:var(--muted)">(7.0m)</span></td>
-            <td class="num" style="color:var(--amber)">14/20 <span style="color:var(--muted)">(24.6m)</span></td>
-          </tr>
-          <tr>
-            <td><strong><code>cdcl_euf_smt</code></strong> (CDCL SAT + EUF)</td>
+            <td><strong><code>cdcl_euf_smt</code></strong> (SMT)</td>
             <td class="num">20/20 <span style="color:var(--muted)">(3.2m)</span></td>
             <td class="num">20/20 <span style="color:var(--muted)">(7.0m)</span></td>
-            <td class="num" style="color:var(--rose)">0/20* <span style="color:var(--muted)">(37.1m)</span></td>
+            <td class="num" style="color:var(--teal)"><strong>19/20</strong> <span style="color:var(--muted)">(50.3m)</span></td>
+            <td class="num">20/20 <span style="color:var(--muted)">(4.6m)</span></td>
           </tr>
         </tbody>
       </table>
-      <div class="note">*<code>cdcl_euf_smt</code> failed smoke after hitting the fixed 24-round cap mid-debug (replaced with unlimited advancing turns + stall detection in <code>worker_agent.py</code>).</div>
+      <div class="note">Only 2 misses across all 80 assertions for local Swift 1.5: 1 Fekete 3-txn variant in <code>ssi_mvcc_engine</code> and <code>cc_explain_minimal_excludes_noise</code> in <code>cdcl_euf_smt</code>.</div>
     </div>
   </div>
 </div>
