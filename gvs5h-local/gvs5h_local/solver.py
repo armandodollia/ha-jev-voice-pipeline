@@ -28,6 +28,7 @@ from .presets import (
     build_multiagent_routes,
     build_role_route,
     get_preset,
+    load_config,
 )
 from .router import (
     classify_work_ps5,
@@ -922,6 +923,16 @@ def _evaluate_candidate(
     return _do()
 
 
+TOKEN_LIMIT_PREFIX = "Model hit output token limit:"
+
+
+def _hit_token_limit(verify: dict[str, Any] | None) -> bool:
+    if (verify or {}).get("hit_token_limit"):
+        return True
+    out = str((verify or {}).get("output") or "")
+    return out.startswith(TOKEN_LIMIT_PREFIX) or out.startswith("Cutoff:")
+
+
 def _run_single_retry(
     ws: LedgerWorkspace,
     full_problem: str,
@@ -935,8 +946,17 @@ def _run_single_retry(
     timeout_s: int = 120,
     verify_lock: threading.Lock | None = None,
     on_progress: Callable[[str], None] | None = None,
+    length_retry_max_tokens: int | None = None,
 ) -> tuple[bool, dict[str, str], str, dict[str, Any] | None]:
+    """``length_retry_max_tokens`` raises the output cap for later attempts after one hits the token limit."""
     role_routes = {"single": route, "default": route, "cutoff_summary": cutoff_route}
+
+    def _raise_cap() -> None:
+        nonlocal route, role_routes
+        if length_retry_max_tokens and int(route.get("max_tokens") or 0) < length_retry_max_tokens:
+            route = dict(route, max_tokens=int(length_retry_max_tokens))
+            role_routes = {"single": route, "default": route, "cutoff_summary": cutoff_route}
+            _emit_progress(on_progress, f"[{ws.task_id}] raising single max_tokens to {length_retry_max_tokens} after cutoff")
     best_files: dict[str, str] = {}
     final_text = ""
     last_verify: dict[str, Any] | None = None
@@ -1020,7 +1040,11 @@ def _run_single_retry(
             )
             summary = _cutoff_summarize(ws, role_routes, "single attempt", reply)
             ws.append("notes.md", f"\n## single:{it} (cutoff)\n{summary}\n")
-            last_verify = {"ran": True, "passed": False, "returncode": 1, "output": f"Model hit output token limit: {summary}"}
+            last_verify = {
+                "ran": True, "passed": False, "returncode": 1,
+                "output": f"{TOKEN_LIMIT_PREFIX} {summary}", "hit_token_limit": True,
+            }
+            _raise_cap()
             continue
 
         if output_files:
@@ -1043,6 +1067,10 @@ def _run_single_retry(
                 return True, cand, final_text, last_verify
             if not verify_cmd and cand:
                 return True, cand, sec.get("NOTES") or "", last_verify
+            if meta.get("finish_reason") == "length":
+                # A truncated reply can still parse as a partial file; flag it so the next try gets room.
+                last_verify = dict(last_verify, hit_token_limit=True)
+                _raise_cap()
         else:
             sec = parse_sections(reply)
             final_text = sec.get("ANSWER") or strip_think(reply)
@@ -1114,7 +1142,31 @@ def _filter_pool_for_prompt(
         if m in ("qwen4-3080-micro", "qwen4-35b-a3b-micro") and skip_16k:
             continue
         out.append(m)
+    out, _ = _cap_m5_lanes(out, mac_info)
     return out or [_pick_live_model(fallback_model, cluster)]
+
+
+def _cap_m5_lanes(pool: list[str], mac_info: dict[str, Any]) -> tuple[list[str], int | None]:
+    """Keep at most the safe number of M5 entries in a pool.
+
+    The limit is Splash's live safe lane width when known, else the `m5_max_lanes` preset value.
+    A second request on the M5 only waits for a memory claim, so extra entries add no speed.
+    Returns the pool and the lane limit when entries were dropped, else None.
+    """
+    lanes = mac_info.get("splash_safe_lanes")
+    if not (isinstance(lanes, int) and lanes >= 1):
+        lanes = max(1, int(load_config().get("m5_max_lanes", 1)))
+    kept: list[str] = []
+    m5_seen = 0
+    for m in pool:
+        if is_m5_model(m):
+            if m5_seen >= lanes:
+                continue
+            m5_seen += 1
+        kept.append(m)
+    if len(kept) == len(pool) or not kept:
+        return pool, None
+    return kept, lanes
 
 
 def _summarize_pool(models: list[str]) -> str:
@@ -2003,6 +2055,9 @@ def _triage_complexity(ws: LedgerWorkspace, problem_text: str, gate_model: str =
 # Public API: solve_task & solve_batch
 # ---------------------------------------------------------------------------
 
+_M5_REPROBE_INTERVAL_S = 30.0
+
+
 def _cluster_availability(min_mac_free_pct: int | None = None) -> dict[str, Any]:
     mac_ok, mac_info = check_mac_resources(min_mac_free_pct)
     mon = fetch_monitor_state(timeout=3)
@@ -2042,6 +2097,10 @@ def _effective_pool(
             if non_m5:
                 pool = non_m5
                 mac_info["m5_skipped_fallback_to_4090"] = True
+
+    pool, capped = _cap_m5_lanes(pool, mac_info)
+    if capped is not None:
+        mac_info["m5_capped_lanes"] = capped
     return pool, mac_info
 
 
@@ -2065,8 +2124,16 @@ def solve_task(
     cancel_event: threading.Event | None = None,
     tooling_domain: str | None = None,
     tool_mode: str | None = None,
+    defer_escalation: bool = False,
+    skip_fast: bool = False,
+    prior_verify: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Solve one task using a named GVS5H local preset (or 'auto' / 'daily' smart router)."""
+    """Solve one task using a named GVS5H local preset (or 'auto' / 'daily' smart router).
+
+    cascade_pool batches use defer_escalation on 3080/M5 slots: when the fast attempt fails, the
+    result comes back with deferred_escalation=True instead of running the 4090 escalation in the
+    slow slot's thread, and solve_batch hands the task to a 4090 slot with skip_fast=True.
+    """
     t_start = time.monotonic()
     cluster = cluster_override if cluster_override is not None else _cluster_availability(min_mac_free_pct)
     requested_preset = (preset or "auto").strip()
@@ -2145,6 +2212,7 @@ def solve_task(
     verify_lock = _get_verify_lock(workdir) if needs_lock else None
 
     passed = False
+    deferred = False
     best_files: dict[str, str] = {}
     final_text = ""
     last_verify: dict[str, Any] | None = None
@@ -2228,6 +2296,7 @@ def solve_task(
                     plan_m, wrk_m,
                     plan_effort=pcfg.get("plan_effort", "high"),
                     worker_effort=pcfg.get("worker_effort", "medium"),
+                    mgr_effort=pcfg.get("mgr_effort"),
                     max_tokens=max_tokens,
                     use_json_mgr=bool(pcfg.get("use_json_mgr", True)),
                     cutoff_model=cutoff_model,
@@ -2288,13 +2357,29 @@ def solve_task(
             )
         elif engine in ("cascade", "cascade_pool"):
             raw_fast = slot_model_override or pcfg.get("fast_model") or primary_model
-            if raw_fast == "qwen4-m5-pro" and mac_info.get("m5_skipped_fallback_to_4090"):
+            if is_m5_model(raw_fast) and mac_info.get("m5_skipped_fallback_to_4090"):
                 raw_fast = pcfg.get("heavy_model") or pcfg.get("slot_4090") or "qwen4-35b-a3b-swarm"
             fast_model = _pick_live_model(raw_fast, cluster, pool_models)
-            heavy_model = _pick_live_model(slot_model_override or pcfg.get("heavy_model") or primary_model, cluster, pool_models)
+            raw_heavy = (
+                pcfg.get("heavy_model")
+                or (
+                    pcfg.get("slot_4090")
+                    if (
+                        slot_model_override
+                        and (is_3080_model(slot_model_override) or is_m5_model(slot_model_override))
+                        and pcfg.get("slot_4090")
+                    )
+                    else None
+                )
+                or slot_model_override
+                or primary_model
+            )
+            heavy_model = _pick_live_model(raw_heavy, cluster, pool_models)
             heavy_raced = False
+            if skip_fast and prior_verify:
+                last_verify = prior_verify
 
-            if gate_tier == "fast_single" or verify_cmd:
+            if (gate_tier == "fast_single" or verify_cmd) and not skip_fast:
                 raw_fast_pool = list(pcfg.get("fast_pool") or []) if not slot_model_override else []
                 eff_fast_pool = (
                     _filter_pool_for_prompt(raw_fast_pool, full_problem, mac_info, fast_model, cluster=cluster)
@@ -2345,13 +2430,21 @@ def solve_task(
                     if passed:
                         _emit_progress(on_progress, f"[{tid_safe}] fast-first PASSED on {fast_model}")
 
-            if not passed and not ws.is_cancelled() and pcfg.get("heavy_single_first") and verify_cmd and not heavy_raced:
+            if not passed and not ws.is_cancelled() and defer_escalation:
+                deferred = True
+                _emit_progress(on_progress, f"[{tid_safe}] fast attempt failed on {fast_model}; handing to a 4090 slot")
+
+            if not passed and not ws.is_cancelled() and not deferred and pcfg.get("heavy_single_first") and verify_cmd and not heavy_raced:
                 heavy_effort = pcfg.get("wrk_effort", "high")
+                heavy_iters = max(1, int(pcfg.get("heavy_single_iters", 1)))
                 _emit_progress(
                     on_progress,
-                    f"[{tid_safe}] heavy single-shot on {heavy_model} (effort={heavy_effort}, skipping manager overhead)",
+                    f"[{tid_safe}] heavy single-shot on {heavy_model} (effort={heavy_effort}, iters={heavy_iters}, skipping manager overhead)",
                 )
                 heavy_single_route = build_role_route(heavy_model, heavy_effort, "single", max_tokens)
+                length_retry = int(pcfg.get("length_retry_max_tokens") or 0) or None
+                if length_retry and _hit_token_limit(last_verify):
+                    heavy_single_route = dict(heavy_single_route, max_tokens=max(length_retry, int(heavy_single_route["max_tokens"])))
                 heavy_prompt = full_problem
                 if last_verify and last_verify.get("ran") and not last_verify.get("passed"):
                     heavy_prompt = (
@@ -2360,8 +2453,8 @@ def solve_task(
                     )
                 passed, h_files, h_text, h_verify = _run_single_retry(
                     ws, heavy_prompt, workdir, norm_outputs, verify_cmd, heavy_single_route, cutoff_route,
-                    max_iters=1, timeout_s=timeout_s, verify_lock=verify_lock,
-                    on_progress=on_progress,
+                    max_iters=heavy_iters, timeout_s=timeout_s, verify_lock=verify_lock,
+                    on_progress=on_progress, length_retry_max_tokens=length_retry,
                 )
                 if h_files:
                     best_files = h_files
@@ -2372,7 +2465,7 @@ def solve_task(
                 if passed:
                     _emit_progress(on_progress, f"[{tid_safe}] heavy single-shot PASSED on {heavy_model}")
 
-            if not passed and not ws.is_cancelled():
+            if not passed and not ws.is_cancelled() and not deferred and not pcfg.get("skip_multiagent"):
                 raw_worker_pool = list(pcfg.get("worker_pool") or []) if not slot_model_override else []
                 eff_worker_pool = (
                     _filter_pool_for_prompt(raw_worker_pool, full_problem, mac_info, heavy_model, cluster=cluster)
@@ -2452,6 +2545,8 @@ def solve_task(
         "artifact_dir": str(artifact_dir),
         "mac_guard": mac_info or None,
     }
+    if deferred:
+        result["deferred_escalation"] = True
     ws.write("result.json", json.dumps(result, indent=2))
     return result
 
@@ -2505,6 +2600,17 @@ def solve_batch(
             if not batch_tool_mode:
                 batch_tool_mode = cls_batch.get("tool_mode")
     pool_models, mac_info = _effective_pool(pcfg, min_mac_free_pct, cluster=cluster)
+    if (
+        cluster_override is None
+        and pcfg.get("uses_m5")
+        and mac_info.get("m5_skipped_fallback_to_4090")
+    ):
+        m5_init = cluster.get("m5_pro") or {}
+        raw_m5 = [m for m in (pcfg.get("pool_models") or []) if is_m5_model(m)]
+        if raw_m5 and m5_init.get("state") == "low_ram" and m5_init.get("splash_ready") is not False:
+            # Keep one standby M5 slot so transient startup memory_pressure dips can recover mid-batch.
+            pool_models = list(pool_models) + [raw_m5[0]]
+            mac_info["m5_standby_reprobe"] = True
     if not pool_models:
         m = _pick_live_model(
             pcfg.get("model") or pcfg.get("heavy_model") or pcfg.get("plan_model") or "qwen4-35b-a3b-swarm",
@@ -2538,25 +2644,174 @@ def solve_batch(
                 except Exception:
                     continue
 
-    # Queue slot models so each active worker thread owns a dedicated GPU slot
-    slot_queue: queue.Queue[str] = queue.Queue()
-    for m in pool_models[:concurrency]:
-        slot_queue.put(m)
+    active_slots = pool_models[:concurrency]
+    fast_4090_slots = sum(1 for m in active_slots if is_4090_model(m))
+    slow_slots = len(active_slots) - fast_4090_slots
+    raw_tail = pcfg.get("slow_tail_cutoff")
+    if raw_tail is not None:
+        tail_cutoff = max(0, int(raw_tail)) if (fast_4090_slots > 0 and slow_slots > 0) else 0
+    else:
+        tail_cutoff = fast_4090_slots if (fast_4090_slots > 0 and slow_slots > 0) else 0
 
     results: list[dict[str, Any]] = []
     skipped = 0
     completed_count = 0
     progress_lock = threading.Lock()
+    pending_items: list[tuple[int, dict[str, Any]]] = []
 
-    def _run_item(idx: int, item: dict[str, Any]) -> dict[str, Any]:
+    for idx, item in enumerate(tasks):
         tid = str(item.get("id") or item.get("task_id") or f"task_{idx + 1}")
         if tid in done_by_id:
-            return dict(done_by_id[tid], resumed_from_checkpoint=True)
-        if cancel_event is not None and cancel_event.is_set():
-            return {"task_id": tid, "passed": False, "cancelled": True, "elapsed_s": 0.0}
-        slot_model = slot_queue.get()
-        try:
-            res = solve_task(
+            rec = dict(done_by_id[tid], resumed_from_checkpoint=True)
+            results.append(rec)
+            skipped += 1
+            completed_count += 1
+            _emit_progress(
+                on_progress,
+                f"[batch] [{completed_count}/{len(tasks)}] {rec.get('task_id')} "
+                f"{'CANCELLED' if rec.get('cancelled') else ('PASSED' if rec.get('passed') else 'FAILED')} "
+                f"({rec.get('primary_model')}, {rec.get('elapsed_s', 0)}s)",
+            )
+        else:
+            pending_items.append((idx, item))
+
+    work_lock = threading.Lock()
+    next_idx = 0
+    # Failed fast attempts from 3080/M5 slots wait here for a 4090 slot, so the slow slot moves on to
+    # its next task instead of idling while the 4090 escalation runs in its thread. Cap concurrent
+    # escalations on the 4090 while fresh work remains so retries can never starve all 4090 slots.
+    escalations: list[tuple[int, dict[str, Any], dict[str, Any]]] = []
+    slow_inflight = 0
+    esc_inflight = 0
+    max_esc_inflight = max(1, fast_4090_slots // 2) if fast_4090_slots > 1 else 1
+    defer_slow = pcfg["engine"] == "cascade_pool" and fast_4090_slots > 0 and slow_slots > 0
+
+    m5_live_lock = threading.Lock()
+    m5_live_state: dict[str, Any] = {
+        "available": bool((cluster.get("m5_pro") or {}).get("available", True)),
+        "mac_info": dict(mac_info),
+        "last_check": time.monotonic(),
+        "resumed": False,
+    }
+
+    def _cluster_with_m5(ok: bool, info: dict[str, Any]) -> dict[str, Any]:
+        c = dict(cluster)
+        m5_state = "available" if ok else (
+            "low_ram"
+            if (info.get("free_pct") is not None and info.get("free_pct") < info.get("min_free_pct", 15))
+            else "offline"
+        )
+        c["m5_pro"] = {"available": bool(ok), "state": m5_state, **dict(info or {})}
+        return c
+
+    def _check_m5_live() -> tuple[bool, dict[str, Any]]:
+        if cluster_override is not None:
+            return bool((cluster.get("m5_pro") or {}).get("available", True)), cluster
+        now_m = time.monotonic()
+        with m5_live_lock:
+            if now_m - m5_live_state["last_check"] < _M5_REPROBE_INTERVAL_S:
+                return m5_live_state["available"], _cluster_with_m5(m5_live_state["available"], m5_live_state["mac_info"])
+            ok, fresh_info = check_mac_resources(min_mac_free_pct)
+            prev_ok = m5_live_state["available"]
+            m5_live_state["available"] = bool(ok)
+            m5_live_state["mac_info"] = dict(fresh_info or {})
+            m5_live_state["last_check"] = time.monotonic()
+            if ok and not prev_ok:
+                m5_live_state["resumed"] = True
+                _emit_progress(
+                    on_progress,
+                    f"[batch] M5 Pro resumed (free_pct={fresh_info.get('free_pct')}, splash_ready={fresh_info.get('splash_ready')})",
+                )
+            elif not ok and prev_ok:
+                _emit_progress(
+                    on_progress,
+                    f"[batch] M5 Pro paused (free_pct={fresh_info.get('free_pct')}, splash_ready={fresh_info.get('splash_ready')})",
+                )
+            return m5_live_state["available"], _cluster_with_m5(m5_live_state["available"], m5_live_state["mac_info"])
+
+    def _slot_worker(slot_model: str) -> None:
+        nonlocal next_idx, completed_count, slow_inflight, esc_inflight
+        is_slow = not is_4090_model(slot_model)
+        is_m5_slot = is_m5_model(slot_model)
+        defer = defer_slow and is_slow
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                return
+            slot_cluster = cluster
+            if is_m5_slot and cluster_override is None:
+                with work_lock:
+                    rem_now = len(pending_items) - next_idx
+                if rem_now <= 0 or (tail_cutoff > 0 and rem_now <= tail_cutoff):
+                    return
+                m5_ok, slot_cluster = _check_m5_live()
+                if not m5_ok:
+                    time.sleep(min(1.0, max(0.02, _M5_REPROBE_INTERVAL_S / 4.0)))
+                    continue
+            prior: dict[str, Any] | None = None
+            took_esc = False
+            with work_lock:
+                rem = len(pending_items) - next_idx
+                if not is_slow and escalations and (rem <= 0 or esc_inflight < max_esc_inflight):
+                    idx, item, prior = escalations.pop(0)
+                    esc_inflight += 1
+                    took_esc = True
+                else:
+                    if rem <= 0:
+                        if is_slow or (slow_inflight == 0 and not escalations):
+                            return
+                        idx = -1
+                    elif is_slow and tail_cutoff > 0 and rem <= tail_cutoff:
+                        return
+                    else:
+                        idx, item = pending_items[next_idx]
+                        next_idx += 1
+                        if defer:
+                            slow_inflight += 1
+            if idx < 0:
+                time.sleep(0.5)  # a slow slot may still hand a task to the 4090
+                continue
+            tid = str(item.get("id") or item.get("task_id") or f"task_{idx + 1}")
+            try:
+                res = _run_slot_task(item, tid, slot_model, defer=defer, prior=prior, slot_cluster=slot_cluster)
+            except BaseException:
+                with work_lock:
+                    if defer:
+                        slow_inflight -= 1
+                    if took_esc:
+                        esc_inflight -= 1
+                raise
+            if took_esc:
+                with work_lock:
+                    esc_inflight -= 1
+            if defer:
+                with work_lock:
+                    if res.get("deferred_escalation"):
+                        escalations.append((idx, item, res))
+                    slow_inflight -= 1
+                if res.get("deferred_escalation"):
+                    continue
+            if prior is not None:
+                res = _merge_escalated(prior, res)
+            _record(res)
+
+    def _merge_escalated(first: dict[str, Any], res: dict[str, Any]) -> dict[str, Any]:
+        merged = dict(res)
+        for k in ("calls", "prompt_tokens", "completion_tokens", "infra_errors", "parse_fallbacks"):
+            merged[k] = int(res.get(k) or 0) + int(first.get(k) or 0)
+        merged["elapsed_s"] = round(float(res.get("elapsed_s") or 0) + float(first.get("elapsed_s") or 0), 2)
+        merged["escalated_from"] = first.get("primary_model")
+        return merged
+
+    def _run_slot_task(
+        item: dict[str, Any],
+        tid: str,
+        slot_model: str,
+        *,
+        defer: bool,
+        prior: dict[str, Any] | None,
+        slot_cluster: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return solve_task(
                 task=str(item["task"]),
                 workdir=str(item.get("workdir") or default_workdir or os.getcwd()),
                 preset=preset_name,
@@ -2570,45 +2825,47 @@ def solve_batch(
                 slot_model_override=slot_model if pcfg["engine"] in ("multiagent_pool", "cascade_pool") else None,
                 min_mac_free_pct=min_mac_free_pct,
                 on_progress=on_progress,
-                cluster_override=cluster,
+                cluster_override=slot_cluster if slot_cluster is not None else cluster,
                 cancel_event=cancel_event,
                 tooling_domain=item.get("tooling_domain") or batch_tooling_domain,
                 tool_mode=item.get("tool_mode") or batch_tool_mode,
+                defer_escalation=defer and prior is None,
+                skip_fast=prior is not None,
+                prior_verify=(prior or {}).get("verify"),
             )
-            if checkpoint_file and not res.get("cancelled"):
-                os.makedirs(os.path.dirname(os.path.abspath(checkpoint_file)), exist_ok=True)
-                with ckpt_lock:
-                    with open(checkpoint_file, "a", encoding="utf-8") as f:
-                        f.write(json.dumps(res) + "\n")
-                        f.flush()
-            return res
-        finally:
-            slot_queue.put(slot_model)
 
-    ex = ThreadPoolExecutor(max_workers=concurrency)
-    try:
-        pending = {ex.submit(_run_item, i, item) for i, item in enumerate(tasks)}
-        while pending:
-            if cancel_event is not None and cancel_event.is_set():
-                ex.shutdown(wait=False, cancel_futures=True)
-                break
-            done_futs, pending = wait(pending, timeout=0.2, return_when=FIRST_COMPLETED)
-            for f in done_futs:
-                rec = f.result()
-                if rec.get("resumed_from_checkpoint"):
-                    skipped += 1
-                results.append(rec)
-                with progress_lock:
-                    completed_count += 1
-                    done_now = completed_count
-                _emit_progress(
-                    on_progress,
-                    f"[batch] [{done_now}/{len(tasks)}] {rec.get('task_id')} "
-                    f"{'CANCELLED' if rec.get('cancelled') else ('PASSED' if rec.get('passed') else 'FAILED')} "
-                    f"({rec.get('primary_model')}, {rec.get('elapsed_s', 0)}s)",
-                )
-    finally:
-        ex.shutdown(wait=False, cancel_futures=True)
+    def _record(res: dict[str, Any]) -> None:
+        nonlocal completed_count
+        if checkpoint_file and not res.get("cancelled"):
+            os.makedirs(os.path.dirname(os.path.abspath(checkpoint_file)), exist_ok=True)
+            with ckpt_lock:
+                with open(checkpoint_file, "a", encoding="utf-8") as f:
+                    f.write(json.dumps(res) + "\n")
+                    f.flush()
+        with progress_lock:
+            results.append(res)
+            completed_count += 1
+            done_now = completed_count
+        _emit_progress(
+            on_progress,
+            f"[batch] [{done_now}/{len(tasks)}] {res.get('task_id')} "
+            f"{'CANCELLED' if res.get('cancelled') else ('PASSED' if res.get('passed') else 'FAILED')} "
+            f"({res.get('primary_model')}, {res.get('elapsed_s', 0)}s)",
+        )
+
+    if pending_items:
+        ex = ThreadPoolExecutor(max_workers=len(active_slots))
+        try:
+            futs = {ex.submit(_slot_worker, m) for m in active_slots}
+            while futs:
+                if cancel_event is not None and cancel_event.is_set():
+                    ex.shutdown(wait=False, cancel_futures=True)
+                    break
+                done_futs, futs = wait(futs, timeout=0.2, return_when=FIRST_COMPLETED)
+                for f in done_futs:
+                    f.result()
+        finally:
+            ex.shutdown(wait=False, cancel_futures=True)
 
     # Preserve input order
     order = {str(item.get("id") or item.get("task_id") or f"task_{i + 1}"): i for i, item in enumerate(tasks)}
@@ -2622,6 +2879,9 @@ def solve_batch(
         on_progress,
         f"[batch] complete: {passed_count}/{len(results)} passed in {elapsed_s}s ({agg_tps} tok/s)",
     )
+
+    if m5_live_state["resumed"]:
+        mac_info = dict(m5_live_state["mac_info"], m5_resumed_mid_batch=True)
 
     return {
         "preset": preset_name,

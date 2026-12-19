@@ -1,0 +1,11 @@
+name: loopwatch
+version: 0.1.0
+description: "Stops unattended agent loops: counts tool calls since the last file edit, repeated calls and narration, asks the local decision model (Jev /v1/decision) whether the agent is stuck, then nudges it or stops the run."
+author: "ha-jev-voice-pipeline"
+provides_hooks:
+  - pre_llm_call
+  - subagent_start
+  - pre_tool_call
+  - post_tool_call
+  - transform_tool_result
+  - post_api_request

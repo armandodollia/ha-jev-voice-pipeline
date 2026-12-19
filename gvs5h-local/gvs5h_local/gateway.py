@@ -188,8 +188,96 @@ def safe_max_tokens(
     return max(128, min(cap, avail))
 
 
+_SPLASH_HYSTERESIS_LOCK = threading.Lock()
+_SPLASH_GROWTH_SINCE: float | None = None
+_SPLASH_BLOCK_SEEN: bool = False  # hysteresis only applies after a blocked reading in this process
+_SPLASH_HYSTERESIS_S: float = 60.0
+_SPLASH_START_CLAIM_BYTES: int = 135 * 1024 * 1024  # 135 MiB per new request state claim
+
+
+def reset_splash_hysteresis() -> None:
+    """Reset the Splash memory-governor growth hysteresis timer (primarily for tests)."""
+    global _SPLASH_GROWTH_SINCE, _SPLASH_BLOCK_SEEN
+    with _SPLASH_HYSTERESIS_LOCK:
+        _SPLASH_GROWTH_SINCE = None
+        _SPLASH_BLOCK_SEEN = False
+
+
+def compute_splash_safe_lanes(
+    status_payload: dict[str, Any] | None,
+    *,
+    now_s: float | None = None,
+    hysteresis_s: float = _SPLASH_HYSTERESIS_S,
+    max_lanes: int | None = None,
+) -> tuple[int | None, dict[str, Any]]:
+    """Compute safe M5 Splash concurrency from /status memory_governor with 60s scale-up hysteresis.
+
+    Splash 1.8.1 refuses additional lanes under macOS memory pressure (each new request needs a
+    ~135 MiB state buffer), and `growth_allowed` can flap every 30-90s. In addition, SSD expert
+    streaming thrashes above 1-2 lanes when only ~38% of experts fit in RAM, so `max_lanes`
+    (from `m5_max_lanes` config, defaulting to 1 until a clean width sweep raises it) caps the
+    ceiling regardless of Splash's `maximum_batch_width`.
+    """
+    global _SPLASH_GROWTH_SINCE, _SPLASH_BLOCK_SEEN
+    if not isinstance(status_payload, dict):
+        return None, {}
+    gov = status_payload.get("memory_governor")
+    adm = status_payload.get("admission")
+    budget = (status_payload.get("memory_plan") or {}).get("budget")
+    state = status_payload.get("state")
+    if not isinstance(gov, dict) and not isinstance(budget, dict):
+        return None, {}
+    gov = gov if isinstance(gov, dict) else {}
+    adm = adm if isinstance(adm, dict) else {}
+    budget = budget if isinstance(budget, dict) else {}
+    state = state if isinstance(state, dict) else {}
+
+    growth_allowed = bool(gov.get("growth_allowed", False))
+    waiting_memory = int(adm.get("waiting_memory") or 0)
+    system_pressure = str(gov.get("system_pressure") or "normal").strip().lower()
+    host_headroom = max(0, int(gov.get("host_headroom_bytes") or 0))
+    lane_state = max(0, int(budget.get("lane_state_bytes") or _SPLASH_START_CLAIM_BYTES))
+    max_width = max(1, int(budget.get("maximum_batch_width") or 4))
+    cfg_cap = max(1, int(max_lanes if max_lanes is not None else load_config().get("m5_max_lanes", 1)))
+    eff_max_width = min(max_width, cfg_cap)
+    active_lanes = max(0, int(state.get("active_lanes") or 0))
+
+    now = time.monotonic() if now_s is None else float(now_s)
+    can_grow = growth_allowed and waiting_memory == 0 and system_pressure == "normal"
+
+    with _SPLASH_HYSTERESIS_LOCK:
+        if not can_grow:
+            _SPLASH_GROWTH_SINCE = None
+            _SPLASH_BLOCK_SEEN = True
+            safe_lanes = 1
+            held_s = 0.0
+        else:
+            if _SPLASH_GROWTH_SINCE is None:
+                # A fresh process (e.g. a new batch sizing its pool once) has no flapping history, so a
+                # healthy first reading counts as already held; the 60 s wait starts after a blocked one.
+                _SPLASH_GROWTH_SINCE = now if _SPLASH_BLOCK_SEEN else now - hysteresis_s
+            held_s = max(0.0, now - _SPLASH_GROWTH_SINCE)
+            if held_s < hysteresis_s:
+                safe_lanes = 1
+            else:
+                per_lane = max(1, lane_state + _SPLASH_START_CLAIM_BYTES)
+                safe_lanes = max(1, min(eff_max_width, active_lanes + (host_headroom // per_lane)))
+
+    return safe_lanes, {
+        "splash_growth_allowed": growth_allowed,
+        "splash_waiting_memory": waiting_memory,
+        "splash_system_pressure": system_pressure,
+        "splash_host_headroom_bytes": host_headroom,
+        "splash_active_lanes": active_lanes,
+        "splash_growth_held_s": round(held_s, 1),
+        "splash_safe_lanes": safe_lanes,
+        "splash_max_batch_width": max_width,
+        "m5_max_lanes_cap": cfg_cap,
+    }
+
+
 def check_mac_resources(min_free_pct: int | None = None) -> tuple[bool, dict[str, Any]]:
-    """Return (ok, info) checking macOS memory_pressure before routing work to M5 Pro Splash."""
+    """Return (ok, info) checking macOS memory_pressure and Splash /status governor before routing to M5 Pro."""
     cfg = load_config()
     threshold = int(min_free_pct if min_free_pct is not None else cfg.get("min_mac_free_pct", 15))
     info: dict[str, Any] = {"free_pct": None, "min_free_pct": threshold, "splash_ready": None}
@@ -203,24 +291,39 @@ def check_mac_resources(min_free_pct: int | None = None) -> tuple[bool, dict[str
     except Exception as e:
         info["memory_error"] = str(e)
 
-    # Lightweight local Splash probe if key exists
-    splash_key_path = os.path.expanduser("~/.config/splash/api.key")
-    if os.path.exists(splash_key_path):
+    # Lightweight local Splash probe if key exists (also reads memory_governor for safe lane cap)
+    skey = local_splash_api_key()
+    if skey:
         try:
-            with open(splash_key_path, "r", encoding="utf-8") as f:
-                skey = f.read().strip()
             req = urllib.request.Request(
-                "http://127.0.0.1:8095/status",
+                f"{local_splash_base_url()}/status",
                 headers={"Authorization": f"Bearer {skey}"},
             )
             with urllib.request.urlopen(req, timeout=3) as resp:
                 info["splash_ready"] = (resp.status == 200)
+                if resp.status == 200:
+                    try:
+                        payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+                        _, splash_meta = compute_splash_safe_lanes(payload)
+                        info.update(splash_meta)
+                    except Exception:
+                        pass
         except Exception as e:
             info["splash_ready"] = False
             info["splash_error"] = str(e)[:120]
 
-    free_ok = info["free_pct"] is None or info["free_pct"] >= threshold
     splash_ok = info["splash_ready"] is not False
+    if info["splash_ready"] is True and min_free_pct is None:
+        # macOS memory_pressure "free %" counts reclaimable file cache as used and can dip
+        # below 15% while Splash is healthy; trust Splash's own /status governor and keep
+        # free_pct advisory unless the caller explicitly passed min_free_pct.
+        pressure = str(info.get("splash_system_pressure") or "").lower()
+        waiting_mem = int(info.get("splash_waiting_memory") or 0)
+        info["free_pct_advisory"] = True
+        governor_ok = (pressure != "critical") and (waiting_mem <= 0)
+        return (splash_ok and governor_ok), info
+
+    free_ok = info["free_pct"] is None or info["free_pct"] >= threshold
     return (free_ok and splash_ok), info
 
 
@@ -435,11 +538,12 @@ def parse_cluster_availability(
         }
 
     # --- Apple M5 Pro (Splash) ---
-    m5_state = "available" if mac_ok else (
-        "low_ram"
-        if (mac_info.get("free_pct") is not None and mac_info.get("free_pct") < mac_info.get("min_free_pct", 15))
-        else "offline"
+    m5_low_ram = (
+        str(mac_info.get("splash_system_pressure") or "").lower() == "critical"
+        or int(mac_info.get("splash_waiting_memory") or 0) > 0
+        or (mac_info.get("free_pct") is not None and mac_info.get("free_pct") < mac_info.get("min_free_pct", 15))
     )
+    m5_state = "available" if mac_ok else ("low_ram" if m5_low_ram else "offline")
     m5 = {
         "available": bool(mac_ok),
         "state": m5_state,
@@ -472,12 +576,14 @@ _LOCAL_SPLASH_SWITCH_LOCK = threading.Lock()
 _M5_SPLASH_MODELS = frozenset(
     {"qwen4-m5-pro", "qwen4-m5-pro-1m", "qwen4-m5-pro-512k", "qwen4-m5-pro-swarm", "qwen4-m5-pro-micro"}
 )
+# Splash on the M5 has two profiles: 1m (default, 1 lane x 1M) and 512x2 (2 lanes x 512K, manual only).
+# Every M5 model name uses 1m: a second lane waits on a memory claim and adds no throughput.
 _M5_PROFILE_FOR_MODEL: dict[str, str] = {
-    "qwen4-m5-pro": "256k",
+    "qwen4-m5-pro": "1m",
     "qwen4-m5-pro-1m": "1m",
     "qwen4-m5-pro-512k": "1m",
-    "qwen4-m5-pro-swarm": "swarm",
-    "qwen4-m5-pro-micro": "micro",
+    "qwen4-m5-pro-swarm": "1m",
+    "qwen4-m5-pro-micro": "1m",
 }
 
 
@@ -523,7 +629,7 @@ def _local_splash_reachable() -> bool:
 
 
 def _ensure_local_splash_profile(model: str, timeout: int = 80) -> None:
-    target = _M5_PROFILE_FOR_MODEL.get((model or "").strip(), "256k")
+    target = _M5_PROFILE_FOR_MODEL.get((model or "").strip(), "1m")
     skey = local_splash_api_key()
     if not skey:
         return
@@ -605,16 +711,23 @@ def _apply_reasoning_params(
 ) -> None:
     """Attach reasoning_effort and thinking-budget fields, adapting for Splash 1.8.1 on M5 Pro.
 
-    Splash 1.8.1 aliases Qwen4 'medium' -> 'high' (because Qwen4's chat template only defines
-    low/high/xhigh) and ignores 'reasoning_budget_tokens' (it reads 'thinking_token_budget').
+    Splash 1.8.1 aliases Qwen4 'medium' -> 'high' and 'minimal' -> 'low' (the chat template rejects
+    minimal, so 'minimal' silently enables full low thinking). For M5 Splash:
+    - 'minimal' / 'none' / 'off' -> 'none' (true zero-think) and omit thinking budgets.
+    - 'medium' -> 'low' with 'thinking_token_budget' (Splash ignores 'reasoning_budget_tokens').
     """
     is_m5 = (model or "").strip() in _M5_SPLASH_MODELS
+    m5_zero_think = False
     if reasoning_effort:
         eff = reasoning_effort.strip()
-        if is_m5 and eff.lower() == "medium":
+        eff_low = eff.lower()
+        if is_m5 and eff_low in ("minimal", "none", "off"):
+            eff = "none"
+            m5_zero_think = True
+        elif is_m5 and eff_low == "medium":
             eff = "low"
         body["reasoning_effort"] = eff
-    if reasoning_budget_tokens is not None and int(reasoning_budget_tokens) > 0:
+    if not m5_zero_think and reasoning_budget_tokens is not None and int(reasoning_budget_tokens) > 0:
         rb = int(reasoning_budget_tokens)
         body["reasoning_budget_tokens"] = rb
         if is_m5:

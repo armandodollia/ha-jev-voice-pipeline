@@ -60,7 +60,7 @@ def pack_wave(args) -> None:
     #    (e.g., max 1,100 bytes or ~150 lines, max 4-6 items per cluster)
     #    and split oversized items cleanly at natural boundaries
     # 4. If args.plan: print wave counts and exit without writing files
-    # 5. For each selected cluster (up to args.count, typically 40 on 20-arm cascade-20, 32 on 16-arm cascade-16, or 16 on 8-slot cascade-8):
+    # 5. For each selected cluster (up to args.count, typically 64 on 32-arm cascade-32, 48 on 28-arm cascade-28-32k, or 16 on 8-slot cascade-8):
     #    - Write .local/gvs5h_ctx/<batch>/<id>.md containing:
     #        * copy-paste API boilerplate (exact imports + known gotchas)
     #        * pre-extracted dependencies / resolved symbol names
@@ -77,10 +77,10 @@ Run multi-wave loops as a background daemon (`IsDaemon: true`, output redirected
 
 ```sh
 .local/venv/bin/python -B -u scripts/run_waves.py \
-  --start-wave 1 --max-waves 20 --wave-size 32 \
+  --start-wave 1 --max-waves 20 --wave-size 56 \
   --preset auto --max-iters 3 --commit > .local/waves_daemon.log 2>&1
 ```
-*(Use `--wave-size 40 --preset cascade-20` with `GVS5H_WORKER_TOOLS=0` on compact <=16K JSON batches, `--wave-size 32 --preset cascade-16` for <=32K batches, `--wave-size 16 --preset cascade-8` when task prompts exceed 32K tokens, or `--wave-size 16 --preset 3080-micro` / `3080-swarm` when running standalone on the RTX 3080.)*
+*(Use `--wave-size 64 --preset cascade-32` with `GVS5H_WORKER_TOOLS=0` on compact <=16K JSON batches, `--wave-size 56 --preset cascade-28-32k` for <=32K batches, `--wave-size 16 --preset cascade-8` when task prompts exceed 32K tokens, or `--wave-size 16 --preset 3080-micro` / `3080-swarm` when running standalone on the RTX 3080.)*
 
 Per-wave loop inside `scripts/run_waves.py`:
 
@@ -126,7 +126,7 @@ EOF
 ## 5. Escalating `.local/hard_queue.jsonl` (at most one 4090 swap)
 
 1. Group failure tails:
-   - **Import / API / fixture-guess / omitted-file errors:** Fix the shared harness or packer boilerplate, archive `.local/hard_queue.jsonl` (`cp .local/hard_queue.jsonl .local/hard_queue_pass1.jsonl && : > .local/hard_queue.jsonl`), and let the packer **re-pack those items fresh** on `auto` (`cascade-20` / `cascade-16` / `cascade-8`, 0 swaps) instead of replaying stale manifests.
+   - **Import / API / fixture-guess / omitted-file errors:** Fix the shared harness or packer boilerplate, archive `.local/hard_queue.jsonl` (`cp .local/hard_queue.jsonl .local/hard_queue_pass1.jsonl && : > .local/hard_queue.jsonl`), and let the packer **re-pack those items fresh** on `auto` (`cascade-32` / `cascade-28-32k` / `cascade-8`, 0 swaps) instead of replaying stale manifests.
    - **Genuine hard logic / edge-case failures:** Run ONE pass over `.local/hard_queue.jsonl` using `apex-single` (125B `qwen3.8-flash-next`, `--max-iters 3`, 1 swap total):
      ```sh
      gvs5h-batch .local/hard_queue.jsonl --preset apex-single --max-iters 3 \

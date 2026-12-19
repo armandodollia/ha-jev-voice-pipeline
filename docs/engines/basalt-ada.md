@@ -2,28 +2,36 @@
 
 [README](../../README.md) · [Benchmarks](../BENCHMARKS.md#qwen4-and-swift-on-basalt) · [Splash (Apple Silicon)](splash.md) · [Basalt (Blackwell)](basalt.md) · [Strata](strata.md) · [Strata-HotRod](hotrod.md)
 
-[Basalt](https://github.com/jesdga95/basalt) is Blackwell-only upstream. [Ex3c4Def/basalt_ada](https://github.com/Ex3c4Def/basalt_ada) (branch `fork_4090`) ports it to the RTX 4090 (sm_89) with fallback kernels for what Ada lacks (TMA, clusters, FP4 MMAs). [armandodollia/basalt_ada](https://github.com/armandodollia/basalt_ada) builds on top of `fork_4090` with the December 2026 `v0.5.7` production fixes for Qwen4 1M context, 6-slot parallel batching, tool-call repair, template-aware effort probing, and direct-to-NVMe conversation parking for 256K Swift on 64 GB RAM.
+[Basalt](https://github.com/jesdga95/basalt) is Blackwell-only upstream. [Ex3c4Def/basalt_ada](https://github.com/Ex3c4Def/basalt_ada) (branch `fork_4090`) ports it to the RTX 4090 (sm_89) with fallback kernels for what Ada lacks (TMA, clusters, FP4 MMAs). [armandodollia/basalt_ada](https://github.com/armandodollia/basalt_ada) carries this kit's production build on top of it. Since December 16, 2026 that is **0.7.3** on branch `ada-home` serving **CodeAgent-v3** (an abliterated Qwen4 35B-A3B coding fine-tune) for every Qwen4 name.
 
 | Setting | Value |
 |---|---|
 | GPU | RTX 40 (sm_89). Tested on an RTX 4090 24 GB |
 | OS | Windows (tested here). Linux builds are untested by us |
-| RAM | 64 GB tested (Qwen4 1M, 6x 256K, 8x 32K, 8x 16K, and 256K Swift with direct parking) |
-| Disk | ~31.5 GB for `ThinkingCap-Qwen4-35B-A3B-IQ4_XS-MTP.basalt`, ~85 GB for `Swift-FN-IQ3_S.basalt`, plus 50 GB NVMe cache |
+| RAM | 64 GB tested |
+| Disk | ~60 GB for `CodeAgent-v3-BF16-MTP.basalt`, ~82 GiB for `Swift-FN-IQ3_S.basalt`, plus 50 GB NVMe conversation cache. **Keep the packs on an SSD that stays cool** (see [Pack placement](#pack-placement-ssd-temperature)) |
 | Toolchain | Visual Studio 2022 C++ tools, CUDA 13 toolkit (no-admin redistributable tree works), CMake 3.24+, Ninja, Python 3.10+ with Basalt's `requirements.txt` |
-| Measured Qwen4 (`v0.5.7`) | **246.5 tok/s** decode (7/7 strict), **5/5 cold recall at 1,046,931 tokens**, **306 to 328 tok/s** local 6-slot aggregate, **138 tok/s** at **100% cache hit** on 8x 32K (`qwen4-swarm-32k`) |
-| Measured Swift IQ3_S (256K) | **146 tok/s** decode near empty, **125.4 tok/s** at 256K context (133 / 128 / 125 at 125K / 195K / 244K), ~6.6K tok/s prefill at 57 to 98K, 244K cold in 38 s |
-| API | OpenAI and Anthropic, `bin\basalt.exe serve --config <json>`, host/port from the config's `server` block |
+| Measured CodeAgent-v3 (0.7.3) | **~172 tok/s per stream** at 2 streams, ~107 at 4, ~65 at 8 (~520 aggregate). All experts on the GPU (13.8 GiB), KV capped at ~16.4 GiB. Loads in 16 to 45 s from a cool NVMe |
+| Measured Swift IQ3_S (256K) | **146 tok/s** decode near empty, **125.4 tok/s** at 256K context. Loads in 101 s from a cool NVMe (540 s from a throttling one) |
+| API | OpenAI and Anthropic, `bin\basalt.exe serve --python <release>\.venv\Scripts\python.exe --config <json>`, host/port from the config's `server` block |
 
-## What `armandodollia/basalt_ada` `v0.5.7` Adds
+## Production build: 0.7.3 (`ada-home`)
 
-1. **ThinkingCap Qwen4 35B-A3B at 2x 512K / 1M context (`home`):** default alias serves `ThinkingCap-Qwen4-35B-A3B-IQ4_XS-MTP.basalt` at `1,048,576` tokens (`parallel: 2`, `kv=int8`, `spec=8` MTP, `mtp-window=32768`, `vision=dynamic`, `reasoning-effort=low`, `idle-unload: 1200`). Passed cold 5/5 recall at 1,046,931 prompt tokens (zero cached tokens) and 7/7 strict on the 4-way Basalt A/B suite at 246.3 to 246.5 tok/s decode.
-2. **6-slot 256K, 8-slot 32K, and 8-slot 16K parallel batching (`qwen4-swarm`, `qwen4-swarm-32k`, `qwen4-micro`):** patching `qsa_decode_attn_batch<8, true>` fixed segmented decode attention for Qwen4's GQA group size (`G=8`), unlocking 6 concurrent 256K slots (`306 to 328 tok/s` local aggregate, `2.94 s` / `218.3 tok/s` 6-way over Tailscale), **8 concurrent 32K slots** (`qwen4-swarm-32k`, **138 tok/s** at **100% cache hit**, backing the 16-arm and 20-arm GVS5H pools), and **8 concurrent 16K slots** (`qwen4-micro`), all with `idle-unload: 600`.
-3. **Cyber control vectors (`project`, layers 12 to 29):** enabled by default across `home`, `qwen4-swarm`, `qwen4-swarm-32k`, and `qwen4-micro` (`experimental-speed-projection: true`), with twin `*-uncensored` entries using the full refusal-projection vector via hardlinked pack aliases.
-4. **Qwen4 streaming and non-streaming JSON tool-call repair:** repairs malformed JSON argument payloads in both streaming SSE chunks and non-streaming completions so coding agents (OpenCode, T3 Code, Hermes, `gvs5h-local`) do not drop tool calls mid-turn.
-5. **Template-aware `reasoning_effort` probing:** `serve/models/qwen.py` inspects the loaded chat template to distinguish `high` from `xhigh` on `v0.5.7` (matching upstream `fork_4090` 0.7.0+'s `serve/models/qwen4.py`), instead of silently collapsing both to `xhigh`.
-6. **On-demand 256K `Swift-FN-IQ3_S` switching (`qwen3.8-flash-next`):** multi-model config serves Qwen4 by default, switches to `qwen4-swarm` / `qwen4-swarm-32k` / `qwen4-micro` for parallel batches, and switches to `Swift-FN-IQ3_S` at full **256K context** (**125.4 tok/s**, `idle-unload: 600`, direct NVMe conversation parking) when requested by `gvs5h-auto` or `apex-*` presets.
-7. **Per-model `idle-unload` and thin GPU node mode:** `home` and `home-uncensored` unload after `1200 s` (20 min) idle, and swarm/micro/125B profiles unload after `600 s` (10 min) idle so VRAM returns to rest automatically. When running the RTX 4090 as a thin GPU node behind a Linux control plane, `scripts/status-server.py` exposes `state/status.json` on `:8089/status` while `basalt_home.example.json` binds `0.0.0.0:8081` on LAN.
+1. **One Basalt entry for every CodeAgent-v3 name.** `basalt_home.example.json` has a single `home` entry (`max-running: 22`, up to 1M context per slot from a shared elastic int8 KV, `spec: 8` MTP). The gateway sends `qwen4-35b-a3b`, `-swarm`, `-micro`, `-swarm-32k` and the legacy `-uncensored` names all as Basalt model `home`. Separate aliases for the same pack made Basalt load separate copies and swap between them (80 to 412 s each time).
+2. **`max-running`, not `parallel`.** 0.7.3 refuses `parallel` (`--parallel is not an engine flag`). The `qwen4exp` engine allows up to 64 slots (`kMaxBatchSlots`). 22 was the fastest count in a sweep from 8 to 30 ([slot count sweep](../BENCHMARKS.md#4090-slot-count-sweep)). Above that, total decode drops, mostly because the MTP verify window holds 256 rows (`kVerifyMaxT`) and each slot uses up to 9 rows with `spec: 8`, so past ~28 active slots a step splits into two verify passes.
+3. **Experts stay on the GPU at every slot count tried (8 to 30).** 0.7.3 caps the elastic KV at ~16.4 GiB and keeps all experts in VRAM (`loaded 14.7GiB cuda0=13.8GiB ram=0.9GiB`). The older `v0.5.7`-based build with `parallel: 8` at 1M context planned KV for 96.9 GiB and pushed 9.4 GiB of experts to RAM, which cut decode to 25 to 70 tok/s per stream. If you run the older build, keep `parallel` at 2 for 1M context.
+4. **BF16 attention K/V is served natively.** The CodeAgent-v3 GSQ-RCO pack keeps `attn_k`/`attn_v` at BF16. 0.7.3 reads them through its BF16 GEMV in decode and the BF16 product in prefill, so the older build's BF16 K/V patch is not needed.
+5. **Tool-call booleans come back as JSON booleans** (`"on": false`). The older build returned `"False"` strings.
+6. **Thinking-loop guard for repeated phrases** (commit `7997f6d11`). 0.7.3 only ended a thinking loop when one token repeated. The guard from the older build also ends a phrase of 2 to 32 tokens repeating back to back.
+7. **Reasoning effort:** the Qwen4 template knows `xhigh`, `high` and `low` (`off` disables thinking). The server default stays `low`; clients and the gateway send the level per request ([README > Reasoning effort by task](../../README.md#reasoning-effort-by-task)).
+
+The `v0.5.7`-era work (1M recall, 6-slot `G=8` batching fix, tool-call repair, direct NVMe parking for 256K Swift) is described in [Earlier Basalt Ada builds](../BENCHMARKS.md#earlier-basalt-ada-builds-on-the-4090) and still applies to Swift.
+
+## Pack placement (SSD temperature)
+
+Basalt reads n-gram (PLE) rows from the pack with direct I/O on every decode window, and the GPU waits on those reads at layer 1. On the test desktop the system SSD (an SPCC M.2) sits next to the 4090, heats past its 75 C first throttle stage under load, and then stalls random 4K reads for ~100 ms (p50 98 ms, p99 298 ms at QD16, 196 reads/s). Decode fell from ~170 to 30 to 60 tok/s per stream 15 to 35 minutes into steady load and stayed there until the model was reloaded. The GPU showed 96 to 99% util at only 127 to 149 W, because it was spin-waiting on the host. A profile showed every stage unchanged except the layer-1 wait (1.2 ms healthy, 18 to 66 ms throttled).
+
+Moving the packs to a second NVMe that stays cooler fixed it: 15 minutes and 141 requests at 4 streams with no decay (lowest 85 tok/s per stream), and a later 2-hour run at 8 to 11 streams held ~57 tok/s per stream. Loads also got faster (v3 16 s vs 582 s, Swift 101 s vs 540 s). If decode slows down over time with high GPU util and low power, check the drive temperature before blaming the engine.
 
 ## 1. Get the Fork
 
@@ -33,7 +41,7 @@ cd basalt_ada
 git apply <kit>\basalt\patches\0001-any-model-name.patch   # optional: any model name reaches the default alias
 ```
 
-Check [armandodollia/basalt_ada](https://github.com/armandodollia/basalt_ada#basalt-ada-fork-and-home-assistant) for the current production branch and release tag (`v0.5.7`). The earlier single-commit direct-parking branch is [`conv-cache-disk-direct`](https://github.com/armandodollia/basalt_ada/tree/conv-cache-disk-direct).
+The production branch is `ada-home` (0.7.3 plus this kit's ports). Build it into its own release folder (for example `releases\qwen4-073`) with that folder's `.venv`, and keep the previous release folder untouched as the rollback. The older `v0.5.7`-based BF16 K/V build is branch `releases/qwen4-bf16-kv`. The earlier single-commit direct-parking branch is [`conv-cache-disk-direct`](https://github.com/armandodollia/basalt_ada/tree/conv-cache-disk-direct).
 
 ## 2. Build for sm_89
 
@@ -43,11 +51,11 @@ When building for both Qwen4 and Swift Flash-Next, make sure your `-DBASALT_MODE
 
 ## 3. Models
 
-### Default: ThinkingCap Qwen4 35B-A3B (`IQ4_XS-MTP`)
+### Default: CodeAgent-v3 (Qwen4 35B-A3B, `IQ3_XXS` GSQ-RCO, BF16 attention K/V)
 
-Convert the GGUF + mmproj into a `.basalt` pack with MTP weights enabled (`ThinkingCap-Qwen4-35B-A3B-IQ4_XS-MTP.basalt`, 31.5 GiB on disk). Keep stock `UD-Q4_K_XL-MTP.basalt` (35.5 GiB) around as a rollback option.
+Private-AI-US `Qwen4-35B-A3B-Abliterated-CodeAgent-v3-GSQ-RCO` (`IQ3_XXS`). It is already abliterated, so no control vector is needed. Convert the GGUF + mmproj into a `.basalt` pack with MTP weights (`CodeAgent-v3-BF16-MTP.basalt`, ~60 GB) and keep its `attn_k`/`attn_v` at BF16 (`--compat-bf16`). IQ3_XXS is the only quant of this fine-tune, and ISTA's GSQ-RCO IQ3_XXS scores 100.2% of BF16, so a bigger quant would not buy accuracy and would not fit.
 
-For the 6-slot `qwen4-swarm` alias, point `basalt_home.json` at a separate pack path (or hardlink/copy such as `ThinkingCap-Qwen4-35B-A3B-IQ4_XS-MTP-swarm.basalt`) configured with `"max-context": 262144` and `"parallel": 6`.
+It replaced ThinkingCap and Swift 1.5 as the apex coding model after an isolated bench ([Benchmarks > CodeAgent-v3 on Basalt 0.7.3](../BENCHMARKS.md#codeagent-v3-on-basalt-073-december-2026)). Every Qwen4 alias points at this one pack through the single `home` entry.
 
 ### On-demand: Swift 1.5 Flash-Next (`IQ3_S`)
 
@@ -61,9 +69,9 @@ IQ3_S has about 40% less error than IQ3_XXS (KLD 0.145 vs 0.240, from the model 
 
 ## 4. Basalt Config
 
-Start from [`basalt/basalt_home.example.json`](../../basalt/basalt_home.example.json) for the full 7-model RTX 4090 profile (`home` 2x 512K/1M, `home-uncensored`, `qwen4-swarm` 6x 256K, `qwen4-swarm-32k` 8x 32K, `qwen4-micro` 8x 16K, `qwen3.8-flash-next` 256K, and `qwen3.8-flash-next-uncensored` 256K, with cyber cvec `project:12-29` and per-model `idle-unload` timers of `1200 s` / `600 s`), or [`basalt/qwen4-swift.example.json`](../../basalt/qwen4-swift.example.json) for a minimal 2-model setup.
+Start from [`basalt/basalt_home.example.json`](../../basalt/basalt_home.example.json), the production 0.7.3 profile: one CodeAgent-v3 `home` entry (`max-running: 22`, up to 1M per slot, `idle-unload: 1200`) plus the two on-demand Swift entries (`qwen3.8-flash-next`, `qwen3.8-flash-next-uncensored`, 256K, `idle-unload: 600`). [`basalt/qwen4-swift.example.json`](../../basalt/qwen4-swift.example.json) is a minimal 2-model setup.
 
-Core 3-alias serving layout (`server.port` must match `cluster.localPorts.llm`, 8081 on an orchestrator):
+The layout below is the older `v0.5.7` multi-alias form, kept for that build (`parallel` instead of `max-running`). `server.port` must match `cluster.localPorts.llm`, 8081 on an orchestrator:
 
 ```json
 {
@@ -130,10 +138,10 @@ In `config.json`:
 "strata": {
   "engine": "basalt",
   "basalt": {
-    "root": "C:\\Users\\<you>\\llm\\basalt_ada",
+    "root": "C:\\Users\\<you>\\llm\\basalt_ada\\releases\\qwen4-073",
     "config": "C:\\Users\\<you>\\llm\\basalt-models\\basalt_home.json",
     "exe": "",
-    "args": [],
+    "args": ["--python", "C:\\Users\\<you>\\llm\\basalt_ada\\releases\\qwen4-073\\.venv\\Scripts\\python.exe"],
     "cudaPath": "C:\\Users\\<you>\\llm\\cuda-redist\\cuda-13.x",
     "venvScripts": "C:\\Users\\<you>\\llm\\basalt_venv\\Scripts",
     "anyModelName": true
@@ -143,7 +151,8 @@ In `config.json`:
 
 - Put `llm._exampleStrataTier` first in `llm.tiers`. Its `processMatch` already recognizes Basalt's processes, so the supervisor counts Basalt's VRAM as its own instead of treating it like a game.
 - Re-run `install.ps1` to register the `HomeLLM Strata` task for your user.
-- **Gateway aliases:** `config.example.json` wires `qwen4-35b-a3b` -> `home`, `qwen4-35b-a3b-swarm` -> `qwen4-swarm`, `qwen3.8-flash-next` -> `qwen3.8-flash-next`, and `qwen4-cleanup` -> `home` (`effort: "low"`, `minMaxTokens: 512`).
+- **Gateway aliases:** every Qwen4 name (`qwen4-35b-a3b`, `-swarm`, `-micro`, `-swarm-32k`, the legacy `-uncensored` names, `qwen4-cleanup` with `effort: "low"`) goes to Basalt model `home`. `qwen3.8-flash-next` goes to Swift and is only picked by `gvs5h-auto` when the prompt names Swift or 125B.
+- **Switching builds:** stop Basalt (supervisor override `none`), swap `strata-serve`'s release folder and the config's `max-running` / `parallel` key together (each build refuses the other's), then release the override.
 - **Switching back to Strata:** set `strata.engine` to `"strata"` and run `.\status.ps1 -Mode none` followed by `.\status.ps1 -Mode auto`. Both installs stay intact.
 
 ## 6. 256K Swift Context on 64 GB RAM (Direct NVMe Parking)
@@ -162,7 +171,9 @@ A game or Apollo/Sunshine stream start unloads Basalt automatically (tested: Bas
 
 ## Caveats
 
+- Keep the packs off a drive that throttles near the GPU ([Pack placement](#pack-placement-ssd-temperature)).
+- On the 6-seed codebench, 0.7.3 at `high` scored 80/108 against 89/108 for the older build (paired p=0.11), while `xhigh` scored 87/108. Logit agreement between the builds is 98% top-1 (KL 0.011), the same size as the older build's own spec 0 vs spec 8 difference, so no numerical cause was found.
 - A fork of a fork: upstream merges can break Ada fallbacks. Rebuild and re-test after `git pull`, and re-apply `0001-any-model-name.patch` if you use it.
 - Basalt's Windows notes apply: a display-attached GPU can hit Windows TDR timeout (raise `TdrDelay`), and large pages require the "Lock pages in memory" user right.
-- No `/v1/decision`: keep Jev decisions on the RTX 3080 worker ([README > Jev decisions on a worker](../../README.md#jev-decisions-on-a-worker)).
+- No `/v1/decision`: keep Jev decisions on the PS5 or a worker ([README > Jev decisions on PS5 or a worker](../../README.md#jev-decisions-on-ps5-or-a-worker)).
 - At 256K Swift on 64 GB RAM, free RAM sits around 5.9 to 6.9 GB. Keep other heavy RAM workloads off the desktop while Swift is loaded.

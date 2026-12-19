@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from .gateway import fetch_cluster_availability, gateway_decision
+from .presets import load_config
 from .tooling import TOOLING_DOMAINS
 
 WORK_TYPES = ("quick_chat", "research", "single_code", "hard_reasoning", "bulk_batch")
@@ -25,11 +26,54 @@ _FORCE_BATCH_RE = re.compile(
 )
 _SWARM_EXPLORE_RE = re.compile(r"\bswarm[_ ]explore\b", re.IGNORECASE)
 
+# Apex = CodeAgent-v3 (BF16 attn) at full context on the 4090: it beat Swift 1.5 125B on the 2026-12-15
+# coding/tool benchmarks at ~10x the speed. Swift stays available only when the user asks for it by name.
+APEX_MODEL = "qwen4-35b-a3b"
+SWIFT_MODEL = "qwen3.8-flash-next"
+_FORCE_SWIFT_RE = re.compile(r"\b(?:use\s+125b|125b|swift\s*1\.5|qwen3\.8[- ]flash[- ]next)\b", re.IGNORECASE)
+
 # Per-slot input char thresholds leaving comfortable headroom for thinking + output tokens:
-# - 16K micro tier (GVS5H_WORKER_TOOLS=0): <= 20K chars (~5K prompt tok + up to ~11K thinking/output)
-# - 32K swarm tier: <= 56K chars (~14K prompt tok + up to ~18K thinking/output)
+# - 16K micro tier (GVS5H_WORKER_TOOLS=0): <= 20K chars (22x 4090 + 1x M5 + 8x 3080 micro; Basalt max-running=22)
+# - 32K swarm tier: <= 56K chars (22x 4090 + 1x M5 + 4x 3080 32K)
 MICRO_16K_PROMPT_CHARS = 20000
 SWARM_32K_PROMPT_CHARS = 56000
+
+
+AUTO_BATCH_DEFAULTS: dict[str, Any] = {
+    "compact_chars": MICRO_16K_PROMPT_CHARS,
+    "mid_chars": SWARM_32K_PROMPT_CHARS,
+    "compact_verified": "cascade-fast-22",
+    "compact": "cascade-32",
+    "mid": "cascade-28-32k",
+    "large": "cascade-8",
+}
+
+
+def auto_batch_table() -> dict[str, Any]:
+    """Auto batch routing table: presets.json "auto_batch" over AUTO_BATCH_DEFAULTS.
+
+    A preset name the loaded presets don't define falls back to the default name.
+    """
+    table = dict(AUTO_BATCH_DEFAULTS)
+    try:
+        cfg = load_config()
+    except Exception:
+        return table
+    raw = cfg.get("auto_batch")
+    presets = cfg.get("presets") or {}
+    if isinstance(raw, dict):
+        for k, default in AUTO_BATCH_DEFAULTS.items():
+            v = raw.get(k)
+            if v is None:
+                continue
+            if isinstance(default, int):
+                try:
+                    table[k] = int(v)
+                except (TypeError, ValueError):
+                    pass
+            elif isinstance(v, str) and v.strip() and (not presets or v.strip() in presets):
+                table[k] = v.strip()
+    return table
 
 
 def _worker_tools_off_env() -> bool:
@@ -119,7 +163,7 @@ def tier_for_4090_model(model: str | None) -> str | None:
 
 def model_for_4090_tier(tier: str | None) -> str:
     if tier == "apex":
-        return "qwen3.8-flash-next"
+        return APEX_MODEL
     if tier == "swarm":
         return "qwen4-35b-a3b-swarm"
     return "qwen4-35b-a3b"
@@ -273,6 +317,7 @@ def classify_work_ps5(
         "needs_manager": needs_manager,
         "tooling_domain": tooling_domain,
         "tool_mode": tool_mode,
+        "wants_swift": bool(_FORCE_SWIFT_RE.search(clean)),
         "elapsed_s": meta.get("elapsed_s"),
         "source": source,
     }
@@ -312,30 +357,30 @@ def _offload_route(
         orch = "qwen4-m5-pro-1m"
         solve_preset = "mbp-1m"
         batch_preset = "mbp-1m"
-        pool_desc = "1x M5 Pro full-ctx + vision"
+        pool_desc = "1x M5 Pro full-ctx"
     elif has_m5 and has_3080:
         orch = "qwen4-m5-pro"
         solve_preset = "daily-race" if not classification.get("needs_manager") and prompt_chars <= 115000 else "daily-split"
         if mode == "auto" and wt == "bulk_batch" and worker_tools_off and prompt_chars <= MICRO_16K_PROMPT_CHARS:
             batch_preset = "cascade-20"
-            pool_desc = "4x M5 Pro 32K + 8x 3080 16K"
+            pool_desc = "1x M5 Pro + 8x 3080 16K"
         elif mode == "auto" and wt == "bulk_batch" and prompt_chars <= SWARM_32K_PROMPT_CHARS:
             batch_preset = "cascade-16"
-            pool_desc = "4x M5 Pro 32K + 4x 3080 32K"
+            pool_desc = "1x M5 Pro + 4x 3080 32K"
         else:
             batch_preset = "daily"
-            pool_desc = "2x M5 Pro + 2x 3080 64K"
+            pool_desc = "1x M5 Pro + 2x 3080 64K"
     elif has_m5:
         if mode == "auto" and wt == "bulk_batch" and prompt_chars <= SWARM_32K_PROMPT_CHARS:
             orch = "qwen4-m5-pro-swarm"
             solve_preset = "mbp-swarm"
             batch_preset = "mbp-swarm"
-            pool_desc = "4x M5 Pro 32K"
+            pool_desc = "1x M5 Pro"
         else:
             orch = "qwen4-m5-pro"
             solve_preset = "mbp-only"
             batch_preset = "mbp-only"
-            pool_desc = "2x M5 Pro"
+            pool_desc = "1x M5 Pro"
     elif has_3080:
         if mode == "auto" and wt == "bulk_batch" and worker_tools_off and prompt_chars <= MICRO_16K_PROMPT_CHARS:
             orch = "qwen4-3080-micro"
@@ -393,6 +438,7 @@ def resolve_session_route(
     sticky_4090_tier: str | None = None,
     has_verify_cmd: bool = False,
     prompt_chars: int = 0,
+    typical_prompt_chars: int | None = None,
     task_count: int = 1,
     worker_tools_off: bool | None = None,
     needs_vision: bool = False,
@@ -445,7 +491,7 @@ def resolve_session_route(
         batch_preset = "daily"
         active_workers = ["1x 4090 home"]
         if has_m5:
-            active_workers.append("2x M5")
+            active_workers.append("1x M5")
         if has_3080:
             active_workers.append("2x 3080 64K")
         el = classification.get("elapsed_s")
@@ -505,10 +551,13 @@ def resolve_session_route(
         chosen_tier = sticky_4090_tier
 
     orch = model_for_4090_tier(chosen_tier)
+    wants_swift = chosen_tier == "apex" and bool(classification.get("wants_swift"))
+    if wants_swift:
+        orch = SWIFT_MODEL
 
     # Pick concrete solve_preset + batch_preset
     if chosen_tier == "apex":
-        solve_preset = "apex-cascade"
+        solve_preset = "apex-swift" if wants_swift else "apex-cascade"
     elif chosen_tier == "swarm":
         solve_preset = "swarm-parallel"
     else:
@@ -519,21 +568,28 @@ def resolve_session_route(
         else:
             solve_preset = "home-split"
 
-    # Batch preset in Auto mode (3-tier context autoscaling):
-    # - <= 16K compact single-shot batches (GVS5H_WORKER_TOOLS=0, <= 20K prompt chars): cascade-20 (20 arms: 8x 4090 32K + 4x M5 32K + 8x 3080 16K)
-    # - <= 32K batches (<= 56K prompt chars): cascade-16 (16 arms: 8x 4090 32K + 4x M5 32K + 4x 3080 32K)
-    # - > 32K batches (up to 256K): cascade-8 (8 arms: 6x 4090 256K + 2x M5 256K)
-    # Note: solver._effective_pool automatically strips unavailable 3080/M5 slots, so cascade-20/cascade-16
-    # still maximize 4090 (8x) + M5 (4x) even when the 3080 is gaming!
-    if tools_off and prompt_chars <= MICRO_16K_PROMPT_CHARS:
-        batch_preset = "cascade-20"
-    elif prompt_chars <= SWARM_32K_PROMPT_CHARS:
-        batch_preset = "cascade-16"
+    # Batch preset in Auto mode (aligned to Basalt 0.7.3 max-running=22 + Splash m5_max_lanes=1 + 3080 stock):
+    # - Verified compact single-shot batches (GVS5H_WORKER_TOOLS=0, has_verify_cmd, <= 20K chars):
+    #     cascade-fast-22 (31 arms: 22x 4090 32K + 1x M5 + 8x 3080 micro, minimal, gate=null, heavy_single_first)
+    # - Unverified <= 16K compact batches (GVS5H_WORKER_TOOLS=0, <= 20K chars):
+    #     cascade-32 (31 arms: 22x 4090 32K + 1x M5 + 8x 3080 micro, medium, gate=jev-decision)
+    # - <= 32K batches (<= 56K chars or tools on):
+    #     cascade-28-32k (27 arms: 22x 4090 32K + 1x M5 + 4x 3080 32K)
+    # - > 32K batches (up to 256K): cascade-8 (7 arms: 6x 4090 256K + 1x M5)
+    # Note: solver._effective_pool automatically strips unavailable 3080/M5 slots and caps M5 via Splash governor.
+    # The table lives in presets.json ("auto_batch"), which clients fetch from the control plane,
+    # so slot counts and preset names change in one place. These are the defaults.
+    ab = auto_batch_table()
+    if tools_off and prompt_chars <= ab["compact_chars"]:
+        batch_preset = ab["compact_verified"] if has_verify_cmd else ab["compact"]
+    elif prompt_chars <= ab["mid_chars"]:
+        batch_preset = ab["mid"]
     else:
-        batch_preset = "cascade-8"
+        batch_preset = ab["large"]
 
     pool_note = {
-        "apex-cascade": "4090 125B + M5 + 3080",
+        "apex-cascade": "4090 v3 1M + M5 + 3080",
+        "apex-swift": "4090 Swift 125B + M5 + 3080",
         "swarm-parallel": "4090 6x swarm + 3080",
         "home-race": "2x 4090 home + M5 + 3080 race",
         "home-split": "4090 512K split + M5 + 3080",
@@ -634,15 +690,17 @@ def resolve_batch_preset(
         return norm, None
     eff_cluster = cluster if cluster is not None else fetch_cluster_availability()
     items = list(tasks or [])
-    max_chars = 0
+    item_chars: list[int] = []
     sample_parts: list[str] = []
     for it in items:
         est = _estimate_item_prompt_chars(it, default_workdir=default_workdir)
-        if est > max_chars:
-            max_chars = est
+        item_chars.append(est)
         txt = str(it.get("task") or "")
         if len(sample_parts) < 3:
             sample_parts.append(txt[:500])
+    max_chars = max(item_chars) if item_chars else 0
+    typical_chars = sorted(item_chars)[len(item_chars) // 2] if item_chars else 0
+    all_verified = bool(items) and all(bool(it.get("verify_cmd")) for it in items)
     cls = {
         "work_type": "bulk_batch" if len(items) >= 2 else "single_code",
         "needs_125b": False,
@@ -657,7 +715,7 @@ def resolve_batch_preset(
         cls_ps5 = classify_work_ps5(
             sample_blob,
             task_count=max(1, len(items)),
-            has_verify_cmd=any(bool(it.get("verify_cmd")) for it in items),
+            has_verify_cmd=all_verified,
             prompt_chars=max_chars,
         )
         cls.update(cls_ps5)
@@ -667,8 +725,9 @@ def resolve_batch_preset(
         norm,
         cls,
         eff_cluster,
-        has_verify_cmd=any(bool(it.get("verify_cmd")) for it in items),
+        has_verify_cmd=all_verified,
         prompt_chars=max_chars,
+        typical_prompt_chars=typical_chars,
         task_count=max(1, len(items)),
         worker_tools_off=worker_tools_off,
     )

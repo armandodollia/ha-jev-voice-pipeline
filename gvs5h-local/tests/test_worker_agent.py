@@ -315,7 +315,7 @@ class TestWorkerSandboxAndTools(unittest.TestCase):
         self.assertEqual(router.resolve_worker_tool_mode("none", model="qwen4-m5-pro-swarm", env_override="python"), "python")
         self.assertEqual(router.resolve_worker_tool_mode("python", model="qwen4-35b-a3b-swarm-32k", env_override="0"), "off")
 
-        # PS5 tool_mode='none' automatically unlocks cascade-20 for <=20K compact batches without GVS5H_WORKER_TOOLS=0
+        # PS5 tool_mode='none' automatically unlocks cascade-28 for <=20K compact batches without GVS5H_WORKER_TOOLS=0
         fake_cluster = {
             "rtx4090": {"available": True, "state": "available", "active_model": "qwen4-35b-a3b-swarm-32k"},
             "rtx3080": {"available": True, "state": "available", "active_model": "qwen4-3080-micro"},
@@ -330,7 +330,7 @@ class TestWorkerSandboxAndTools(unittest.TestCase):
                 prompt_chars=9000,
                 task_count=20,
             )
-            self.assertEqual(r_none["batch_preset"], "cascade-20")
+            self.assertEqual(r_none["batch_preset"], "cascade-32")
             self.assertEqual(r_none["tool_mode"], "none")
 
             r_py = router.resolve_session_route(
@@ -340,7 +340,7 @@ class TestWorkerSandboxAndTools(unittest.TestCase):
                 prompt_chars=9000,
                 task_count=20,
             )
-            self.assertEqual(r_py["batch_preset"], "cascade-16")
+            self.assertEqual(r_py["batch_preset"], "cascade-28-32k")
             self.assertEqual(r_py["tool_mode"], "python")
 
         # Read-only python sandbox blocks writes/edits
@@ -384,6 +384,82 @@ class TestWorkerSandboxAndTools(unittest.TestCase):
         gateway._apply_reasoning_params(b_m5_micro, "qwen4-m5-pro-micro", "medium", 4096)
         self.assertEqual(b_m5_micro["reasoning_effort"], "low")
         self.assertEqual(b_m5_micro["thinking_token_budget"], 4096)
+
+        # M5 Pro Splash 1.8.1: minimal/none/off -> none (true zero-think, omit thinking budgets)
+        for eff in ("minimal", "none", "off"):
+            b_zero: dict = {}
+            gateway._apply_reasoning_params(b_zero, "qwen4-m5-pro-micro", eff, 2048)
+            self.assertEqual(b_zero["reasoning_effort"], "none")
+            self.assertNotIn("reasoning_budget_tokens", b_zero)
+            self.assertNotIn("thinking_token_budget", b_zero)
+
+        # Non-M5 minimal keeps reasoning_effort=minimal + budget
+        b_4090_min: dict = {}
+        gateway._apply_reasoning_params(b_4090_min, "qwen4-35b-a3b-swarm-32k", "minimal", 2048)
+        self.assertEqual(b_4090_min["reasoning_effort"], "minimal")
+        self.assertEqual(b_4090_min["reasoning_budget_tokens"], 2048)
+        self.assertNotIn("thinking_token_budget", b_4090_min)
+
+    def test_m5_splash_memory_governor_hysteresis_lane_cap(self) -> None:
+        from gvs5h_local import gateway
+
+        gateway.reset_splash_hysteresis()
+        lane_b = 141950976  # ~135.4 MiB
+        per_lane = lane_b + 135 * 1024 * 1024  # ~270.4 MiB
+
+        def _status(growth: bool, waiting: int, pressure: str, headroom: int, max_w: int = 5, active: int = 0) -> dict:
+            return {
+                "memory_governor": {
+                    "growth_allowed": growth,
+                    "system_pressure": pressure,
+                    "host_headroom_bytes": headroom,
+                },
+                "admission": {"waiting_memory": waiting},
+                "memory_plan": {"budget": {"lane_state_bytes": lane_b, "maximum_batch_width": max_w}},
+                "state": {"active_lanes": active},
+            }
+
+        # Under warning pressure or growth_allowed=False -> immediate cap to 1 lane
+        lanes, meta = gateway.compute_splash_safe_lanes(_status(False, 1, "warning", per_lane * 4), now_s=100.0)
+        self.assertEqual(lanes, 1)
+        self.assertEqual(meta["splash_safe_lanes"], 1)
+
+        # First healthy reading starts 60s hysteresis timer -> still 1 lane
+        lanes, meta = gateway.compute_splash_safe_lanes(_status(True, 0, "normal", per_lane * 3), now_s=110.0)
+        self.assertEqual(lanes, 1)
+        self.assertEqual(meta["splash_growth_held_s"], 0.0)
+
+        # 30s later -> still 1 lane (prevents flapping)
+        lanes, meta = gateway.compute_splash_safe_lanes(_status(True, 0, "normal", per_lane * 3), now_s=140.0)
+        self.assertEqual(lanes, 1)
+
+        # >=60s continuous healthy headroom -> scales to active_lanes + headroom // per_lane, clamped to max_lanes
+        lanes, meta = gateway.compute_splash_safe_lanes(
+            _status(True, 0, "normal", per_lane * 3 + 1024), now_s=171.0, max_lanes=5
+        )
+        self.assertEqual(lanes, 3)
+        # 3 active lanes + ~1 lane of remaining headroom -> stays at 4 instead of oscillating down to 1
+        lanes_active, _ = gateway.compute_splash_safe_lanes(
+            _status(True, 0, "normal", per_lane + 1024, active=3), now_s=175.0, max_lanes=5
+        )
+        self.assertEqual(lanes_active, 4)
+        lanes_max, _ = gateway.compute_splash_safe_lanes(
+            _status(True, 0, "normal", per_lane * 9, max_w=5), now_s=180.0, max_lanes=5
+        )
+        self.assertEqual(lanes_max, 5)
+        # The config cap (m5_max_lanes) holds the M5 at its lane cap even with large headroom
+        lanes_capped, meta_cap = gateway.compute_splash_safe_lanes(
+            _status(True, 0, "normal", per_lane * 9, max_w=5), now_s=185.0, max_lanes=2
+        )
+        self.assertEqual(lanes_capped, 2)
+        self.assertEqual(meta_cap["m5_max_lanes_cap"], 2)
+
+        # Any waiting_memory > 0 immediately drops back to 1 and resets hysteresis timer
+        lanes, _ = gateway.compute_splash_safe_lanes(_status(True, 1, "normal", per_lane * 4), now_s=190.0, max_lanes=5)
+        self.assertEqual(lanes, 1)
+        lanes, _ = gateway.compute_splash_safe_lanes(_status(True, 0, "normal", per_lane * 4), now_s=200.0, max_lanes=5)
+        self.assertEqual(lanes, 1)
+        gateway.reset_splash_hysteresis()
 
     def test_offline_direct_splash_and_mbp_1m_vision_routing(self) -> None:
         from gvs5h_local import acp_bridge, gateway, router
@@ -475,6 +551,60 @@ class TestWorkerSandboxAndTools(unittest.TestCase):
         self.assertEqual(b_4090["reasoning_effort"], "medium")
         self.assertEqual(b_4090["reasoning_budget_tokens"], 8192)
         self.assertNotIn("thinking_token_budget", b_4090)
+
+    def test_check_mac_resources_uses_splash_governor_with_advisory_free_pct(self) -> None:
+        from gvs5h_local import gateway
+
+        class _Resp:
+            def __init__(self, payload: dict) -> None:
+                self.status = 200
+                self._raw = json.dumps(payload).encode("utf-8")
+
+            def read(self) -> bytes:
+                return self._raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def _probe(pressure: str, waiting_mem: int, free_pct: int, explicit_min: int | None = None):
+            payload = {
+                "memory_governor": {"growth_allowed": False, "system_pressure": pressure, "host_headroom_bytes": 0},
+                "admission": {"waiting_memory": waiting_mem},
+                "memory_plan": {"budget": {"lane_state_bytes": 141950976, "maximum_batch_width": 1}},
+                "state": {"active_lanes": 0},
+            }
+            with mock.patch.object(gateway.sys, "platform", "darwin"), \
+                 mock.patch.object(gateway.subprocess, "check_output", return_value=f"System-wide memory free percentage: {free_pct}%\n"), \
+                 mock.patch.object(gateway, "local_splash_api_key", return_value="k"), \
+                 mock.patch.object(gateway.urllib.request, "urlopen", return_value=_Resp(payload)):
+                return gateway.check_mac_resources(explicit_min)
+
+        # Low macOS free_pct (13%) is advisory when Splash governor is healthy (normal/warning, waiting_memory=0)
+        ok, info = _probe("normal", 0, 13)
+        self.assertTrue(ok, info)
+        self.assertTrue(info.get("free_pct_advisory"))
+        self.assertEqual(info.get("free_pct"), 13)
+
+        ok_warn, _ = _probe("warning", 0, 13)
+        self.assertTrue(ok_warn)
+
+        # Splash critical pressure or waiting_memory > 0 blocks M5 and maps to low_ram
+        ok_crit, info_crit = _probe("critical", 0, 60)
+        self.assertFalse(ok_crit)
+        cl_crit = gateway.parse_cluster_availability(None, ok_crit, info_crit)
+        self.assertEqual(cl_crit["m5_pro"]["state"], "low_ram")
+
+        ok_wait, info_wait = _probe("normal", 1, 60)
+        self.assertFalse(ok_wait)
+        cl_wait = gateway.parse_cluster_availability(None, ok_wait, info_wait)
+        self.assertEqual(cl_wait["m5_pro"]["state"], "low_ram")
+
+        # Explicit caller min_free_pct still enforces the threshold
+        ok_exp, _ = _probe("normal", 0, 13, explicit_min=15)
+        self.assertFalse(ok_exp)
 
 
 if __name__ == "__main__":
