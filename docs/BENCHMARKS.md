@@ -1,6 +1,6 @@
 # Benchmarks
 
-[README](../README.md) · [basalt_ada](engines/basalt-ada.md) · [Splash (Apple Silicon)](engines/splash.md) · [Basalt (Blackwell)](engines/basalt.md) · [Strata](engines/strata.md) · [Strata-HotRod](engines/hotrod.md)
+[README](../README.md) · [Swarm & cluster benchmarks](SWARM_BENCHMARKS.md) · [basalt_ada](engines/basalt-ada.md) · [Splash (Apple Silicon)](engines/splash.md) · [Basalt (Blackwell)](engines/basalt.md) · [Strata](engines/strata.md) · [Strata-HotRod](engines/hotrod.md)
 
 Recorded runs for this voice pipeline and its local model stack. Voice accuracy counts expected fields and confidence gates. "Action on fallback" counts a selected device action on an input labeled `other`. Replays sent scoring requests and did not actuate devices. Each table lists its own case count because the suites grew over time.
 
