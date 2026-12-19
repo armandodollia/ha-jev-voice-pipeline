@@ -38,39 +38,108 @@
   },
   "role_budgets": {
     "primary_plan": {
-      "low": [4096, 6144],
-      "medium": [6144, 8192],
-      "high": [8192, 12288],
-      "xhigh": [10240, 16384]
+      "low": [
+        4096,
+        6144
+      ],
+      "medium": [
+        6144,
+        8192
+      ],
+      "high": [
+        8192,
+        12288
+      ],
+      "xhigh": [
+        10240,
+        16384
+      ]
     },
     "primary_manage": {
-      "low": [3072, 5120],
-      "medium": [4096, 6144],
-      "high": [6144, 8192],
-      "xhigh": [8192, 12288]
+      "low": [
+        3072,
+        5120
+      ],
+      "medium": [
+        4096,
+        6144
+      ],
+      "high": [
+        6144,
+        8192
+      ],
+      "xhigh": [
+        8192,
+        12288
+      ]
     },
     "ideation": {
-      "low": [4096, 8192],
-      "medium": [6144, 10240],
-      "high": [8192, 12288]
+      "low": [
+        4096,
+        8192
+      ],
+      "medium": [
+        6144,
+        10240
+      ],
+      "high": [
+        8192,
+        12288
+      ]
     },
     "worker": {
-      "low": [6144, 12288],
-      "medium": [8192, 16384],
-      "high": [16384, 24576],
-      "xhigh": [24576, 32768]
+      "low": [
+        6144,
+        12288
+      ],
+      "medium": [
+        8192,
+        16384
+      ],
+      "high": [
+        16384,
+        24576
+      ],
+      "xhigh": [
+        24576,
+        32768
+      ]
     },
     "finalize": {
-      "low": [6144, 12288],
-      "medium": [8192, 16384],
-      "high": [16384, 24576]
+      "low": [
+        6144,
+        12288
+      ],
+      "medium": [
+        8192,
+        16384
+      ],
+      "high": [
+        16384,
+        24576
+      ]
     },
     "single": {
-      "minimal": [2048, 6144],
-      "low": [4096, 12288],
-      "medium": [10240, 16384],
-      "high": [16384, 24576],
-      "xhigh": [24576, 32768]
+      "minimal": [
+        2048,
+        6144
+      ],
+      "low": [
+        4096,
+        12288
+      ],
+      "medium": [
+        10240,
+        16384
+      ],
+      "high": [
+        16384,
+        24576
+      ],
+      "xhigh": [
+        24576,
+        32768
+      ]
     }
   },
   "presets": {
@@ -84,6 +153,7 @@
       "parallel_workers": 1,
       "gate_model": null,
       "wrk_effort": "xhigh",
+      "worker_max_rounds": 0,
       "cutoff_model": "qwen3.8-flash-next",
       "uses_m5": false,
       "max_tokens": 40960
@@ -98,6 +168,7 @@
       "gate_model": null,
       "mgr_effort": "xhigh",
       "wrk_effort": "xhigh",
+      "worker_max_rounds": 0,
       "use_json_mgr": false,
       "manager_decides_done": true,
       "multi_max_iters": 2,
@@ -126,6 +197,7 @@
       "gate_model": null,
       "mgr_effort": "xhigh",
       "wrk_effort": "xhigh",
+      "worker_max_rounds": 0,
       "use_json_mgr": false,
       "manager_decides_done": true,
       "multi_max_iters": 2,
@@ -162,7 +234,7 @@
       "collect_tail_grace_s": 90,
       "lead_effort": "xhigh",
       "wrk_effort": "high",
-      "max_tool_rounds": 18,
+      "max_tool_rounds": 0,
       "max_wakes": 1,
       "board_max_iters": 2,
       "cutoff_model": "qwen3.8-flash-next-2x128k",
@@ -204,6 +276,7 @@
       "gate_model": "jev-decision",
       "mgr_effort": "xhigh",
       "wrk_effort": "high",
+      "worker_max_rounds": 0,
       "use_json_mgr": false,
       "cutoff_model": "qwen4-3080",
       "uses_m5": false,
@@ -219,6 +292,7 @@
       "gate_model": null,
       "mgr_effort": "xhigh",
       "wrk_effort": "xhigh",
+      "worker_max_rounds": 0,
       "use_json_mgr": false,
       "manager_decides_done": true,
       "multi_max_iters": 2,

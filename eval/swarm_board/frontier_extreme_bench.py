@@ -3243,67 +3243,88 @@ _GRADER_HELPERS = textwrap.dedent("""\
 """)
 
 
-def grade_hidden(workdir: str, mod_name: str | None, hidden_tests: list[tuple[str, str]]) -> dict[str, Any]:
-    """Run all 20 hidden edge-case assertions in a clean subprocess and return structured grade counts."""
+def grade_hidden(
+    workdir: str,
+    mod_name: str | None,
+    hidden_tests: list[tuple[str, str]],
+    *,
+    per_test_timeout_s: int = 15,
+) -> dict[str, Any]:
+    """Run each hidden edge-case assertion in an isolated subprocess with its own timeout so
+    a single infinite loop cannot mask passing assertions."""
     imp_line = f"import {mod_name}" if mod_name else "pass"
-    driver = (
-        _GRADER_HELPERS
-        + textwrap.dedent(f"""\
+    # Fast import check first
+    imp_driver = textwrap.dedent(f"""\
+        import json, os, sys
         sys.path.insert(0, os.getcwd())
         try:
             {imp_line}
         except Exception as e:
-            print(json.dumps({{"import_error": repr(e), "results": []}}))
+            print(json.dumps({{"import_error": repr(e)}}))
             sys.exit(0)
-
-        tests = {json.dumps(hidden_tests)}
-        out = []
-        for name, code in tests:
-            ns = dict(globals())
-            try:
-                exec(compile(code, f"<hidden:{{name}}>", "exec"), ns)
-                out.append({{"name": name, "ok": True, "err": None}})
-            except Exception as e:
-                out.append({{"name": name, "ok": False, "err": f"{{type(e).__name__}}: {{e}}"}})
-        print(json.dumps({{"import_error": None, "results": out}}))
-        """)
-    )
+        print(json.dumps({{"import_error": None}}))
+    """)
     try:
-        proc = subprocess.run(
-            [sys.executable, "-c", driver],
+        iproc = subprocess.run(
+            [sys.executable, "-c", imp_driver],
             cwd=workdir,
             capture_output=True,
             text=True,
-            timeout=45,
+            timeout=15,
         )
-        raw = proc.stdout.strip().splitlines()[-1] if proc.stdout.strip() else "{}"
-        parsed = json.loads(raw)
-        if parsed.get("import_error"):
+        iraw = iproc.stdout.strip().splitlines()[-1] if iproc.stdout.strip() else "{}"
+        iparsed = json.loads(iraw)
+        if iparsed.get("import_error"):
             return {
                 "passed_count": 0,
                 "total_count": len(hidden_tests),
                 "full_pass": False,
                 "failed_names": [n for n, _ in hidden_tests],
-                "import_error": parsed["import_error"],
+                "import_error": iparsed["import_error"],
             }
-        results = parsed.get("results") or []
-        passed_n = sum(1 for r in results if r.get("ok"))
-        failed = [f"{r['name']}({r['err']})" for r in results if not r.get("ok")]
-        return {
-            "passed_count": passed_n,
-            "total_count": len(hidden_tests),
-            "full_pass": passed_n == len(hidden_tests),
-            "failed_names": failed,
-            "import_error": None,
-        }
     except Exception as exc:
         return {
             "passed_count": 0,
             "total_count": len(hidden_tests),
             "full_pass": False,
-            "failed_names": [f"runner_error({exc})"],
+            "failed_names": [f"import_runner_error({exc})"],
             "import_error": str(exc),
         }
+
+    passed_n = 0
+    failed: list[str] = []
+    for name, code in hidden_tests:
+        driver = (
+            _GRADER_HELPERS
+            + f"\nsys.path.insert(0, os.getcwd())\n{imp_line}\n"
+            + code
+        )
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-c", driver],
+                cwd=workdir,
+                capture_output=True,
+                text=True,
+                timeout=per_test_timeout_s,
+            )
+            if proc.returncode == 0:
+                passed_n += 1
+            else:
+                lines = (proc.stderr or proc.stdout or "").strip().splitlines()
+                err = lines[-1] if lines else f"rc={proc.returncode}"
+                failed.append(f"{name}({err})")
+        except subprocess.TimeoutExpired:
+            failed.append(f"{name}(TIMEOUT>{per_test_timeout_s}s)")
+        except Exception as exc:
+            failed.append(f"{name}({type(exc).__name__}: {exc})")
+
+    return {
+        "passed_count": passed_n,
+        "total_count": len(hidden_tests),
+        "full_pass": passed_n == len(hidden_tests),
+        "failed_names": failed,
+        "import_error": None,
+    }
 
 
 def run_one(task_spec: dict[str, Any], preset: str) -> dict[str, Any]:

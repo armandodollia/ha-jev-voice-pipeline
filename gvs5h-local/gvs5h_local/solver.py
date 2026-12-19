@@ -84,6 +84,8 @@ def _execute_tool_worker_attempt(
     max_rounds: int | None = None,
     force_tool_mode: str | None = None,
     capture_messages: bool = False,
+    seed_files: dict[str, str] | None = None,
+    readonly_seed_files: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Run a full tool-calling worker inside an isolated copy-on-write sandbox and verify its result."""
     eff_cancel = cancel_event if cancel_event is not None else ws.cancel_event
@@ -100,14 +102,35 @@ def _execute_tool_worker_attempt(
     tool_mode = force_tool_mode or _worker_tool_mode(ws, model=model)
     if tool_mode == "off" and board is not None:
         tool_mode = "standard"
+    eff_max_rounds = max_rounds
     sbx = WorkerSandbox(workdir, output_files=output_files, tag=f"{ws.task_id}_{session_suffix}")
     try:
+        if seed_files:
+            for rel_p, body_txt in seed_files.items():
+                try:
+                    sbx.write_file(rel_p, body_txt)
+                except Exception:
+                    pass
+        if readonly_seed_files:
+            for rel_p, body_txt in readonly_seed_files.items():
+                try:
+                    sbx.seed_readonly_file(rel_p, body_txt)
+                except Exception:
+                    pass
+        seed_note = (
+            "\nNOTE: Prior candidate file(s) ("
+            + ", ".join(sorted(seed_files.keys()))
+            + ") are ALREADY present on disk in your isolated sandbox — inspect and patch them in place with "
+            "`edit_file` instead of rewriting from scratch unless a clean rewrite is truly needed.\n"
+            if seed_files
+            else ""
+        )
         if tool_mode == "python":
             target_clause = (
-                "Target files to create or update via `ws.write` / `ws.edit`:\n"
+                "Target files to create or update via `write_file` / `edit_file` (or `ws.write` / `ws.edit`):\n"
                 + "\n".join(f"- {p}" for p in output_files)
                 if output_files
-                else "Use `ws.write` / `ws.edit` to create or update the required files cleanly in your sandbox."
+                else "Use `write_file` / `edit_file` to create or update the required files cleanly in your sandbox."
             )
             verify_clause = (
                 f"\nVerification command (run this with `ws.sh(...)` inside `run_python` before finishing):\n{verify_cmd}"
@@ -122,16 +145,19 @@ def _execute_tool_worker_attempt(
             )
             tool_sys = (
                 f"{system_intro}\n\n"
-                "You have an agentic tool inside an isolated copy-on-write sandbox of the workspace: `run_python`.\n"
+                "You have agentic tools inside an isolated copy-on-write sandbox of the workspace: "
+                "`run_python`, `write_file`, and `edit_file`.\n"
                 + board_tool_line
-                + "A pre-imported `ws` helper is already in scope (no import needed): "
+                + "Use `write_file` to write full source files directly and `edit_file` for targeted patches "
+                "(do NOT wrap large source files in triple-quoted string chunks inside `run_python`).\n"
+                "Inside `run_python`, a pre-imported `ws` helper is already in scope (no import needed): "
                 "`ws.files(subdir='.', glob='')`, `ws.grep(pattern, subdir='.', glob='')`, "
                 "`ws.read(path, start=1, end=None)`, `ws.read_bytes(path)`, "
                 "`ws.write(path, content)`, `ws.edit(path, old, new)`, and `ws.sh(cmd, timeout=60)`.\n"
-                "Batch multiple file reads, searches, calculations, edits, and verification commands into as few "
-                "`run_python` calls as possible (ideally 1 to 2). Filter and summarize inside Python and `print()` only "
-                "concise facts so context stays small. Always write/edit via `ws.write`/`ws.edit` (not raw `open(..., 'w')`), "
-                "fix any errors you observe, and finish with a short factual summary."
+                "Batch multiple file reads, searches, calculations, and verification/test commands into concise "
+                "`run_python` calls and `print()` only concise facts so context stays small. "
+                "Fix any errors you observe, and finish with a short factual summary."
+                + seed_note
                 + ws.tooling_suffix()
                 + "\n\n"
                 + target_clause
@@ -162,6 +188,7 @@ def _execute_tool_worker_attempt(
                 + board_tool_line
                 + "Inspect any files you need, write/edit code directly with `write_file`/`edit_file`, run compilers/tests/Python "
                 "scripts with `run_command`, fix any errors you observe, and finish with a short factual summary."
+                + seed_note
                 + ws.tooling_suffix()
                 + "\n\n"
                 + target_clause
@@ -182,7 +209,7 @@ def _execute_tool_worker_attempt(
             temperature=temperature,
             session_id=session_id,
             flow_id=flow_id,
-            max_rounds=max_rounds,
+            max_rounds=eff_max_rounds,
             cancel_event=eff_cancel,
             on_step=(
                 (lambda step: _emit_progress(on_progress, f"[{ws.task_id}] ({seat or model}) {step}"))
@@ -923,7 +950,11 @@ def _ledger_prompt(ws: LedgerWorkspace, full_problem: str, current_files: dict[s
     if current_files:
         file_snips = []
         for rel, body in current_files.items():
-            snip = body if len(body) <= 24000 else body[:24000] + "\n...[truncated]..."
+            snip = (
+                body
+                if len(body) <= 24000
+                else body[:24000] + "\n...[truncated in ledger — full file is seeded on disk in your sandbox; read/edit it directly]..."
+            )
             file_snips.append(f"=== CURRENT CANDIDATE FILE: {rel} ===\n{snip}")
         parts.append("\n\n".join(file_snips))
     if last_verify and last_verify.get("ran"):
@@ -996,6 +1027,7 @@ def _run_single_retry(
     verify_lock: threading.Lock | None = None,
     on_progress: Callable[[str], None] | None = None,
     length_retry_max_tokens: int | None = None,
+    worker_max_rounds: int | None = None,
 ) -> tuple[bool, dict[str, str], str, dict[str, Any] | None]:
     """``length_retry_max_tokens`` raises the output cap for later attempts after one hits the token limit."""
     role_routes = {"single": route, "default": route, "cutoff_summary": cutoff_route}
@@ -1039,8 +1071,10 @@ def _run_single_retry(
                 temperature=0.2,
                 session_suffix=f"s{it}",
                 timeout_s=timeout_s,
+                max_rounds=worker_max_rounds,
                 cancel_event=ws.cancel_event,
                 on_progress=on_progress,
+                seed_files=(best_files if (it > 1 and best_files) else None),
             )
             if ws.is_cancelled() or tr.get("cancelled"):
                 return False, best_files, final_text, last_verify
@@ -1419,6 +1453,7 @@ def _run_parallel_race(
     timeout_s: int = 120,
     verify_lock: threading.Lock | None = None,
     on_progress: Callable[[str], None] | None = None,
+    worker_max_rounds: int | None = None,
 ) -> tuple[bool, dict[str, str], str, dict[str, Any] | None]:
     """Managerless parallel race with guided + blind fresh-perspective retries (zero manager tax)."""
     sys_msg = (
@@ -1482,8 +1517,10 @@ def _run_parallel_race(
                     temperature=temp,
                     session_suffix=f"r{it}b{branch_idx}",
                     timeout_s=timeout_s,
+                    max_rounds=worker_max_rounds,
                     cancel_event=race_cancel,
                     on_progress=on_progress,
+                    seed_files=(best_files if (it > 1 and not blind and best_files) else None),
                 )
                 return {
                     "branch": branch_idx,
@@ -2575,6 +2612,7 @@ def _run_multiagent(
     timeout_s: int = 120,
     verify_lock: threading.Lock | None = None,
     on_progress: Callable[[str], None] | None = None,
+    worker_max_rounds: int | None = None,
 ) -> tuple[bool, dict[str, str], str, dict[str, Any] | None]:
     # 1. Primary plan
     if ws.is_cancelled():
@@ -2638,6 +2676,7 @@ def _run_multiagent(
     ws.append("notes.md", f"\n## ideation\n{strip_code(isec.get('NOTES') or strip_think(ideate_reply))[:6000]}\n")
 
     best_files: dict[str, str] = dict(initial_files or {})
+    peer_audit_sandbox_files: dict[str, str] = {}
     final_text = ""
     last_verify: dict[str, Any] | None = initial_verify
     base_worker_route = _resolve_route("worker", role_routes)
@@ -2696,8 +2735,11 @@ def _run_multiagent(
                 temperature=0.2 if not fresh_blind else 0.35,
                 session_suffix=suffix,
                 timeout_s=timeout_s,
+                max_rounds=worker_max_rounds,
                 cancel_event=eff_cancel,
                 on_progress=on_progress,
+                seed_files=(best_files if (not fresh_blind and best_files) else None),
+                readonly_seed_files=(peer_audit_sandbox_files if peer_audit_sandbox_files else None),
             )
             return {
                 "branch": branch_idx,
@@ -3064,11 +3106,14 @@ def _run_multiagent(
                     for ref, _ in _discover_peer_test_scripts(bg_test_board, output_files):
                         src = bg_test_board.get_shared_file_content(ref) or ""
                         if ref in (pc.get("failed_refs") or []):
-                            # Save failing peer test into artifact ledger (never pollute user's git workdir)
-                            audit_p = ws.dir / "peer_audit" / ref.replace("/", "_")
+                            # Save failing peer test into artifact ledger AND stage read-only into Round 2+ sandboxes
+                            fname = ref.replace("/", "_")
+                            audit_p = ws.dir / "peer_audit" / fname
                             audit_p.parent.mkdir(parents=True, exist_ok=True)
                             audit_p.write_text(src, encoding="utf-8")
-                            report_lines.append(f"- FAILED `{ref}` (saved to `{audit_p}`)")
+                            sbx_rel = f"_peer_audit/{fname}"
+                            peer_audit_sandbox_files[sbx_rel] = src
+                            report_lines.append(f"- FAILED `{ref}` (available inside your sandbox at `{sbx_rel}`)")
                     for sn in fails[:8]:
                         report_lines.append(f"  detail: {sn}")
                     report_lines.append(
@@ -3156,8 +3201,11 @@ def _run_multiagent(
             temperature=0.2,
             session_suffix=mgr_suffix or "fin",
             timeout_s=timeout_s,
+            max_rounds=worker_max_rounds,
             cancel_event=ws.cancel_event,
             on_progress=on_progress,
+            seed_files=(best_files or None),
+            readonly_seed_files=(peer_audit_sandbox_files if peer_audit_sandbox_files else None),
         )
         if tr["files"]:
             best_files = tr["files"]
@@ -3467,19 +3515,20 @@ def solve_task(
 
         if engine == "single_retry":
             base_effort = pcfg.get("wrk_effort", "high")
+            w_max_rounds = int(pcfg["worker_max_rounds"]) if pcfg.get("worker_max_rounds") is not None else None
             if gate_tier == "fast_single" and base_effort == "high" and max_iters > 1 and verify_cmd:
                 fast_route = build_role_route(primary_model, "medium", "single", max_tokens)
                 passed, best_files, final_text, last_verify = _run_single_retry(
                     ws, full_problem, workdir, norm_outputs, verify_cmd, fast_route, cutoff_route,
                     max_iters=1, timeout_s=timeout_s, verify_lock=verify_lock,
-                    on_progress=on_progress,
+                    on_progress=on_progress, worker_max_rounds=w_max_rounds,
                 )
             if not passed:
                 route = build_role_route(primary_model, base_effort, "single", max_tokens)
                 passed, best_files, final_text, last_verify = _run_single_retry(
                     ws, full_problem, workdir, norm_outputs, verify_cmd, route, cutoff_route,
                     max_iters=max_iters, timeout_s=timeout_s, verify_lock=verify_lock,
-                    on_progress=on_progress,
+                    on_progress=on_progress, worker_max_rounds=w_max_rounds,
                 )
             if not passed and verify_cmd and pcfg.get("fallback_preset") and not ws.is_cancelled():
                 fb = str(pcfg["fallback_preset"])
@@ -3552,6 +3601,7 @@ def solve_task(
                     timeout_s=timeout_s,
                     verify_lock=verify_lock,
                     on_progress=on_progress,
+                    worker_max_rounds=(int(pcfg["worker_max_rounds"]) if pcfg.get("worker_max_rounds") is not None else None),
                 )
         elif engine == "heterogeneous":
             plan_m = _pick_live_model(pcfg["plan_model"], cluster, pool_models)

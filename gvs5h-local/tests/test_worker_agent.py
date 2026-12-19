@@ -241,7 +241,7 @@ class TestWorkerSandboxAndTools(unittest.TestCase):
             def fake_stream(model, messages, **kwargs):
                 step["n"] += 1
                 tools = kwargs.get("tools") or []
-                self.assertEqual([t["function"]["name"] for t in tools], ["run_python"])
+                self.assertEqual([t["function"]["name"] for t in tools], ["run_python", "write_file", "edit_file"])
                 if step["n"] == 1:
                     code = (
                         "txt = ws.read('src/cfg.py')\n"
@@ -605,6 +605,200 @@ class TestWorkerSandboxAndTools(unittest.TestCase):
         # Explicit caller min_free_pct still enforces the threshold
         ok_exp, _ = _probe("normal", 0, 13, explicit_min=15)
         self.assertFalse(ok_exp)
+
+    def test_seed_files_and_125b_worker_max_rounds_in_python_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            seen_rounds: list[int] = []
+
+            def fake_stream(model, messages, **kwargs):
+                tools = kwargs.get("tools") or []
+                self.assertEqual([t["function"]["name"] for t in tools], ["run_python", "write_file", "edit_file"])
+                seen_rounds.append(1)
+                if len(seen_rounds) == 1:
+                    # Attempt 1 writes a buggy candidate via write_file directly
+                    return {
+                        "content": "",
+                        "reasoning": "Writing initial candidate",
+                        "tool_calls": [
+                            {
+                                "id": "w1",
+                                "type": "function",
+                                "function": {
+                                    "name": "write_file",
+                                    "arguments": json.dumps({"path": "mod.py", "content": "VAL = 1\n"}),
+                                },
+                            }
+                        ],
+                        "finish_reason": "tool_calls",
+                        "cancelled": False,
+                        "usage": {"prompt_tokens": 50, "completion_tokens": 20},
+                    }
+                if len(seen_rounds) == 2:
+                    return {
+                        "content": "Wrote initial mod.py",
+                        "reasoning": "",
+                        "tool_calls": [],
+                        "finish_reason": "stop",
+                        "cancelled": False,
+                        "usage": {"prompt_tokens": 60, "completion_tokens": 10},
+                    }
+                if len(seen_rounds) == 3:
+                    # Attempt 2 must see mod.py ALREADY seeded on disk in the fresh sandbox, so edit_file works in 1 call!
+                    self.assertIn("ALREADY present on disk", messages[0]["content"])
+                    return {
+                        "content": "",
+                        "reasoning": "Patching seeded candidate in place",
+                        "tool_calls": [
+                            {
+                                "id": "e2",
+                                "type": "function",
+                                "function": {
+                                    "name": "edit_file",
+                                    "arguments": json.dumps({"path": "mod.py", "target": "VAL = 1", "replacement": "VAL = 42"}),
+                                },
+                            }
+                        ],
+                        "finish_reason": "tool_calls",
+                        "cancelled": False,
+                        "usage": {"prompt_tokens": 80, "completion_tokens": 20},
+                    }
+                return {
+                    "content": "Patched mod.py to VAL = 42",
+                    "reasoning": "",
+                    "tool_calls": [],
+                    "finish_reason": "stop",
+                    "cancelled": False,
+                    "usage": {"prompt_tokens": 90, "completion_tokens": 10},
+                }
+
+            fake_cluster = {
+                "rtx4090": {"available": True, "gaming": False, "state": "available", "wakeable": False, "active_model": "qwen3.8-flash-next"},
+                "rtx3080": {"available": True, "gaming": False, "state": "available", "wakeable": False, "active_model": "qwen4-3080"},
+                "m5_pro": {"available": True, "state": "available", "free_pct": 60, "splash_ready": True},
+                "ps5": {"available": True, "state": "available"},
+                "monitor_ok": True,
+            }
+            captured_max_rounds: list[int | None] = []
+            orig_run_tool_worker = solver.run_tool_worker
+
+            def spy_run_tool_worker(*args, **kwargs):
+                captured_max_rounds.append(kwargs.get("max_rounds"))
+                return orig_run_tool_worker(*args, **kwargs)
+
+            with mock.patch.dict("os.environ", {"GVS5H_WORKER_TOOLS": "python"}), \
+                 mock.patch.object(worker_agent, "gateway_chat_stream", side_effect=fake_stream), \
+                 mock.patch.object(solver, "run_tool_worker", side_effect=spy_run_tool_worker):
+                res = solver.solve_task(
+                    task="Create mod.py with VAL = 42",
+                    workdir=td,
+                    preset="swift-solo",
+                    output_files=["mod.py"],
+                    verify_cmd=f'{sys.executable} -c "import mod; assert mod.VAL == 42"',
+                    max_iters=2,
+                    cluster_override=fake_cluster,
+                )
+
+            self.assertTrue(res["passed"])
+            self.assertEqual((root / "mod.py").read_text(encoding="utf-8"), "VAL = 42\n")
+            self.assertEqual(captured_max_rounds, [0, 0])
+
+    def test_worker_unlimited_while_advancing_and_stops_on_stall(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            # 1) Advancing past 15 rounds succeeds when max_rounds=0 (file mutates each round)
+            sbx = worker_agent.WorkerSandbox(td, output_files=["counter.txt"], tag="adv")
+            step = {"n": 0}
+
+            def advancing_stream(model, messages, **kwargs):
+                step["n"] += 1
+                if step["n"] <= 15:
+                    return {
+                        "content": "",
+                        "reasoning": f"step {step['n']}",
+                        "tool_calls": [
+                            {
+                                "id": f"a{step['n']}",
+                                "type": "function",
+                                "function": {
+                                    "name": "write_file",
+                                    "arguments": json.dumps({"path": "counter.txt", "content": f"step={step['n']}\n"}),
+                                },
+                            }
+                        ],
+                        "finish_reason": "tool_calls",
+                        "cancelled": False,
+                        "usage": {"prompt_tokens": 20, "completion_tokens": 10},
+                    }
+                return {
+                    "content": "Finished 15 advancing steps.",
+                    "reasoning": "",
+                    "tool_calls": [],
+                    "finish_reason": "stop",
+                    "cancelled": False,
+                    "usage": {"prompt_tokens": 20, "completion_tokens": 10},
+                }
+
+            try:
+                with mock.patch.object(worker_agent, "gateway_chat_stream", side_effect=advancing_stream):
+                    res = worker_agent.run_tool_worker(
+                        sbx=sbx,
+                        model="qwen3.8-flash-next",
+                        system_prompt="sys",
+                        user_prompt="go",
+                        tool_mode="python",
+                        max_rounds=0,
+                        stall_rounds=4,
+                    )
+                self.assertFalse(res["stalled"])
+                self.assertEqual(res["rounds_ran"], 16)
+                self.assertEqual(res["files"]["counter.txt"], "step=15\n")
+            finally:
+                sbx.cleanup()
+
+            # 2) Repeating identical no-progress calls stops automatically after stall_rounds
+            sbx2 = worker_agent.WorkerSandbox(td, tag="stall")
+            sbx2.seed_readonly_file("_peer_audit/t1.py", "assert True\n")
+            stall_calls = {"n": 0}
+
+            def stalled_stream(model, messages, **kwargs):
+                stall_calls["n"] += 1
+                return {
+                    "content": "",
+                    "reasoning": "repeating same failing read",
+                    "tool_calls": [
+                        {
+                            "id": f"s{stall_calls['n']}",
+                            "type": "function",
+                            "function": {
+                                "name": "run_python",
+                                "arguments": json.dumps({"code": "print(ws.read('_peer_audit/t1.py').strip())"}),
+                            },
+                        }
+                    ],
+                    "finish_reason": "tool_calls",
+                    "cancelled": False,
+                    "usage": {"prompt_tokens": 20, "completion_tokens": 10},
+                }
+
+            try:
+                with mock.patch.object(worker_agent, "gateway_chat_stream", side_effect=stalled_stream):
+                    res2 = worker_agent.run_tool_worker(
+                        sbx=sbx2,
+                        model="qwen4-35b-a3b",
+                        system_prompt="sys",
+                        user_prompt="go",
+                        tool_mode="python",
+                        max_rounds=0,
+                        stall_rounds=3,
+                    )
+                self.assertTrue(res2["stalled"])
+                self.assertEqual(res2["finish_reason"], "stalled")
+                # Round 1 is novel, then rounds 2, 3, 4 are 3 consecutive stalled repeats -> stops at round 4
+                self.assertEqual(res2["rounds_ran"], 4)
+                # Read-only peer audit file is readable in sandbox but never leaks into collected modified files
+                self.assertNotIn("_peer_audit/t1.py", res2["files"])
+            finally:
+                sbx2.cleanup()
 
 
 if __name__ == "__main__":

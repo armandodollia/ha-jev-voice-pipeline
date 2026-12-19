@@ -9,6 +9,7 @@ edit, compile, run Python/C probes, and verify concurrently with zero file colli
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import json
 import os
 import re
@@ -26,7 +27,10 @@ from .board import SwarmBoard
 from .gateway import est_prompt_tokens, gateway_chat_stream
 from .presets import load_config
 
-DEFAULT_WORKER_TOOL_ROUNDS = int(os.environ.get("GVS5H_WORKER_TOOL_ROUNDS", "12"))
+# 0 = unlimited tool rounds while advancing (stops on stall or safety cap).
+DEFAULT_WORKER_TOOL_ROUNDS = int(os.environ.get("GVS5H_WORKER_TOOL_ROUNDS", "0"))
+DEFAULT_WORKER_STALL_ROUNDS = int(os.environ.get("GVS5H_WORKER_STALL_ROUNDS", "4"))
+DEFAULT_WORKER_SAFETY_CAP = int(os.environ.get("GVS5H_WORKER_SAFETY_CAP", "80"))
 
 SKIP_DIRS = {
     ".git",
@@ -125,6 +129,7 @@ class WorkerSandbox:
         self.root = Path(os.path.realpath(tempfile.mkdtemp(prefix=f"gvs5h_sbx_{safe_tag}_")))
         self.output_files = [_normalize_rel(p) for p in (output_files or []) if p and p.strip()]
         self.touched_files: set[str] = set()
+        self._readonly_seed_files: set[str] = set()
         self._materialized_dirs: set[str] = {""}
         self._init_overlay()
 
@@ -310,6 +315,23 @@ class WorkerSandbox:
             "lines": len(new_text.splitlines()),
         }
 
+    def seed_readonly_file(self, raw_path: str, content: str) -> str:
+        """Write an auxiliary read-only reference file (e.g. `_peer_audit/...`) inside the sandbox
+        without including it in `collect_modified_files()`."""
+        rel = _normalize_rel(raw_path)
+        parts = Path(rel).parts
+        if not rel or rel.startswith("/") or ".." in parts or ".git" in parts:
+            raise ValueError(f"Unsafe seed path: {raw_path}")
+        parent = os.path.dirname(rel)
+        if parent:
+            self._materialize_dir(parent)
+        dst = self.root / rel
+        if dst.is_symlink():
+            dst.unlink()
+        dst.write_text(content, encoding="utf-8")
+        self._readonly_seed_files.add(rel)
+        return rel
+
     def collect_modified_files(self) -> dict[str, str]:
         """Return {rel_path: text_content} for files created or modified in this sandbox."""
         out: dict[str, str] = {}
@@ -324,7 +346,7 @@ class WorkerSandbox:
             return out
 
         # No explicit output_files: collect touched files + new text files in materialized dirs
-        candidates: set[str] = set(self.touched_files)
+        candidates: set[str] = set(self.touched_files) - self._readonly_seed_files
         for mdir in list(self._materialized_dirs):
             base = self.root / mdir if mdir else self.root
             if not base.is_dir():
@@ -336,7 +358,7 @@ class WorkerSandbox:
                     if fp.is_symlink() or not fp.is_file():
                         continue
                     rel = os.path.relpath(str(fp), str(self.root)).replace(os.sep, "/")
-                    if ".git" in Path(rel).parts:
+                    if ".git" in Path(rel).parts or rel in self._readonly_seed_files:
                         continue
                     real_src = self.real_workdir / rel
                     try:
@@ -479,7 +501,9 @@ PYTHON_WORKER_TOOL_SPECS: list[dict[str, Any]] = [
                 "ws.write(path, content), "
                 "ws.edit(path, old, new), "
                 "ws.sh(cmd, timeout=60). "
-                "Batch reads, searches, computation, edits, and verification into ONE script "
+                "Use `write_file` / `edit_file` directly for creating or patching large source files "
+                "(do NOT split large files into triple-quoted string chunks inside `run_python`). "
+                "Use `run_python` to batch reads, searches, computation, and test/verification runs "
                 "and print only concise findings."
             ),
             "parameters": {
@@ -489,6 +513,37 @@ PYTHON_WORKER_TOOL_SPECS: list[dict[str, Any]] = [
                     "timeout_s": {"type": "integer", "description": "Timeout in seconds (default 60, max 240)."},
                 },
                 "required": ["code"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "write_file",
+            "description": "Create or overwrite a file directly in your isolated workspace sandbox (preferred over triple-quoted strings in `run_python` for writing full source files).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Relative target path (e.g. 'module.py' or 'src/foo.py') or /tmp/..."},
+                    "content": {"type": "string", "description": "Complete file contents."},
+                },
+                "required": ["path", "content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "edit_file",
+            "description": "Replace an exact substring in an existing file inside your isolated workspace sandbox (preferred for targeted patches).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Relative target file path."},
+                    "target": {"type": "string", "description": "Exact existing text to replace."},
+                    "replacement": {"type": "string", "description": "Replacement text."},
+                },
+                "required": ["path", "target", "replacement"],
             },
         },
     },
@@ -1241,6 +1296,16 @@ def _trim_worker_history(
     return keep_head + tail
 
 
+def _sandbox_files_digest(sbx: WorkerSandbox) -> str:
+    h = hashlib.sha1()
+    for rel, body in sorted(sbx.collect_modified_files().items()):
+        h.update(rel.encode("utf-8", errors="ignore"))
+        h.update(b"\x00")
+        h.update(body.encode("utf-8", errors="ignore"))
+        h.update(b"\x00")
+    return h.hexdigest()
+
+
 def run_tool_worker(
     *,
     sbx: WorkerSandbox,
@@ -1255,6 +1320,7 @@ def run_tool_worker(
     session_id: str = "gvs5h-wrk",
     flow_id: str = "gvs5h-wrk:tool",
     max_rounds: int | None = None,
+    stall_rounds: int | None = None,
     cancel_event: threading.Event | None = None,
     on_step: Callable[[str], None] | None = None,
     board: SwarmBoard | None = None,
@@ -1263,11 +1329,14 @@ def run_tool_worker(
     max_wakes: int = 1,
     capture_messages: bool = False,
 ) -> dict[str, Any]:
-    """Execute a full agentic tool-calling loop inside `sbx` until the worker finishes or cancels."""
+    """Execute a full agentic tool-calling loop inside `sbx` until the worker finishes, stalls, or cancels."""
     use_python = (tool_mode or "standard").strip().lower() in ("python", "codeact", "py")
     base_specs = PYTHON_WORKER_TOOL_SPECS if use_python else WORKER_TOOL_SPECS
     active_specs = list(base_specs) + (list(BOARD_TOOL_SPECS) if (board is not None and seat) else [])
-    rounds_cap = max(1, int(max_rounds if max_rounds is not None else DEFAULT_WORKER_TOOL_ROUNDS))
+    raw_cap = int(max_rounds if max_rounds is not None else DEFAULT_WORKER_TOOL_ROUNDS)
+    unlimited = raw_cap <= 0
+    rounds_cap = max(8, DEFAULT_WORKER_SAFETY_CAP) if unlimited else max(1, raw_cap)
+    stall_limit = int(stall_rounds if stall_rounds is not None else DEFAULT_WORKER_STALL_ROUNDS)
     sys_msg = {"role": "system", "content": system_prompt}
     msgs: list[dict[str, Any]] = [{"role": "user", "content": user_prompt}]
 
@@ -1280,6 +1349,13 @@ def run_tool_worker(
     final_text = ""
     finish_reason: str | None = None
     cancelled = False
+    stalled = False
+    prev_files_digest = _sandbox_files_digest(sbx)
+    seen_call_sigs: set[str] = set()
+    seen_out_sigs: set[str] = set()
+    stall_streak = 0
+    no_mutation_streak = 0
+    nudge_sent = False
     t0 = time.monotonic()
 
     for r_idx in range(1, rounds_cap + 1):
@@ -1345,6 +1421,8 @@ def run_tool_worker(
             final_text = content
             break
 
+        round_mutated = False
+        round_novel_obs = False
         for tc in tcs:
             if cancel_event is not None and cancel_event.is_set():
                 cancelled = True
@@ -1452,8 +1530,55 @@ def run_tool_worker(
             if len(out_str) > max_out_len:
                 out_str = out_str[: max_out_len - 200] + '..."truncated":true}'
             msgs.append({"role": "tool", "tool_call_id": tcid, "name": tname, "content": out_str})
+
+            if tname in ("post_message", "share_file") and not (isinstance(out, dict) and out.get("error")):
+                round_mutated = True
+            call_sig = hashlib.sha1(
+                f"{tname}:{json.dumps(targs, sort_keys=True, ensure_ascii=False)}".encode("utf-8", errors="ignore")
+            ).hexdigest()
+            out_sig = hashlib.sha1(f"{tname}:{out_str}".encode("utf-8", errors="ignore")).hexdigest()
+            if call_sig not in seen_call_sigs and out_sig not in seen_out_sigs:
+                round_novel_obs = True
+            seen_call_sigs.add(call_sig)
+            seen_out_sigs.add(out_sig)
         if cancelled:
             break
+
+        cur_files_digest = _sandbox_files_digest(sbx)
+        if cur_files_digest != prev_files_digest:
+            prev_files_digest = cur_files_digest
+            round_mutated = True
+
+        if round_mutated:
+            stall_streak = 0
+            no_mutation_streak = 0
+        else:
+            no_mutation_streak += 1
+            if round_novel_obs:
+                stall_streak = 0
+            else:
+                stall_streak += 1
+
+        if stall_limit > 0 and stall_streak >= stall_limit:
+            stalled = True
+            final_text = f"Stopped after {stall_streak} consecutive stalled tool rounds (round {r_idx}, {tool_calls_ran} tool call(s))."
+            break
+        if unlimited and stall_limit > 0:
+            if no_mutation_streak == 10 and not nudge_sent:
+                nudge_sent = True
+                msgs.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "You have run 10 inspection turns without modifying any workspace file. "
+                            "Apply your fix with `write_file` / `edit_file` now or finish with your final summary."
+                        ),
+                    }
+                )
+            elif no_mutation_streak >= 16:
+                stalled = True
+                final_text = f"Stopped after {no_mutation_streak} consecutive rounds without workspace changes (round {r_idx}, {tool_calls_ran} tool call(s))."
+                break
     else:
         # Hit rounds_cap; collect final summary without more tools if not cancelled
         if not cancelled:
@@ -1466,8 +1591,9 @@ def run_tool_worker(
         "rounds_ran": rounds_ran,
         "tool_calls_ran": tool_calls_ran,
         "wakes_used": wakes_used,
-        "finish_reason": "cancelled" if cancelled else finish_reason,
+        "finish_reason": "cancelled" if cancelled else ("stalled" if stalled else finish_reason),
         "cancelled": cancelled,
+        "stalled": stalled,
         "prompt_tokens": total_ptok,
         "peak_prompt_tokens": peak_ptok,
         "completion_tokens": total_ctok,
