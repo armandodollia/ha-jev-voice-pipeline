@@ -1116,7 +1116,7 @@ def _tool_gvs5h_solve(sid: str, s: dict[str, Any], tcid: str, args: dict[str, An
     turn_route = s.get("_turn_route") or {}
     turn_cluster = turn_route.get("cluster")
     turn_domain = turn_route.get("tooling_domain")
-    turn_tool_mode = turn_route.get("tool_mode")
+    explicit_tool_mode = str(args.get("tool_mode") or "").strip().lower() or None
     res = solve_task(
         task=task,
         workdir=workdir,
@@ -1131,8 +1131,8 @@ def _tool_gvs5h_solve(sid: str, s: dict[str, Any], tcid: str, args: dict[str, An
         sticky_4090_tier=s.get("sticky_4090_tier"),
         cluster_override=turn_cluster,
         cancel_event=s.get("cancel_event"),
-        tooling_domain=turn_domain if preset not in ("auto", "daily") else None,
-        tool_mode=turn_tool_mode if preset not in ("auto", "daily") else None,
+        tooling_domain=turn_domain if (preset not in ("auto", "daily") and turn_domain and turn_domain != "none") else None,
+        tool_mode=explicit_tool_mode,
     )
     ver = res.get("verify") or {}
     # If gvs5h_solve escalated the 4090 (e.g. to frontier 95B gvs5h-nano-swarm32k) in Auto mode, keep session sticky on it

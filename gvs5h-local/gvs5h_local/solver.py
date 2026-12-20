@@ -3570,6 +3570,12 @@ def solve_task(
 
     eff_tooling_domain = tooling_domain or (route_info.get("tooling_domain") if route_info else None) or "none"
     eff_tool_mode = tool_mode or (route_info.get("tool_mode") if route_info else None)
+    if (
+        not tool_mode
+        and eff_tool_mode == "standard"
+        and (len(norm_outputs) >= 2 or pcfg.get("slot_4090") in ("mistral5-nano", "mistral5-nano-vision"))
+    ):
+        eff_tool_mode = "python"
     eff_work_type = (route_info.get("work_type") if route_info else None) or ("bulk_batch" if slot_model_override else None)
     tooling_guidance = build_tooling_guidance(eff_tooling_domain, workdir=workdir)
 

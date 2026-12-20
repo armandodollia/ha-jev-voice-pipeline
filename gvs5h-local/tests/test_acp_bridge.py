@@ -985,6 +985,46 @@ class TestAcpBridgeLogic(unittest.TestCase):
             self.assertTrue(any("[watchdog:nudge reason=repeating_tools]" in c for c in seen_tool_contents))
             self.assertEqual(s["messages"][-1]["content"], "Wrapped up findings cleanly.")
 
+    def test_gvs5h_solve_does_not_inherit_stale_chat_turn_tool_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as workdir:
+            seen_kwargs: dict = {}
+
+            def fake_solve(**kwargs):
+                seen_kwargs.update(kwargs)
+                return {
+                    "task_id": "t1",
+                    "passed": True,
+                    "preset": kwargs["preset"],
+                    "primary_model": "mistral5-nano",
+                    "slot_4090": "mistral5-nano",
+                    "verify": {"ran": True, "passed": True, "returncode": 0, "output": "ok"},
+                }
+
+            s = {
+                "id": "solve-tm",
+                "cwd": workdir,
+                "preset": "auto",
+                "sticky_4090_tier": "apex",
+                "cancel_event": threading.Event(),
+                # Stale chat-turn route from a short user follow-up ("continue")
+                "_turn_route": {"tool_mode": "standard", "tooling_domain": "web_api", "cluster": {}},
+            }
+            with mock.patch.object(acp_bridge, "solve_task", side_effect=fake_solve), \
+                 mock.patch.object(acp_bridge, "_notify"):
+                acp_bridge._tool_gvs5h_solve(
+                    "solve-tm",
+                    s,
+                    "tc-solve",
+                    {
+                        "task": "Implement multi-file local shim",
+                        "preset": "gvs5h-nano-swarm32k",
+                        "output_files": ["a.py", "b.py"],
+                        "verify_cmd": "pytest",
+                    },
+                )
+            self.assertIsNone(seen_kwargs.get("tool_mode"))
+            self.assertEqual(seen_kwargs.get("tooling_domain"), "web_api")
+
 
 class TestPs5lmWatchTool(unittest.TestCase):
     def _run(self, args, stdout='{"paused": true}', rc=0, local=False):

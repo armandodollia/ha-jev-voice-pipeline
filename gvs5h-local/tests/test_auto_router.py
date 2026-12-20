@@ -761,6 +761,38 @@ class TestAutoDailyRouter(unittest.TestCase):
         )
         self.assertEqual(fb_wrap["action"], "force_wrap")
 
+    def test_heavy_tasks_upgrade_standard_tool_mode_to_python(self) -> None:
+        fake_std = {
+            "work_type": "hard_reasoning",
+            "needs_apex": True,
+            "needs_manager": True,
+            "tooling_domain": "none",
+            "tool_mode": "standard",
+            "board_mode": "off",
+        }
+        cls_hard = router.classify_work_ps5(
+            "Build a multi-file offline local API shim prototype",
+            has_verify_cmd=True,
+            decision_fn=lambda *a, **kw: fake_std,
+        )
+        self.assertEqual(cls_hard["tool_mode"], "python")
+
+        # Trivial single-file edit without verify_cmd / apex still keeps 'standard'
+        fake_tiny = {
+            "work_type": "single_code",
+            "needs_apex": False,
+            "needs_manager": False,
+            "tooling_domain": "none",
+            "tool_mode": "standard",
+            "board_mode": "off",
+        }
+        cls_tiny = router.classify_work_ps5(
+            "Fix typo in README.md",
+            has_verify_cmd=False,
+            decision_fn=lambda *a, **kw: fake_tiny,
+        )
+        self.assertEqual(cls_tiny["tool_mode"], "standard")
+
 
 if __name__ == "__main__":
     unittest.main()

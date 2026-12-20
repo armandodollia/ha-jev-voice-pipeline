@@ -445,6 +445,11 @@ def classify_work_ps5(
     elif wt == "bulk_batch" and task_count == 1 and _SWARM_EXPLORE_RE.search(clean):
         wt = "research"
 
+    # Keep 'standard' (6-tool single-step loop) strictly for trivial single-file edits/tiny lookups;
+    # hard reasoning, apex 95B tasks, and non-trivial verified builds batch far faster in 'python' mode.
+    if tool_mode == "standard" and (wt == "hard_reasoning" or needs_apex or (has_verify_cmd and eff_chars >= 400)):
+        tool_mode = "python"
+
     board_explicit: str | None = None
     if _DISABLE_BOARD_RE.search(clean):
         board_mode = "off"
