@@ -9,7 +9,7 @@ It runs fresh-context manager/worker loops, parallel adversarial test boards, an
 - **RTX 4090 (Basalt v0.10.0):** `qwen4-35b-a3b` (`home`, `CodeAgent-v3-BF16-MTP`, 1M ctx, 22x `max-running`, 32.2 GiB free OS RAM, vision dynamic), `qwen4-35b-a3b-swarm` (256K ctx, 6x), `qwen4-35b-a3b-swarm-32k` (32K ctx, up to 22x), `qwen4-35b-a3b-micro` (16K ctx), `mistral5-nano` (`Mistral-5-Nano-Uncensored-MXFP4`, 95B-A7B, 1M ctx, 1x `max-running`, text, `~137 t/s` warm), `mistral5-nano-vision` (256K ctx, 1x, on-demand Pixtral vision auto-promoted by gateway when an image is attached), plus `qwen4-cleanup`.
 - **Apple M5 Pro (Splash, 15 GiB cap, `m5_max_lanes: 1`):** `qwen4-m5-pro` / `qwen4-m5-pro-1m` (1 lane x 1M ctx, ~117 tok/s, text + vision in `1m` profile).
 - **RTX 3080 (Strata, 4-mode auto-swap):** `qwen4-3080-256k` (256K ctx, 1x), `qwen4-3080` (64K ctx, 2x), `qwen4-3080-swarm` (32K ctx, 4x), `qwen4-3080-micro` (16K ctx, 8x).
-- **PS5 (`PS5LM` via HomeRouter):** `jev-decision` (4K ctx, `/v1/decision` router, board coach, test-board config/triage, and winner selection).
+- **PS5 (`PS5LM` via HomeRouter):** `jev-decision` (4K ctx, `/v1/decision` router, live ACP progress watchdog, board coach, test-board config/triage, and winner selection).
 
 ## Clean Preset Roster (`presets.json`)
 
@@ -64,3 +64,13 @@ gvs5h-batch tasks.jsonl --preset auto --workdir /path/to/repo --checkpoint progr
 ```bash
 gvs5h-acp --check
 ```
+
+### Harness Guardrails and KV-Cache Optimizations
+
+- **PS5 `jev-decision` progress watchdog (no hardcoded round cap):** `GVS5H_ACP_MAX_ROUNDS` defaults to `0` (unlimited rounds while making real progress). `_handle_prompt` tracks tool-call and output signature novelty, repeated calls, explore/status call counts, and failure streaks, then calls `evaluate_turn_progress_ps5()` (`~0.2s`, strict enum `continue` / `nudge_synthesize` / `force_wrap`, with deterministic offline fallback) immediately on stagnation signals or periodically from round 8 onward (every 6 rounds). Legitimate multi-step work continues uninterrupted, while spinning loops get a compact `[watchdog:nudge]` steering line and escalate to a clean tool-less wrap-up summary if they keep repeating.
+- **Basalt KV prefix cache & multi-slot affinity:**
+  - Context-scaled compaction triggers at `140K` tokens for `>=512K` models (`mistral5-nano`, `qwen4-35b-a3b`), `96K` for `>=256K`, and up to `46K` for smaller models, shrinking the kept tail below `55%` of trigger with a 6-message middle guard to prevent compaction thrashing.
+  - System prompts stay static across turns for a given `(cwd, preset, model)` by attaching volatile per-turn routing notes onto the user turn and stripping repeated identical `<t3_code_instructions>` blocks from the later turn rather than mutating turn 1.
+  - `x-llm-flow-id` stays constant across all rounds of a session or worker arm (and includes `session_suffix` for parallel solver arms so Basalt spreads arms across slots), while per-round labels go in `x-client-request-id`.
+- **Compact LLM tool wire format:** tool results sent to models across ACP, `swarm_explore`, and `worker_agent` use a 1-line `k=v` header plus raw unescaped newline-delimited body (with minified JSON fallback), eliminating JSON newline/quote escaping overhead and cutting `cluster_status` in `auto`/`daily` mode by ~98% (`6.2 KB -> ~120 B`) while preserving full structured `rawOutput` for T3 Code UI.
+- **Splash single-lane gating in `swarm_explore`:** scouts draw from a dynamic slot queue gated by an `m5_max_lanes` semaphore so M5 Pro (`1` lane) is never oversubscribed alongside 2x RTX 3080 slots.

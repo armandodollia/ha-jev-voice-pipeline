@@ -515,7 +515,7 @@ If your 24 GB card does not have 64 GB of system RAM for a big MoE tier, you can
 | `mistral5-nano` | RTX 4090 (`basalt_ada`) | 1,048,576 | Auto-escalated frontier **Mistral 5 Nano 95B-A7B Uncensored MXFP4** (1-slot, `fp8` KV, vision off, **136.7 tok/s** warm / **159.8** answer). Image requests auto-promote to `mistral5-nano-vision` |
 | `mistral5-nano-vision` | RTX 4090 (`basalt_ada`) | 262,144 | On-demand Pixtral vision alias (`vision: "dynamic"`, dedicated conv-cache) auto-selected by `gateway.py` whenever a `mistral5-nano` request includes an image |
 | `qwen4-cleanup` | RTX 4090 (`basalt_ada` -> `home`) | 1,048,576 | Keyboard dictation cleanup (`effort: "low"`, `minMaxTokens: 512`, 14/16 pass at 341 ms median) |
-| `jev-decision` | PS5 (`PS5LM` via `router.py` -> `/v1/decision`) | 4,096 | Fixed-choice Jev calls (`options: a \| b`, `[a\|b]`, bullets, or yes/no) with automatic HA cache re-warm |
+| `jev-decision` | PS5 (`PS5LM` via `router.py` -> `/v1/decision`) | 4,096 | Fixed-choice Jev calls (`options: a \| b`, `[a\|b]`, bullets, or yes/no), GVS5H routing + live ACP progress watchdog, and automatic HA cache re-warm |
 
 ### Reasoning effort by task
 
@@ -559,6 +559,9 @@ Key capabilities:
 - **PS5 `tool_mode` auto-routing:** `GVS5H_WORKER_TOOLS=auto` (default) picks `none` (single-shot, which unlocks 31-arm `cascade-fast-22` / `cascade-32` on compact batches), `python` (`run_python`, used uniformly across all 3 Qwen4 nodes: 4090, 3080, and M5 Pro Splash `CodeAgent-v3`), or `standard` (`list_files`, `search_text`, `read_file`, `write_file`, `edit_file`, `run_command`). Set `0`, `standard`, or `python` to force a mode.
 - **Instant steering and cancel (<500 ms):** cancels active solves, races, and verification subprocesses and force-closes upstream gateway sockets so GPU slots free immediately.
 - **PS5 `tooling_domain` discovery:** the same PS5 `/v1/decision` pass per task or batch has workers reuse native host libraries and repo helper scripts instead of hand-rolling standard primitives.
+- **PS5 `jev-decision` progress watchdog & stagnation guard:** `gvs5h-acp` keeps unlimited rounds for genuine multi-step work (`GVS5H_ACP_MAX_ROUNDS=0`) while tracking call/output novelty, duplicate calls, explore counts, and error streaks. On stagnation signals or periodically from round 8 onward (every 6 rounds), it asks PS5 `jev-decision` (`~0.2s` strict enum: `continue`, `nudge_synthesize`, or `force_wrap`, with offline heuristic fallback) whether the loop is advancing or spinning.
+- **Basalt KV prefix caching, context-scaled compaction, and Splash lane gating:** `gvs5h-acp` scales compaction to model context (`140K` for 1M models, `96K` for 256K, `46K` cap for smaller models, tail shrunk `<= 55%` of trigger), keeps system prompts and turn-1 `<t3_code_instructions>` prefix-stable across multi-turn chats, keeps `x-llm-flow-id` constant across rounds and unique per parallel solver arm (moving per-round IDs to `x-client-request-id`), and gates `swarm_explore` with a dynamic slot queue + `m5_max_lanes` semaphore so M5 Pro never queues two scouts at once.
+- **Compact LLM tool wire format:** tool results passed into model context across `gvs5h-acp`, `swarm_explore`, and `worker_agent` use a 1-line `k=v` header plus raw unescaped body instead of escaped JSON, shrinking `cluster_status` by ~98% (`6.2 KB -> ~120 B`) and `swarm_explore` by `28%` while keeping full `rawOutput` dicts for T3 Code UI.
 
 ### Swarm & Cluster Benchmarks
 
@@ -584,7 +587,7 @@ Five canonical, hardware-generalized skills ship in [`skills/`](skills/) for use
 
 - [`skills/local-gvs5h/SKILL.md`](skills/local-gvs5h/SKILL.md): quick routing, mode, and slot-limit reference for `gvs5h-local`.
 - [`skills/gvs5h-swarm/SKILL.md`](skills/gvs5h-swarm/SKILL.md): Hermes routing guide that keeps routine chat single-agent on `gvs5h-auto` and invokes `gvs5h_local` MCP tools (`gvs5h_presets`, `gvs5h_solve`, `gvs5h_batch`) only when multi-GPU verification or parallel batches help.
-- [`skills/local-gpu-batch/SKILL.md`](skills/local-gpu-batch/SKILL.md) (+ `references/patterns.md`): 4-stage local GPU wave playbook (deterministic pass first, fast-fail `--max-iters 2` to `3`, live execution probes, daemonized wave driver, batched `swift-solo` / `gvs5h-swift-swarm32k` hard-queue escalation).
+- [`skills/local-gpu-batch/SKILL.md`](skills/local-gpu-batch/SKILL.md) (+ `references/patterns.md`): 4-stage local GPU wave playbook (deterministic pass first, fast-fail `--max-iters 2` to `3`, live execution probes, daemonized wave driver, batched `nano-solo` / `gvs5h-nano-swarm32k` hard-queue escalation).
 - [`skills/hybrid-gpu-cloud-batch/SKILL.md`](skills/hybrid-gpu-cloud-batch/SKILL.md) (+ `references/shard-patterns.md`): combine up to 31 local GPU arms with multi-provider cloud `delegate_task` shards with zero file/git collisions.
 - [`skills/rea-firmware-map/SKILL.md`](skills/rea-firmware-map/SKILL.md) (+ `references/bootstrap-and-ledgers.md`, `references/gpu-rebuild-and-verify.md`): end-to-end embedded firmware reverse engineering, byte-exact source rebuild, and Unicorn behavioral verification backed by `local-gpu-batch`.
 
@@ -596,14 +599,14 @@ Templates live in `clients\`. Replace `llm-api.your-tailnet.ts.net` with your co
 
 ### OpenCode and T3 Code (`clients/opencode.example.json`, `clients/t3-code-gvs5h.example.json`)
 
-- Copy `clients/opencode.example.json` to `~/.config/opencode/opencode.json`: defaults to `home/gvs5h-auto` at `https://llm-api.your-tailnet.ts.net/v1` (`timeout: 15300000` ms) with all 4090, M5 Pro, 3080, 125B (256K), and PS5 `jev-decision` models and reasoning-effort variants.
+- Copy `clients/opencode.example.json` to `~/.config/opencode/opencode.json`: defaults to `home/gvs5h-auto` at `https://llm-api.your-tailnet.ts.net/v1` (`timeout: 15300000` ms) with all 4090, M5 Pro, 3080, Mistral 5 Nano 95B (1M), and PS5 `jev-decision` models and reasoning-effort variants.
 - Register `gvs5h-mcp` and `gvs5h-acp` in T3 Code using `clients/t3-code-gvs5h.example.json` for native `auto` / `daily` cluster orchestration.
 
 ### Hermes (`clients/hermes-config.example.yaml`)
 
 Merge into your Hermes `config.yaml`:
 
-- Defaults to **`gvs5h-auto`** (`provider: "custom:home-4090"`) pointing at the control-plane gateway (`http://<control-plane-ip>:8090/v1` on LAN or `https://llm-api.your-tailnet.ts.net/v1` over Tailscale), with **`gvs5h-daily`** (zero-125B-swap option for lightweight or secondary profiles) and all 4090, M5 Pro, and 3080 models listed alongside it.
+- Defaults to **`gvs5h-auto`** (`provider: "custom:home-4090"`) pointing at the control-plane gateway (`http://<control-plane-ip>:8090/v1` on LAN or `https://llm-api.your-tailnet.ts.net/v1` over Tailscale), with **`gvs5h-daily`** (zero-95B-swap option for lightweight or secondary profiles) and all 4090, M5 Pro, and 3080 models listed alongside it.
 - Includes a `mcp_servers.gvs5h_local` block (`python -m gvs5h_local.mcp_server`) so Hermes can invoke `gvs5h_presets`, `gvs5h_solve`, and `gvs5h_batch` on demand. Install [`skills/gvs5h-swarm/SKILL.md`](skills/gvs5h-swarm/SKILL.md) into Hermes' skills directory so routine chat stays single-agent on `gvs5h-auto`.
 - Set `request_timeout_seconds`, `stale_timeout_seconds`, `agent.gateway_timeout`, and `agent.local_stream_stale_timeout` to `15300` so held requests survive long gaming sessions.
 - Set per-model defaults under `agent.reasoning_overrides`. Never hard-code `extra_body.chat_template_kwargs.reasoning_effort` on the provider because it overrides the UI effort selector. With `gvs5h-auto` the gateway picks the effort by task, so leave it unset there.
