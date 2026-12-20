@@ -807,6 +807,7 @@ class TestWorkerSandboxAndTools(unittest.TestCase):
         _, p = presets.get_preset("gvs5h-swift-2x128k-audit")
         self.assertEqual(p["slot_4090"], "qwen3.8-flash-next-2x128k")
         self.assertEqual(p["auditor_model"], "qwen3.8-flash-next-2x128k")
+        self.assertEqual(p["auditor_max_rounds"], 0)
         self.assertEqual(p["test_board_pool"][0], "qwen3.8-flash-next-2x128k")
         self.assertEqual(acp_bridge.orchestrator_model_for_preset("gvs5h-swift-2x128k-audit"), "qwen3.8-flash-next-2x128k")
 

@@ -1997,7 +1997,7 @@ def _run_swarm_board(
     lead_effort: str | None = None,
     max_tokens: int = 40960,
     max_iters: int = 2,
-    max_tool_rounds: int = 18,
+    max_tool_rounds: int = 0,
     max_wakes: int = 1,
     max_posts_per_seat: int = 8,
     max_msg_len: int = 1200,
@@ -2613,7 +2613,7 @@ def _run_multiagent(
     auditor_model: str | None = None,
     auditor_effort: str = "high",
     auditor_max_tokens: int = 32768,
-    auditor_max_rounds: int = 16,
+    auditor_max_rounds: int = 0,
     timeout_s: int = 120,
     verify_lock: threading.Lock | None = None,
     on_progress: Callable[[str], None] | None = None,
@@ -2844,17 +2844,19 @@ def _run_multiagent(
                 slice_guide = (
                     "You are the 125B deep-invariant adversarial spec auditor. Focus on subtle algorithmic "
                     "invariants, multi-step state-machine / timing permutations, proof minimality, "
-                    "negative rejection checks, and worst-case performance traps strictly required by the spec."
+                    "negative rejection checks, and worst-case performance traps strictly required by the spec. "
+                    "Do NOT implement a full reference module; write and publish `deep_invariants_tests.py` "
+                    "via `share_file` directly so the lead coder receives it on time."
                 )
                 t_route = build_role_route(tmodel, "high", "worker", max(24576, int(test_board_max_tokens)))
                 spec_cap = 24000
-                t_max_rounds = 12
+                t_max_rounds = 0
                 t_timeout = min(90, timeout_s)
             else:
                 slice_name, slice_guide = _TEST_BOARD_SLICES[idx % len(_TEST_BOARD_SLICES)]
                 t_route = build_role_route(tmodel, test_board_effort, "worker", test_board_max_tokens)
                 spec_cap = 5000
-                t_max_rounds = 8
+                t_max_rounds = 0
                 t_timeout = min(45, timeout_s)
             t_sys = (
                 f"You are adversarial test specialist `{seat}` on a parallel adversarial test board "
@@ -3202,7 +3204,7 @@ def _run_multiagent(
                         temperature=0.25,
                         session_suffix="auditor",
                         timeout_s=min(120, timeout_s),
-                        max_rounds=max(4, int(auditor_max_rounds)),
+                        max_rounds=int(auditor_max_rounds),
                         cancel_event=ws.cancel_event,
                         on_progress=on_progress,
                         force_tool_mode="python",
@@ -3733,7 +3735,7 @@ def solve_task(
                     auditor_model=pcfg.get("auditor_model"),
                     auditor_effort=str(pcfg.get("auditor_effort", "high")),
                     auditor_max_tokens=int(pcfg.get("auditor_max_tokens", 32768)),
-                    auditor_max_rounds=int(pcfg.get("auditor_max_rounds", 16)),
+                    auditor_max_rounds=int(pcfg.get("auditor_max_rounds", 0)),
                     timeout_s=timeout_s,
                     verify_lock=verify_lock,
                     on_progress=on_progress,
@@ -3790,7 +3792,7 @@ def solve_task(
                 lead_effort=pcfg.get("lead_effort"),
                 max_tokens=max_tokens,
                 max_iters=max(1, min(max_iters, int(pcfg.get("board_max_iters", 2)))),
-                max_tool_rounds=int(pcfg.get("max_tool_rounds", 18)),
+                max_tool_rounds=int(pcfg.get("max_tool_rounds", 0)),
                 max_wakes=int(pcfg.get("max_wakes", 1)),
                 max_posts_per_seat=int(pcfg.get("max_posts_per_seat", 8)),
                 max_msg_len=int(pcfg.get("max_msg_len", 1200)),
@@ -4024,7 +4026,7 @@ def solve_task(
                             lead_effort=esc_cfg.get("lead_effort"),
                             max_tokens=int(esc_cfg.get("max_tokens", max_tokens)),
                             max_iters=1,
-                            max_tool_rounds=int(esc_cfg.get("max_tool_rounds", 14)),
+                            max_tool_rounds=int(esc_cfg.get("max_tool_rounds", 0)),
                             max_wakes=int(esc_cfg.get("max_wakes", 1)),
                             max_posts_per_seat=int(esc_cfg.get("max_posts_per_seat", 4)),
                             max_msg_len=int(esc_cfg.get("max_msg_len", 600)),
