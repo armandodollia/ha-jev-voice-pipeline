@@ -489,5 +489,148 @@
       }
     ],
     "artifact_dir": "20261219-225105_fe_cdcl_euf_smt_gvs5h-swift-2x128k-audit"
+  },
+  {
+    "task": "ssa_opt_compiler",
+    "preset": "gvs5h-nano-swarm32k",
+    "smoke_passed": true,
+    "hidden_passed": 20,
+    "hidden_total": 20,
+    "hidden_full_pass": true,
+    "hidden_failed": [],
+    "import_error": null,
+    "elapsed_s": 2100.88,
+    "wall_s": 2100.88,
+    "calls": 13,
+    "prompt_tokens": 5303678,
+    "completion_tokens": 207396,
+    "comp_tokens": 207396,
+    "board": null,
+    "ps5_events": [
+      {
+        "t": 1797750957.437,
+        "role": "test_board_config",
+        "model": "jev-decision",
+        "fanout_tier": "full_pool",
+        "focus_mode": "integration_heavy",
+        "active_peers": 5,
+        "elapsed_s": 0.674
+      },
+      {
+        "t": 1797752623.57,
+        "role": "test_board_triage",
+        "model": "jev-decision",
+        "verdict": "audit_with_lead",
+        "passed": 0,
+        "total": 5,
+        "elapsed_s": 0.492
+      }
+    ],
+    "artifact_dir": "20261220-011518_fe_ssa_opt_compiler_gvs5h-nano-swarm32k"
+  },
+  {
+    "task": "ssi_mvcc_engine",
+    "preset": "gvs5h-nano-swarm32k",
+    "smoke_passed": true,
+    "hidden_passed": 20,
+    "hidden_total": 20,
+    "hidden_full_pass": true,
+    "hidden_failed": [],
+    "import_error": null,
+    "elapsed_s": 2254.93,
+    "wall_s": 2254.93,
+    "calls": 13,
+    "prompt_tokens": 2884631,
+    "completion_tokens": 220803,
+    "comp_tokens": 220803,
+    "board": null,
+    "ps5_events": [
+      {
+        "t": 1797753082.267,
+        "role": "test_board_config",
+        "model": "jev-decision",
+        "fanout_tier": "full_pool",
+        "focus_mode": "integration_heavy",
+        "active_peers": 5,
+        "elapsed_s": 0.652
+      },
+      {
+        "t": 1797754075.077,
+        "role": "test_board_triage",
+        "model": "jev-decision",
+        "verdict": "audit_with_lead",
+        "passed": 1,
+        "total": 5,
+        "elapsed_s": 0.399
+      }
+    ],
+    "artifact_dir": "20261220-015019_fe_ssi_mvcc_engine_gvs5h-nano-swarm32k"
+  },
+  {
+    "task": "cdcl_euf_smt",
+    "preset": "gvs5h-nano-swarm32k",
+    "smoke_passed": true,
+    "hidden_passed": 20,
+    "hidden_total": 20,
+    "hidden_full_pass": true,
+    "hidden_failed": [],
+    "import_error": null,
+    "elapsed_s": 3455.33,
+    "wall_s": 3455.33,
+    "calls": 13,
+    "prompt_tokens": 6108074,
+    "completion_tokens": 245993,
+    "comp_tokens": 245993,
+    "board": null,
+    "ps5_events": [
+      {
+        "t": 1797755380.467,
+        "role": "test_board_config",
+        "model": "jev-decision",
+        "fanout_tier": "full_pool",
+        "focus_mode": "integration_heavy",
+        "active_peers": 5,
+        "elapsed_s": 0.731
+      },
+      {
+        "t": 1797756862.619,
+        "role": "test_board_triage",
+        "model": "jev-decision",
+        "verdict": "audit_with_lead",
+        "passed": 1,
+        "total": 5,
+        "elapsed_s": 0.336
+      }
+    ],
+    "artifact_dir": "20261220-022755_fe_cdcl_euf_smt_gvs5h-nano-swarm32k"
+  },
+  {
+    "task": "dist_ledger_100k",
+    "preset": "gvs5h-nano-swarm32k",
+    "smoke_passed": true,
+    "hidden_passed": 20,
+    "hidden_total": 20,
+    "hidden_full_pass": true,
+    "hidden_failed": [],
+    "import_error": null,
+    "elapsed_s": 2286.2,
+    "wall_s": 2286.2,
+    "calls": 8,
+    "prompt_tokens": 3799216,
+    "completion_tokens": 170349,
+    "comp_tokens": 170349,
+    "board": null,
+    "ps5_events": [
+      {
+        "t": 1797760139.913,
+        "role": "test_board_triage",
+        "model": "jev-decision",
+        "verdict": "audit_with_lead",
+        "passed": 0,
+        "total": 1,
+        "elapsed_s": 0.272
+      }
+    ],
+    "artifact_dir": "20261220-032530_fe_dist_ledger_100k_gvs5h-nano-swarm32k"
   }
 ]

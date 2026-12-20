@@ -289,10 +289,10 @@
 <div class="header">
   <div>
     <h1>GVS5H 4-Machine Local AI Cluster: Complete Benchmark Report</h1>
-    <div class="sub">RTX 4090 (Basalt 0.7.3) + Apple M5 Pro (Splash 1.8.1) + RTX 3080 (Strata 0.1.75.2) + PS5 (PS5LM Gemma 4 E4B)</div>
+    <div class="sub">RTX 4090 (Basalt 0.7.3 / 0.10.0) + Apple M5 Pro (Splash 1.8.1) + RTX 3080 (Strata 0.1.75.2) + PS5 (PS5LM Gemma 4 E4B)</div>
   </div>
   <div class="meta">
-    <div>9 benchmark campaigns · 110+ SwarmBoard runs · 5,218 live firmware clusters</div>
+    <div>9 benchmark campaigns · 120+ SwarmBoard runs · 5,218 live firmware clusters</div>
     <div>repo: ha-jev-voice-pipeline · December 2026</div>
   </div>
 </div>
@@ -301,8 +301,8 @@
 <div class="kpi-row">
   <div class="kpi">
     <div class="label">Hardcore + Overnight + Extreme</div>
-    <div class="val" style="color:var(--green)">99.1% <span style="font-size:13px;font-weight:500;color:var(--muted)">(214/216 local)</span></div>
-    <div class="detail">gvs5h-swift-swarm32k: 76/76 RFC + 60/60 Ultra-Hard + 78/80 Extreme (beats Haiku 5.5)</div>
+    <div class="val" style="color:var(--green)">100.0% <span style="font-size:13px;font-weight:500;color:var(--muted)">(216/216 local)</span></div>
+    <div class="detail">gvs5h-nano-swarm32k: 80/80 Extreme (ties Opus/Sonnet 5.5) + 76/76 RFC + 60/60 Ultra-Hard</div>
   </div>
   <div class="kpi">
     <div class="label">Cluster Batch Throughput</div>
@@ -323,18 +323,19 @@
 
 <!-- ROW 1: HARDCORE 10-WAY + OVERNIGHT 5-WAY -->
 <div class="grid-2-wide">
-  <!-- Panel 1: Hardcore 10-way -->
+  <!-- Panel 1: Hardcore 11-way -->
   <div class="panel">
     <div class="panel-head">
       <div>
-        <div class="panel-title">1. Hardcore 10-Way + Cloud Reference RFC Shootout (Suite 4, 76 Hidden Assertions)</div>
+        <div class="panel-title">1. Hardcore 11-Way + Cloud Reference RFC Shootout (Suite 4, 76 Hidden Assertions)</div>
         <div class="panel-sub">JSONPath RFC 9535 (20) + iCal RRULE RFC 5545 (18) + SQL 3VL (20) + Unified Patch (18) · Workers saw only 2-case smoke tests</div>
       </div>
       <span class="pill pill-green">Local 100% Ties Opus 5.5</span>
     </div>
     <div class="legend">
       <span><i class="sw" style="background:var(--green)"></i>125B + 32K Test Swarm (100%)</span>
-      <span><i class="sw" style="background:#f472b6"></i>Cloud Reference (Opus 5.5 High)</span>
+      <span><i class="sw" style="background:#06b6d4"></i>Mistral 5 Nano 95B Solo (100%)</span>
+      <span><i class="sw" style="background:#f472b6"></i>Cloud Ref (Opus 5.5 High)</span>
       <span><i class="sw" style="background:var(--purple)"></i>Swift 1.5 125B Solo / Board</span>
       <span><i class="sw" style="background:var(--blue)"></i>Qwen4 35B GVS5H</span>
       <span><i class="sw" style="background:var(--slate)"></i>Qwen4 35B Race / Board</span>
@@ -351,6 +352,12 @@
         <div class="track"><div class="fill" style="width:100%;background:var(--green)"></div></div>
         <div class="bar-pct" style="color:var(--green)">100.0%</div>
         <div class="bar-meta">76/76 · 37.2m · 428K</div>
+      </div>
+      <div class="bar-row" style="background:rgba(6,182,212,0.09);border:1px solid rgba(6,182,212,0.32)">
+        <div class="bar-name">nano-solo<span class="bar-desc">Mistral 5 Nano 95B-A7B solo (0.9/0.10)</span></div>
+        <div class="track"><div class="fill" style="width:100%;background:#06b6d4"></div></div>
+        <div class="bar-pct" style="color:#22d3ee">100.0%</div>
+        <div class="bar-meta">76/76 · 55.3m · 328K</div>
       </div>
       <div class="bar-row">
         <div class="bar-name">gvs5h-swift<span class="bar-desc">125B 4-rd solo audit (no board)</span></div>
@@ -407,7 +414,7 @@
         <div class="bar-meta">45/76 · 13.4m · 312K</div>
       </div>
     </div>
-    <div class="note"><strong>Key finding:</strong> 100% local <code>gvs5h-swift-swarm32k</code> ties frontier <code>claude-opus-5.5-high</code> at <strong>76/76 (100%)</strong> with zero cloud quota (37.2m vs 11.1m, 2.6x faster than 4-rd solo audit). All-Qwen4 35B caps out at 78.9% (60/76).</div>
+    <div class="note"><strong>Key finding:</strong> Local <code>gvs5h-swift-swarm32k</code> (37.2m) and single-shot <code>nano-solo</code> (Mistral 5 Nano 95B-A7B, 55.3m mixed Basalt 0.9.0/0.10.0) both tie frontier <code>claude-opus-5.5-high</code> at <strong>76/76 (100%)</strong> with zero cloud quota, beating <code>swift-solo</code> (73/76). All-Qwen4 35B caps out at 78.9% (60/76).</div>
   </div>
 
   <!-- Panel 2: Overnight 5-Way + Suites 1-3 -->
@@ -518,17 +525,18 @@
 <div class="panel">
   <div class="panel-head">
     <div>
-      <div class="panel-title">4. Frontier Extreme Shootout: Local Swift 1.5 vs Claude Opus 5.5, Sonnet 5.5 &amp; Haiku 5.5 (Suite 6, 80 Hidden Assertions)</div>
+      <div class="panel-title">4. Frontier Extreme Shootout: Local Mistral 5 Nano &amp; Swift 1.5 vs Claude 5.5 (Suite 6, 80 Hidden Assertions)</div>
       <div class="panel-sub">Three stdlib-only greenfield engines (SSA compiler, Cahill SSI MVCC DB, CDCL+EUF SMT) + one 19-file 100K-token multi-bug repo · Blind evals</div>
     </div>
-    <span class="pill pill-green">Local 97.5% Beats Haiku 5.5</span>
+    <span class="pill pill-green">Local 100% Ties Opus &amp; Sonnet 5.5</span>
   </div>
   <div class="grid-2" style="margin-bottom:0;align-items:center">
     <div>
       <div class="legend" style="margin-bottom:8px">
         <span><i class="sw" style="background:#f472b6"></i>Opus 5.5 High (Cloud)</span>
         <span><i class="sw" style="background:#38bdf8"></i>Sonnet 5.5 High (Cloud)</span>
-        <span><i class="sw" style="background:var(--green)"></i>gvs5h-swift-swarm32k (100% Local)</span>
+        <span><i class="sw" style="background:var(--green)"></i>gvs5h-nano-swarm32k (Local 95B)</span>
+        <span><i class="sw" style="background:var(--teal)"></i>gvs5h-swift-swarm32k (Local 125B)</span>
         <span><i class="sw" style="background:var(--amber)"></i>Haiku 5.5 High (Cloud)</span>
       </div>
       <div class="bar-table">
@@ -545,9 +553,15 @@
           <div class="bar-meta">80/80 · 22.6m · cloud</div>
         </div>
         <div class="bar-row highlight">
-          <div class="bar-name">gvs5h-swift-swarm32k<span class="bar-desc">Local 125B 2-rd + 5x 32K test swarm</span></div>
-          <div class="track"><div class="fill" style="width:97.5%;background:var(--green)"></div></div>
-          <div class="bar-pct" style="color:var(--green)">97.5%</div>
+          <div class="bar-name">gvs5h-nano-swarm32k<span class="bar-desc">Mistral 5 Nano 95B MXFP4 + 5x 32K</span></div>
+          <div class="track"><div class="fill" style="width:100%;background:var(--green)"></div></div>
+          <div class="bar-pct" style="color:var(--green)">100.0%</div>
+          <div class="bar-meta">80/80 · 168.3m · local</div>
+        </div>
+        <div class="bar-row" style="background:rgba(20,184,166,0.08);border:1px solid rgba(20,184,166,0.28)">
+          <div class="bar-name">gvs5h-swift-swarm32k<span class="bar-desc">Local Swift 1.5 125B + 5x 32K swarm</span></div>
+          <div class="track"><div class="fill" style="width:97.5%;background:var(--teal)"></div></div>
+          <div class="bar-pct" style="color:var(--teal)">97.5%</div>
           <div class="bar-meta">78/80 · 139.8m · local</div>
         </div>
         <div class="bar-row" style="background:rgba(245,158,11,0.08);border:1px solid rgba(245,158,11,0.28)">
@@ -557,7 +571,7 @@
           <div class="bar-meta">73/80 · 18.2m · cloud</div>
         </div>
       </div>
-      <div class="note"><strong>Key finding:</strong> Removing the fixed 24-round turn cap and staging peer tests in <code>_peer_audit/</code> lifted local Swift 1.5 from <strong>53/80 to 78/80 (97.5%)</strong>, beating Claude Haiku 5.5 <code>high</code> (73/80) and landing 2 assertions shy of Opus 5.5 and Sonnet 5.5 (80/80).</div>
+      <div class="note"><strong>Key finding:</strong> Local <code>gvs5h-nano-swarm32k</code> (Mistral 5 Nano 95B-A7B OpenUncensored MXFP4 + 5-peer 32K test swarm on <code>basalt-0100-ada1</code>) hit <strong>80/80 (100.0%)</strong> in 168.3m, tying Opus 5.5 and Sonnet 5.5 with zero cloud quota. Both local swarms beat Claude Haiku 5.5 <code>high</code> (73/80).</div>
     </div>
     <div>
       <table class="clean">
@@ -566,42 +580,47 @@
             <th>Suite 6 Task (20 each)</th>
             <th class="num">Opus 5.5</th>
             <th class="num">Sonnet 5.5</th>
-            <th class="num">Local 125B</th>
+            <th class="num">Nano 95B</th>
+            <th class="num">Swift 125B</th>
             <th class="num">Haiku 5.5</th>
           </tr>
         </thead>
         <tbody>
           <tr>
-            <td><strong><code>dist_ledger_100k</code></strong> (100K)</td>
-            <td class="num">20/20 <span style="color:var(--muted)">(1.0m)</span></td>
-            <td class="num">20/20 <span style="color:var(--muted)">(1.9m)</span></td>
-            <td class="num" style="color:var(--green)"><strong>20/20</strong> <span style="color:var(--muted)">(11.8m)</span></td>
-            <td class="num">20/20 <span style="color:var(--muted)">(3.1m)</span></td>
+            <td><strong><code>dist_ledger_100k</code></strong><br/><span style="color:var(--muted);font-size:10px">19-file 100K repo</span></td>
+            <td class="num">20/20<br/><span style="color:var(--muted)">1.0m</span></td>
+            <td class="num">20/20<br/><span style="color:var(--muted)">1.9m</span></td>
+            <td class="num" style="color:var(--green)"><strong>20/20</strong><br/><span style="color:var(--muted)">38.1m</span></td>
+            <td class="num" style="color:var(--teal)"><strong>20/20</strong><br/><span style="color:var(--muted)">11.8m</span></td>
+            <td class="num">20/20<br/><span style="color:var(--muted)">3.1m</span></td>
           </tr>
           <tr>
-            <td><strong><code>ssa_opt_compiler</code></strong> (SSA)</td>
-            <td class="num">20/20 <span style="color:var(--muted)">(3.9m)</span></td>
-            <td class="num">20/20 <span style="color:var(--muted)">(7.0m)</span></td>
-            <td class="num" style="color:var(--green)"><strong>20/20</strong> <span style="color:var(--muted)">(38.5m)</span></td>
-            <td class="num">20/20 <span style="color:var(--muted)">(7.5m)</span></td>
+            <td><strong><code>ssa_opt_compiler</code></strong><br/><span style="color:var(--muted);font-size:10px">SSA + SCCP + VM</span></td>
+            <td class="num">20/20<br/><span style="color:var(--muted)">3.9m</span></td>
+            <td class="num">20/20<br/><span style="color:var(--muted)">7.0m</span></td>
+            <td class="num" style="color:var(--green)"><strong>20/20</strong><br/><span style="color:var(--muted)">35.0m</span></td>
+            <td class="num" style="color:var(--teal)"><strong>20/20</strong><br/><span style="color:var(--muted)">38.5m</span></td>
+            <td class="num">20/20<br/><span style="color:var(--muted)">7.5m</span></td>
           </tr>
           <tr>
-            <td><strong><code>ssi_mvcc_engine</code></strong> (SSI)</td>
-            <td class="num">20/20 <span style="color:var(--muted)">(3.7m)</span></td>
-            <td class="num">20/20 <span style="color:var(--muted)">(6.7m)</span></td>
-            <td class="num" style="color:var(--teal)"><strong>19/20</strong> <span style="color:var(--muted)">(39.2m)</span></td>
-            <td class="num" style="color:var(--amber)">13/20 <span style="color:var(--muted)">(3.0m)</span></td>
+            <td><strong><code>ssi_mvcc_engine</code></strong><br/><span style="color:var(--muted);font-size:10px">Cahill SSI + WAL</span></td>
+            <td class="num">20/20<br/><span style="color:var(--muted)">3.7m</span></td>
+            <td class="num">20/20<br/><span style="color:var(--muted)">6.7m</span></td>
+            <td class="num" style="color:var(--green)"><strong>20/20</strong><br/><span style="color:var(--muted)">37.6m</span></td>
+            <td class="num" style="color:var(--teal)">19/20<br/><span style="color:var(--muted)">39.2m</span></td>
+            <td class="num" style="color:var(--amber)">13/20<br/><span style="color:var(--muted)">3.0m</span></td>
           </tr>
           <tr>
-            <td><strong><code>cdcl_euf_smt</code></strong> (SMT)</td>
-            <td class="num">20/20 <span style="color:var(--muted)">(3.2m)</span></td>
-            <td class="num">20/20 <span style="color:var(--muted)">(7.0m)</span></td>
-            <td class="num" style="color:var(--teal)"><strong>19/20</strong> <span style="color:var(--muted)">(50.3m)</span></td>
-            <td class="num">20/20 <span style="color:var(--muted)">(4.6m)</span></td>
+            <td><strong><code>cdcl_euf_smt</code></strong><br/><span style="color:var(--muted);font-size:10px">2WL CDCL + EUF</span></td>
+            <td class="num">20/20<br/><span style="color:var(--muted)">3.2m</span></td>
+            <td class="num">20/20<br/><span style="color:var(--muted)">7.0m</span></td>
+            <td class="num" style="color:var(--green)"><strong>20/20</strong><br/><span style="color:var(--muted)">57.6m</span></td>
+            <td class="num" style="color:var(--teal)">19/20<br/><span style="color:var(--muted)">50.3m</span></td>
+            <td class="num">20/20<br/><span style="color:var(--muted)">4.6m</span></td>
           </tr>
         </tbody>
       </table>
-      <div class="note">Only 2 misses across all 80 assertions for local Swift 1.5: 1 Fekete 3-txn variant in <code>ssi_mvcc_engine</code> and <code>cc_explain_minimal_excludes_noise</code> in <code>cdcl_euf_smt</code>.</div>
+      <div class="note">Mistral 5 Nano cleared both misses that stopped Swift 1.5 at 78/80 (Cahill's 3-txn read-only anomaly in <code>ssi_mvcc_engine</code> and minimal <code>explain()</code> in <code>cdcl_euf_smt</code>), landing 80/80 locally.</div>
     </div>
   </div>
 </div>
@@ -889,7 +908,7 @@
 </div>
 
 <div class="footer">
-  <span>GVS5H Local Cluster · 25 zero-legacy presets · Auto 125B Swift 1.5 escalation + Hermes-safe Daily 35B</span>
+  <span>GVS5H Local Cluster · Mistral 5 Nano 95B + Swift 1.5 125B + Hermes-safe Daily 35B</span>
   <span>Sources: eval/results/swarm_board/*.json · docs/BENCHMARKS.md · docs/benchmarks-programmatic-tools.md</span>
 </div>
 
