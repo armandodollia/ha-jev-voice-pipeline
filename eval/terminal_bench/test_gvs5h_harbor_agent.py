@@ -86,7 +86,7 @@ class TestGvs5hHarborAgent(unittest.TestCase):
                     }
                 return {"content": "Done.", "reasoning": "", "tool_calls": [], "finish_reason": "stop", "prompt_tokens": 30, "completion_tokens": 10}
 
-            agent = gha.Gvs5hHarborAgent(logs_dir=logs_dir, preset="gvs5h-nano-2x-audit")
+            agent = gha.Gvs5hHarborAgent(logs_dir=logs_dir, preset="gvs5h-nano-audit")
             ctx = AgentContext()
             with mock.patch.object(gha, "_chat_completion", side_effect=fake_chat):
                 asyncio.run(agent.run("Write 42 to answer.txt", env, ctx))

@@ -35,8 +35,28 @@ from harbor.agents.base import BaseAgent
 from harbor.environments.base import BaseEnvironment, ExecResult
 from harbor.models.agent.context import AgentContext
 
-DEFAULT_GATEWAY_BASE = os.environ.get("GVS5H_GATEWAY_BASE", "http://127.0.0.1:4000/v1").rstrip("/")
-DEFAULT_GATEWAY_KEY = os.environ.get("GVS5H_GATEWAY_KEY", "local")
+def _load_gateway_key() -> str:
+    env_key = os.environ.get("GVS5H_GATEWAY_KEY", os.environ.get("ESCALATION_GATEWAY_KEY", "")).strip()
+    if env_key:
+        return env_key
+    key_file = Path(
+        os.environ.get(
+            "GVS5H_GATEWAY_KEY_FILE",
+            os.environ.get("ESCALATION_GATEWAY_KEY_FILE", "~/.config/opencode/home-gateway.key"),
+        )
+    ).expanduser()
+    try:
+        if key_file.exists():
+            txt = key_file.read_text(encoding="utf-8").strip()
+            if txt:
+                return txt
+    except Exception:
+        pass
+    return "local"
+
+
+DEFAULT_GATEWAY_BASE = os.environ.get("GVS5H_GATEWAY_BASE", "http://127.0.0.1:8090/v1").rstrip("/")
+DEFAULT_GATEWAY_KEY = _load_gateway_key()
 DEFAULT_SAFETY_CAP = int(os.environ.get("GVS5H_TB_SAFETY_CAP", "80"))
 DEFAULT_STALL_ROUNDS = int(os.environ.get("GVS5H_TB_STALL_ROUNDS", "4"))
 
@@ -140,7 +160,7 @@ PRESET_DEFAULTS: dict[str, dict[str, Any]] = {
         "auditor_effort": "high",
         "decision_model": "jev-decision",
     },
-    "gvs5h-nano-2x-audit": {
+    "gvs5h-nano-audit": {
         "lead_model": "mistral5-nano",
         "lead_effort": "xhigh",
         "lead_max_tokens": 32768,
@@ -154,23 +174,6 @@ PRESET_DEFAULTS: dict[str, dict[str, Any]] = {
         "peer_effort": "medium",
         "peer_max_tokens": 6144,
         "auditor_model": "mistral5-nano",
-        "auditor_effort": "high",
-        "decision_model": "jev-decision",
-    },
-    "gvs5h-swift-swarm32k": {
-        "lead_model": "qwen3.8-flash-next",
-        "lead_effort": "xhigh",
-        "lead_max_tokens": 32768,
-        "peer_pool": [
-            "qwen4-3080-swarm",
-            "qwen4-3080-swarm",
-            "qwen4-3080-swarm",
-            "qwen4-3080-swarm",
-            "qwen4-m5-pro",
-        ],
-        "peer_effort": "medium",
-        "peer_max_tokens": 6144,
-        "auditor_model": None,
         "auditor_effort": "high",
         "decision_model": "jev-decision",
     },
