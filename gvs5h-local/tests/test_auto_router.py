@@ -761,6 +761,22 @@ class TestAutoDailyRouter(unittest.TestCase):
         )
         self.assertEqual(fb_wrap["action"], "force_wrap")
 
+        # 3) Consecutive failed gvs5h_solve runs trigger nudge_synthesize -> force_wrap (stuck_errors)
+        fb_solve_fail = router.evaluate_turn_progress_ps5(
+            "Build local shim",
+            round_idx=5,
+            tool_counts={"gvs5h_solve": 2},
+            recent_rounds=["r3:gvs5h_solve(fail,900c)", "r5:gvs5h_solve(fail,920c)"],
+            duplicate_hits=0,
+            stall_streak=0,
+            fail_streak=2,
+            failed_solves=2,
+            nudges_sent=0,
+            decision_fn=lambda *a, **kw: {},
+        )
+        self.assertEqual(fb_solve_fail["action"], "nudge_synthesize")
+        self.assertEqual(fb_solve_fail["reason"], "stuck_errors")
+
     def test_heavy_tasks_upgrade_standard_tool_mode_to_python(self) -> None:
         fake_std = {
             "work_type": "hard_reasoning",

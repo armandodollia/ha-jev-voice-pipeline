@@ -931,6 +931,26 @@ class TestAcpBridgeLogic(unittest.TestCase):
         raw_err = {"error": "boom"}
         self.assertEqual(acp_bridge.format_tool_result_compact("run_command", raw_err), "ERR:boom")
 
+        raw_solve = {
+            "passed": False,
+            "preset": "gvs5h-nano-swarm32k",
+            "primary_model": "mistral5-nano",
+            "elapsed_s": 120.5,
+            "calls": 8,
+            "files_written": [],
+            "verify": {"ran": True, "passed": False, "returncode": 2, "output": "pytest: error"},
+            "artifact_dir": "/tmp/runs/20261220_abc",
+        }
+        compact_solve = acp_bridge.format_tool_result_compact("gvs5h_solve", raw_solve)
+        self.assertIn("pass=0", compact_solve)
+        self.assertIn("rc=2", compact_solve)
+        self.assertIn("art=/tmp/runs/20261220_abc", compact_solve)
+
+        # Verify _resolve_readable_path allows reading inside DEFAULT_ARTIFACT_ROOT
+        art_file = acp_bridge.DEFAULT_ARTIFACT_ROOT / "ut_check_notes.md"
+        resolved = acp_bridge._resolve_readable_path("/tmp", str(art_file))
+        self.assertEqual(str(resolved), os.path.realpath(str(art_file)))
+
     def test_ps5_watchdog_nudges_then_wraps_spinning_loop_without_hard_cap(self) -> None:
         with tempfile.TemporaryDirectory() as state_dir, tempfile.TemporaryDirectory() as workdir:
             (Path(workdir) / "note.txt").write_text("hello world\n", encoding="utf-8")

@@ -249,6 +249,7 @@ def evaluate_turn_progress_ps5(
     duplicate_hits: int = 0,
     stall_streak: int = 0,
     fail_streak: int = 0,
+    failed_solves: int = 0,
     nudges_sent: int = 0,
     gate_model: str = "jev-decision",
     decision_fn: Any = None,
@@ -267,14 +268,15 @@ def evaluate_turn_progress_ps5(
         stall_streak >= 2
         or duplicate_hits >= 2
         or fail_streak >= 3
+        or failed_solves >= 2
         or (explore_calls >= 3 and solve_calls == 0)
         or (meta_calls >= 3 and solve_calls == 0)
     )
     if spinning:
         fb_reason = (
-            "repeating_tools"
-            if (stall_streak >= 2 or duplicate_hits >= 2)
-            else ("stuck_errors" if fail_streak >= 3 else "over_exploring")
+            "stuck_errors"
+            if (failed_solves >= 2 or fail_streak >= 3)
+            else ("repeating_tools" if (stall_streak >= 2 or duplicate_hits >= 2) else "over_exploring")
         )
         fb_action = "force_wrap" if nudges_sent >= 1 else "nudge_synthesize"
     else:
@@ -285,7 +287,7 @@ def evaluate_turn_progress_ps5(
     recent_blk = "\n".join(recent_rounds[-12:])
     telemetry = (
         f"goal={(goal_text or '').strip()[:240]}\n"
-        f"r={round_idx} dup={duplicate_hits} stall={stall_streak} fail={fail_streak} "
+        f"r={round_idx} dup={duplicate_hits} stall={stall_streak} fail={fail_streak} fail_solves={failed_solves} "
         f"exp={explore_calls} solve={solve_calls} meta={meta_calls} nudges={nudges_sent}\n"
         f"counts={counts_kv}\n"
         f"recent:\n{recent_blk}"
@@ -301,9 +303,9 @@ def evaluate_turn_progress_ps5(
     }
     instructions = (
         "Monitor an AI coding agent's live tool loop and decide if it is making real forward progress or spinning in circles. "
-        "Choose action='continue' when recent rounds run distinct, advancing steps (new files/commands, gvs5h_solve/batch edits, or genuine multi-step investigation). "
-        "Choose action='nudge_synthesize' when nudges=0 and the agent is repeating identical tools (dup>=2 or stall>=1), over-exploring (exp>=3 with solve=0), repeatedly polling cluster_status/triage_task, or stuck on failing commands. "
-        "Choose action='force_wrap' when nudges>=1 and the agent is STILL spinning/repeating/over-exploring/failing without solving or answering, or when it clearly has enough findings to answer now and is stuck looping."
+        "Choose action='continue' when recent rounds run distinct, advancing steps (new files/commands, passing gvs5h_solve/batch edits, or genuine multi-step investigation). "
+        "Choose action='nudge_synthesize' when nudges=0 and the agent is repeating identical tools (dup>=2 or stall>=1), over-exploring (exp>=3 with solve=0), repeatedly polling cluster_status/triage_task, stuck on failing commands, or failed 2+ consecutive gvs5h_solve runs (fail_solves>=2) without fixing verify_cmd. "
+        "Choose action='force_wrap' when nudges>=1 and the agent is STILL spinning/repeating/over-exploring/failing solves without answering, or when it clearly has enough findings to answer now and is stuck looping."
     )
 
     meta: dict[str, Any] = {}

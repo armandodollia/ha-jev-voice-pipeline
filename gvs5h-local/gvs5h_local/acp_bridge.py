@@ -52,7 +52,7 @@ from .router import (
     resolve_worker_tool_mode,
     tier_for_4090_model,
 )
-from .solver import pack_context_files, solve_batch, solve_task, strip_think
+from .solver import DEFAULT_ARTIFACT_ROOT, pack_context_files, solve_batch, solve_task, strip_think
 from .tooling import build_tooling_guidance
 from .worker_agent import READONLY_PYTHON_TOOL_SPECS, WorkerSandbox, _sbx_run_python
 
@@ -771,7 +771,7 @@ def _tool_search_text(cwd: str, args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _resolve_readable_path(cwd: str, path_str: str) -> Path:
-    """Allow reading files inside workspace cwd OR explicit /tmp scratch files (blocks .. escapes & /etc)."""
+    """Allow reading files inside workspace cwd, explicit /tmp scratch, or GVS5H artifact runs (blocks .. & /etc)."""
     raw = path_str.strip()
     root = os.path.realpath(cwd)
     candidate = Path(os.path.expanduser(raw))
@@ -781,8 +781,9 @@ def _resolve_readable_path(cwd: str, path_str: str) -> Path:
     if _is_under(resolved, root):
         return Path(resolved)
     if candidate.is_absolute() and ".." not in candidate.parts:
-        for tmp_root in (os.path.realpath("/tmp"), "/tmp", "/private/tmp"):
-            if _is_under(resolved, tmp_root):
+        art_root = os.path.realpath(str(DEFAULT_ARTIFACT_ROOT))
+        for allowed_root in (os.path.realpath("/tmp"), "/tmp", "/private/tmp", art_root):
+            if _is_under(resolved, allowed_root):
                 return Path(resolved)
     raise ValueError(f"Path escapes workspace cwd: {path_str}")
 
@@ -1958,6 +1959,8 @@ def format_tool_result_compact(tool_name: str, result_obj: Any, *, max_chars: in
         files = result_obj.get("files_written") or []
         if files:
             hdr.append("files=" + ",".join(str(x) for x in files[:10]))
+        if result_obj.get("artifact_dir"):
+            hdr.append(f"art={result_obj['artifact_dir']}")
         chunks = [" ".join(hdr)]
         if ver.get("output"):
             chunks.append("[verify]\n" + str(ver["output"]).strip())
@@ -1978,6 +1981,8 @@ def format_tool_result_compact(tool_name: str, result_obj: Any, *, max_chars: in
             row = f"{r.get('task_id', '?')} {'ok' if r.get('passed') else 'fail'} m={r.get('primary_model', '-')} {r.get('elapsed_s', 0)}s rc={r.get('verify_rc', '-')}"
             if fl:
                 row += f" files={fl}"
+            if not r.get("passed") and r.get("artifact_dir"):
+                row += f" art={r['artifact_dir']}"
             chunks.append(row)
             if not r.get("passed") and r.get("verify_tail"):
                 chunks.append(str(r["verify_tail"]).strip())
@@ -2180,6 +2185,8 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
         duplicate_hits = 0
         stall_streak = 0
         fail_streak = 0
+        failed_solves = 0
+        passed_solves = 0
         nudges_sent = 0
         last_wd_round = 0
         wrap_reason = ""
@@ -2272,6 +2279,7 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
             round_dup_hit = False
             round_explored = False
             round_meta = False
+            round_failed_solve = False
             for tc_idx, tc in enumerate(tool_calls):
                 fn = tc.get("function") or {}
                 tname = str(fn.get("name") or "unknown")
@@ -2339,7 +2347,25 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
 
                 # Update live stagnation / duplicate telemetry
                 tool_counts[tname] = tool_counts.get(tname, 0) + 1
-                if ok:
+                effective_ok = ok
+                if tname == "gvs5h_solve" and isinstance(result_obj, dict) and result_obj.get("passed") is False:
+                    effective_ok = False
+                    failed_solves += 1
+                    round_failed_solve = True
+                elif tname == "gvs5h_solve" and isinstance(result_obj, dict) and result_obj.get("passed") is True:
+                    failed_solves = 0
+                    passed_solves += 1
+                elif tname == "gvs5h_batch" and isinstance(result_obj, dict) and isinstance(result_obj.get("results"), list):
+                    b_items = result_obj["results"]
+                    b_passed = sum(1 for r in b_items if isinstance(r, dict) and r.get("passed"))
+                    if b_items and b_passed == 0:
+                        effective_ok = False
+                        failed_solves += 1
+                        round_failed_solve = True
+                    elif b_passed > 0:
+                        failed_solves = 0
+                        passed_solves += b_passed
+                if effective_ok:
                     round_any_ok = True
                 if tname == "swarm_explore":
                     round_explored = True
@@ -2357,7 +2383,8 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
                     round_novel = True
                 seen_call_sigs.add(call_sig)
                 seen_out_sigs.add(out_sig)
-                round_tags.append(f"{tname}({'ok' if ok else 'err'},{len(result_str)}c{'*dup' if is_dup else ''})")
+                tag_state = "ok" if effective_ok else ("fail" if ok else "err")
+                round_tags.append(f"{tname}({tag_state},{len(result_str)}c{'*dup' if is_dup else ''})")
 
                 if cancel_ev.is_set():
                     for rem_tc in tool_calls[tc_idx + 1:]:
@@ -2388,13 +2415,13 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
                 fail_streak += 1
 
             # 2a/2b: Consult PS5 jev-decision watchdog on stagnation signals or periodically (no hardcoded ceiling)
-            solve_calls = tool_counts.get("gvs5h_solve", 0) + tool_counts.get("gvs5h_batch", 0)
             explore_calls = tool_counts.get("swarm_explore", 0)
             meta_calls = tool_counts.get("cluster_status", 0) + tool_counts.get("triage_task", 0)
             anomaly_trigger = (
                 (round_dup_hit and (duplicate_hits >= 2 or stall_streak >= 1))
-                or (round_explored and explore_calls >= 3 and solve_calls == 0)
-                or (round_meta and meta_calls >= 2 and solve_calls == 0)
+                or (round_explored and explore_calls >= 3 and passed_solves == 0)
+                or (round_meta and meta_calls >= 2 and passed_solves == 0)
+                or (round_failed_solve and failed_solves >= 2)
                 or fail_streak >= 3
             )
             periodic_trigger = round_idx >= 8 and (round_idx - last_wd_round) >= 6
@@ -2410,6 +2437,7 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
                     duplicate_hits=duplicate_hits,
                     stall_streak=stall_streak,
                     fail_streak=fail_streak,
+                    failed_solves=failed_solves,
                     nudges_sent=nudges_sent,
                     decision_fn=gateway_decision if ps5_avail else (lambda *a, **kw: {}),
                 )
@@ -2431,11 +2459,18 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
                     )
                 if wd_action == "nudge_synthesize":
                     nudges_sent += 1
-                    nudge_line = (
-                        f"\n[watchdog:nudge reason={wd_reason}] Stop repeating tools or re-exploring. "
-                        "Either call gvs5h_solve with concrete output_files+verify_cmd, or synthesize "
-                        "your verified findings and answer the user now."
-                    )
+                    if failed_solves >= 2:
+                        nudge_line = (
+                            f"\n[watchdog:nudge reason={wd_reason}] {failed_solves} consecutive gvs5h_solve runs failed verification. "
+                            "Inspect art=<artifact_dir> and test verify_cmd/returncode directly before launching another solve, "
+                            "or report the blocker clearly to the user."
+                        )
+                    else:
+                        nudge_line = (
+                            f"\n[watchdog:nudge reason={wd_reason}] Stop repeating tools or re-exploring. "
+                            "Either call gvs5h_solve with concrete output_files+verify_cmd, or synthesize "
+                            "your verified findings and answer the user now."
+                        )
                     if s["messages"] and s["messages"][-1].get("role") == "tool":
                         s["messages"][-1]["content"] = str(s["messages"][-1].get("content") or "") + nudge_line
                 elif wd_action == "force_wrap":
