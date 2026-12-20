@@ -3,7 +3,7 @@
 
 Runs over stdio using JSON-RPC 2.0 matching T3 Code's `acpRegistry` driver.
 Zero cloud models: all chat orchestration, tool calling, triage, and verified
-GVS5H solving run locally across Armando's 4-machine cluster:
+GVS5H solving run locally across the local 4-machine cluster:
   - RTX 4090 (Basalt)
   - Apple M5 Pro (Splash)
   - RTX 3080 (Strata `qwen4-3080`)
@@ -15,6 +15,7 @@ from __future__ import annotations
 import fnmatch
 import json
 import os
+import queue
 import re
 import shutil
 import subprocess
@@ -1241,12 +1242,14 @@ def _tool_swarm_explore(sid: str, s: dict[str, Any], tcid: str, args: dict[str, 
     mac_info = {k: v for k, v in (cluster.get("m5_pro") or {}).items() if k not in ("available", "state")}
     has_3080 = bool((cluster.get("rtx3080") or {}).get("available", True))
     has_4090 = bool((cluster.get("rtx4090") or {}).get("available", True))
-    # Interleave the M5 Pro (1 lane) + 2x RTX 3080 (64K); automatically skip gaming/unavailable GPUs
+    # Live slot pool honoring Splash m5_max_lanes (default 1) + 2x RTX 3080 (64K); skips gaming/unavailable GPUs
+    cfg_exp = load_config()
+    m5_lanes = max(1, int(cfg_exp.get("m5_max_lanes", 1)))
     slots: list[str] = []
     if mac_ok and has_3080:
-        slots = ["qwen4-m5-pro", "qwen4-3080", "qwen4-3080"]
+        slots = ["qwen4-m5-pro"] * m5_lanes + ["qwen4-3080", "qwen4-3080"]
     elif mac_ok:
-        slots = ["qwen4-m5-pro"]
+        slots = ["qwen4-m5-pro"] * m5_lanes
     elif has_3080:
         slots = ["qwen4-3080", "qwen4-3080"]
     elif has_4090:
@@ -1259,6 +1262,11 @@ def _tool_swarm_explore(sid: str, s: dict[str, Any], tcid: str, args: dict[str, 
     cancel_ev: threading.Event = s.get("cancel_event") or threading.Event()
     t0 = time.monotonic()
 
+    slot_queue: queue.Queue[str] = queue.Queue()
+    for sm in slots:
+        slot_queue.put(sm)
+    m5_sem = threading.Semaphore(m5_lanes)
+
     def _run_one(idx: int, item: dict[str, Any]) -> dict[str, Any]:
         tid = str(item.get("id") or f"exp-{idx + 1}")[:48]
         prompt = str(item.get("prompt") or "").strip()
@@ -1270,48 +1278,54 @@ def _tool_swarm_explore(sid: str, s: dict[str, Any], tcid: str, args: dict[str, 
             ctx_blob = pack_context_files(s["cwd"], [str(x) for x in ctx_files], max_total_chars=40000)
         full_user = f"{prompt}\n\n{ctx_blob}" if ctx_blob else prompt
 
-        model = slots[idx % len(slots)]
+        leased_slot = slot_queue.get()
+        model = leased_slot
         if model == "qwen4-3080" and len(full_user) > 115000:
             if mac_ok:
                 model = "qwen4-m5-pro"
             elif has_4090:
                 model = (s.get("_turn_route") or {}).get("orchestrator_model") or orchestrator_model_for_preset(s["preset"])
 
-        use_py_explore = resolve_worker_tool_mode("python", model=model, work_type="research") == "python"
-        active_explore_specs = READONLY_PYTHON_TOOL_SPECS if use_py_explore else EXPLORE_TOOL_SPECS
-        if use_py_explore:
-            sys_msg = {
-                "role": "system",
-                "content": (
-                    "You are a focused parallel research sub-agent on Armando's local GPU cluster. "
-                    f"Workspace cwd: {s['cwd']}\n"
-                    "You have ONE read-only inspection tool: `run_python` with pre-imported `ws` "
-                    "(`ws.files`, `ws.grep`, `ws.read`, `ws.read_bytes`, `ws.sh`). "
-                    "Do NOT edit repository files. Batch file searches, reads, and parsing into 1 to 2 Python scripts, "
-                    "print only concise findings, and return a crisp factual report with exact file paths, line numbers, "
-                    "commands, or values found."
-                ),
-            }
-        else:
-            sys_msg = {
-                "role": "system",
-                "content": (
-                    "You are a focused parallel research sub-agent on Armando's local GPU cluster. "
-                    f"Workspace cwd: {s['cwd']}\n"
-                    "You have read_file, search_text, list_files, and run_command (for inspection, gh api, grep, strings, "
-                    "xxd, short probes). Do NOT edit repository files. Gather concrete evidence fast and return a crisp, "
-                    "factual report with exact file paths, line numbers, commands, or values found."
-                ),
-            }
-        sub_s = {"cwd": s["cwd"], "cancel_event": cancel_ev, "active_proc": None}
-        exp_sbx = WorkerSandbox(s["cwd"], tag=f"exp_{tid}") if use_py_explore else None
-        sub_msgs: list[dict[str, Any]] = [{"role": "user", "content": full_user}]
-        tool_calls_ran = 0
-        final_answer = ""
+        use_m5_gate = (model == "qwen4-m5-pro")
+        if use_m5_gate:
+            m5_sem.acquire()
+        exp_sbx = None
         t_one = time.monotonic()
-
-        emit(f"[{tid}] started on {model}{' (run_python)' if use_py_explore else ''}")
+        tool_calls_ran = 0
         try:
+            use_py_explore = resolve_worker_tool_mode("python", model=model, work_type="research") == "python"
+            active_explore_specs = READONLY_PYTHON_TOOL_SPECS if use_py_explore else EXPLORE_TOOL_SPECS
+            if use_py_explore:
+                sys_msg = {
+                    "role": "system",
+                    "content": (
+                        "You are a focused parallel research sub-agent on the local GPU cluster. "
+                        f"Workspace cwd: {s['cwd']}\n"
+                        "You have ONE read-only inspection tool: `run_python` with pre-imported `ws` "
+                        "(`ws.files`, `ws.grep`, `ws.read`, `ws.read_bytes`, `ws.sh`). "
+                        "Do NOT edit repository files. Batch file searches, reads, and parsing into 1 to 2 Python scripts, "
+                        "print only concise findings, and return a crisp factual report with exact file paths, line numbers, "
+                        "commands, or values found."
+                    ),
+                }
+            else:
+                sys_msg = {
+                    "role": "system",
+                    "content": (
+                        "You are a focused parallel research sub-agent on the local GPU cluster. "
+                        f"Workspace cwd: {s['cwd']}\n"
+                        "You have read_file, search_text, list_files, and run_command (for inspection, gh api, grep, strings, "
+                        "xxd, short probes). Do NOT edit repository files. Gather concrete evidence fast and return a crisp, "
+                        "factual report with exact file paths, line numbers, commands, or values found."
+                    ),
+                }
+            sub_s = {"cwd": s["cwd"], "cancel_event": cancel_ev, "active_proc": None}
+            exp_sbx = WorkerSandbox(s["cwd"], tag=f"exp_{tid}") if use_py_explore else None
+            sub_msgs: list[dict[str, Any]] = [{"role": "user", "content": full_user}]
+            final_answer = ""
+            exp_session = f"acp-exp-{_safe_sid(sid)}-{idx + 1}"
+
+            emit(f"[{tid}] started on {model}{' (run_python)' if use_py_explore else ''}")
             for step in range(1, max_rounds + 1):
                 if cancel_ev.is_set():
                     return {
@@ -1331,7 +1345,11 @@ def _tool_swarm_explore(sid: str, s: dict[str, Any], tcid: str, args: dict[str, 
                     temperature=0.25,
                     reasoning_effort=effort,
                     max_tokens=max_tokens,
-                    headers={"x-session-id": f"acp-exp-{_safe_sid(sid)}-{idx + 1}", "x-llm-flow-id": f"exp:{tid}:r{step}"},
+                    headers={
+                        "x-session-id": exp_session,
+                        "x-llm-flow-id": exp_session,
+                        "x-client-request-id": f"exp:{tid}:r{step}",
+                    },
                     cancel_event=cancel_ev,
                 )
                 content = strip_think(res.get("content") or "")
@@ -1383,7 +1401,11 @@ def _tool_swarm_explore(sid: str, s: dict[str, Any], tcid: str, args: dict[str, 
                     temperature=0.2,
                     reasoning_effort=effort,
                     max_tokens=2048,
-                    headers={"x-session-id": f"acp-exp-{_safe_sid(sid)}-{idx + 1}", "x-llm-flow-id": f"exp:{tid}:wrap"},
+                    headers={
+                        "x-session-id": exp_session,
+                        "x-llm-flow-id": exp_session,
+                        "x-client-request-id": f"exp:{tid}:wrap",
+                    },
                     cancel_event=cancel_ev,
                 )
                 final_answer = strip_think(res.get("content") or "")
@@ -1410,9 +1432,12 @@ def _tool_swarm_explore(sid: str, s: dict[str, Any], tcid: str, args: dict[str, 
         finally:
             if exp_sbx is not None:
                 exp_sbx.cleanup()
+            if use_m5_gate:
+                m5_sem.release()
+            slot_queue.put(leased_slot)
 
     results: list[tuple[int, dict[str, Any]]] = []
-    pool = ThreadPoolExecutor(max_workers=len(tasks))
+    pool = ThreadPoolExecutor(max_workers=min(len(tasks), len(slots)))
     try:
         fut_to_idx = {pool.submit(_run_one, i, item): i for i, item in enumerate(tasks)}
         pending = set(fut_to_idx.keys())
@@ -1573,29 +1598,27 @@ def _extract_prompt_text(blocks: list[dict[str, Any]] | None) -> str:
 
 
 def _system_prompt(s: dict[str, Any], *, orch_model: str | None = None, turn_route: dict[str, Any] | None = None) -> str:
+    """Prefix-stable system prompt for a session (cwd, preset, orchestrator model).
+
+    Per-turn routing hints, excluded GPUs, and domain tooling guidance are attached to the
+    turn's user message instead of mutating token 0, keeping Basalt's KV prefix cache hot
+    across multi-turn conversations.
+    """
+    del turn_route  # kept in signature for backwards compatibility
     preset = s["preset"]
     eff_orch = orch_model or orchestrator_model_for_preset(preset)
-    route_note = ""
-    if turn_route:
-        excl = turn_route.get("excluded") or []
-        excl_line = f"\nAuto-offloaded / unavailable GPUs this turn: {', '.join(excl)}" if excl else ""
-        route_note = (
-            f"\nPS5 selected solve preset: {turn_route.get('solve_preset')} | "
-            f"batch preset: {turn_route.get('batch_preset')}{excl_line}"
-        )
-    tooling_dom = (turn_route or {}).get("tooling_domain", "none")
-    tooling_block = build_tooling_guidance(tooling_dom, workdir=s["cwd"])
+    tooling_block = build_tooling_guidance("none", workdir=s["cwd"])
     return (
-        "You are the local GVS5H Apex/Swarm orchestrator agent running natively on Armando's 4-machine cluster "
+        "You are the local GVS5H Apex/Swarm orchestrator agent running natively on the local 4-machine cluster "
         "(RTX 4090 Basalt + Apple M5 Pro Splash + RTX 3080 Strata qwen4-3080 + PS5 PS5LM jev-decision) with ZERO cloud models.\n\n"
         f"Active workspace (cwd): {s['cwd']}\n"
         f"Active GVS5H mode: {preset}\n"
-        f"Outer orchestrator model: {eff_orch}{route_note}\n\n"
+        f"Outer orchestrator model: {eff_orch}\n\n"
         f"{tooling_block}\n\n"
         "Operating guidelines (actively use ALL available machines, do not solo-hack everything on the 4090):\n"
         "1. Quick inspection & running existing commands: use `list_files`, `search_text`, `read_file`, `cluster_status`, or short `run_command` calls.\n"
         "2. Parallel research, reverse engineering, or multi-hypothesis analysis: call `swarm_explore` to launch 2 to 4 tool-equipped sub-agents "
-        "simultaneously across Apple M5 Pro (2x qwen4-m5-pro) + RTX 3080 (2x qwen4-3080 64K), auto-skipping any gaming/unavailable GPU. Each sub-agent can run `gh api`, `grep`, `read_file`, "
+        "simultaneously across Apple M5 Pro (1x qwen4-m5-pro) + RTX 3080 (2x qwen4-3080 64K), auto-skipping any gaming/unavailable GPU. Each sub-agent can run `gh api`, `grep`, `read_file`, "
         "`search_text`, `xxd`, and short probes in parallel and return verified findings for you to synthesize.\n"
         "3. Writing or fixing ANY non-trivial script, decrypter, tool, or code file (in workspace OR `/tmp`): NEVER hack large inline scripts inside `run_command`. "
         "Instead, identify a real `verify_cmd` (test vector, pytest, unittest, build, or check command) and call `gvs5h_solve` "
@@ -1606,23 +1629,69 @@ def _system_prompt(s: dict[str, Any], *, orch_model: str | None = None, turn_rou
     )
 
 
+def _build_turn_routing_note(cwd: str, turn_route: dict[str, Any] | None, route_hint: str) -> str:
+    parts: list[str] = []
+    if turn_route:
+        excl = turn_route.get("excluded") or []
+        excl_line = f" | offloaded/unavailable: {', '.join(excl)}" if excl else ""
+        parts.append(
+            f"[turn routing] solve_preset={turn_route.get('solve_preset')} | "
+            f"batch_preset={turn_route.get('batch_preset')}{excl_line}"
+        )
+        tooling_dom = turn_route.get("tooling_domain", "none")
+        if tooling_dom and tooling_dom != "none":
+            tb = build_tooling_guidance(tooling_dom, workdir=cwd)
+            if tb:
+                parts.append(tb)
+    if route_hint and route_hint.strip():
+        parts.append(route_hint.strip())
+    return "\n".join(parts).strip()
+
+
+def _render_messages_for_model(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Strip internal metadata keys and attach stored per-turn routing notes deterministically."""
+    rendered: list[dict[str, Any]] = []
+    for m in messages:
+        note = m.get("_turn_note")
+        out = {k: v for k, v in m.items() if not str(k).startswith("_")}
+        if note and out.get("role") == "user":
+            c = out.get("content")
+            if isinstance(c, str):
+                out["content"] = f"{c}\n\n{note}" if c else str(note)
+            elif isinstance(c, list):
+                out["content"] = list(c) + [{"type": "text", "text": str(note)}]
+        rendered.append(out)
+    return rendered
+
+
 _T3_INSTR_RE = re.compile(r"<t3_code_instructions>.*?</t3_code_instructions>\s*", re.DOTALL)
 
 
 def _strip_duplicate_t3_instructions(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Keep only the latest <t3_code_instructions> block across user turns to avoid context bloat."""
-    last_idx = -1
+    """Deduplicate <t3_code_instructions> blocks across user turns without busting KV prefix cache.
+
+    When a later user turn repeats the exact same <t3_code_instructions> block already present
+    earlier, strip the duplicate from the later turn so earlier turns remain bit-for-bit identical
+    for Basalt KV prefix caching. When the block changes (e.g. interaction mode switched), keep
+    the earliest occurrence of the newest block and strip stale earlier ones.
+    """
+    seen_idx: list[tuple[int, str]] = []
     for i, m in enumerate(messages):
-        if m.get("role") == "user" and "<t3_code_instructions>" in str(m.get("content") or ""):
-            last_idx = i
-    if last_idx <= 0:
-        return messages
-    for i in range(last_idx):
-        m = messages[i]
         if m.get("role") == "user" and isinstance(m.get("content"), str) and "<t3_code_instructions>" in m["content"]:
-            cleaned = _T3_INSTR_RE.sub("", m["content"]).strip()
-            if cleaned:
-                m["content"] = cleaned
+            match = _T3_INSTR_RE.search(m["content"])
+            if match:
+                seen_idx.append((i, match.group(0).strip()))
+    if len(seen_idx) <= 1:
+        return messages
+    latest_block = seen_idx[-1][1]
+    keep_i = next(i for i, blk in seen_idx if blk == latest_block)
+    for i, _blk in seen_idx:
+        if i == keep_i:
+            continue
+        m = messages[i]
+        cleaned = _T3_INSTR_RE.sub("", m["content"]).strip()
+        if cleaned:
+            m["content"] = cleaned
     return messages
 
 
@@ -1635,17 +1704,35 @@ def _maybe_compact_session(sid: str, s: dict[str, Any], model: str, sys_msg: dic
 
     cfg = load_config()
     model_ctx = int((cfg.get("model_ctx") or {}).get(model, 131072))
-    trigger_tokens = min(46000, max(14000, int(model_ctx * 0.55)))
+    # Scale compaction threshold to model context so 1M models (mistral5-nano, qwen4-35b-a3b) keep Basalt KV
+    # prefix cache hot across long runs instead of thrashing compaction every 1-2 turns at 46K.
+    if model_ctx >= 524288:
+        trigger_tokens = 140000
+    elif model_ctx >= 262144:
+        trigger_tokens = 96000
+    else:
+        trigger_tokens = min(46000, max(14000, int(model_ctx * 0.55)))
     before_tokens = est_prompt_tokens([sys_msg] + msgs, tools=TOOL_SPECS)
     if before_tokens <= trigger_tokens:
         return
 
-    # Keep messages[0] (original user goal) and a clean suffix of >= 14 recent messages starting on a user/assistant boundary
+    # Keep messages[0] (original user goal) and a recent suffix starting on a user/assistant boundary.
+    # Target shrinking kept tail below 55% of trigger_tokens so compaction does not immediately re-trigger.
     keep_first = 1 if (msgs and msgs[0].get("role") == "user") else 0
-    tail_start = max(keep_first + 2, len(msgs) - 16)
+    tail_keep = 10
+    target_tail_tokens = int(trigger_tokens * 0.55)
+    tail_start = max(keep_first + 2, len(msgs) - tail_keep)
     while tail_start < len(msgs) and msgs[tail_start].get("role") == "tool":
         tail_start += 1
+    while tail_start < len(msgs) - 4:
+        if est_prompt_tokens([sys_msg] + msgs[:keep_first] + msgs[tail_start:], tools=TOOL_SPECS) <= target_tail_tokens:
+            break
+        tail_start += 1
+        while tail_start < len(msgs) and msgs[tail_start].get("role") == "tool":
+            tail_start += 1
     if tail_start <= keep_first + 2 or tail_start >= len(msgs):
+        return
+    if (tail_start - keep_first) < 6:
         return
 
     middle = msgs[keep_first:tail_start]
@@ -1919,18 +2006,24 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
             if user_text:
                 content_blocks.append({"type": "text", "text": user_text})
             content_blocks.extend(image_parts)
-            s["messages"].append({"role": "user", "content": content_blocks})
+            user_msg: dict[str, Any] = {"role": "user", "content": content_blocks}
         else:
-            s["messages"].append({"role": "user", "content": user_text})
+            user_msg = {"role": "user", "content": user_text}
+        s["messages"].append(user_msg)
+        _strip_duplicate_t3_instructions(s["messages"])
         _persist_session(s)
 
         effort = s["effort"] or default_effort_for_preset(s["preset"])
         model, turn_route, route_hint = _triage_prompt_route(
             sid, s, user_text, needs_vision=bool(image_parts)
         )
+        turn_note = _build_turn_routing_note(s["cwd"], turn_route, route_hint)
+        if turn_note:
+            user_msg["_turn_note"] = turn_note
         s["_turn_route"] = turn_route
         _persist_session(s)
-        sys_msg = {"role": "system", "content": _system_prompt(s, orch_model=model, turn_route=turn_route) + route_hint}
+        sys_msg = {"role": "system", "content": _system_prompt(s, orch_model=model)}
+        acp_session_hdr = f"acp-{_safe_sid(sid)}"
 
         round_idx = 0
         while True:
@@ -1946,10 +2039,10 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
                 tr_model = s["_turn_route"].get("orchestrator_model")
                 if tr_model and tr_model != model:
                     model = tr_model
-                    sys_msg = {"role": "system", "content": _system_prompt(s, orch_model=model, turn_route=s["_turn_route"]) + route_hint}
+                    sys_msg = {"role": "system", "content": _system_prompt(s, orch_model=model)}
 
             _maybe_compact_session(sid, s, model, sys_msg)
-            req_messages = [sys_msg] + _trim_history_for_model(model, sys_msg, s["messages"])
+            req_messages = [sys_msg] + _trim_history_for_model(model, sys_msg, _render_messages_for_model(s["messages"]))
             need_para_break = round_idx > 1 and any(
                 m.get("role") == "assistant" and (m.get("content") or "").strip()
                 for m in s["messages"][-6:]
@@ -1981,7 +2074,11 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
                 temperature=0.2,
                 reasoning_effort=effort,
                 max_tokens=16384,
-                headers={"x-session-id": f"acp-{_safe_sid(sid)}", "x-llm-flow-id": f"acp-{_safe_sid(sid)}:r{round_idx}"},
+                headers={
+                    "x-session-id": acp_session_hdr,
+                    "x-llm-flow-id": acp_session_hdr,
+                    "x-client-request-id": f"{acp_session_hdr}:r{round_idx}",
+                },
                 on_content_delta=_on_content,
                 on_reasoning_delta=_on_reasoning,
                 cancel_event=cancel_ev,
@@ -2100,7 +2197,7 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
                 "what remains, and the concrete next step if the user wants you to continue."
             ),
         }
-        req_messages = [sys_msg] + _trim_history_for_model(model, sys_msg, s["messages"]) + [wrap_prompt]
+        req_messages = [sys_msg] + _trim_history_for_model(model, sys_msg, _render_messages_for_model(s["messages"])) + [wrap_prompt]
         wrap_emitted = False
 
         def _on_wrap_content(delta: str) -> None:
@@ -2121,7 +2218,11 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
             temperature=0.2,
             reasoning_effort=effort,
             max_tokens=4096,
-            headers={"x-session-id": f"acp-{_safe_sid(sid)}", "x-llm-flow-id": f"acp-{_safe_sid(sid)}:wrap"},
+            headers={
+                "x-session-id": acp_session_hdr,
+                "x-llm-flow-id": acp_session_hdr,
+                "x-client-request-id": f"{acp_session_hdr}:wrap",
+            },
             on_content_delta=_on_wrap_content,
             cancel_event=cancel_ev,
         )

@@ -829,10 +829,13 @@ class TestWorkerSandboxAndTools(unittest.TestCase):
                 return "### NOTES\nAudit round 1.\n### NEXT\nFix the negative-input bug in _peer_audit/auditor_repro.py.\n### STATUS\ncontinue"
 
             def fake_stream(model, messages, **kwargs):
-                flow = (kwargs.get("headers") or {}).get("x-llm-flow-id", "")
+                hdrs = kwargs.get("headers") or {}
+                flow = hdrs.get("x-llm-flow-id", "")
+                req_id = hdrs.get("x-client-request-id", "")
+                self.assertNotIn(":r", flow)
                 role = flow.split(":")[1] if ":" in flow else ""
                 seen_roles.append(flow)
-                if flow.endswith(":r1") and role == "worker":
+                if req_id.endswith(":r1") and role == "worker":
                     # Distinguish Round 1 vs Round 2 by presence of verified auditor repro in prompt
                     user_txt = messages[1]["content"]
                     if "auditor_repro.py" in user_txt:
@@ -876,7 +879,7 @@ class TestWorkerSandboxAndTools(unittest.TestCase):
                         "cancelled": False,
                         "usage": {"prompt_tokens": 50, "completion_tokens": 20},
                     }
-                if flow.endswith(":r1") and role == "adversarial_auditor":
+                if req_id.endswith(":r1") and role == "adversarial_auditor":
                     # White-box frontier auditor writes a reproducer proving f(-3) != 6
                     return {
                         "content": "",

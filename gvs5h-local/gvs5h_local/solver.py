@@ -197,7 +197,7 @@ def _execute_tool_worker_attempt(
             )
 
         session_id = f"gvs5h-{ws.task_id}-{session_suffix}" if session_suffix else f"gvs5h-{ws.task_id}"
-        flow_id = f"gvs5h-{ws.task_id}:{role}"
+        flow_id = f"{session_id}:{role}"
         res = run_tool_worker(
             sbx=sbx,
             model=model,
@@ -794,7 +794,7 @@ def _ws_chat(
     route = _resolve_route(role, role_routes)
     model = route["model"]
     session_id = f"gvs5h-{ws.task_id}" + (f"-{session_suffix}" if session_suffix else "")
-    flow_id = f"gvs5h-{ws.task_id}:{role}"
+    flow_id = f"{session_id}:{role}"
     headers = {"x-session-id": session_id, "x-llm-flow-id": flow_id}
 
     m = meta if meta is not None else {}

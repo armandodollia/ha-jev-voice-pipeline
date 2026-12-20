@@ -1456,7 +1456,11 @@ def run_tool_worker(
             reasoning_effort=reasoning_effort,
             reasoning_budget_tokens=reasoning_budget_tokens,
             max_tokens=max_tokens,
-            headers={"x-session-id": session_id, "x-llm-flow-id": f"{flow_id}:r{r_idx}"},
+            headers={
+                "x-session-id": session_id,
+                "x-llm-flow-id": flow_id,
+                "x-client-request-id": f"{flow_id}:r{r_idx}",
+            },
             cancel_event=cancel_event,
         )
         usage = res.get("usage") or {}

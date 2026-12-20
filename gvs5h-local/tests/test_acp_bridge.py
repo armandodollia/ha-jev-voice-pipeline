@@ -623,26 +623,38 @@ class TestAcpBridgeLogic(unittest.TestCase):
 
     def test_auto_compaction_and_t3_instructions_dedup(self) -> None:
         with tempfile.TemporaryDirectory() as state_dir, tempfile.TemporaryDirectory() as workdir:
-            msgs: list[dict] = [
+            # 1) Verify identical <t3_code_instructions> strips the LATER duplicate to preserve KV prefix cache
+            same_msgs = [
+                {"role": "user", "content": "<t3_code_instructions>SAME_BLK</t3_code_instructions>\nTurn 1"},
+                {"role": "assistant", "content": "Ack 1"},
+                {"role": "user", "content": "<t3_code_instructions>SAME_BLK</t3_code_instructions>\nTurn 2"},
+            ]
+            acp_bridge._strip_duplicate_t3_instructions(same_msgs)
+            self.assertIn("SAME_BLK", same_msgs[0]["content"])
+            self.assertNotIn("SAME_BLK", same_msgs[2]["content"])
+            self.assertEqual(same_msgs[2]["content"], "Turn 2")
+
+            # 2) Verify 1M model (mistral5-nano) does NOT prematurely compact at ~70K tokens
+            medium_msgs: list[dict] = [
                 {"role": "user", "content": "<t3_code_instructions>OLD_DUP</t3_code_instructions>\nOriginal task"},
             ]
             for i in range(26):
-                msgs.append(
+                medium_msgs.append(
                     {
                         "role": "assistant",
                         "content": f"Step {i} " + ("detail " * 800),
                         "tool_calls": [{"id": f"tc_{i}", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}],
                     }
                 )
-                msgs.append({"role": "tool", "tool_call_id": f"tc_{i}", "name": "read_file", "content": "R" * 4000})
-            msgs.append({"role": "user", "content": "<t3_code_instructions>NEW_ONE</t3_code_instructions>\nContinue"})
+                medium_msgs.append({"role": "tool", "tool_call_id": f"tc_{i}", "name": "read_file", "content": "R" * 4000})
+            medium_msgs.append({"role": "user", "content": "<t3_code_instructions>NEW_ONE</t3_code_instructions>\nContinue"})
 
-            s = {
-                "id": "compact-ut",
+            s_med = {
+                "id": "compact-ut-med",
                 "cwd": workdir,
                 "preset": "apex-cascade",
                 "effort": "low",
-                "messages": msgs,
+                "messages": list(medium_msgs),
                 "lock": threading.Lock(),
                 "cancel_event": threading.Event(),
                 "active_proc": None,
@@ -657,6 +669,43 @@ class TestAcpBridgeLogic(unittest.TestCase):
                  mock.patch.object(acp_bridge, "check_mac_resources", return_value=(True, {"free_pct": 50})), \
                  mock.patch.object(acp_bridge, "gateway_chat", side_effect=fake_compact), \
                  mock.patch.object(acp_bridge, "_notify"):
+                acp_bridge._maybe_compact_session("compact-ut-med", s_med, "mistral5-nano", {"role": "system", "content": "sys"})
+            self.assertEqual(comp_models, [])
+            # Changed <t3_code_instructions> still strips stale OLD_DUP and keeps NEW_ONE
+            self.assertNotIn("OLD_DUP", s_med["messages"][0]["content"])
+            self.assertIn("NEW_ONE", s_med["messages"][-1]["content"])
+
+            # 3) Verify 1M model DOES compact once past 140K tokens, shrinks well below trigger, and does NOT thrash
+            big_msgs: list[dict] = [
+                {"role": "user", "content": "<t3_code_instructions>OLD_DUP</t3_code_instructions>\nOriginal task"},
+            ]
+            for i in range(42):
+                big_msgs.append(
+                    {
+                        "role": "assistant",
+                        "content": f"Step {i} " + ("detail " * 1200),
+                        "tool_calls": [{"id": f"tc_{i}", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}],
+                    }
+                )
+                big_msgs.append({"role": "tool", "tool_call_id": f"tc_{i}", "name": "read_file", "content": "R" * 8000})
+            big_msgs.append({"role": "user", "content": "<t3_code_instructions>NEW_ONE</t3_code_instructions>\nContinue"})
+
+            s = {
+                "id": "compact-ut",
+                "cwd": workdir,
+                "preset": "apex-cascade",
+                "effort": "low",
+                "messages": big_msgs,
+                "lock": threading.Lock(),
+                "cancel_event": threading.Event(),
+                "active_proc": None,
+            }
+            with mock.patch.dict(os.environ, {"GVS5H_ACP_STATE_DIR": state_dir}), \
+                 mock.patch.object(acp_bridge, "check_mac_resources", return_value=(True, {"free_pct": 50})), \
+                 mock.patch.object(acp_bridge, "gateway_chat", side_effect=fake_compact), \
+                 mock.patch.object(acp_bridge, "_notify"):
+                acp_bridge._maybe_compact_session("compact-ut", s, "mistral5-nano", {"role": "system", "content": "sys"})
+                # Immediate second call must NOT re-compact (anti-thrash)
                 acp_bridge._maybe_compact_session("compact-ut", s, "mistral5-nano", {"role": "system", "content": "sys"})
 
             self.assertEqual(comp_models, ["qwen4-m5-pro"])
@@ -665,6 +714,96 @@ class TestAcpBridgeLogic(unittest.TestCase):
             self.assertIn("NEW_ONE", s["messages"][-1]["content"])
             self.assertLess(len(s["messages"]), 25)
             self.assertIn("Compacted", s["messages"][1]["content"])
+
+    def test_swarm_explore_enforces_single_m5_lane_and_stable_flow_headers(self) -> None:
+        with tempfile.TemporaryDirectory() as workdir:
+            m5_inflight = 0
+            m5_peak = 0
+            lock = threading.Lock()
+            seen_headers: list[dict[str, str]] = []
+            per_call: dict[str, int] = {}
+
+            def fake_stream(model, messages, **kwargs):
+                nonlocal m5_inflight, m5_peak
+                hdrs = dict(kwargs.get("headers") or {})
+                with lock:
+                    seen_headers.append(hdrs)
+                    if model == "qwen4-m5-pro":
+                        m5_inflight += 1
+                        m5_peak = max(m5_peak, m5_inflight)
+                    sid = hdrs.get("x-session-id", model)
+                    per_call[sid] = per_call.get(sid, 0) + 1
+                    n = per_call[sid]
+                try:
+                    time.sleep(0.03)
+                    if n == 1 and kwargs.get("tools"):
+                        return {
+                            "content": "",
+                            "reasoning": "",
+                            "tool_calls": [
+                                {"id": f"tc_{sid}", "type": "function", "function": {"name": "list_files", "arguments": "{}"}}
+                            ],
+                            "finish_reason": "tool_calls",
+                            "cancelled": False,
+                            "usage": {},
+                        }
+                    return {"content": f"ok {model}", "reasoning": "", "tool_calls": [], "finish_reason": "stop", "cancelled": False, "usage": {}}
+                finally:
+                    if model == "qwen4-m5-pro":
+                        with lock:
+                            m5_inflight -= 1
+
+            s = {"id": "sess-m5-gate", "cwd": workdir, "preset": "auto", "cancel_event": threading.Event()}
+            with mock.patch.object(acp_bridge, "check_mac_resources", return_value=(True, {"free_pct": 50})), \
+                 mock.patch.object(acp_bridge, "gateway_chat_stream", side_effect=fake_stream), \
+                 mock.patch.object(acp_bridge, "_notify"):
+                res = acp_bridge._tool_swarm_explore(
+                    "sess-m5-gate",
+                    s,
+                    "tc-gate",
+                    {"tasks": [{"id": f"a{i}", "prompt": f"Check angle {i}"} for i in range(5)]},
+                )
+            self.assertEqual(res["total"], 5)
+            self.assertEqual(res["succeeded"], 5)
+            self.assertEqual(m5_peak, 1, f"Expected max 1 concurrent M5 Pro request, saw {m5_peak}")
+            for h in seen_headers:
+                self.assertEqual(h.get("x-llm-flow-id"), h.get("x-session-id"))
+                self.assertIn(":r", h.get("x-client-request-id", ""))
+
+    def test_acp_multiturn_keeps_stable_sys_msg_and_basalt_session_headers(self) -> None:
+        with tempfile.TemporaryDirectory() as state_dir, tempfile.TemporaryDirectory() as workdir:
+            seen_sys: list[str] = []
+            seen_flow: list[str] = []
+            seen_req: list[str] = []
+            routes = [
+                ("mistral5-nano", {"solve_preset": "gvs5h-nano-swarm32k", "batch_preset": "gvs5h-nano-swarm32k", "work_type": "research", "tooling_domain": "binary_re", "excluded": []}, "Hint research"),
+                ("mistral5-nano", {"solve_preset": "nano-solo", "batch_preset": "gvs5h-nano-swarm32k", "work_type": "quick_chat", "tooling_domain": "none", "excluded": []}, "Hint chat"),
+            ]
+            route_iter = iter(routes)
+
+            def fake_stream(model, messages, **kwargs):
+                seen_sys.append(messages[0]["content"])
+                hdrs = kwargs.get("headers") or {}
+                seen_flow.append(hdrs.get("x-llm-flow-id", ""))
+                seen_req.append(hdrs.get("x-client-request-id", ""))
+                # Ensure internal _turn_note never leaks as a dict key in OpenAI messages
+                for m in messages:
+                    self.assertFalse(any(k.startswith("_") for k in m.keys()))
+                return {"content": "Reply ok", "reasoning": "", "tool_calls": [], "finish_reason": "stop", "cancelled": False, "usage": {}}
+
+            with mock.patch.dict(os.environ, {"GVS5H_ACP_STATE_DIR": state_dir}), \
+                 mock.patch.object(acp_bridge, "_triage_prompt_route", side_effect=lambda *a, **kw: next(route_iter)), \
+                 mock.patch.object(acp_bridge, "gateway_chat_stream", side_effect=fake_stream), \
+                 mock.patch.object(acp_bridge, "_notify"):
+                s = acp_bridge._load_or_create_session("stable-pfx", cwd=workdir)
+                s["preset"] = "auto"
+                acp_bridge._handle_prompt("stable-pfx", {"prompt": [{"type": "text", "text": "Inspect firmware"}]})
+                acp_bridge._handle_prompt("stable-pfx", {"prompt": [{"type": "text", "text": "Summarize"}]})
+
+            self.assertEqual(len(seen_sys), 2)
+            self.assertEqual(seen_sys[0], seen_sys[1])
+            self.assertEqual(seen_flow, ["acp-stable-pfx", "acp-stable-pfx"])
+            self.assertEqual(seen_req, ["acp-stable-pfx:r1", "acp-stable-pfx:r1"])
 
     def test_nano_solo_auto_escalates_to_swarm32k_on_verify_fail(self) -> None:
         from gvs5h_local import solver
