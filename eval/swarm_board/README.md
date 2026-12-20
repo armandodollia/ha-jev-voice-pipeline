@@ -21,7 +21,7 @@ This folder contains the runnable benchmark suites used to evaluate GVS5H orches
 3. **`hardcore_4task_bench.py` (Suite 4, 4 dense RFC/spec tasks, 76 hidden edge-case assertions)**
    - Tasks: `jsonpath_rfc9535` (20), `rrule_rfc5545` (18), `sql_3vl` (20), `unified_patch` (18)
    - Purpose: Stress-tests edge-case accuracy where 35B baselines drop into the 59% to 79% range. Smoke scripts run from an immutable sibling directory so workers cannot overwrite them.
-   - Results: `../results/swarm_board/hardcore_4task_10way_results.json` (11 local presets + Opus 5.5 cloud ref, 48 runs).
+   - Results: `../results/swarm_board/hardcore_4task_10way_results.json` (12 local presets + Opus 5.5 cloud ref, 52 runs).
 
 4. **`overnight_ultrahard_bench.py` (Suite 5, 4 ultra-hard & long-context tasks, 80 hidden assertions)**
    - Tasks: `repo_bugfix_70k` (15-file ~70K-token multi-tenant ledger repo with 6 cross-file bugs and invariants spread across the start, middle, and tail of a 258 KB doc), `hm_typecheck` (Hindley-Milner Algorithm W with occurs check, records, and ADT exhaustiveness), `http2_hpack` (RFC 7541 Appendix B Huffman + Appendix C vectors + dynamic table updates), `raft_consensus` (Raft Figure 2, Figure 8 commitment safety, and Section 7 `InstallSnapshot`).
@@ -56,7 +56,7 @@ This folder contains the runnable benchmark suites used to evaluate GVS5H orches
 
 *Notes on Suite 5: On `http2_hpack`, `swift-2x128k-board` `agent-2` fetched PyPI `hpack`'s 257-code RFC 7541 Appendix B Huffman table into `/tmp/hpdl`, while the 4 single-coder presets exhausted tool rounds trying to recall the 257 binary codes from memory. On `swift-2x128k-board`, faster 35B board peers (`agent-3` M5 Pro / `agent-4` 3080) passed smoke early and were picked as winners over the two 125B peers on `hm_typecheck` and `raft_consensus`.*
 
-## Hardcore 11-Way Summary (76 Hidden Assertions)
+## Hardcore 12-Way Summary (76 Hidden Assertions)
 
 | Preset | Model / Mode | jsonpath (20) | rrule (18) | sql_3vl (20) | patch (18) | Total (76) | Time | Comp. Tokens |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
@@ -68,10 +68,13 @@ This folder contains the runnable benchmark suites used to evaluate GVS5H orches
 | `swift-solo` | Swift 1.5 125B solo (`xhigh`) | 18/20 | 18/18 | 19/20 | 18/18 | 73/76 (96.1%) | 21.3m | 192.4K |
 | `apex-board` *(retired)* | Swift 1.5 lead + 35B 64K peer board | 18/20 | 18/18 | 20/20 | 18/18 | 74/76 (97.4%) | 53.9m | 683.0K |
 | `gvs5h-swift-board` | Swift 1.5 GVS5H (2-rd) + 3-peer 64K test board | 18/20 | 18/18 | 20/20 | 18/18 | 74/76 (97.4%) | 41.7m | 404.4K |
+| **`gvs5h-nano-swarm32k`** | **Mistral 5 Nano 95B-A7B MXFP4 (2-rd) + 5-peer 32K test swarm** | **20/20** | **18/18** | 19/20 | **18/18** | **75/76 (98.7%)** | 110.1m | 651.3K |
 | `gvs5h-swift` *(retired)* | Swift 1.5 faithful GVS5H (4-rd solo audit) | 20/20 | 18/18 | 20/20 | 18/18 | 76/76 (100.0%) | 96.2m | 770.4K |
 | **`nano-solo`** | **Mistral 5 Nano 95B-A7B MXFP4 solo (mixed Basalt 0.9.0/0.10.0)** | **20/20** | **18/18** | **20/20** | **18/18** | **76/76 (100.0%)** | **55.3m** | **328.3K** |
 | **`gvs5h-swift-swarm32k`** | **Swift 1.5 GVS5H (2-rd) + PS5 5-peer 32K test swarm** | **20/20** | **18/18** | **20/20** | **18/18** | **76/76 (100.0%)** | **37.2m** | **428.1K** |
 | **`claude-opus-5.5-high`** *(cloud ref)* | **Claude Opus 5.5 `high` blind baseline (Claude sub)** | **20/20** | **18/18** | **20/20** | **18/18** | **76/76 (100.0%)** | **11.1m** | **cloud** |
+
+*Takeaway: Mistral 5 Nano beats Swift 1.5 on Suite 6 (80/80 vs 78/80) and solo Suite 4 (76/76 vs 73/76), making it the recommended new apex tier. On Suite 4, `gvs5h-nano-swarm32k` missed only `correlated_scalar_subquery_where` in `sql_3vl` (75/76 = 98.7%).*
 
 ## Running
 

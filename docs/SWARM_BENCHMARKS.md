@@ -21,7 +21,7 @@ A Steam Deck runs the always-on control plane (`gateway.py`, `router.py`, and sh
 
 We ran six coding suites totaling over 120 end-to-end runs to figure out when a shared message board helps, when a bigger or newer model is required, and where local 35B, 95B, and 125B models stand against frontier cloud baselines.
 
-### Hardcore 11-way RFC shootout (Suite 4, 76 hidden assertions)
+### Hardcore 12-way RFC shootout (Suite 4, 76 hidden assertions)
 
 Workers only saw a 2-case happy-path smoke script per task, then an immutable hidden suite graded four dense spec implementations: JSONPath RFC 9535 (20 tests), iCal RRULE RFC 5545 (18 tests), SQL three-valued logic (20 tests), and unified patch application (18 tests). Presets marked `(retired)` below were historical eval configurations removed when the roster was consolidated in `gvs5h-local/presets.json`.
 
@@ -31,6 +31,7 @@ Workers only saw a 2-case happy-path smoke script per task, then an immutable hi
 | **`gvs5h-swift-swarm32k`** | Swift 1.5 125B (2-rd) + 5-peer 32K test swarm | **76/76 (100.0%)** | **37.2m** | **428.1K** |
 | **`nano-solo`** | Mistral 5 Nano 95B-A7B OpenUncensored MXFP4 solo (mixed Basalt 0.9.0/0.10.0) | **76/76 (100.0%)** | **55.3m** | **328.3K** |
 | `gvs5h-swift` *(retired)* | Swift 1.5 125B 4-round solo audit | 76/76 (100.0%) | 96.2m | 770.4K |
+| **`gvs5h-nano-swarm32k`** | Mistral 5 Nano 95B-A7B MXFP4 (2-rd) + 5-peer 32K test swarm | **75/76 (98.7%)** | 110.1m | 651.3K |
 | `gvs5h-swift-board` | Swift 1.5 125B (2-rd) + 3-peer 64K test board | 74/76 (97.4%) | 41.7m | 404.4K |
 | `apex-board` *(retired)* | Swift 1.5 125B lead + 35B 64K peer board | 74/76 (97.4%) | 53.9m | 683.0K |
 | `swift-solo` | Swift 1.5 125B solo (`xhigh`) | 73/76 (96.1%) | 21.3m | 192.4K |
@@ -40,7 +41,7 @@ Workers only saw a 2-case happy-path smoke script per task, then an immutable hi
 | `home-board` *(retired)* | Qwen4 35B 4-peer board | 52/76 (68.4%) | 27.1m | 676.5K |
 | `home-race` | Qwen4 35B parallel race baseline | 45/76 (59.2%) | 13.4m | 311.5K |
 
-Four things stood out. First, two 100% local setups matched blind Claude Opus 5.5 (`high`) at 76/76 (100%): `gvs5h-swift-swarm32k` in 37.2 minutes, and single-shot `nano-solo` (`mistral5-nano` 95B-A7B OpenUncensored MXFP4 on `basalt-0100-ada1`, run across mixed Basalt 0.9.0/0.10.0) in 55.3 minutes with zero peer board and zero cloud quota. Second, `nano-solo` beat `swift-solo` cleanly (76/76 vs 73/76) without needing a second round or peer test swarm. Third, Qwen4 35B hit a hard accuracy ceiling at 78.9% (60/76) even when we gave it 49 minutes and 819K tokens of self-auditing. Fourth, putting a fast 35B race in front of Swift 1.5 (`apex-swift`) hurt accuracy because the 35B workers passed the tiny smoke test early and returned a 77.6% solution before 125B ever ran. Keeping a large lead as the sole coder and letting the 35B swarm write adversarial edge-case tests on the shared board (`gvs5h-swift-swarm32k`) got the same 76/76 as 4-round solo auditing in 37.2 minutes instead of 96.2 minutes.
+Four things stood out. First, two 100% local setups matched blind Claude Opus 5.5 (`high`) at 76/76 (100%): `gvs5h-swift-swarm32k` in 37.2 minutes, and single-shot `nano-solo` (`mistral5-nano` 95B-A7B OpenUncensored MXFP4 on `basalt-0100-ada1`, run across mixed Basalt 0.9.0/0.10.0) in 55.3 minutes with zero peer board and zero cloud quota. Second, Mistral 5 Nano beat Swift 1.5 solo (76/76 vs 73/76) and also cleared Suite 6 at 80/80 vs 78/80, making it the recommended new apex tier. On Suite 4, `gvs5h-nano-swarm32k` finished at 75/76 (98.7% in 110.1m, 651.3K completion tokens), missing only `correlated_scalar_subquery_where` on `sql_3vl`, which shows single-shot `nano-solo` is already strong enough on RFC-sized tasks without spending a second round. Third, Qwen4 35B hit a hard accuracy ceiling at 78.9% (60/76) even when we gave it 49 minutes and 819K tokens of self-auditing. Fourth, putting a fast 35B race in front of Swift 1.5 (`apex-swift`) hurt accuracy because the 35B workers passed the tiny smoke test early and returned a 77.6% solution before 125B ever ran. Keeping a large lead as the sole coder and letting the 35B swarm write adversarial edge-case tests on the shared board (`gvs5h-swift-swarm32k`) got the same 76/76 as 4-round solo auditing in 37.2 minutes instead of 96.2 minutes.
 
 ### Overnight ultra-hard and 70K long-context (Suite 5, 60 clean assertions)
 
