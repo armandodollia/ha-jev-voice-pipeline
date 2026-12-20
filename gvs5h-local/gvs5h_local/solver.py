@@ -2299,8 +2299,8 @@ def _run_swarm_board(
                         on_progress,
                         f"[{ws.task_id}] peer cross-test matrix (round {it}): {score_str}",
                     )
-                # If lead_only_winners is enabled on a mixed-model board (e.g. 125B leads + 35B testers),
-                # never let a faster 35B peer preempt a passing 125B lead.
+                # If lead_only_winners is enabled on a mixed-model board (e.g. frontier 95B leads + 35B testers),
+                # never let a faster 35B peer preempt a passing frontier lead.
                 eligible_passing = passing
                 if lead_only_winners and has_distinct_lead:
                     lead_passing = [r for r in passing if r.get("seat") in lead_seats]
@@ -2505,8 +2505,8 @@ def _configure_test_board_with_decision(
         "required": ["fanout_tier", "focus_mode"],
     }
     instructions = (
-        "Choose how many parallel small-context adversarial test writers (3080 + M5) to run alongside a 125B "
-        "lead implementer: 'compact_2' for simple/narrow tasks, 'wide_4' for complex multi-rule specs, "
+        "Choose how many parallel small-context adversarial test writers (3080 + M5) to run alongside a frontier 95B "
+        "Mistral 5 Nano lead implementer: 'compact_2' for simple/narrow tasks, 'wide_4' for complex multi-rule specs, "
         "'full_pool' for dense RFC/grammar/parser/database specs with many interacting edge cases."
     )
     meta: dict[str, Any] = {}
@@ -2545,7 +2545,7 @@ def _triage_test_board_with_decision(
     *,
     gate_model: str = "jev-decision",
 ) -> str:
-    """Ask PS5 jev-decision (~200ms, pure-enum) whether peer test failures warrant a 125B audit round."""
+    """Ask PS5 jev-decision (~200ms, pure-enum) whether peer test failures warrant a frontier lead audit round."""
     if total_n <= 0 or passed_n >= total_n:
         return "accept_done"
     if not gate_model:
@@ -2558,9 +2558,9 @@ def _triage_test_board_with_decision(
         "required": ["verdict"],
     }
     instructions = (
-        "Small-context peer test scripts ran against the 125B lead's candidate solution. "
+        "Small-context peer test scripts ran against the frontier 95B Mistral 5 Nano lead's candidate solution. "
         "Choose 'audit_with_lead' if failures show real assertion mismatches, ValueError/KeyError/TypeError bugs, "
-        "or missing spec behavior that the 125B manager should inspect. "
+        "or missing spec behavior that the frontier manager should inspect. "
         "Choose 'accept_done' ONLY if failures are clearly broken test-script bugs (like missing helper imports)."
     )
     ctx = f"PEER TEST SCORE: {passed_n}/{total_n}\nFAILURES:\n" + "\n".join(fail_snippets[:8])
@@ -2838,11 +2838,11 @@ def _run_multiagent(
         )
 
         def _run_bg_tester(idx: int, seat: str, tmodel: str) -> None:
-            is_125b_peer = str(tmodel).startswith("qwen3.8-flash-next")
-            if is_125b_peer:
+            is_apex_peer = str(tmodel).startswith("mistral5-nano")
+            if is_apex_peer:
                 slice_name = "deep_invariants"
                 slice_guide = (
-                    "You are the 125B deep-invariant adversarial spec auditor. Focus on subtle algorithmic "
+                    "You are the frontier deep-invariant adversarial spec auditor. Focus on subtle algorithmic "
                     "invariants, multi-step state-machine / timing permutations, proof minimality, "
                     "negative rejection checks, and worst-case performance traps strictly required by the spec. "
                     "Do NOT implement a full reference module; write and publish `deep_invariants_tests.py` "
@@ -3141,7 +3141,7 @@ def _run_multiagent(
                     for sn in fails[:8]:
                         report_lines.append(f"  detail: {sn}")
                     report_lines.append(
-                        "NOTE FOR 125B MANAGER: Inspect these peer-reported failures against the exact spec. "
+                        "NOTE FOR FRONTIER MANAGER: Inspect these peer-reported failures against the exact spec. "
                         "Fix real bugs; ignore any buggy/over-strict peer test assertion."
                     )
                     ws.append("notes.md", "\n".join(report_lines) + "\n")
@@ -3151,7 +3151,7 @@ def _run_multiagent(
                             f"[{ws.task_id}] all {p_tot} parallel peer test scripts passed -> handing to manager for quick done check",
                         )
 
-            # Optional white-box adversarial code audit (e.g. 125B audits 125B) once after Round 1 passes smoke
+            # Optional white-box adversarial code audit (e.g. Mistral 5 Nano audits Round 1) once after Round 1 passes smoke
             if auditor_model and not auditor_ran and it < max(1, max_iters) and best_files and not ws.is_cancelled():
                 auditor_ran = True
                 _emit_progress(
@@ -3168,7 +3168,7 @@ def _run_multiagent(
                     else "No failing peer test files were staged."
                 )
                 aud_sys = (
-                    "You are an independent WHITE-BOX ADVERSARIAL CODE AUDITOR (125B peer reviewer). "
+                    "You are an independent WHITE-BOX ADVERSARIAL CODE AUDITOR (frontier peer reviewer). "
                     "Do NOT edit or rewrite the target implementation file(s). Your job is twofold:\n"
                     "1. Audit the Round 1 implementation line-by-line against EVERY invariant, edge case, "
                     "timing/ordering rule, algorithmic complexity requirement, and negative rejection case in the spec.\n"
@@ -3227,31 +3227,31 @@ def _run_multiagent(
                             repro_verified_fail = not rv.get("passed", False)
                             repro_out = (rv.get("output") or "")[:2000]
                         if repro_verified_fail:
-                            aud_p = ws.dir / "peer_audit" / "auditor_125b_repro.py"
+                            aud_p = ws.dir / "peer_audit" / "auditor_repro.py"
                             aud_p.parent.mkdir(parents=True, exist_ok=True)
                             aud_p.write_text(repro_src, encoding="utf-8")
-                            peer_audit_sandbox_files["_peer_audit/auditor_125b_repro.py"] = repro_src
+                            peer_audit_sandbox_files["_peer_audit/auditor_repro.py"] = repro_src
                             _emit_progress(
                                 on_progress,
-                                f"[{ws.task_id}] 125B white-box auditor PROVED bug(s) -> staged _peer_audit/auditor_125b_repro.py",
+                                f"[{ws.task_id}] frontier white-box auditor PROVED bug(s) -> staged _peer_audit/auditor_repro.py",
                             )
                         else:
                             _emit_progress(
                                 on_progress,
-                                f"[{ws.task_id}] 125B white-box auditor repro passed (no failing reproducer)",
+                                f"[{ws.task_id}] frontier white-box auditor repro passed (no failing reproducer)",
                             )
                     else:
                         _emit_progress(
                             on_progress,
-                            f"[{ws.task_id}] 125B white-box auditor finished (no reproducer file)",
+                            f"[{ws.task_id}] frontier white-box auditor finished (no reproducer file)",
                         )
                     aud_lines = [
-                        f"\n## 125B White-Box Adversarial Audit ({'PROVEN BUGS' if repro_verified_fail else 'REVIEW NOTES'})"
+                        f"\n## Frontier White-Box Adversarial Audit ({'PROVEN BUGS' if repro_verified_fail else 'REVIEW NOTES'})"
                     ]
                     if repro_verified_fail:
                         aud_lines.append(
-                            "- VERIFIED FAILING REPRODUCER staged in your sandbox at `_peer_audit/auditor_125b_repro.py` "
-                            "(run `PYTHONPATH=. python3 _peer_audit/auditor_125b_repro.py` and fix every real spec violation)."
+                            "- VERIFIED FAILING REPRODUCER staged in your sandbox at `_peer_audit/auditor_repro.py` "
+                            "(run `PYTHONPATH=. python3 _peer_audit/auditor_repro.py` and fix every real spec violation)."
                         )
                         if repro_out:
                             aud_lines.append(f"  repro failure:\n{repro_out}")
@@ -3259,7 +3259,7 @@ def _run_multiagent(
                         aud_lines.append(aud_summary[:3500])
                     ws.append("notes.md", "\n".join(aud_lines) + "\n")
                 except Exception as exc:
-                    _emit_progress(on_progress, f"[{ws.task_id}] 125B white-box auditor error (non-blocking): {str(exc)[:140]}")
+                    _emit_progress(on_progress, f"[{ws.task_id}] frontier white-box auditor error (non-blocking): {str(exc)[:140]}")
 
             if it < max(1, max_iters):
                 _emit_progress(

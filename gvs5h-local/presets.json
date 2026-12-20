@@ -27,142 +27,73 @@
     "qwen4-3080-256k": 262144,
     "qwen4-3080-swarm": 32768,
     "qwen4-3080-micro": 16384,
-    "qwen3.8-flash-next": 262144,
-    "qwen3.8-flash-next-2x128k": 131072,
+    "mistral5-nano": 1048576,
+    "mistral5-nano-vision": 262144,
     "jev-decision": 4096
   },
   "model_hard_max_tokens": {
-    "qwen3.8-flash-next": 240000,
-    "qwen3.8-flash-next-2x128k": 120000,
+    "mistral5-nano": 240000,
+    "mistral5-nano-vision": 240000,
     "jev-decision": 1024
   },
   "role_budgets": {
     "primary_plan": {
-      "low": [
-        4096,
-        6144
-      ],
-      "medium": [
-        6144,
-        8192
-      ],
-      "high": [
-        8192,
-        12288
-      ],
-      "xhigh": [
-        10240,
-        16384
-      ]
+      "low": [4096, 6144],
+      "medium": [6144, 8192],
+      "high": [8192, 12288],
+      "xhigh": [10240, 16384]
     },
     "primary_manage": {
-      "low": [
-        3072,
-        5120
-      ],
-      "medium": [
-        4096,
-        6144
-      ],
-      "high": [
-        6144,
-        8192
-      ],
-      "xhigh": [
-        8192,
-        12288
-      ]
+      "low": [3072, 5120],
+      "medium": [4096, 6144],
+      "high": [6144, 8192],
+      "xhigh": [8192, 12288]
     },
     "ideation": {
-      "low": [
-        4096,
-        8192
-      ],
-      "medium": [
-        6144,
-        10240
-      ],
-      "high": [
-        8192,
-        12288
-      ]
+      "low": [4096, 8192],
+      "medium": [6144, 10240],
+      "high": [8192, 12288]
     },
     "worker": {
-      "low": [
-        6144,
-        12288
-      ],
-      "medium": [
-        8192,
-        16384
-      ],
-      "high": [
-        16384,
-        24576
-      ],
-      "xhigh": [
-        24576,
-        32768
-      ]
+      "low": [6144, 12288],
+      "medium": [8192, 16384],
+      "high": [16384, 24576],
+      "xhigh": [24576, 32768]
     },
     "finalize": {
-      "low": [
-        6144,
-        12288
-      ],
-      "medium": [
-        8192,
-        16384
-      ],
-      "high": [
-        16384,
-        24576
-      ]
+      "low": [6144, 12288],
+      "medium": [8192, 16384],
+      "high": [16384, 24576]
     },
     "single": {
-      "minimal": [
-        2048,
-        6144
-      ],
-      "low": [
-        4096,
-        12288
-      ],
-      "medium": [
-        10240,
-        16384
-      ],
-      "high": [
-        16384,
-        24576
-      ],
-      "xhigh": [
-        24576,
-        32768
-      ]
+      "minimal": [2048, 6144],
+      "low": [4096, 12288],
+      "medium": [10240, 16384],
+      "high": [16384, 24576],
+      "xhigh": [24576, 32768]
     }
   },
   "presets": {
-    "swift-solo": {
-      "desc": "Fast 125B frontier solver: solo Swift 1.5 125B (4090 256K xhigh) with verify-fail auto-escalation to gvs5h-swift-swarm32k",
-      "slot_4090": "qwen3.8-flash-next",
+    "nano-solo": {
+      "desc": "Fast frontier 95B solver: solo Mistral 5 Nano Uncensored MXFP4 (4090 1M xhigh/max, verified 76/76 Suite 4) with verify-fail auto-escalation to gvs5h-nano-swarm32k",
+      "slot_4090": "mistral5-nano",
       "engine": "single_retry",
-      "model": "qwen3.8-flash-next",
-      "fallback_preset": "gvs5h-swift-swarm32k",
+      "model": "mistral5-nano",
+      "fallback_preset": "gvs5h-nano-swarm32k",
       "max_parallel": 1,
       "parallel_workers": 1,
       "gate_model": null,
       "wrk_effort": "xhigh",
       "worker_max_rounds": 0,
-      "cutoff_model": "qwen3.8-flash-next",
+      "cutoff_model": "mistral5-nano",
       "uses_m5": false,
       "max_tokens": 40960
     },
-    "gvs5h-swift-swarm32k": {
-      "desc": "Peak-accuracy 100% frontier: Swift 1.5 125B GVS5H (2-rd xhigh) + PS5-controlled 5-peer 32K adversarial test swarm (4x 3080 32K + 1x M5 Pro 1M)",
-      "slot_4090": "qwen3.8-flash-next",
+    "gvs5h-nano-swarm32k": {
+      "desc": "Peak-accuracy 100% frontier (80/80 Suite 6): Mistral 5 Nano 95B-A7B GVS5H (4090 1M 2-rd xhigh/max) + PS5-controlled 5-peer 32K adversarial test swarm (4x 3080 32K + 1x M5 Pro 1M)",
+      "slot_4090": "mistral5-nano",
       "engine": "multiagent",
-      "model": "qwen3.8-flash-next",
+      "model": "mistral5-nano",
       "max_parallel": 1,
       "parallel_workers": 1,
       "gate_model": null,
@@ -183,15 +114,15 @@
       "test_board_max_tokens": 10240,
       "test_board_grace_s": 20,
       "test_board_decision_model": "jev-decision",
-      "cutoff_model": "qwen3.8-flash-next",
+      "cutoff_model": "mistral5-nano",
       "uses_m5": true,
       "max_tokens": 40960
     },
-    "gvs5h-swift-board": {
-      "desc": "Long-context 125B peak accuracy (>120K chars): Swift 1.5 125B GVS5H (2-rd xhigh) + parallel >=256K adversarial test board (M5 Pro 1M + 3080 256K) + PS5 triage",
-      "slot_4090": "qwen3.8-flash-next",
+    "gvs5h-nano-board": {
+      "desc": "Long-context frontier (>120K chars): Mistral 5 Nano 1M GVS5H (2-rd xhigh/max) + parallel >=256K adversarial test board (M5 Pro 1M + 3080 256K) + PS5 triage",
+      "slot_4090": "mistral5-nano",
       "engine": "multiagent",
-      "model": "qwen3.8-flash-next",
+      "model": "mistral5-nano",
       "max_parallel": 1,
       "parallel_workers": 1,
       "gate_model": null,
@@ -209,43 +140,15 @@
       "test_board_max_tokens": 12288,
       "test_board_grace_s": 25,
       "test_board_decision_model": "jev-decision",
-      "cutoff_model": "qwen3.8-flash-next",
+      "cutoff_model": "mistral5-nano",
       "uses_m5": true,
       "max_tokens": 40960
     },
-    "swift-2x128k-board": {
-      "desc": "Dual-125B exploratory board (lead-only winners): 2x 4090 Swift 1.5 128K leads + M5 Pro 1M & 3080 256K adversarial testers + PS5 coach/decision",
-      "slot_4090": "qwen3.8-flash-next-2x128k",
-      "engine": "swarm_board",
-      "pool_models": [
-        "qwen3.8-flash-next-2x128k",
-        "qwen3.8-flash-next-2x128k",
-        "qwen4-m5-pro",
-        "qwen4-3080-256k"
-      ],
-      "lead_only_winners": true,
-      "max_parallel": 1,
-      "parallel_workers": 4,
-      "gate_model": null,
-      "coach_model": "jev-decision",
-      "decision_model": "jev-decision",
-      "require_peer_check": true,
-      "peer_check_grace_s": 180,
-      "collect_tail_grace_s": 90,
-      "lead_effort": "xhigh",
-      "wrk_effort": "high",
-      "max_tool_rounds": 0,
-      "max_wakes": 1,
-      "board_max_iters": 2,
-      "cutoff_model": "qwen3.8-flash-next-2x128k",
-      "uses_m5": true,
-      "max_tokens": 40960
-    },
-    "gvs5h-swift-2x128k-audit": {
-      "desc": "Peak-frontier 125B-audits-125B: 4090 2x128K Swift 1.5 Coder (Slot 1) + parallel 125B Blind Spec Auditor (Slot 2) + 4x 3080 32K fuzzing swarm + White-Box 125B Adversarial Code Audit before Round 2",
-      "slot_4090": "qwen3.8-flash-next-2x128k",
+    "gvs5h-nano-audit": {
+      "desc": "Peak-frontier sequential white-box audit (1-slot 4090): Mistral 5 Nano 1M Coder + 5-peer 32K fuzzing swarm (4x 3080 32K + 1x M5 Pro 1M) + Mistral 5 Nano White-Box Adversarial Code Audit before Round 2",
+      "slot_4090": "mistral5-nano",
       "engine": "multiagent",
-      "model": "qwen3.8-flash-next-2x128k",
+      "model": "mistral5-nano",
       "max_parallel": 1,
       "parallel_workers": 1,
       "gate_model": null,
@@ -256,24 +159,23 @@
       "manager_decides_done": true,
       "multi_max_iters": 2,
       "test_board_pool": [
-        "qwen3.8-flash-next-2x128k",
         "qwen4-3080-swarm",
         "qwen4-3080-swarm",
         "qwen4-3080-swarm",
-        "qwen4-3080-swarm"
+        "qwen4-3080-swarm",
+        "qwen4-m5-pro"
       ],
       "test_board_effort": "medium",
       "test_board_max_tokens": 10240,
-      "test_board_grace_s": 30,
+      "test_board_grace_s": 20,
       "test_board_decision_model": "jev-decision",
-      "auditor_model": "qwen3.8-flash-next-2x128k",
+      "auditor_model": "mistral5-nano",
       "auditor_effort": "high",
       "auditor_max_tokens": 32768,
       "auditor_max_rounds": 0,
-      "cutoff_model": "qwen3.8-flash-next-2x128k",
-      "uses_m5": false,
-      "max_tokens": 32768,
-      "max_context_chars": 360000
+      "cutoff_model": "mistral5-nano",
+      "uses_m5": true,
+      "max_tokens": 40960
     },
     "home-race": {
       "desc": "Zero-swap fast 35B race for simple verified single-file tasks: 2x 4090 home + 1x M5 Pro + 2x 3080 64K (fallback -> gvs5h-qwen4-256k-board)",

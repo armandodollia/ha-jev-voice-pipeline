@@ -4,14 +4,10 @@ Local multi-machine GVS5H fresh-context solver exposed as an MCP server (`gvs5h-
 
 It runs fresh-context manager/worker loops, parallel adversarial test boards, and high-throughput batch pools across your home gateway (RTX 4090 Basalt + Apple M5 Pro Splash + RTX 3080 Strata + PS5 `jev-decision` with 4090 fallback) with local `verify_cmd` execution, per-role `reasoning_budget_tokens`, `x-session-id` slot spreading, and resumable batch checkpoints.
 
-![GVS5H 4-Machine Local Cluster Complete Benchmark Report](../docs/assets/gvs5h-complete-cluster-benchmarks.png)
-
-See [`docs/SWARM_BENCHMARKS.md`](../docs/SWARM_BENCHMARKS.md) for the full 8-campaign benchmark write-up and [`eval/swarm_board/README.md`](../eval/swarm_board/README.md) for the runnable SwarmBoard suites.
-
 ## Live Gateway Models
 
-- **RTX 4090 (Basalt 0.7.3):** one unified `home` entry (`CodeAgent-v3-BF16-MTP`, `max-running: 22`, up to 1M ctx, already abliterated) serving `qwen4-35b-a3b`, `qwen4-35b-a3b-swarm`, `qwen4-35b-a3b-swarm-32k`, `qwen4-35b-a3b-micro`, and `qwen4-cleanup`, plus on-demand Swift 1.5 125B (`qwen3.8-flash-next` 1x 256K, `-uncensored`, and `qwen3.8-flash-next-2x128k` 2x 128K, cyber cvec).
-- **Apple M5 Pro (Splash 1.8.1, `15G` cap, `--kv-format nvfp4`, `m5_max_lanes: 1`):** `CodeAgent-v3` `IQ3_XXS` running `1m` (`1x 1M`, 116.7 tok/s peak, 93.8 live median) for every M5 name (`qwen4-m5-pro`, `-1m`, `-512k`, `-swarm`, `-micro`), governed by Splash's memory governor (`512x2` manual only via `:8096`).
+- **RTX 4090 (Basalt v0.10.0):** `qwen4-35b-a3b` (`home`, `CodeAgent-v3-BF16-MTP`, 1M ctx, 22x `max-running`, 32.2 GiB free OS RAM, vision dynamic), `qwen4-35b-a3b-swarm` (256K ctx, 6x), `qwen4-35b-a3b-swarm-32k` (32K ctx, up to 22x), `qwen4-35b-a3b-micro` (16K ctx), `mistral5-nano` (`Mistral-5-Nano-Uncensored-MXFP4`, 95B-A7B, 1M ctx, 1x `max-running`, text, `~137 t/s` warm), `mistral5-nano-vision` (256K ctx, 1x, on-demand Pixtral vision auto-promoted by gateway when an image is attached), plus `qwen4-cleanup`.
+- **Apple M5 Pro (Splash, 15 GiB cap, `m5_max_lanes: 1`):** `qwen4-m5-pro` / `qwen4-m5-pro-1m` (1 lane x 1M ctx, ~117 tok/s, text + vision in `1m` profile).
 - **RTX 3080 (Strata, 4-mode auto-swap):** `qwen4-3080-256k` (256K ctx, 1x), `qwen4-3080` (64K ctx, 2x), `qwen4-3080-swarm` (32K ctx, 4x), `qwen4-3080-micro` (16K ctx, 8x).
 - **PS5 (`PS5LM` via HomeRouter):** `jev-decision` (4K ctx, `/v1/decision` router, board coach, test-board config/triage, and winner selection).
 
@@ -26,9 +22,9 @@ The control-plane gateway serves its shared `presets.json` at `GET /v1/gvs5h/pre
   - Multi-step 35B verified: `apex-multi` (4090 `home` 1M fast GVS5H)
   - Weak-verify / long-context 35B (>180K chars): `gvs5h-qwen4-256k-board` (4090 1M slot 1 GVS5H + >=256K 3-peer test board: 4090 slot 2 + M5 1M + 3080 256K)
   - Warm 32K swarm single task: `swarm-board-32k` (2x 4090 32K + 1x 3080 32K)
-  - Hard reasoning / 125B (strong verify): `swift-solo` (4090 Swift 1.5 125B 256K `xhigh`, auto-escalates to `gvs5h-swift-swarm32k` on verify fail)
-  - Hard reasoning / 125B (weak verify or board): `gvs5h-swift-swarm32k` (<=120K chars: 4090 Swift 1.5 GVS5H + PS5 5-peer 32K test swarm) or `gvs5h-swift-board` (>120K chars: M5 1M + 3080 256K test board)
-  - Explicit `2x128k`: `swift-2x128k-board` (2x 4090 Swift 1.5 128K leads + M5 1M & 3080 256K adversarial testers, `lead_only_winners: true`)
+  - Hard reasoning / frontier 95B (strong verify): `nano-solo` (4090 Mistral 5 Nano 1M `xhigh`/`max`, verified 76/76 Suite 4, auto-escalates to `gvs5h-nano-swarm32k` on verify fail)
+  - Hard reasoning / frontier 95B (weak verify or board): `gvs5h-nano-swarm32k` (<=120K chars: 4090 Mistral 5 Nano 1M GVS5H + PS5 5-peer 32K test swarm, verified 80/80 Suite 6) or `gvs5h-nano-board` (>120K chars: M5 1M + 3080 256K test board)
+  - Explicit sequential white-box audit: `gvs5h-nano-audit` (1-slot 4090 Mistral 5 Nano 1M Coder + 5-peer 32K fuzzing swarm + sequential Mistral 5 Nano White-Box Adversarial Auditor before Round 2)
   - Bulk batches (`auto_batch`, with slow-slot handoff and wave-tail 4090 escalation):
     - `cascade-fast-22`: 31 arms (22x 4090 32K + 1x M5 + 8x 3080 16K), `minimal`, no gate (verified, tools off, <=20K chars)
     - `cascade-32`: 31 arms, PS5 gate, `medium` (unverified, tools off, <=20K chars)

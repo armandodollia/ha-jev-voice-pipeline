@@ -1,5 +1,5 @@
 {
-  "_comment": "basalt_ada 0.7.3 (armandodollia/basalt_ada branch ada-home) on an RTX 4090. One entry serves every CodeAgent-v3 name: the gateway maps them all to alias 'home' (separate aliases made Basalt load separate copies and swap for 80-412 s). 0.7.3 takes max-running (it refuses 'parallel'). 22 was the fastest slot count in a December 2026 sweep (8 to 30 slots, docs/BENCHMARKS.md#4090-slot-count-sweep): more concurrent requests than that slow total decode, and all experts stay on the GPU at every count tried (13.8 GiB, elastic KV ~15-16.5 GiB). Keep the packs on an SSD that stays below its throttle point: Basalt reads n-gram rows from the pack on every decode step, and a throttling drive drops decode from ~170 to 30-60 tok/s per stream (docs/engines/basalt-ada.md).",
+  "_comment": "basalt_ada v0.10.0 (armandodollia/basalt_ada branch main / ada-home-0.10.0, based on KurrynDev13/Basalt-Ada v0.10.0-ada.1 + host_pin_one_card) on an RTX 4090 (24 GB VRAM, 64 GB RAM). Three live models: (1) 'home' (CodeAgent-v3-BF16-MTP, 22 unified slots up to 1M ctx, 32.2 GiB free OS RAM) serves every Qwen4 alias and gvs5h-daily; (2) 'mistral5-nano' (Mistral-5-Nano-Uncensored-MXFP4 95B-A7B, 1M ctx, max-running: 1, fp8 KV, vision off, ~136.7 tok/s warm) is the sole frontier escalation model for gvs5h-auto; (3) 'mistral5-nano-vision' (256K ctx, vision: dynamic, own conv-cache dir) is auto-promoted by gateway.py whenever a mistral5-nano request carries an image. Keep packs and conversation caches on a cool NVMe drive (not an overheating OS SSD).",
   "version": 2,
   "models": [
     {
@@ -18,77 +18,35 @@
       "mtp-window": 32768
     },
     {
-      "resident-experts": true,
-      "vram-reserve-mib": 800,
-      "expert-profile-save": "C:/Users/<you>/llm/basalt-models/swift-iq3s-learned.prof",
-      "conversation-cache-disk-mib": 51200,
-      "conversation-cache-dir": "C:/Users/<you>/llm/basalt-models/conv-cache",
-      "model": "D:/llm-models/Swift-FN-IQ3_S.basalt",
-      "alias": "qwen3.8-flash-next",
+      "model": "D:/llm-models/Mistral-5-Nano-Uncensored-MXFP4.basalt",
+      "alias": "mistral5-nano",
       "idle-unload": 600,
       "gpu": "0",
-      "kv": "int8",
-      "max-context": 262144,
-      "kv-resident": 32768,
-      "vision": "dynamic",
-      "reasoning-effort": "none",
-      "control-vector-scaled": "C:/Users/<you>/llm/basalt-models/cvec/qwen3.8-flash-next-cyber-projection.gguf:1",
-      "control-vector-layer-range": [
-        4,
-        44
-      ],
-      "cvec-mode": "project",
-      "cvec-dir": "per-layer",
-      "experimental-speed-projection": true
+      "kv": "fp8",
+      "max-context": 1048576,
+      "max-running": 1,
+      "vram-reserve-mib": 512,
+      "ram-reserve-mib": 3072,
+      "reasoning-effort": "low",
+      "spec": 4,
+      "conversation-cache-disk-mib": 51200,
+      "conversation-cache-dir": "D:/llm-models/conv-cache-mistral5"
     },
     {
-      "resident-experts": true,
-      "vram-reserve-mib": 800,
-      "expert-profile-save": "C:/Users/<you>/llm/basalt-models/swift-iq3s-learned.prof",
-      "conversation-cache-disk-mib": 51200,
-      "conversation-cache-dir": "C:/Users/<you>/llm/basalt-models/conv-cache-unc",
-      "model": "D:/llm-models/Swift-FN-IQ3_S-unc.basalt",
-      "alias": "qwen3.8-flash-next-uncensored",
+      "model": "D:/llm-models/Mistral-5-Nano-Uncensored-MXFP4.basalt",
+      "alias": "mistral5-nano-vision",
       "idle-unload": 600,
       "gpu": "0",
-      "kv": "int8",
+      "kv": "fp8",
       "max-context": 262144,
-      "kv-resident": 32768,
+      "max-running": 1,
+      "vram-reserve-mib": 512,
+      "ram-reserve-mib": 3072,
       "vision": "dynamic",
-      "reasoning-effort": "none",
-      "control-vector-scaled": "C:/Users/<you>/llm/basalt-models/cvec/qwen3.8-flash-next-refusal-projection.gguf:1.0",
-      "control-vector-layer-range": [
-        4,
-        44
-      ],
-      "cvec-mode": "project",
-      "cvec-dir": "per-layer",
-      "experimental-speed-projection": false
-    },
-    {
-      "resident-experts": true,
-      "vram-reserve-mib": 800,
-      "expert-profile-save": "C:/Users/<you>/llm/basalt-models/swift-iq3s-learned.prof",
+      "reasoning-effort": "low",
+      "spec": 4,
       "conversation-cache-disk-mib": 51200,
-      "conversation-cache-dir": "C:/Users/<you>/llm/basalt-models/conv-cache-2x128k",
-      "model": "D:/llm-models/Swift-FN-IQ3_S-2x128k.basalt",
-      "alias": "qwen3.8-flash-next-2x128k",
-      "idle-unload": 600,
-      "gpu": "0",
-      "kv": "int8",
-      "max-running": 2,
-      "max-context": 131072,
-      "kv-resident": 32768,
-      "vision": "dynamic",
-      "reasoning-effort": "none",
-      "control-vector-scaled": "C:/Users/<you>/llm/basalt-models/cvec/qwen3.8-flash-next-cyber-projection.gguf:1",
-      "control-vector-layer-range": [
-        4,
-        44
-      ],
-      "cvec-mode": "project",
-      "cvec-dir": "per-layer",
-      "experimental-speed-projection": true
+      "conversation-cache-dir": "D:/llm-models/conv-cache-mistral5-vision"
     }
   ],
   "server": {

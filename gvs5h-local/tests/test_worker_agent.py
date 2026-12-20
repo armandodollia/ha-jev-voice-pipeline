@@ -167,7 +167,7 @@ class TestWorkerSandboxAndTools(unittest.TestCase):
                 res = solver.solve_task(
                     task="Read tools/spec.txt and write tools/gen.py defining MAGIC",
                     workdir=td,
-                    preset="swift-solo",
+                    preset="nano-solo",
                     output_files=None,
                     verify_cmd=f'{sys.executable} -c "import sys; sys.path.insert(0, \'tools\'); import gen; assert gen.MAGIC == 777"',
                     max_iters=2,
@@ -287,7 +287,7 @@ class TestWorkerSandboxAndTools(unittest.TestCase):
                 res = solver.solve_task(
                     task="Compute FACTOR*7 + OFFSET from src/cfg.py and write src/answer.py",
                     workdir=td,
-                    preset="swift-solo",
+                    preset="nano-solo",
                     output_files=["src/answer.py"],
                     verify_cmd=f'{sys.executable} -c "import src.answer as a; assert a.RESULT == 47"',
                     max_iters=2,
@@ -606,7 +606,7 @@ class TestWorkerSandboxAndTools(unittest.TestCase):
         ok_exp, _ = _probe("normal", 0, 13, explicit_min=15)
         self.assertFalse(ok_exp)
 
-    def test_seed_files_and_125b_worker_max_rounds_in_python_mode(self) -> None:
+    def test_seed_files_and_nano_worker_max_rounds_in_python_mode(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             seen_rounds: list[int] = []
@@ -673,7 +673,7 @@ class TestWorkerSandboxAndTools(unittest.TestCase):
                 }
 
             fake_cluster = {
-                "rtx4090": {"available": True, "gaming": False, "state": "available", "wakeable": False, "active_model": "qwen3.8-flash-next"},
+                "rtx4090": {"available": True, "gaming": False, "state": "available", "wakeable": False, "active_model": "mistral5-nano"},
                 "rtx3080": {"available": True, "gaming": False, "state": "available", "wakeable": False, "active_model": "qwen4-3080"},
                 "m5_pro": {"available": True, "state": "available", "free_pct": 60, "splash_ready": True},
                 "ps5": {"available": True, "state": "available"},
@@ -692,7 +692,7 @@ class TestWorkerSandboxAndTools(unittest.TestCase):
                 res = solver.solve_task(
                     task="Create mod.py with VAL = 42",
                     workdir=td,
-                    preset="swift-solo",
+                    preset="nano-solo",
                     output_files=["mod.py"],
                     verify_cmd=f'{sys.executable} -c "import mod; assert mod.VAL == 42"',
                     max_iters=2,
@@ -742,7 +742,7 @@ class TestWorkerSandboxAndTools(unittest.TestCase):
                 with mock.patch.object(worker_agent, "gateway_chat_stream", side_effect=advancing_stream):
                     res = worker_agent.run_tool_worker(
                         sbx=sbx,
-                        model="qwen3.8-flash-next",
+                        model="mistral5-nano",
                         system_prompt="sys",
                         user_prompt="go",
                         tool_mode="python",
@@ -800,16 +800,16 @@ class TestWorkerSandboxAndTools(unittest.TestCase):
             finally:
                 sbx2.cleanup()
 
-    def test_125b_whitebox_auditor_stages_verified_repro_for_round2(self) -> None:
+    def test_frontier_whitebox_auditor_stages_verified_repro_for_round2(self) -> None:
         from gvs5h_local import acp_bridge, presets
 
         # Verify preset registration and ACP orchestrator mapping
-        _, p = presets.get_preset("gvs5h-swift-2x128k-audit")
-        self.assertEqual(p["slot_4090"], "qwen3.8-flash-next-2x128k")
-        self.assertEqual(p["auditor_model"], "qwen3.8-flash-next-2x128k")
+        _, p = presets.get_preset("gvs5h-nano-audit")
+        self.assertEqual(p["slot_4090"], "mistral5-nano")
+        self.assertEqual(p["auditor_model"], "mistral5-nano")
         self.assertEqual(p["auditor_max_rounds"], 0)
-        self.assertEqual(p["test_board_pool"][0], "qwen3.8-flash-next-2x128k")
-        self.assertEqual(acp_bridge.orchestrator_model_for_preset("gvs5h-swift-2x128k-audit"), "qwen3.8-flash-next-2x128k")
+        self.assertEqual(len(p["test_board_pool"]), 5)
+        self.assertEqual(acp_bridge.orchestrator_model_for_preset("gvs5h-nano-audit"), "mistral5-nano")
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -826,7 +826,7 @@ class TestWorkerSandboxAndTools(unittest.TestCase):
                 mgr_calls["n"] += 1
                 if mgr_calls["n"] == 1:
                     return "### NOTES\nRound 1 start.\n### NEXT\nImplement calc.py cleanly.\n### STATUS\ncontinue"
-                return "### NOTES\nAudit round 1.\n### NEXT\nFix the negative-input bug in _peer_audit/auditor_125b_repro.py.\n### STATUS\ncontinue"
+                return "### NOTES\nAudit round 1.\n### NEXT\nFix the negative-input bug in _peer_audit/auditor_repro.py.\n### STATUS\ncontinue"
 
             def fake_stream(model, messages, **kwargs):
                 flow = (kwargs.get("headers") or {}).get("x-llm-flow-id", "")
@@ -835,11 +835,11 @@ class TestWorkerSandboxAndTools(unittest.TestCase):
                 if flow.endswith(":r1") and role == "worker":
                     # Distinguish Round 1 vs Round 2 by presence of verified auditor repro in prompt
                     user_txt = messages[1]["content"]
-                    if "auditor_125b_repro.py" in user_txt:
-                        # Round 2 patches the subtle negative bug proven by the 125B auditor!
+                    if "auditor_repro.py" in user_txt:
+                        # Round 2 patches the subtle negative bug proven by the frontier auditor!
                         return {
                             "content": "",
-                            "reasoning": "Fixing negative bug proven by 125B auditor",
+                            "reasoning": "Fixing negative bug proven by frontier auditor",
                             "tool_calls": [
                                 {
                                     "id": "r2e1",
@@ -877,7 +877,7 @@ class TestWorkerSandboxAndTools(unittest.TestCase):
                         "usage": {"prompt_tokens": 50, "completion_tokens": 20},
                     }
                 if flow.endswith(":r1") and role == "adversarial_auditor":
-                    # White-box 125B auditor writes a reproducer proving f(-3) != 6
+                    # White-box frontier auditor writes a reproducer proving f(-3) != 6
                     return {
                         "content": "",
                         "reasoning": "Writing reproducer for negative input bug",
@@ -908,7 +908,7 @@ class TestWorkerSandboxAndTools(unittest.TestCase):
                 }
 
             fake_cluster = {
-                "rtx4090": {"available": True, "gaming": False, "state": "available", "wakeable": False, "active_model": "qwen3.8-flash-next-2x128k"},
+                "rtx4090": {"available": True, "gaming": False, "state": "available", "wakeable": False, "active_model": "mistral5-nano"},
                 "rtx3080": {"available": True, "gaming": False, "state": "available", "wakeable": False, "active_model": "qwen4-3080-swarm"},
                 "m5_pro": {"available": True, "state": "available", "free_pct": 60, "splash_ready": True},
                 "ps5": {"available": True, "state": "available"},
@@ -922,7 +922,7 @@ class TestWorkerSandboxAndTools(unittest.TestCase):
                 res = solver.solve_task(
                     task="Implement calc.py with f(x) returning abs(x) * 2",
                     workdir=td,
-                    preset="gvs5h-swift-2x128k-audit",
+                    preset="gvs5h-nano-audit",
                     output_files=["calc.py"],
                     verify_cmd=f'{sys.executable} -c "import calc; assert calc.f(3) == 6"',
                     max_iters=2,
@@ -930,7 +930,7 @@ class TestWorkerSandboxAndTools(unittest.TestCase):
                 )
 
             self.assertTrue(res["passed"])
-            # Round 2 must have fixed the bug caught by the 125B white-box auditor!
+            # Round 2 must have fixed the bug caught by the frontier white-box auditor!
             self.assertIn("abs(x) * 2", (root / "calc.py").read_text(encoding="utf-8"))
             self.assertTrue(any("adversarial_auditor" in r for r in seen_roles), seen_roles)
 

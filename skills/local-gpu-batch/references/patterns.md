@@ -129,11 +129,11 @@ EOF
 
 1. Group failure tails:
    - **Import / API / fixture-guess / omitted-file errors:** Fix the shared harness or packer boilerplate, archive `.local/hard_queue.jsonl` (`cp .local/hard_queue.jsonl .local/hard_queue_pass1.jsonl && : > .local/hard_queue.jsonl`), and let the packer **re-pack those items fresh** on `auto` (`cascade-fast-22` / `cascade-32` / `cascade-28-32k` / `cascade-8`, 0 swaps) instead of replaying stale manifests.
-   - **Genuine hard logic / edge-case failures (verified):** Run ONE pass over `.local/hard_queue.jsonl` using `swift-solo` (125B `qwen3.8-flash-next` 256K `xhigh`, auto-escalates to `gvs5h-swift-swarm32k` on verify failure, 1 swap total):
+   - **Genuine hard logic / edge-case failures (verified):** Run ONE pass over `.local/hard_queue.jsonl` using `nano-solo` (Mistral 5 Nano 95B `mistral5-nano` 1M `xhigh`/`max`, auto-escalates to `gvs5h-nano-swarm32k` on verify failure, 1 swap total):
      ```sh
-     gvs5h-batch .local/hard_queue.jsonl --preset swift-solo --max-iters 3 \
-       --workdir "$PWD" --checkpoint .local/gvs5h_ckpt_hard_swift.jsonl --json > .local/hard_swift_report.json
+     gvs5h-batch .local/hard_queue.jsonl --preset nano-solo --max-iters 3 \
+       --workdir "$PWD" --checkpoint .local/gvs5h_ckpt_hard_nano.jsonl --json > .local/hard_nano_report.json
      ```
-   - **Weak-verify / spec-heavy hard failures:** Run `gvs5h-swift-swarm32k` (`<= 120K` chars, 1x 125B lead + 5-peer 32K test swarm) or `gvs5h-swift-board` (`> 120K` chars, 1x 125B lead + M5 Pro 1M + 3080 256K test board).
+   - **Weak-verify / spec-heavy hard failures:** Run `gvs5h-nano-swarm32k` (`<= 120K` chars, 1x Mistral 5 Nano 1M lead + 5-peer 32K test swarm), `gvs5h-nano-board` (`> 120K` chars, 1x Mistral 5 Nano 1M lead + M5 Pro 1M + 3080 256K test board), or `gvs5h-nano-audit` (1-slot sequential white-box audit).
    - **For 1 to 2 stubborn tasks without swapping 4090 weights:** Use `gvs5h-solve --preset gvs5h-qwen4-256k-board` (all-35B `>=256K` board, 0 swap) or `gvs5h-solve --preset swarm-board-32k` (3-peer warm-32K rescue for `cascade-28-32k` hard tails).
 2. Merge passing hard-queue items via the same single-writer merger, then solve any remaining tiny tail directly in the frontier agent or a focused subagent.

@@ -20,20 +20,20 @@ Stay single-agent on `gvs5h-auto` for normal conversation, quick Q&A, Home Assis
 ## When to Call gvs5h_local Tools
 
 - Call `gvs5h_presets` to inspect live gateway health, Splash M5 Pro status, and available GPU pools.
-- Call `gvs5h_solve` for a single hard or self-contained task that benefits from iterative verification, SwarmBoard peer testing, or Swift 1.5 125B escalation.
+- Call `gvs5h_solve` for a single hard or self-contained task that benefits from iterative verification, SwarmBoard peer testing, or Mistral 5 Nano 95B escalation.
 - Call `gvs5h_batch` when you have 3 or more independent verified tasks to drain in parallel across local GPUs.
 
 ## Hardware & Routing Summary
 
-- **RTX 4090 (Basalt `0.7.3`):** Unified 22-slot `home` (`CodeAgent-v3`, `max-running: 22`, 820 tok/s decode / 643 E2E), plus on-demand Swift 1.5 125B (`qwen3.8-flash-next` `1x 256K` @ 125.4 tok/s, `qwen3.8-flash-next-2x128k` `2x 128K` @ 94.5 tok/s agg).
+- **RTX 4090 (Basalt `0.10.0`):** Unified 22-slot `home` (`CodeAgent-v3-BF16-MTP`, `max-running: 22`, 32.2 GiB free OS RAM, 152 tok/s single-stream / 820 tok/s decode), plus on-demand **Mistral 5 Nano 95B-A7B Uncensored MXFP4** (`mistral5-nano` `1x 1M` @ ~136.7 tok/s warm, vision off, and `mistral5-nano-vision` `1x 256K` auto-promoted on image requests).
 - **Apple M5 Pro (Splash `1.8.1`):** `CodeAgent-v3` IQ3_XXS, `15G` cap, `--kv-format nvfp4`, locked to `1m` (1 lane x 1M, 116.7 tok/s peak / 93.8 live median, `m5_max_lanes: 1`, zero swaps across every M5 alias, governed by Splash's own memory governor).
 - **RTX 3080 (Strata `0.1.75.2`):** 4-profile auto-swap: `qwen4-3080-256k` (`1x 256K`), `qwen4-3080` (`2x 64K`), `qwen4-3080-swarm` (`4x 32K`), `qwen4-3080-micro` (`8x 16K` stock @ 167 tok/s).
-- **PS5 (`PS5LM` Gemma 4 E4B):** `jev-decision` pure-enum router for `gvs5h-auto`, `tool_mode` (`none`, `python`, `standard`), `tooling_domain`, `needs_125b`, and SwarmBoard config/triage.
+- **PS5 (`PS5LM` Gemma 4 E4B):** `jev-decision` pure-enum router for `gvs5h-auto`, `tool_mode` (`none`, `python`, `standard`), `tooling_domain`, `needs_apex`, and SwarmBoard config/triage.
 
 ## Preset Selection (25 Clean Presets, Zero Legacy)
 
-- **`auto`:** PS5 smart cluster router with automatic gaming offload and Swift 1.5 125B escalation.
-  - **125B Swift 1.5 hard solves:** `swift-solo` (verified hard tasks; auto-escalates to `gvs5h-swift-swarm32k` on verify fail; 73/76 Hardcore in 21.3m, 60/60 Overnight in 12.8m), `gvs5h-swift-swarm32k` (`<= 120K` chars weak-verify/board hard tasks: 1x 125B lead + PS5-controlled 5-peer 32K test swarm; 76/76 Hardcore in 37.2m, 60/60 Overnight in 25.6m), `gvs5h-swift-board` (`> 120K` chars: 1x 125B lead + M5 Pro 1M + 3080 256K test board), or explicit `swift-2x128k-board` (`2x 128K` 125B leads + 35B testers with `lead_only_winners: true` and `peer_check_grace_s: 180` so 35B peers cannot preempt 125B leads).
+- **`auto`:** PS5 smart cluster router with automatic gaming offload and Mistral 5 Nano 95B escalation.
+  - **Frontier 95B Mistral 5 Nano hard solves:** `nano-solo` (verified hard tasks, 1M `xhigh`/`max`, verified **76/76 = 100%** Suite 4 Hardcore, auto-escalates to `gvs5h-nano-swarm32k` on verify fail), `gvs5h-nano-swarm32k` (`<= 120K` chars weak-verify/board hard tasks: 1x Mistral 5 Nano 1M lead + PS5-controlled 5-peer 32K test swarm `4x 3080 32K + 1x M5 Pro 1M`, verified **80/80 = 100%** Suite 6 Frontier Extreme matching Opus 5.5 high), `gvs5h-nano-board` (`> 120K` chars: 1x Mistral 5 Nano 1M lead + M5 Pro 1M + 3080 256K test board), or explicit `gvs5h-nano-audit` (1-slot sequential white-box Mistral 5 Nano adversarial audit).
   - **35B Auto single & board:** `home-race` (zero-swap fast race, auto-escalates to `gvs5h-qwen4-256k-board`), `apex-multi` (fast 35B GVS5H, 0 swap), `gvs5h-qwen4-256k-board` (all-35B `>= 256K` board, 20/20 on 70K repo in 3.3m & 20/20 Raft in 2.7m, 54/60 clean), `swarm-board-32k` (3-peer warm-32K board).
   - **Auto batch (up to 31 arms, with slow-slot 4090 handoff & wave-tail cutoff):** `cascade-fast-22` (31 arms: `22x 4090 + 1x M5 Pro + 8x 3080 16K`, `minimal`, no gate, verified compact `<= 20K` chars tools off, 99.8% pass across 5,006 firmware clusters), `cascade-32` (31 arms, `medium`, PS5 gate, unverified `<= 20K` chars), `cascade-28-32k` (27 arms: `22x 4090 + 1x M5 Pro + 4x 3080 32K`, `<= 56K` chars or tools on), and `cascade-8` (7 arms: `6x 4090 256K + 1x M5 Pro 1M`, `> 56K` chars).
 - **`daily` (Hermes-safe, 0 swap, max 1 of 2 `home` slots):** Never swaps the 4090 off `home` and keeps a free slot for Hermes. Includes `daily`, `daily-race`, `gvs5h-daily`, `gvs5h-daily-256k`, and `daily-board`.

@@ -169,11 +169,10 @@ class TestSolverLoops(unittest.TestCase):
     def test_all_presets_valid(self) -> None:
         all_p = presets.list_presets()
         expected = (
-            "swift-solo",
-            "gvs5h-swift-swarm32k",
-            "gvs5h-swift-board",
-            "swift-2x128k-board",
-            "gvs5h-swift-2x128k-audit",
+            "nano-solo",
+            "gvs5h-nano-swarm32k",
+            "gvs5h-nano-board",
+            "gvs5h-nano-audit",
             "home-race",
             "apex-multi",
             "gvs5h-qwen4-256k-board",
@@ -200,8 +199,8 @@ class TestSolverLoops(unittest.TestCase):
         self.assertEqual(all_p["cascade-fast-22"]["max_parallel"], 31)
         self.assertEqual(all_p["cascade-28-32k"]["max_parallel"], 27)
         self.assertEqual(all_p["cascade-8"]["max_parallel"], 7)
-        self.assertTrue(all_p["swift-2x128k-board"]["lead_only_winners"])
-        self.assertEqual(all_p["swift-solo"]["fallback_preset"], "gvs5h-swift-swarm32k")
+        self.assertEqual(all_p["nano-solo"]["fallback_preset"], "gvs5h-nano-swarm32k")
+        self.assertEqual(all_p["gvs5h-nano-audit"]["auditor_model"], "mistral5-nano")
         self.assertEqual(all_p["3080-only"]["max_parallel"], 2)
         self.assertEqual(all_p["3080-only"]["pool_models"], ["qwen4-3080", "qwen4-3080"])
         self.assertEqual(all_p["3080-swarm"]["max_parallel"], 4)
@@ -361,7 +360,7 @@ class TestSolverLoops(unittest.TestCase):
             proc.stdin.flush()
             call_resp = json.loads(proc.stdout.readline())
             self.assertFalse(call_resp["result"].get("isError", False))
-            self.assertIn("gvs5h-swift-swarm32k", json.dumps(call_resp["result"]))
+            self.assertIn("gvs5h-nano-swarm32k", json.dumps(call_resp["result"]))
         finally:
             proc.terminate()
             proc.wait(timeout=5)

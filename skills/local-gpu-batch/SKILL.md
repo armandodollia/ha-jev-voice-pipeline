@@ -12,7 +12,7 @@ description: >-
 
 # Local GPU Batch Orchestration
 
-Maximize throughput on the local 3-GPU GVS5H pool while keeping frontier cloud context tiny. Pools and auto-routing live on the Steam Deck control plane (`GET /v1/gvs5h/presets`, cached with local fallback) and auto-scale across **31 arms** (`cascade-fast-22` / `cascade-32`: `22x` RTX 4090 Basalt `0.7.3` `max-running: 22` @ 820 tok/s decode + `1x` Apple M5 Pro Splash `1.8.1` `1m` `nvfp4` @ 93.8 to 116.7 tok/s + `8x` RTX 3080 Strata `0.1.75.2` `16K` @ 167 tok/s), **27 arms** (`cascade-28-32k`: `22x 4090 + 1x M5 Pro + 4x 3080 32K`), or **7 arms** (`cascade-8`: `6x 4090 256K + 1x M5 Pro 1M`), plus PS5 `jev-decision` (Gemma 4 E4B, pure-enum schemas). Use this playbook whenever a project has a queue of 8+ verifiable tasks.
+Maximize throughput on the local 3-GPU GVS5H pool while keeping frontier cloud context tiny. Pools and auto-routing live on the Steam Deck control plane (`GET /v1/gvs5h/presets`, cached with local fallback) and auto-scale across **31 arms** (`cascade-fast-22` / `cascade-32`: `22x` RTX 4090 Basalt `0.10.0` `max-running: 22` @ 820 tok/s decode + `1x` Apple M5 Pro Splash `1.8.1` `1m` `nvfp4` @ 93.8 to 116.7 tok/s + `8x` RTX 3080 Strata `0.1.75.2` `16K` @ 167 tok/s), **27 arms** (`cascade-28-32k`: `22x 4090 + 1x M5 Pro + 4x 3080 32K`), or **7 arms** (`cascade-8`: `6x 4090 256K + 1x M5 Pro 1M`), plus PS5 `jev-decision` (Gemma 4 E4B, pure-enum schemas). Use this playbook whenever a project has a queue of 8+ verifiable tasks.
 
 For reusable packer, `--check-task` validator, merger, and autonomous wave-driver code templates, read [references/patterns.md](./references/patterns.md).
 
@@ -23,7 +23,7 @@ Never throw raw work straight at an LLM. Split every large queue into four stage
 1. **Deterministic pass first (0 GPU, 0 cloud tokens):** Write a plain script to close everything provable mechanically (padding, alignment, schema boilerplate, mechanical renames, literal lookups). Only send genuine reasoning/code-generation work to GPUs.
 2. **Pack and size deterministically:** Build one Python packer that writes compact per-task context files and a `.local/batch_<wave>.jsonl` manifest.
 3. **Autonomous parallel GPU drain:** Run a thin Python wave driver that loops `refresh -> pack -> gvs5h-batch -> re-verify & merge -> cleanup failed outputs -> commit` locally, reporting only a 1-line summary per wave to the frontier agent.
-4. **Batched hard-queue escalation:** Collect failures in `.local/hard_queue.jsonl`, diagnose shared prompt bugs first, then batch-retry genuine hard tasks in ONE pass on `swift-solo` (125B `xhigh`, auto-escalating to `gvs5h-swift-swarm32k` on verify failure), `gvs5h-swift-swarm32k` (for weak-verify or spec-heavy failures `<= 120K` chars), or `gvs5h-swift-board` (`> 120K` chars) so the 4090 swaps weights at most once.
+4. **Batched hard-queue escalation:** Collect failures in `.local/hard_queue.jsonl`, diagnose shared prompt bugs first, then batch-retry genuine hard tasks in ONE pass on `nano-solo` (Mistral 5 Nano 95B 1M `xhigh`/`max`, verified 76/76 Suite 4, auto-escalating to `gvs5h-nano-swarm32k` on verify failure), `gvs5h-nano-swarm32k` (for weak-verify or spec-heavy failures `<= 120K` chars, verified 80/80 Suite 6), `gvs5h-nano-board` (`> 120K` chars), or `gvs5h-nano-audit` (sequential white-box audit) so the 4090 swaps weights at most once.
 
 ## Rules that save wall-clock time
 
@@ -48,11 +48,11 @@ Never throw raw work straight at an LLM. Split every large queue into four stage
      - **`cascade-8` (7 arms @ 256K, `> 56K` chars or dense hex prompts):** `6x 4090 256K + 1x M5 Pro 1M` (`qwen4-3080` only for short cutoffs). Recommended `--wave-size 14` (2x 7 arms).
    - **Gaming offload & zero-4090 standalone modes:** Both the 4090 and 3080 auto-offload when a game starts and spin down when idle. Away from home (or with `GVS5H_DIRECT_SPLASH=1`), `gvs5h-local` routes directly to local M5 Pro Splash (`127.0.0.1:8095`). Explicit zero-4090 presets: **`offload-batch-16k`** (9 arms: `1x M5 Pro + 8x 3080 16K`), **`offload-batch-32k`** (5 arms: `1x M5 Pro + 4x 3080 32K`), **`gvs5h-offload`** (M5 Pro 1M lead + size-tiered 3080 `4x 32K` / `2x 64K` / `1x 256K`), **`3080-micro`** (8x 16K), **`3080-swarm`** (4x 32K), **`3080-only`** (2x 64K), **`micro-board-16k`** (2x 16K board), and **`mbp-1m`** (1x M5 Pro 1M standalone/offline + vision).
    - **Hermes-safe daily & zero-swap 35B modes:** Use **`daily`** (4-slot batch pool capped at 1 of 2 4090 `home` slots so Hermes keeps a free slot + `1x M5 Pro + 2x 3080 64K`), **`daily-race`**, **`gvs5h-daily`**, **`gvs5h-daily-256k`**, or **`daily-board`** for zero-swap Hermes-safe work. For full-cluster zero-swap 35B single/board runs, use **`home-race`**, **`apex-multi`**, **`gvs5h-qwen4-256k-board`** (all-35B `>=256K` board, 20/20 on 70K repo in 3.3m & 20/20 Raft in 2.7m), or **`swarm-board-32k`** (3-peer warm-32K rescue for `cascade-28-32k` hard tails).
-   - **Hard-queue escalation (never alternate task-by-task):** Drain all normal waves first, then run ONE 125B pass over `.local/hard_queue.jsonl` so the 4090 swaps weights at most once:
-     - Verified hard tasks: **`swift-solo`** (125B `qwen3.8-flash-next` 256K `xhigh`, auto-escalates to `gvs5h-swift-swarm32k` on verify failure; 73/76 Hardcore in 21.3m, 60/60 Overnight in 12.8m).
-     - Weak-verify / spec-heavy hard failures (`<= 120K` chars): **`gvs5h-swift-swarm32k`** (1x 125B lead + PS5-controlled 5-peer 32K test swarm; 76/76 Hardcore in 37.2m, 60/60 Overnight in 25.6m).
-     - Long-context hard failures (`> 120K` chars): **`gvs5h-swift-board`** (1x 125B lead + M5 Pro 1M + 3080 256K test board).
-     - Exploratory dual-125B board: **`swift-2x128k-board`** (`2x 128K` 125B leads + 35B testers with `lead_only_winners: true` and `peer_check_grace_s: 180`).
+   - **Hard-queue escalation (never alternate task-by-task):** Drain all normal waves first, then run ONE Mistral 5 Nano 95B pass over `.local/hard_queue.jsonl` so the 4090 swaps weights at most once:
+     - Verified hard tasks: **`nano-solo`** (Mistral 5 Nano 95B-A7B `mistral5-nano` 1M `xhigh`/`max`, 1-slot, auto-escalates to `gvs5h-nano-swarm32k` on verify failure; **76/76 = 100%** Suite 4 Hardcore).
+     - Weak-verify / spec-heavy hard failures (`<= 120K` chars): **`gvs5h-nano-swarm32k`** (1x Mistral 5 Nano 1M lead + PS5-controlled 5-peer 32K test swarm `4x 3080 32K + 1x M5 Pro 1M`; **80/80 = 100%** Suite 6 Frontier Extreme).
+     - Long-context hard failures (`> 120K` chars): **`gvs5h-nano-board`** (1x Mistral 5 Nano 1M lead + M5 Pro 1M + 3080 256K test board).
+     - Sequential white-box adversarial audit: **`gvs5h-nano-audit`** (1-slot Mistral 5 Nano 1M coder + 5-peer 32K fuzzing swarm + sequential Mistral 5 Nano white-box adversarial auditor before Round 2).
      - Zero-4090-swap stubborn single-task rescue: **`gvs5h-qwen4-256k-board`** or **`swarm-board-32k`**.
    - **Automatic native tooling & fallback roles:** `solve_batch` runs one PS5 `tooling_domain` + `tool_mode` check per batch so workers reuse native host libraries (`CommonCrypto`, `OpenSSL 3`, `zlib`, `xxd`, `objdump`, `otool`, `jq`, `sqlite3`, `ffmpeg`) and repo helpers (`tools/`, `scripts/`). If the 4090 is offline, `gateway.py` falls back to `qwen4-3080` (`64K` ctx) for requests up to ~60K tokens. PS5 `jev-decision` falls back to the 4090, not the 3080.
 6. **Make `verify_cmd` fast, strict, and shell-safe:**
@@ -83,8 +83,8 @@ Inspect `.local/inv_waves_status.json` (or equivalent status file) and the 200-c
 1. **Systemic packer/prompt/harness failure (2+ tasks hit the same import, API, fixture-guess, or omitted-file error, or the first 12 to 16 tasks show `< 15%` pass rate):**
    Bail out of the wave early instead of burning 30+ minutes on doomed retries. Fix the shared harness or packer (edits to a shared harness imported by workers take effect live on the next retry, while packer edits take effect on the next wave). Archive and clear `.local/hard_queue.jsonl` so failed tasks are **re-packed fresh** with the improved prompt on `auto` (`cascade-fast-22` / `cascade-32` / `cascade-28-32k` / `cascade-8`, zero weight swap) rather than replaying stale JSONL records.
 2. **Isolated reasoning/logic failure (wrong assertion, tricky control flow, edge case):**
-   Keep in `.local/hard_queue.jsonl`. Once 6+ accumulate (or normal waves end), run ONE batched pass on `swift-solo` (auto-escalates to `gvs5h-swift-swarm32k` on verify fail) or `gvs5h-swift-swarm32k` for weak-verify/spec-heavy items, or `gvs5h-qwen4-256k-board` / `swarm-board-32k` when avoiding a 125B swap.
-3. **Remaining tiny tail after Swift 1.5 escalation:**
+   Keep in `.local/hard_queue.jsonl`. Once 6+ accumulate (or normal waves end), run ONE batched pass on `nano-solo` (auto-escalates to `gvs5h-nano-swarm32k` on verify fail) or `gvs5h-nano-swarm32k` for weak-verify/spec-heavy items, or `gvs5h-qwen4-256k-board` / `swarm-board-32k` when avoiding a 95B weight swap.
+3. **Remaining tiny tail after Mistral 5 Nano escalation:**
    Solve directly with the frontier model or delegate focused fixes to a subagent.
 
 ## Pre-launch checklist

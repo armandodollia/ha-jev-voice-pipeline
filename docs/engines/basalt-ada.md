@@ -2,20 +2,28 @@
 
 [README](../../README.md) · [Benchmarks](../BENCHMARKS.md#qwen4-and-swift-on-basalt) · [Splash (Apple Silicon)](splash.md) · [Basalt (Blackwell)](basalt.md) · [Strata](strata.md) · [Strata-HotRod](hotrod.md)
 
-[Basalt](https://github.com/jesdga95/basalt) is Blackwell-only upstream. [Ex3c4Def/basalt_ada](https://github.com/Ex3c4Def/basalt_ada) (branch `fork_4090`) ports it to the RTX 4090 (sm_89) with fallback kernels for what Ada lacks (TMA, clusters, FP4 MMAs). [armandodollia/basalt_ada](https://github.com/armandodollia/basalt_ada) carries this kit's production build on top of it. Since December 16, 2026 that is **0.7.3** on branch `ada-home` serving **CodeAgent-v3** (an abliterated Qwen4 35B-A3B coding fine-tune) for every Qwen4 name.
+[Basalt](https://github.com/jesdga95/basalt) is Blackwell-only upstream. [KurrynDev13/Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) (`v0.10.0-ada.1`) and [Ex3c4Def/basalt_ada](https://github.com/Ex3c4Def/basalt_ada) (`fork_4090`) port it to Ada (RTX 4090, `sm_89`). [armandodollia/basalt_ada](https://github.com/armandodollia/basalt_ada) (`main` / `ada-home-0.10.0`) carries this kit's production **v0.10.0** build on top of `v0.10.0-ada.1` + `host_pin_one_card()` + 4 Python server patches (`BASALT_ANY_MODEL_NAME=1`, Qwen4 JSON tool-call repair, repeated-phrase thinking-loop guard, per-entry `experimental-speed-projection`). Since December 20, 2026 it serves **CodeAgent-v3** (`home`, 22 slots, daily default) and **Mistral 5 Nano 95B-A7B Uncensored MXFP4** (`mistral5-nano` 1M text + `mistral5-nano-vision` 256K on-demand Pixtral), replacing Swift 1.5 125B completely.
 
 | Setting | Value |
 |---|---|
 | GPU | RTX 40 (sm_89). Tested on an RTX 4090 24 GB |
 | OS | Windows (tested here). Linux builds are untested by us |
 | RAM | 64 GB tested |
-| Disk | ~60 GB for `CodeAgent-v3-BF16-MTP.basalt`, ~82 GiB for `Swift-FN-IQ3_S.basalt`, plus 50 GB NVMe conversation cache. **Keep the packs on an SSD that stays cool** (see [Pack placement](#pack-placement-ssd-temperature)) |
+| Disk | ~60 GB for `CodeAgent-v3-BF16-MTP.basalt`, **55.1 GiB** for `Mistral-5-Nano-Uncensored-MXFP4.basalt`, plus 50 GB NVMe conversation caches on a cool NVMe drive (see [Pack placement](#pack-placement-ssd-temperature)) |
 | Toolchain | Visual Studio 2022 C++ tools, CUDA 13 toolkit (no-admin redistributable tree works), CMake 3.24+, Ninja, Python 3.10+ with Basalt's `requirements.txt` |
-| Measured CodeAgent-v3 (0.7.3) | **~172 tok/s per stream** at 2 streams, ~107 at 4, ~57 at 8, **820 tok/s decode / 643 E2E at 22 slots**. All experts on the GPU (13.8 GiB), KV capped at ~16.4 GiB. Loads in 16 to 45 s from a cool NVMe |
-| Measured Swift IQ3_S (256K / 2x 128K) | **146 tok/s** decode near empty, **125.4 tok/s** at 256K context, **94.5 tok/s** aggregate on `2x 128K` (`max-running: 2`). Loads in 101 s from a cool NVMe (540 s from a throttling one) |
+| Measured CodeAgent-v3 (0.10.0) | **152 to 172 tok/s** (1 to 2 streams), **820 tok/s decode / 643 E2E at 22 slots**, **32.2 GiB** free OS RAM. All experts on the GPU, loads in ~19 s from a cool NVMe |
+| Measured Mistral 5 Nano MXFP4 (0.10.0) | **136.7 tok/s** warm (**159.8 tok/s** answer, `kv: fp8`, `696` experts on SSD = `2.2 GiB`, 25/29 layers pinned via `host_pin_one_card()`), **126.4 tok/s** end-to-end on Suite 4 `sql_3vl`, **1M** context, `max-running: 1`. Loads in ~20 to 33 s from a cool NVMe |
 | API | OpenAI and Anthropic, `bin\basalt.exe serve --python <release>\.venv\Scripts\python.exe --config <json>`, host/port from the config's `server` block |
 
-## Production build: 0.7.3 (`ada-home`)
+## Production build: 0.10.0 (`main` / `ada-home-0.10.0`)
+
+Rebased onto `KurrynDev13/Basalt-Ada` `v0.10.0-ada.1` plus `host_pin_one_card()` from `Ex3c4Def/basalt_ada` `fork_4090` (lifts Windows WDDM's 50% RAM / 24x VRAM pinning cap on single-card machines, pinning 25/29 Mistral 5 Nano layers in host VMM and cutting SSD spill from 3.4 GiB to 2.0 GiB). Upstream `v0.10.0` natively handles direct disk conversation parking (`conversation-cache-disk-mib`), so the old custom `conversation-cache-disk-direct` patch is dropped. The custom `/v1/decision` endpoint patch is also dropped (PS5 `PS5LM` handles `/v1/decision`).
+
+- **Mistral 5 Nano 95B-A7B (`mistral5-nano` + `mistral5-nano-vision`):** converted from `OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored` v2 into a single 55.1 GiB MXFP4 `.basalt` pack (`kv: fp8` beats `int8` by +9.1% warm on the 4090). Text requests use `mistral5-nano` (`max-context: 1048576`, `max-running: 1`, vision off, zero KV pre-reservation hit vs 256K). Image requests auto-promote in `gateway.py` to `mistral5-nano-vision` (`256K`, `vision: "dynamic"`, own `conversation-cache-dir`), avoiding 3.11 GiB of page-locked vision RAM during text coding.
+- **Why `max-running: 1` for Mistral 5 Nano:** testing `max-running: 2` on `v0.10.0` at `1M`, `524K`, `256K`, and `128K` (even 1,000-token prompts with 3.86 GiB free RAM and 0 RAM guard warnings) crashes the `mistral5` engine with exit code 1 as soon as the second slot starts prefill. Keeping `max-running: 1` is rock-solid.
+- **Why `home` (`CodeAgent-v3`) stays `gvs5h-daily` default:** `mistral5-nano` leaves ~3.2 to 4.4 GiB free OS RAM on a 64 GB desktop (with `ram-reserve-mib: 3072`), whereas `home` leaves **32.2 GiB** free OS RAM across 22 concurrent slots.
+
+### Inherited CodeAgent-v3 (`home`) notes (since 0.7.3)
 
 1. **One Basalt entry for every CodeAgent-v3 name.** `basalt_home.example.json` has a single `home` entry (`max-running: 22`, up to 1M context per slot from a shared elastic int8 KV, `spec: 8` MTP). The gateway sends `qwen4-35b-a3b`, `-swarm`, `-micro`, `-swarm-32k` and the legacy `-uncensored` names all as Basalt model `home`. Separate aliases for the same pack made Basalt load separate copies and swap between them (80 to 412 s each time).
 2. **`max-running`, not `parallel`.** 0.7.3 refuses `parallel` (`--parallel is not an engine flag`). The `qwen4exp` engine allows up to 64 slots (`kMaxBatchSlots`). 22 was the fastest count in a sweep from 8 to 30 ([slot count sweep](../BENCHMARKS.md#4090-slot-count-sweep)). Above that, total decode drops, mostly because the MTP verify window holds 256 rows (`kVerifyMaxT`) and each slot uses up to 9 rows with `spec: 8`, so past ~28 active slots a step splits into two verify passes.
@@ -69,7 +77,7 @@ IQ3_S has about 40% less error than IQ3_XXS (KLD 0.145 vs 0.240, from the model 
 
 ## 4. Basalt Config
 
-Start from [`basalt/basalt_home.example.json`](../../basalt/basalt_home.example.json), the production 0.7.3 profile: one CodeAgent-v3 `home` entry (`max-running: 22`, up to 1M per slot, `idle-unload: 1200`) plus the three on-demand Swift 1.5 125B entries (`qwen3.8-flash-next` 1x 256K, `qwen3.8-flash-next-uncensored` 1x 256K, and `qwen3.8-flash-next-2x128k` `max-running: 2` 2x 128K, `idle-unload: 600`). [`basalt/qwen4-swift.example.json`](../../basalt/qwen4-swift.example.json) is a minimal 2-model setup.
+Start from [`basalt/basalt_home.example.json`](../../basalt/basalt_home.example.json), the production `v0.10.0` profile: one CodeAgent-v3 `home` entry (`max-running: 22`, up to 1M per slot, `idle-unload: 1200`) plus `mistral5-nano` (`1x 1M` text, `fp8` KV, vision off, `idle-unload: 600`) and `mistral5-nano-vision` (`1x 256K`, `vision: "dynamic"`, own `conversation-cache-dir`).
 
 Replace the `<you>` paths and keep `server.port` matched to `cluster.localPorts.llm` (`8081`). The learned expert profile (`expert-profile-save`) improves which Swift experts stay in VRAM over the first few sessions. Vision image reads take 1.1 s for the first image and 0.11 s after.
 
@@ -94,11 +102,11 @@ In `config.json`:
 
 - Put `llm._exampleStrataTier` first in `llm.tiers`. Its `processMatch` already recognizes Basalt's processes, so the supervisor counts Basalt's VRAM as its own instead of treating it like a game.
 - Re-run `install.ps1` to register the `HomeLLM Strata` task for your user.
-- **Gateway aliases:** every Qwen4 name (`qwen4-35b-a3b`, `-swarm`, `-micro`, `-swarm-32k`, the legacy `-uncensored` names, `qwen4-cleanup` with `effort: "low"`) goes to Basalt model `home`. `qwen3.8-flash-next` (`1x 256K`) and `qwen3.8-flash-next-2x128k` (`2x 128K`) go to Swift 1.5 125B, which `gvs5h-auto` auto-escalates to when PS5 flags `needs_125b=true` plus hard coding or hard reasoning.
+- **Gateway aliases:** every Qwen4 name (`qwen4-35b-a3b`, `-swarm`, `-micro`, `-swarm-32k`, the legacy `-uncensored` names, `qwen4-cleanup` with `effort: "low"`) goes to Basalt model `home`. `mistral5-nano` (`1x 1M` text) and `mistral5-nano-vision` (`1x 256K` on-demand vision) serve Mistral 5 Nano 95B-A7B, which `gvs5h-auto` auto-escalates to when PS5 flags `needs_apex=true` plus hard coding or hard reasoning.
 - **Switching builds:** stop Basalt (supervisor override `none`), swap `strata-serve`'s release folder and the config's `max-running` / `parallel` key together (each build refuses the other's), then release the override.
 - **Switching back to Strata:** set `strata.engine` to `"strata"` and run `.\status.ps1 -Mode none` followed by `.\status.ps1 -Mode auto`. Both installs stay intact.
 
-## 6. 256K Swift Context on 64 GB RAM (Direct NVMe Parking)
+## 6. Historical Note: 256K Swift Context on 64 GB RAM (Direct NVMe Parking, pre-0.10.0)
 
 When running Swift 1.5 at full 256K context (`"max-context": 262144`) on 64 GB RAM, set `"kv": "int8"`, `"kv-resident": 32768`, and in `engine`: `"conversation-cache-disk-direct": true`, `"conversation-cache-disk-mib": 51200`, and `"conversation-cache-dir"` on an NVMe drive. Leave `conversation-cache-min-free-mib` at its default **2560 (2.5 GB)**. `conversation-cache-disk-chunk-mib` (default 8, range 1 to 1024) sets the direct write staging buffer.
 
@@ -119,4 +127,4 @@ A game or Apollo/Sunshine stream start unloads Basalt automatically (tested: Bas
 - A fork of a fork: upstream merges can break Ada fallbacks. Rebuild and re-test after `git pull`, and re-apply `0001-any-model-name.patch` if you use it.
 - Basalt's Windows notes apply: a display-attached GPU can hit Windows TDR timeout (raise `TdrDelay`), and large pages require the "Lock pages in memory" user right.
 - No `/v1/decision`: keep Jev decisions on the PS5 or a worker ([README > Jev decisions on PS5 or a worker](../../README.md#jev-decisions-on-ps5-or-a-worker)).
-- At 256K Swift on 64 GB RAM, free RAM sits around 5.9 to 6.9 GB. Keep other heavy RAM workloads off the desktop while Swift is loaded.
+- With `mistral5-nano` loaded on 64 GB RAM, free OS RAM sits around **3.2 to 4.4 GiB** (`ram-reserve-mib: 3072`). Keep `home` (`CodeAgent-v3`, 32.2 GiB free RAM) for `gvs5h-daily` and desktop multitasking.

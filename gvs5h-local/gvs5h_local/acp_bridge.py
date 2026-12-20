@@ -135,10 +135,8 @@ def orchestrator_model_for_preset(preset_name: str) -> str:
     name = (preset_name or DEFAULT_PRESET).strip()
     if name in ("auto", "daily", "daily-race", "daily-board", "gvs5h-daily", "gvs5h-daily-256k", "gvs5h-qwen4-256k-board", "home-race", "apex-multi"):
         return "qwen4-35b-a3b"
-    if name in ("swift-solo", "gvs5h-swift-board", "gvs5h-swift-swarm32k"):
-        return "qwen3.8-flash-next"
-    if name in ("swift-2x128k-board", "gvs5h-swift-2x128k-audit"):
-        return "qwen3.8-flash-next-2x128k"
+    if name in ("nano-solo", "gvs5h-nano-board", "gvs5h-nano-swarm32k", "gvs5h-nano-audit"):
+        return "mistral5-nano"
     if name in ("swarm-board-32k", "cascade-fast-22", "cascade-32", "cascade-28-32k"):
         return "qwen4-35b-a3b-swarm-32k"
     if name == "cascade-8":
@@ -472,7 +470,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
             "description": (
                 "Dispatch a focused code edit, bug fix, or implementation through the local GVS5H fresh-context "
                 "solver with automatic verify_cmd retries. Uses the session's active mode (auto or daily) by default, "
-                "or pass preset to force a specific mode (e.g. gvs5h-swift-swarm32k, swift-solo, swift-2x128k-board, "
+                "or pass preset to force a specific mode (e.g. gvs5h-nano-swarm32k, nano-solo, gvs5h-nano-audit, "
                 "gvs5h-qwen4-256k-board, apex-multi, gvs5h-daily, gvs5h-offload, mbp-1m, 3080-only)."
             ),
             "parameters": {
@@ -1134,7 +1132,7 @@ def _tool_gvs5h_solve(sid: str, s: dict[str, Any], tcid: str, args: dict[str, An
         tool_mode=turn_tool_mode if preset not in ("auto", "daily") else None,
     )
     ver = res.get("verify") or {}
-    # If gvs5h_solve escalated the 4090 (e.g. to 125B gvs5h-swift-swarm32k) in Auto mode, keep session sticky on it
+    # If gvs5h_solve escalated the 4090 (e.g. to frontier 95B gvs5h-nano-swarm32k) in Auto mode, keep session sticky on it
     if s.get("preset") == "auto":
         used_4090 = tier_for_4090_model(res.get("slot_4090"))
         rank = {"home": 1, "swarm": 2, "apex": 3}
@@ -1801,7 +1799,7 @@ _WORK_TYPE_HINTS: dict[str, str] = {
     ),
     "hard_reasoning": (
         "Use `swarm_explore` first if evidence is missing, then delegate verified coding/crypto/RE work to `gvs5h_solve` "
-        "(which escalates through 125B `gvs5h-swift-swarm32k` / `swift-solo` when in Auto mode)."
+        "(which escalates through Mistral 5 Nano `gvs5h-nano-swarm32k` / `nano-solo` when in Auto mode)."
     ),
     "bulk_batch": (
         "Split independent files/subtasks and dispatch them in parallel via `gvs5h_batch` across all available cluster slots."
@@ -1943,7 +1941,7 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
                 _persist_session(s)
                 return {"stopReason": "cancelled"}
 
-            # Follow any upward 4090 escalation made by gvs5h_solve so we reuse the warm 125B model with zero swap-back
+            # Follow any upward 4090 escalation made by gvs5h_solve so we reuse the warm Mistral 5 Nano model with zero swap-back
             if s.get("preset") == "auto" and isinstance(s.get("_turn_route"), dict):
                 tr_model = s["_turn_route"].get("orchestrator_model")
                 if tr_model and tr_model != model:

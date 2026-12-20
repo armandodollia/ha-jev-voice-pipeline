@@ -124,7 +124,7 @@ class TestGatewayStream(unittest.TestCase):
         with mock.patch.object(gateway, "gateway_api_key", return_value="test-key"), \
              mock.patch("urllib.request.urlopen", return_value=_FakeSSEResponse(sse_lines)):
             res = gateway.gateway_chat_stream(
-                "qwen3.8-flash-next",
+                "mistral5-nano",
                 [{"role": "user", "content": "read a.py"}],
                 tools=acp_bridge.TOOL_SPECS,
                 reasoning_effort="medium",
@@ -160,10 +160,10 @@ class TestAcpBridgeLogic(unittest.TestCase):
         self.assertEqual(acp_bridge.orchestrator_model_for_preset("gvs5h-daily-256k"), "qwen4-35b-a3b")
         self.assertEqual(acp_bridge.orchestrator_model_for_preset("apex-multi"), "qwen4-35b-a3b")
         self.assertEqual(acp_bridge.orchestrator_model_for_preset("gvs5h-qwen4-256k-board"), "qwen4-35b-a3b")
-        self.assertEqual(acp_bridge.orchestrator_model_for_preset("swift-solo"), "qwen3.8-flash-next")
-        self.assertEqual(acp_bridge.orchestrator_model_for_preset("gvs5h-swift-swarm32k"), "qwen3.8-flash-next")
-        self.assertEqual(acp_bridge.orchestrator_model_for_preset("gvs5h-swift-board"), "qwen3.8-flash-next")
-        self.assertEqual(acp_bridge.orchestrator_model_for_preset("swift-2x128k-board"), "qwen3.8-flash-next-2x128k")
+        self.assertEqual(acp_bridge.orchestrator_model_for_preset("nano-solo"), "mistral5-nano")
+        self.assertEqual(acp_bridge.orchestrator_model_for_preset("gvs5h-nano-swarm32k"), "mistral5-nano")
+        self.assertEqual(acp_bridge.orchestrator_model_for_preset("gvs5h-nano-board"), "mistral5-nano")
+        self.assertEqual(acp_bridge.orchestrator_model_for_preset("gvs5h-nano-audit"), "mistral5-nano")
         self.assertEqual(acp_bridge.orchestrator_model_for_preset("cascade-fast-22"), "qwen4-35b-a3b-swarm-32k")
         self.assertEqual(acp_bridge.orchestrator_model_for_preset("cascade-28-32k"), "qwen4-35b-a3b-swarm-32k")
         self.assertEqual(acp_bridge.orchestrator_model_for_preset("cascade-8"), "qwen4-35b-a3b-swarm")
@@ -657,7 +657,7 @@ class TestAcpBridgeLogic(unittest.TestCase):
                  mock.patch.object(acp_bridge, "check_mac_resources", return_value=(True, {"free_pct": 50})), \
                  mock.patch.object(acp_bridge, "gateway_chat", side_effect=fake_compact), \
                  mock.patch.object(acp_bridge, "_notify"):
-                acp_bridge._maybe_compact_session("compact-ut", s, "qwen3.8-flash-next", {"role": "system", "content": "sys"})
+                acp_bridge._maybe_compact_session("compact-ut", s, "mistral5-nano", {"role": "system", "content": "sys"})
 
             self.assertEqual(comp_models, ["qwen4-m5-pro"])
             self.assertNotIn("OLD_DUP", s["messages"][0]["content"])
@@ -666,7 +666,7 @@ class TestAcpBridgeLogic(unittest.TestCase):
             self.assertLess(len(s["messages"]), 25)
             self.assertIn("Compacted", s["messages"][1]["content"])
 
-    def test_swift_solo_auto_escalates_to_swarm32k_on_verify_fail(self) -> None:
+    def test_nano_solo_auto_escalates_to_swarm32k_on_verify_fail(self) -> None:
         from gvs5h_local import solver
 
         with tempfile.TemporaryDirectory() as workdir:
@@ -677,7 +677,7 @@ class TestAcpBridgeLogic(unittest.TestCase):
             def fake_chat(model, messages, **kwargs):
                 calls["n"] += 1
                 sys_txt = messages[0].get("content", "") if messages else ""
-                # First call (swift-solo single_retry) fails verify -> triggers auto-escalation to gvs5h-swift-swarm32k
+                # First call (nano-solo single_retry) fails verify -> triggers auto-escalation to gvs5h-nano-swarm32k
                 if calls["n"] == 1:
                     return "### FILE: ok.py\n```python\nVAL = 1\n```\n### NOTES\nwrong\n"
                 if "Write a tight strategy" in sys_txt:
@@ -697,15 +697,15 @@ class TestAcpBridgeLogic(unittest.TestCase):
                 res = solver.solve_task(
                     task="Set VAL to 42 in ok.py",
                     workdir=workdir,
-                    preset="swift-solo",
+                    preset="nano-solo",
                     output_files=["ok.py"],
                     verify_cmd=f'{sys.executable} -c "import ok; assert ok.VAL == 42"',
                     max_iters=1,
                     on_progress=progress_lines.append,
                 )
             self.assertTrue(res["passed"])
-            self.assertEqual(res["preset"], "gvs5h-swift-swarm32k")
-            self.assertTrue(any("auto-escalating swift-solo to gvs5h-swift-swarm32k" in p for p in progress_lines))
+            self.assertEqual(res["preset"], "gvs5h-nano-swarm32k")
+            self.assertTrue(any("auto-escalating nano-solo to gvs5h-nano-swarm32k" in p for p in progress_lines))
 
     def test_home_race_managerless_and_gvs5h_offload_dynamic_3080_tiers(self) -> None:
         from gvs5h_local import solver

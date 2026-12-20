@@ -323,13 +323,13 @@ class TestSwarmBoardWorkerAndSolver(unittest.TestCase):
     def test_board_presets_registered_and_acp_model_mapping(self) -> None:
         with mock.patch.dict(os.environ, {"GVS5H_PRESETS_URL": "off"}):
             all_p = presets.list_presets()
-            for name in ("daily-board", "swarm-board-32k", "micro-board-16k", "swift-2x128k-board"):
+            for name in ("daily-board", "swarm-board-32k", "micro-board-16k"):
                 self.assertIn(name, all_p)
                 self.assertEqual(all_p[name]["engine"], "swarm_board")
             self.assertEqual(acp_bridge.orchestrator_model_for_preset("daily-board"), "qwen4-35b-a3b")
             self.assertEqual(acp_bridge.orchestrator_model_for_preset("swarm-board-32k"), "qwen4-35b-a3b-swarm-32k")
-            self.assertEqual(acp_bridge.orchestrator_model_for_preset("swift-2x128k-board"), "qwen3.8-flash-next-2x128k")
-            self.assertEqual(acp_bridge.orchestrator_model_for_preset("gvs5h-swift-swarm32k"), "qwen3.8-flash-next")
+            self.assertEqual(acp_bridge.orchestrator_model_for_preset("gvs5h-nano-swarm32k"), "mistral5-nano")
+            self.assertEqual(acp_bridge.orchestrator_model_for_preset("gvs5h-nano-audit"), "mistral5-nano")
             self.assertEqual(acp_bridge.orchestrator_model_for_preset("gvs5h-daily"), "qwen4-35b-a3b")
             self.assertEqual(acp_bridge.orchestrator_model_for_preset("gvs5h-offload"), "qwen4-m5-pro")
             route = presets.build_role_route("qwen4-35b-a3b", "xhigh", "worker", 40960)
@@ -422,7 +422,7 @@ class TestSwarmBoardWorkerAndSolver(unittest.TestCase):
                         ws,
                         b,
                         [
-                            {"seat": "agent-1", "model": "qwen3.8-flash-next", "files": {"sol.py": "X = 1\n"}, "notes": "passed smoke"},
+                            {"seat": "agent-1", "model": "mistral5-nano", "files": {"sol.py": "X = 1\n"}, "notes": "passed smoke"},
                             {"seat": "agent-2", "model": "qwen4-m5-pro", "files": {"sol.py": "X = 2\n"}, "notes": "ran shared edge tests"},
                         ],
                     )
@@ -544,10 +544,10 @@ class TestSwarmBoardWorkerAndSolver(unittest.TestCase):
                     self.assertIn("enum", prop)
             with mock.patch.dict(os.environ, {"GVS5H_PRESETS_URL": "off"}):
                 all_p = presets.list_presets()
-                self.assertEqual(len(all_p["gvs5h-swift-board"]["test_board_pool"]), 2)
-                self.assertEqual(len(all_p["gvs5h-swift-swarm32k"]["test_board_pool"]), 5)
+                self.assertEqual(len(all_p["gvs5h-nano-board"]["test_board_pool"]), 2)
+                self.assertEqual(len(all_p["gvs5h-nano-swarm32k"]["test_board_pool"]), 5)
 
-    def test_lead_only_winners_blocks_35b_preempting_125b_lead(self) -> None:
+    def test_lead_only_winners_blocks_35b_preempting_frontier_lead(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             def fake_stream(model, messages, **kwargs):
                 flow = (kwargs.get("headers") or {}).get("x-llm-flow-id", "")
@@ -556,8 +556,8 @@ class TestSwarmBoardWorkerAndSolver(unittest.TestCase):
                     if tok.startswith("agent-"):
                         seat = tok.split(":")[0]
                         break
-                # 35B seat writes weak smoke-only code; 125B lead writes exact code
-                code = "def f(x): return 10\n" if seat in ("agent-3", "agent-4") else "def f(x): return x * 2\n"
+                # 35B seat writes weak smoke-only code; frontier lead writes exact code
+                code = "def f(x): return 10\n" if seat in ("agent-2", "agent-3") else "def f(x): return x * 2\n"
                 if len(messages) <= 2:
                     return {
                         "content": "",
@@ -577,13 +577,36 @@ class TestSwarmBoardWorkerAndSolver(unittest.TestCase):
                 "m5_pro": {"available": True, "state": "available", "free_pct": 55, "splash_safe_lanes": 1},
                 "ps5": {"available": True, "state": "available"},
             }
+            custom_board = {
+                "slot_4090": "mistral5-nano",
+                "engine": "swarm_board",
+                "pool_models": ["mistral5-nano", "qwen4-m5-pro", "qwen4-3080-256k"],
+                "lead_only_winners": True,
+                "max_parallel": 1,
+                "parallel_workers": 3,
+                "gate_model": None,
+                "coach_model": "jev-decision",
+                "decision_model": "jev-decision",
+                "require_peer_check": True,
+                "peer_check_grace_s": 5,
+                "collect_tail_grace_s": 5,
+                "lead_effort": "xhigh",
+                "wrk_effort": "high",
+                "max_tool_rounds": 0,
+                "max_wakes": 1,
+                "board_max_iters": 1,
+                "cutoff_model": "mistral5-nano",
+                "uses_m5": True,
+                "max_tokens": 40960,
+            }
             with mock.patch.dict(os.environ, {"GVS5H_PRESETS_URL": "off", "GVS5H_SWARM_BOARD_COLLECT_ALL": "1"}), \
+                 mock.patch.object(solver, "get_preset", return_value=("custom-nano-board", custom_board)), \
                  mock.patch.object(worker_agent, "gateway_chat_stream", side_effect=fake_stream), \
                  mock.patch.object(solver, "gateway_decision", return_value={"winner_seat": "agent-1"}):
                 res = solver.solve_task(
                     task="Implement f(x) = x * 2 in f.py",
                     workdir=td,
-                    preset="swift-2x128k-board",
+                    preset="custom-nano-board",
                     output_files=["f.py"],
                     verify_cmd=f'{sys.executable} -c "import f; assert f.f(5) == 10"',
                     max_iters=1,
@@ -592,24 +615,27 @@ class TestSwarmBoardWorkerAndSolver(unittest.TestCase):
                     tool_mode="standard",
                 )
             self.assertTrue(res["passed"])
-            self.assertIn(res["board"]["winner_seat"], ("agent-1", "agent-2"))
+            self.assertEqual(res["board"]["winner_seat"], "agent-1")
             self.assertIn("x * 2", (Path(td) / "f.py").read_text(encoding="utf-8"))
 
-    def test_overnight_long_context_presets_and_2x128k_routing(self) -> None:
+    def test_frontier_long_context_presets_and_nano_routing(self) -> None:
         from gvs5h_local import acp_bridge, router
 
-        self.assertTrue(router.is_4090_model("qwen3.8-flash-next-2x128k"))
-        self.assertEqual(router.tier_for_4090_model("qwen3.8-flash-next-2x128k"), "apex")
-        self.assertEqual(acp_bridge.orchestrator_model_for_preset("swift-2x128k-board"), "qwen3.8-flash-next-2x128k")
+        self.assertTrue(router.is_4090_model("mistral5-nano"))
+        self.assertTrue(router.is_4090_model("mistral5-nano-vision"))
+        self.assertEqual(router.tier_for_4090_model("mistral5-nano"), "apex")
+        self.assertEqual(acp_bridge.orchestrator_model_for_preset("gvs5h-nano-swarm32k"), "mistral5-nano")
+        self.assertEqual(acp_bridge.orchestrator_model_for_preset("gvs5h-nano-audit"), "mistral5-nano")
         self.assertEqual(acp_bridge.orchestrator_model_for_preset("gvs5h-qwen4-256k-board"), "qwen4-35b-a3b")
         with mock.patch.dict(os.environ, {"GVS5H_PRESETS_URL": "off"}):
             cfg = presets.load_config()
-            self.assertEqual(cfg["model_ctx"]["qwen3.8-flash-next-2x128k"], 131072)
+            self.assertEqual(cfg["model_ctx"]["mistral5-nano"], 1048576)
+            self.assertEqual(cfg["model_ctx"]["mistral5-nano-vision"], 262144)
             all_p = cfg["presets"]
-            s2 = all_p["swift-2x128k-board"]
-            self.assertEqual(s2["engine"], "swarm_board")
-            self.assertEqual(s2["pool_models"].count("qwen3.8-flash-next-2x128k"), 2)
-            self.assertIn("qwen4-3080-256k", s2["pool_models"])
+            na = all_p["gvs5h-nano-audit"]
+            self.assertEqual(na["engine"], "multiagent")
+            self.assertEqual(na["model"], "mistral5-nano")
+            self.assertEqual(na["auditor_model"], "mistral5-nano")
             q256 = all_p["gvs5h-qwen4-256k-board"]
             self.assertEqual(q256["engine"], "multiagent")
             self.assertTrue(q256["manager_decides_done"])

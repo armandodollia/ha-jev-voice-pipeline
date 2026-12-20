@@ -17,12 +17,12 @@ BOARD_MODES = ("off", "peer_board", "file_shelf_only")
 
 _TIER_RANK = {"home": 1, "swarm": 2, "apex": 3}
 
-_FORCE_125B_RE = re.compile(
-    r"\b(?:use\s+125b|125b|swift\s*1\.5|qwen3\.8[- ]flash[- ]next|swift[- ]solo|gvs5h[- ]swift)\b",
+_FORCE_APEX_RE = re.compile(
+    r"\b(?:use\s+(?:95b|nano|mistral|apex|frontier|125b)|95b|125b|mistral\s*5|mistral5[- ]nano|nano[- ]solo|gvs5h[- ]nano)\b",
     re.IGNORECASE,
 )
-_FORCE_2X128K_RE = re.compile(
-    r"\b(?:2x128k|dual[- ]?125b|swift[- ]?2x128k|qwen3\.8[- ]flash[- ]next[- ]2x128k)\b",
+_FORCE_AUDIT_RE = re.compile(
+    r"\b(?:nano[- ]audit|gvs5h[- ]nano[- ]audit|white[- ]?box\s+audit|adversarial\s+audit)\b",
     re.IGNORECASE,
 )
 _FORCE_BATCH_RE = re.compile(
@@ -31,7 +31,7 @@ _FORCE_BATCH_RE = re.compile(
 )
 _SWARM_EXPLORE_RE = re.compile(r"\bswarm[_ ]explore\b", re.IGNORECASE)
 _FORCE_BOARD_RE = re.compile(
-    r"\b(?:use\s+(?:the\s+)?board|swarm[- ]?board|peer[- ]?board|daily[- ]board|micro[- ]board|2x128k[- ]?board|peer\s+cross[- ]?test|cross[- ]?check\s+with\s+peers)\b",
+    r"\b(?:use\s+(?:the\s+)?board|swarm[- ]?board|peer[- ]?board|daily[- ]board|micro[- ]board|nano[- ]board|peer\s+cross[- ]?test|cross[- ]?check\s+with\s+peers)\b",
     re.IGNORECASE,
 )
 _DISABLE_BOARD_RE = re.compile(
@@ -43,11 +43,12 @@ _SHARED_DISCOVERY_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Apex = Swift 1.5 125B (qwen3.8-flash-next, 256K xhigh) on 4090: verified 96.1% solo / 100% with 5-peer 32K test swarm.
-APEX_MODEL = "qwen3.8-flash-next"
-SWIFT_MODEL = "qwen3.8-flash-next"
-SWIFT_2X128K_MODEL = "qwen3.8-flash-next-2x128k"
-_FORCE_SWIFT_RE = re.compile(r"\b(?:use\s+125b|125b|swift\s*1\.5|qwen3\.8[- ]flash[- ]next)\b", re.IGNORECASE)
+# Apex = Mistral 5 Nano 95B-A7B Uncensored MXFP4 (mistral5-nano, 1M xhigh/max, 1-slot on 4090):
+# verified 76/76 (100%) solo on Suite 4 Hardcore and 80/80 (100%) with 5-peer 32K test swarm on Suite 6 Frontier Extreme.
+APEX_MODEL = "mistral5-nano"
+NANO_MODEL = "mistral5-nano"
+NANO_VISION_MODEL = "mistral5-nano-vision"
+_FORCE_NANO_RE = re.compile(r"\b(?:use\s+(?:95b|nano|mistral|apex|frontier)|95b|mistral\s*5|mistral5[- ]nano|nano[- ]solo|gvs5h[- ]nano)\b", re.IGNORECASE)
 
 # Per-slot input char thresholds leaving comfortable headroom for thinking + output tokens:
 # - 16K micro tier (GVS5H_WORKER_TOOLS=0): <= 20K chars (22x 4090 + 1x M5 + 8x 3080 micro; Basalt max-running=22)
@@ -110,8 +111,8 @@ def resolve_worker_tool_mode(
     Policy backed by live 3-node Qwen4 benchmarks (T1-T6 + S1-S3 22-service fanout) + PS5 15/15 test:
     - Explicit GVS5H_WORKER_TOOLS override ('0'/'off'/'none', '1'/'standard', 'python') always wins.
     - Default ('auto'): honors PS5/per-task `tool_mode` ('none' -> 'off', 'standard', 'python').
-    - All 3 short-think Qwen4 nodes (RTX 4090 ThinkingCap, RTX 3080 ThinkingCap, and Apple M5 Pro
-      Splash running ShortThink-CodeAgent-GSQ-RCO-GGUF with Splash effort/budget fixes) plus 125B
+    - All 3 short-think Qwen4 nodes (RTX 4090 CodeAgent-v3, RTX 3080 CodeAgent-v3, and Apple M5 Pro
+      Splash running ShortThink-CodeAgent-GSQ-RCO-GGUF with Splash effort/budget fixes) plus Mistral 5 Nano
       use 'python' (run_python + ws) when auto-selected: -30% to -46% prompt tokens and -18%
       completion tokens on workspace coding, and 5.9x-100x fewer prompt tokens on high-fanout work.
     """
@@ -141,10 +142,8 @@ def is_4090_model(model: str | None) -> bool:
         "qwen4-35b-a3b-swarm-uncensored",
         "qwen4-35b-a3b-swarm-32k",
         "qwen4-35b-a3b-micro",
-        "qwen3.8-flash-next",
-        "qwen3.8-flash-next-uncensored",
-        "qwen3.8-flash-next-2x128k",
-        "swift-1.5-125b-strata",
+        "mistral5-nano",
+        "mistral5-nano-vision",
     )
 
 
@@ -165,7 +164,7 @@ def is_m5_model(model: str | None) -> bool:
 
 def tier_for_4090_model(model: str | None) -> str | None:
     m = (model or "").strip()
-    if m in ("qwen3.8-flash-next", "qwen3.8-flash-next-uncensored", "qwen3.8-flash-next-2x128k", "swift-1.5-125b-strata"):
+    if m in ("mistral5-nano", "mistral5-nano-vision"):
         return "apex"
     if m in (
         "qwen4-35b-a3b-swarm",
@@ -221,7 +220,7 @@ def _extract_decision_fields(out: Any) -> dict[str, Any]:
                 if isinstance(nested, dict):
                     for nk, nv in nested.items():
                         extracted.setdefault(nk, nv)
-            for k in ("work_type", "needs_125b", "needs_manager", "tooling_domain", "tool_mode", "board_mode"):
+            for k in ("work_type", "needs_apex", "needs_125b", "needs_manager", "tooling_domain", "tool_mode", "board_mode"):
                 if k in first and k not in extracted:
                     extracted[k] = first[k]
             if extracted:
@@ -245,7 +244,7 @@ def classify_work_ps5(
     fallback_tool_mode = "none" if fallback_type == "quick_chat" else "python"
     fallback = {
         "work_type": fallback_type,
-        "needs_125b": False,
+        "needs_apex": False,
         "needs_manager": (not has_verify_cmd) or (eff_chars > 64000),
         "tooling_domain": "none",
         "tool_mode": fallback_tool_mode,
@@ -264,7 +263,7 @@ def classify_work_ps5(
                 "type": "string",
                 "enum": list(WORK_TYPES),
             },
-            "needs_125b": {"type": "boolean"},
+            "needs_apex": {"type": "boolean"},
             "needs_manager": {"type": "boolean"},
             "tooling_domain": {
                 "type": "string",
@@ -279,7 +278,7 @@ def classify_work_ps5(
                 "enum": list(BOARD_MODES),
             },
         },
-        "required": ["work_type", "needs_125b", "needs_manager", "tooling_domain", "tool_mode", "board_mode"],
+        "required": ["work_type", "needs_apex", "needs_manager", "tooling_domain", "tool_mode", "board_mode"],
     }
     instructions = (
         "Classify this user engineering request for a 4-machine local AI cluster: "
@@ -288,7 +287,7 @@ def classify_work_ps5(
         "'single_code' for writing/editing/fixing one focused script, feature, or bug; "
         "'hard_reasoning' for deep cryptography, reverse engineering, complex algorithms, tricky multi-file debugging, or architecture design; "
         "'bulk_batch' ONLY for generating, editing, or testing 3+ independent code files or repetitive items via batch tool. "
-        "Set needs_125b=true ONLY when the stronger 125B model is genuinely needed (hard reasoning, tough crypto/RE, subtle bugs, or explicit user request). "
+        "Set needs_apex=true ONLY when the frontier 95B Mistral 5 Nano model is genuinely needed (hard reasoning, tough crypto/RE, subtle multi-file bugs, deep algorithms, or explicit user request). "
         "Set needs_manager=true when iterative multi-step planning/coordination is needed rather than a direct parallel race. "
         "Set tooling_domain to the primary native-library domain so workers reuse OS/installed tools instead of hand-rolling primitives: "
         "'crypto_hash' (AES/SHA/HMAC/TLS/encryption/decryption), 'binary_re' (firmware/ELF/disassembly/hex/flash dumps), "
@@ -319,7 +318,8 @@ def classify_work_ps5(
         wt = fallback_type
         source = "fallback"
 
-    needs_125b = _coerce_bool(extracted.get("needs_125b"), wt == "hard_reasoning")
+    raw_apex = extracted.get("needs_apex") if "needs_apex" in extracted else extracted.get("needs_125b")
+    needs_apex = _coerce_bool(raw_apex, wt == "hard_reasoning")
     needs_manager = _coerce_bool(extracted.get("needs_manager"), fallback["needs_manager"])
     tooling_domain = str(extracted.get("tooling_domain") or "none").strip().lower()
     if tooling_domain not in TOOLING_DOMAINS:
@@ -332,8 +332,8 @@ def classify_work_ps5(
         board_mode = "off"
 
     # Explicit user steering overrides
-    if _FORCE_125B_RE.search(clean) or _FORCE_2X128K_RE.search(clean):
-        needs_125b = True
+    if _FORCE_APEX_RE.search(clean) or _FORCE_AUDIT_RE.search(clean):
+        needs_apex = True
         if wt in ("quick_chat", "single_code"):
             wt = "hard_reasoning"
     if task_count >= 3 or _FORCE_BATCH_RE.search(clean):
@@ -353,14 +353,14 @@ def classify_work_ps5(
 
     return {
         "work_type": wt,
-        "needs_125b": needs_125b,
+        "needs_apex": needs_apex,
         "needs_manager": needs_manager,
         "tooling_domain": tooling_domain,
         "tool_mode": tool_mode,
         "board_mode": board_mode,
         "board_explicit": board_explicit,
-        "wants_swift": bool(_FORCE_SWIFT_RE.search(clean) or _FORCE_2X128K_RE.search(clean)),
-        "wants_2x128k": bool(_FORCE_2X128K_RE.search(clean)),
+        "wants_nano": bool(_FORCE_NANO_RE.search(clean) or _FORCE_AUDIT_RE.search(clean)),
+        "wants_audit": bool(_FORCE_AUDIT_RE.search(clean)),
         "elapsed_s": meta.get("elapsed_s"),
         "source": source,
     }
@@ -384,8 +384,8 @@ def resolve_board_policy(
     2. Shared-discovery batches (binary_re / file_shelf_only): enable read-only shared shelf without chat rounds.
     3. Tight 16K slots (3080-micro or <=20K tools_off micro): cap board to 2-seat micro-board-16k (2 short posts).
     4. Weak-verify / complex / explicit board requests: use gvs5h-qwen4-256k-board (Auto 35B), gvs5h-daily / daily-board
-       (Daily, Hermes-safe 1x 4090 cap), swarm-board-32k (32K warm swarm), gvs5h-swift-swarm32k / gvs5h-swift-board (125B),
-       or swift-2x128k-board (explicit dual-125B).
+       (Daily, Hermes-safe 1x 4090 cap), swarm-board-32k (32K warm swarm), gvs5h-nano-swarm32k / gvs5h-nano-board (95B Mistral 5 Nano),
+       or gvs5h-nano-audit (explicit sequential white-box audit).
     5. Everyday verified single_code and quick_chat: keep board OFF on fast race/single paths.
     """
     norm_mode = "daily" if (mode or "").strip().lower() == "daily" else "auto"
@@ -393,7 +393,7 @@ def resolve_board_policy(
     dom = str(classification.get("tooling_domain") or "none")
     req_bm = str(classification.get("board_mode") or "off").strip().lower()
     explicit = classification.get("board_explicit")
-    wants_swift = bool(classification.get("wants_swift"))
+    wants_nano = bool(classification.get("wants_nano"))
 
     has_4090 = bool((cluster.get("rtx4090") or {}).get("available", True))
     has_3080 = bool((cluster.get("rtx3080") or {}).get("available", True))
@@ -531,17 +531,17 @@ def resolve_board_policy(
         }
 
     # Auto mode with 4090 available
-    wants_2x128k = bool(classification.get("wants_2x128k"))
-    if wants_2x128k:
-        preset_name = "swift-2x128k-board"
-        reason = "explicit_swift_2x128k_board"
-    elif chosen_tier == "apex" or wants_swift:
+    wants_audit = bool(classification.get("wants_audit"))
+    if wants_audit:
+        preset_name = "gvs5h-nano-audit"
+        reason = "explicit_nano_whitebox_audit"
+    elif chosen_tier == "apex" or wants_nano:
         if prompt_chars <= 120000 and has_3080:
-            preset_name = "gvs5h-swift-swarm32k"
-            reason = "swift_125b_gvs5h_5peer_32k_swarm"
+            preset_name = "gvs5h-nano-swarm32k"
+            reason = "nano_95b_gvs5h_5peer_32k_swarm"
         else:
-            preset_name = "gvs5h-swift-board"
-            reason = "swift_125b_gvs5h_256k_board"
+            preset_name = "gvs5h-nano-board"
+            reason = "nano_95b_gvs5h_256k_board"
     elif chosen_tier == "swarm" and prompt_chars <= SWARM_32K_PROMPT_CHARS:
         preset_name = "swarm-board-32k"
         reason = "swarm_32k_context_split_board"
@@ -676,7 +676,7 @@ def _offload_route(
         "batch_preset": batch_preset,
         "sticky_4090_tier": None,
         "work_type": wt,
-        "needs_125b": bool(classification.get("needs_125b")),
+        "needs_apex": bool(classification.get("needs_apex") or classification.get("needs_125b")),
         "needs_manager": bool(classification.get("needs_manager")),
         "tooling_domain": dom,
         "tool_mode": tm,
@@ -735,7 +735,7 @@ def resolve_session_route(
         )
 
     wt = str(classification.get("work_type") or "single_code")
-    needs_125b = bool(classification.get("needs_125b"))
+    needs_apex = bool(classification.get("needs_apex") or classification.get("needs_125b"))
     needs_manager = bool(classification.get("needs_manager"))
     warm_4090_model = r4.get("active_model")
     warm_4090_tier = tier_for_4090_model(warm_4090_model)
@@ -787,7 +787,7 @@ def resolve_session_route(
             "batch_preset": batch_preset,
             "sticky_4090_tier": "home",
             "work_type": wt,
-            "needs_125b": False,
+            "needs_apex": False,
             "needs_manager": needs_manager,
             "tooling_domain": dom,
             "tool_mode": tm,
@@ -800,7 +800,7 @@ def resolve_session_route(
     # --- AUTO MODE: smart cluster, swaps allowed, sticky upward-only 4090 tier ---
     # Pick target 4090 tier without thrashing back and forth mid-chat.
     chosen_tier: str
-    if wt == "hard_reasoning" or needs_125b:
+    if wt == "hard_reasoning" or needs_apex:
         chosen_tier = "apex"
     elif task_count >= 3:
         # Escalate 4090 to swarm only for actual multi-item batches (unless already sticky on apex)
@@ -827,9 +827,9 @@ def resolve_session_route(
         chosen_tier = sticky_4090_tier
 
     orch = model_for_4090_tier(chosen_tier)
-    wants_2x128k = bool(classification.get("wants_2x128k"))
-    if wants_2x128k:
-        orch = SWIFT_2X128K_MODEL
+    wants_audit = bool(classification.get("wants_audit"))
+    if wants_audit:
+        orch = NANO_MODEL
 
     board_policy = resolve_board_policy(
         "auto",
@@ -843,25 +843,23 @@ def resolve_session_route(
     )
 
     # Pick concrete solve_preset + batch_preset from benchmark-proven Auto matrix
-    if wants_2x128k:
-        solve_preset = "swift-2x128k-board"
-        orch = SWIFT_2X128K_MODEL
+    if wants_audit:
+        solve_preset = "gvs5h-nano-audit"
+        orch = NANO_MODEL
     elif board_policy["board_enabled"] and board_policy["board_preset"]:
         solve_preset = board_policy["board_preset"]
-        if solve_preset in ("gvs5h-swift-swarm32k", "gvs5h-swift-board", "swift-solo"):
-            orch = SWIFT_MODEL
-        elif solve_preset in ("swift-2x128k-board", "gvs5h-swift-2x128k-audit"):
-            orch = SWIFT_2X128K_MODEL
+        if solve_preset in ("gvs5h-nano-swarm32k", "gvs5h-nano-board", "nano-solo", "gvs5h-nano-audit"):
+            orch = NANO_MODEL
         elif solve_preset == "swarm-board-32k":
             orch = "qwen4-35b-a3b-swarm-32k"
     elif chosen_tier == "apex":
-        orch = SWIFT_MODEL
-        if has_verify_cmd and not needs_manager and prompt_chars <= 220000:
-            solve_preset = "swift-solo"
+        orch = NANO_MODEL
+        if has_verify_cmd and not needs_manager and prompt_chars <= 700000:
+            solve_preset = "nano-solo"
         elif prompt_chars <= 120000 and has_3080:
-            solve_preset = "gvs5h-swift-swarm32k"
+            solve_preset = "gvs5h-nano-swarm32k"
         else:
-            solve_preset = "gvs5h-swift-board"
+            solve_preset = "gvs5h-nano-board"
     elif chosen_tier == "swarm" and prompt_chars <= SWARM_32K_PROMPT_CHARS:
         solve_preset = "swarm-board-32k"
         orch = "qwen4-35b-a3b-swarm-32k"
@@ -882,11 +880,10 @@ def resolve_session_route(
         batch_preset = ab["large"]
 
     pool_note = {
-        "swift-solo": "4090 Swift 125B xhigh solo (auto-escalates -> swarm32k)",
-        "gvs5h-swift-swarm32k": "4090 Swift 125B GVS5H + PS5 5-peer 32K test swarm",
-        "gvs5h-swift-board": "4090 Swift 125B GVS5H + >=256K test board",
-        "swift-2x128k-board": "2x 4090 Swift 128K leads + M5/3080 testers",
-        "gvs5h-swift-2x128k-audit": "4090 2x128K Swift Coder + 125B Adversarial Auditor + 4x 3080 fuzzers",
+        "nano-solo": "4090 Mistral 5 Nano 95B 1M xhigh/max solo (auto-escalates -> swarm32k)",
+        "gvs5h-nano-swarm32k": "4090 Mistral 5 Nano 95B 1M GVS5H + PS5 5-peer 32K test swarm",
+        "gvs5h-nano-board": "4090 Mistral 5 Nano 95B 1M GVS5H + >=256K test board",
+        "gvs5h-nano-audit": "4090 Mistral 5 Nano 95B 1M Coder + 5-peer 32K fuzzers + sequential Nano white-box auditor",
         "apex-multi": "4090 Qwen4 1M fast GVS5H",
         "gvs5h-qwen4-256k-board": "4090 Qwen4 1M GVS5H + >=256K 3-peer test board",
         "swarm-board-32k": "2x 4090 32K + 3080 32K board",
@@ -907,7 +904,7 @@ def resolve_session_route(
     warm_s = f" warm={warm_4090_tier}" if warm_4090_tier else (" warm=idle" if r4.get("wakeable") else "")
     excl_s = f" skip=[{', '.join(excluded)}]" if excluded else ""
     summary = (
-        f"[ps5-auto] work={wt} 125b={int(needs_125b)} mgr={int(needs_manager)}{dom_s}{tm_s}{bm_s}{el_s}{warm_s}{excl_s} "
+        f"[ps5-auto] work={wt} apex={int(needs_apex)} mgr={int(needs_manager)}{dom_s}{tm_s}{bm_s}{el_s}{warm_s}{excl_s} "
         f"-> {orch} / {solve_preset} ({pool_note})"
     )
     return {
@@ -917,7 +914,7 @@ def resolve_session_route(
         "batch_preset": batch_preset,
         "sticky_4090_tier": chosen_tier,
         "work_type": wt,
-        "needs_125b": needs_125b,
+        "needs_apex": needs_apex,
         "needs_manager": needs_manager,
         "tooling_domain": dom,
         "tool_mode": tm,
@@ -1005,7 +1002,7 @@ def resolve_batch_preset(
     all_verified = bool(items) and all(bool(it.get("verify_cmd")) for it in items)
     cls = {
         "work_type": "bulk_batch" if len(items) >= 2 else "single_code",
-        "needs_125b": False,
+        "needs_apex": False,
         "needs_manager": False,
         "tooling_domain": "none",
         "tool_mode": "python",

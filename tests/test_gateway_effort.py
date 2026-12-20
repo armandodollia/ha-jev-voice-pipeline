@@ -45,12 +45,12 @@ class AutoEffort(unittest.TestCase):
     def test_fixed_effort_entry_keeps_its_own(self):
         self.assertNotIn("reasoning_effort", self.apply("qwen4-cleanup", True))
 
-    def test_swift_untouched(self):
-        self.assertEqual(self.apply(gateway.FLASH_NEXT_MODEL, True, reasoning_effort="max")["reasoning_effort"], "max")
+    def test_nano_untouched(self):
+        self.assertEqual(self.apply(gateway.MISTRAL5_NANO_MODEL, True, reasoning_effort="max")["reasoning_effort"], "max")
 
-    def test_swift_defaults_to_xhigh_on_hard_when_unset(self):
-        self.assertEqual(effort(self.apply(gateway.FLASH_NEXT_MODEL, True)), ("xhigh", "xhigh"))
-        self.assertEqual(effort(self.apply(gateway.FLASH_NEXT_MODEL, False)), ("high", "high"))
+    def test_nano_defaults_to_max_on_hard_when_unset(self):
+        self.assertEqual(effort(self.apply(gateway.MISTRAL5_NANO_MODEL, True)), ("max", "max"))
+        self.assertEqual(effort(self.apply(gateway.MISTRAL5_NANO_MODEL, False)), ("high", "high"))
 
 
 @unittest.skipIf(gateway is None, SKIP)
@@ -61,10 +61,13 @@ class Clamp(unittest.TestCase):
         self.assertEqual(effort(out), ("high", "high"))
         self.assertEqual(body["reasoning_effort"], "xhigh")  # the caller's dict is not changed
 
-    def test_swift_keeps_xhigh(self):
-        out = gateway.clamp_reasoning_effort({"reasoning_effort": "xhigh"}, gateway.FLASH_NEXT_MODEL,
-                                             gateway.MODELS[gateway.FLASH_NEXT_MODEL])
+    def test_nano_keeps_xhigh_and_max(self):
+        out = gateway.clamp_reasoning_effort({"reasoning_effort": "xhigh"}, gateway.MISTRAL5_NANO_MODEL,
+                                             gateway.MODELS[gateway.MISTRAL5_NANO_MODEL])
         self.assertEqual(out["reasoning_effort"], "xhigh")
+        out2 = gateway.clamp_reasoning_effort({"reasoning_effort": "max"}, gateway.MISTRAL5_NANO_VISION_MODEL,
+                                              gateway.MODELS[gateway.MISTRAL5_NANO_VISION_MODEL])
+        self.assertEqual(out2["reasoning_effort"], "max")
 
 
 if __name__ == "__main__":

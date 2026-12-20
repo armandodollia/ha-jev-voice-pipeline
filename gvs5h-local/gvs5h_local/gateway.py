@@ -374,9 +374,8 @@ _BASALT_MODEL_MAP: dict[str, str] = {
     "qwen4-35b-a3b-swarm": "qwen4-35b-a3b-swarm",
     "qwen4-35b-a3b-swarm-32k": "qwen4-35b-a3b-swarm-32k",
     "qwen4-35b-a3b-micro": "qwen4-35b-a3b-micro",
-    "qwen3.8-flash-next": "qwen3.8-flash-next",
-    "qwen3.8-flash-next-uncensored": "qwen3.8-flash-next-uncensored",
-    "qwen3.8-flash-next-2x128k": "qwen3.8-flash-next-2x128k",
+    "mistral5-nano": "mistral5-nano",
+    "mistral5-nano-vision": "mistral5-nano-vision",
 }
 
 

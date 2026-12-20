@@ -2,11 +2,8 @@
 (through OpenCode), Hermes and other machines on the tailnet can pick them by name.
 
   qwen4-35b-a3b / home                Qwen4 35B-A3B (Basalt, 4090), the default.
-  qwen3.8-flash-next                  Swift IQ3_S on demand through Basalt.
-
-  strata-swift-{none,low,medium,high}  Swift 1.5 Flash-Next (125B MoE) on the 4090 (Basalt since 2026-11-19, 256K),
-                                       127.0.0.1:8081, with that thinking level forced. Idle-only; see "Basalt down".
-  swift-1.5-125b-strata                The same model with the client's own settings (Hermes' main model).
+  mistral5-nano                       Mistral 5 Nano Uncensored MXFP4 (Basalt, 4090, 1M, text, 1-slot).
+  mistral5-nano-vision                Mistral 5 Nano Vision (Basalt, 4090, 256K, on-demand Pixtral when image attached).
 
 Basalt down (2026-11-19: a game or stream runs, or the supervisor is between tiers): a request that fits the 3080
 (prompt + tools within STRATA_3080_PROMPT_BUDGET, ~60K est. tokens) goes to qwen4-3080 (Strata) there; any other
@@ -123,7 +120,8 @@ STRATA_3080_PROFILES = {
     "swarm": {"slots_total": 4, "n_ctx": 32768},
     "micro": {"slots_total": 8, "n_ctx": 16384},
 }
-FLASH_NEXT_MODEL = "qwen3.8-flash-next"
+MISTRAL5_NANO_MODEL = "mistral5-nano"
+MISTRAL5_NANO_VISION_MODEL = "mistral5-nano-vision"
 BASALT_SESSION_HEADERS = (
     "x-llm-flow-id",
     "x-claude-code-session-id",
@@ -152,10 +150,10 @@ M5_SPLASH_PROFILES = {
 }
 
 MODELS = {
-    GVS5H_AUTO_MODEL: {"kind": "auto", "ctx": 1048576,
-                       "name": "GVS5H Auto (PS5 smart cluster router across 4090, M5 Pro, 3080)"},
-    GVS5H_DAILY_MODEL: {"kind": "auto", "allow_125b": False, "ctx": 1048576,
-                        "name": "GVS5H Daily (zero 125B swap, warm-reuse + overflow/offload across 4090, M5 Pro, 3080)"},
+    GVS5H_AUTO_MODEL: {"kind": "auto", "allow_apex": True, "ctx": 1048576,
+                       "name": "GVS5H Auto (PS5 smart cluster router: CodeAgent-v3 + Mistral 5 Nano 95B on 4090, M5 Pro, 3080)"},
+    GVS5H_DAILY_MODEL: {"kind": "auto", "allow_apex": False, "ctx": 1048576,
+                        "name": "GVS5H Daily (zero 95B swap, CodeAgent-v3 warm-reuse + M5/3080 overflow and gaming offload)"},
     QWEN4_MODEL: {"kind": "strata", "effort": None, "ctx": 1048576,
                   "name": "CodeAgent-v3 Qwen4 35B-A3B (Basalt, 4090, 1M)"},
     QWEN4_SWARM_MODEL: {"kind": "strata", "basalt_model": "home", "effort": None, "ctx": 262144,
@@ -190,18 +188,10 @@ MODELS = {
                            "name": "Alias -> qwen4-m5-pro (Splash, M5 Pro, 1x up to 1M, text)"},
     "qwen4-cleanup": {"kind": "strata", "effort": "low", "minMaxTokens": 512, "ctx": 1048576,
                       "name": "CodeAgent-v3 Qwen4 35B-A3B Cleanup (Basalt, 4090, low)"},
-    FLASH_NEXT_MODEL: {"kind": "strata", "basalt_model": FLASH_NEXT_MODEL, "effort": None, "ctx": 262144,
-                       "name": "Qwen3.8 Flash-Next / Swift IQ3_S (Basalt, 4090)"},
-    "qwen3.8-flash-next-uncensored": {"kind": "strata", "basalt_model": "qwen3.8-flash-next-uncensored", "effort": None, "ctx": 262144,
-                                      "experimental_speed_projection": True,
-                                      "name": "Qwen3.8 Flash-Next / Swift IQ3_S Uncensored (Basalt cvec, 4090)"},
-    "qwen3.8-flash-next-2x128k": {"kind": "strata", "basalt_model": "qwen3.8-flash-next-2x128k", "effort": None, "ctx": 131072,
-                                  "name": "Qwen3.8 Flash-Next / Swift IQ3_S 2x128K (Basalt, 4090)"},
-    **{f"strata-swift-{lvl}": {"kind": "strata", "effort": lvl, "ctx": 1048576,
-                               "name": f"Legacy alias -> CodeAgent-v3 Qwen4 35B-A3B (Basalt, 4090) - thinking {lvl}"}
-       for lvl in ("none", "low", "medium", "high")},
-    "swift-1.5-125b-strata": {"kind": "strata", "effort": None, "ctx": 1048576,
-                              "name": "Legacy alias -> CodeAgent-v3 Qwen4 35B-A3B (Basalt, 4090) - client's own settings; held while the 4090 is busy"},
+    MISTRAL5_NANO_MODEL: {"kind": "strata", "basalt_model": MISTRAL5_NANO_MODEL, "effort": None, "ctx": 1048576,
+                          "name": "Mistral 5 Nano Uncensored MXFP4 (Basalt, 4090, 1M, text)"},
+    MISTRAL5_NANO_VISION_MODEL: {"kind": "strata", "basalt_model": MISTRAL5_NANO_VISION_MODEL, "effort": None, "ctx": 262144,
+                                 "name": "Mistral 5 Nano Uncensored MXFP4 Vision (Basalt, 4090, 256K, on-demand Pixtral)"},
     QWEN4_3080_MODEL: {"kind": "strata3080", "backend_model": QWEN4_3080_MODEL, "ctx": 65536,
                        "strata_profile": "64k",
                        "name": "CodeAgent-v3 Qwen4 35B-A3B IQ3_XXS (Strata, 3080, 2x 64K)"},
@@ -727,7 +717,7 @@ async def m5_splash_up(app):
 
 
 async def alt_basalt_active(app):
-    """True while a non-'home' Basalt model (e.g. qwen4-swarm, qwen3.8-flash-next) is in-flight,
+    """True while a non-'home' Basalt model (e.g. qwen4-swarm, mistral5-nano) is in-flight,
     within its idle cooldown, or currently loading on Basalt."""
     if app.get("alt_basalt_inflight", 0) > 0:
         return True
@@ -868,13 +858,13 @@ async def hold(request, body, m, t, est, wait_for_alt=False):
     return resp
 
 
-FLASH_NEXT_MODELS = {FLASH_NEXT_MODEL, "qwen3.8-flash-next-uncensored", "qwen3.8-flash-next-2x128k"}
+MISTRAL5_NANO_MODELS = {MISTRAL5_NANO_MODEL, MISTRAL5_NANO_VISION_MODEL}
 
 
 def clamp_reasoning_effort(body, mid, m):
-    """Explicit Qwen4 model names: clamp xhigh/max to high (everyday level). Swift 1.5 125B keeps what it asked for.
-    gvs5h-auto requests are re-set afterwards by apply_auto_effort (xhigh only for hard coding)."""
-    if mid in FLASH_NEXT_MODELS or m.get("kind") not in ("strata", "strata3080", "external"):
+    """Explicit Qwen4 model names: clamp xhigh/max to high (everyday level). Mistral 5 Nano keeps what it asked for.
+    gvs5h-auto requests are re-set afterwards by apply_auto_effort (max/xhigh only for hard coding)."""
+    if mid in MISTRAL5_NANO_MODELS or m.get("kind") not in ("strata", "strata3080", "external"):
         return body
     changed = False
     eff = body.get("reasoning_effort")
@@ -1583,21 +1573,23 @@ async def decision(request):
 
 
 
-_AUTO_FORCE_125B_RE = re.compile(
-    r"\b(?:use\s+125b|125b|swift\s*1\.5|qwen3\.8[- ]flash[- ]next|apex[- ]cascade|apex[- ]single|apex[- ]multi)\b",
+_AUTO_FORCE_APEX_RE = re.compile(
+    r"\b(?:use\s+(?:95b|nano|mistral|apex|frontier|125b)|95b|125b|mistral\s*5|mistral5[- ]nano|nano[- ]solo|gvs5h[- ]nano|apex[- ]cascade|apex[- ]single|apex[- ]multi)\b",
     re.IGNORECASE,
 )
-# Apex = CodeAgent-v3 (home alias, 1M ctx); Swift 1.5 125B only when the user names it.
-_AUTO_SWIFT_RE = re.compile(r"\b(?:use\s+125b|125b|swift\s*1\.5|qwen3\.8[- ]flash[- ]next)\b", re.IGNORECASE)
+# Apex = Mistral 5 Nano 95B-A7B Uncensored MXFP4 (1M ctx, 1-slot; on-demand vision via mistral5-nano-vision).
+_AUTO_NANO_RE = re.compile(
+    r"\b(?:use\s+(?:95b|nano|mistral|apex|frontier|125b)|95b|125b|mistral\s*5|mistral5[- ]nano|nano[- ]solo|gvs5h[- ]nano)\b",
+    re.IGNORECASE,
+)
 _AUTO_BASALT_TO_GATEWAY = {
     "home": QWEN4_MODEL,
     "home-uncensored": "qwen4-35b-a3b-uncensored",
     "qwen4-swarm": QWEN4_SWARM_MODEL,
     "qwen4-swarm-32k": QWEN4_SWARM_32K_MODEL,
     "qwen4-micro": QWEN4_MICRO_MODEL,
-    "qwen3.8-flash-next": FLASH_NEXT_MODEL,
-    "qwen3.8-flash-next-uncensored": "qwen3.8-flash-next-uncensored",
-    "qwen3.8-flash-next-2x128k": "qwen3.8-flash-next-2x128k",
+    MISTRAL5_NANO_MODEL: MISTRAL5_NANO_MODEL,
+    MISTRAL5_NANO_VISION_MODEL: MISTRAL5_NANO_VISION_MODEL,
 }
 
 
@@ -1623,7 +1615,7 @@ async def _ps5_hard_coding(app, user_text):
     Concrete yes/no phrasing classifies reliably (18/18 on mixed prompts); the work_type enum rarely says hard."""
     if not user_text:
         return False
-    if _AUTO_FORCE_125B_RE.search(user_text):
+    if _AUTO_FORCE_APEX_RE.search(user_text):
         return True
     payload = {
         "model": "jev-decision",
@@ -1644,17 +1636,17 @@ async def _ps5_hard_coding(app, user_text):
 
 
 def apply_auto_effort(body, mid, m, hard):
-    """Auto-routed requests: xhigh for hard coding (Basalt, M5, and Swift 1.5 when unset), high otherwise.
-    The 3080 stays on high; a client that asked for explicit Swift effort or less thinking keeps it."""
+    """Auto-routed requests: max/xhigh for hard coding (Mistral 5 Nano, Qwen4 4090, M5), high otherwise.
+    The 3080 stays on high; a client that asked for explicit Nano effort or less thinking keeps it."""
     if m.get("kind") not in ("strata", "strata3080", "external"):
         return body
     if m.get("effort") is not None:   # fixed-effort entries (e.g. qwen4-cleanup) keep theirs
         return body
     cur = str(body.get("reasoning_effort") or "").strip().lower()
-    if mid in FLASH_NEXT_MODELS:
+    if mid in MISTRAL5_NANO_MODELS:
         if cur:
             return body
-        eff = "xhigh" if hard else "high"
+        eff = "max" if hard else "high"
     else:
         eff = "xhigh" if hard and m.get("kind") in ("strata", "external") else "high"
         if not hard and cur in ("none", "off", "minimal", "low"):
@@ -1670,9 +1662,9 @@ def apply_auto_effort(body, mid, m, hard):
 
 async def _ps5_classify_auto(app, user_text):
     if not user_text:
-        return {"work_type": "quick_chat", "needs_125b": False, "source": "empty"}
-    if _AUTO_FORCE_125B_RE.search(user_text):
-        return {"work_type": "hard_reasoning", "needs_125b": True, "source": "regex"}
+        return {"work_type": "quick_chat", "needs_apex": False, "source": "empty"}
+    if _AUTO_FORCE_APEX_RE.search(user_text):
+        return {"work_type": "hard_reasoning", "needs_apex": True, "source": "regex"}
     schema = {
         "type": "object",
         "properties": {
@@ -1680,9 +1672,9 @@ async def _ps5_classify_auto(app, user_text):
                 "type": "string",
                 "enum": ["quick_chat", "research", "single_code", "hard_reasoning"],
             },
-            "needs_125b": {"type": "boolean"},
+            "needs_apex": {"type": "boolean"},
         },
-        "required": ["work_type", "needs_125b"],
+        "required": ["work_type", "needs_apex"],
     }
     payload = {
         "instructions": (
@@ -1691,7 +1683,7 @@ async def _ps5_classify_auto(app, user_text):
             "research for exploration, summaries, or planning; "
             "single_code for writing/fixing focused code or scripts; "
             "hard_reasoning for deep crypto, reverse engineering, complex algorithms, or subtle multi-file debugging. "
-            "Set needs_125b=true ONLY when the stronger 125B model is genuinely needed."
+            "Set needs_apex=true ONLY when the frontier 95B Mistral 5 Nano model is genuinely needed."
         ),
         "model": "jev-decision",
         "contexts": [user_text[:2500]],
@@ -1704,10 +1696,10 @@ async def _ps5_classify_auto(app, user_text):
             timeout=ClientTimeout(total=3.0),
         ) as r:
             if r.status != 200:
-                return {"work_type": "single_code", "needs_125b": False, "source": f"http_{r.status}"}
+                return {"work_type": "single_code", "needs_apex": False, "source": f"http_{r.status}"}
             out = await r.json(content_type=None)
     except Exception:
-        return {"work_type": "single_code", "needs_125b": False, "source": "fallback"}
+        return {"work_type": "single_code", "needs_apex": False, "source": "fallback"}
 
     fields = {}
     if isinstance(out, dict):
@@ -1727,14 +1719,16 @@ async def _ps5_classify_auto(app, user_text):
     wt = str(_val("work_type") or "single_code").strip().lower()
     if wt not in ("quick_chat", "research", "single_code", "hard_reasoning"):
         wt = "single_code"
-    raw_125 = _val("needs_125b")
-    if isinstance(raw_125, bool):
-        needs_125b = raw_125
-    elif isinstance(raw_125, str):
-        needs_125b = raw_125.strip().lower() in ("true", "1", "yes")
+    raw_apex = _val("needs_apex")
+    if raw_apex is None:
+        raw_apex = _val("needs_125b")
+    if isinstance(raw_apex, bool):
+        needs_apex = raw_apex
+    elif isinstance(raw_apex, str):
+        needs_apex = raw_apex.strip().lower() in ("true", "1", "yes")
     else:
-        needs_125b = wt == "hard_reasoning"
-    return {"work_type": wt, "needs_125b": needs_125b, "source": "ps5"}
+        needs_apex = wt == "hard_reasoning"
+    return {"work_type": wt, "needs_apex": needs_apex, "source": "ps5"}
 
 
 async def _probe_basalt_live(app):
@@ -1810,11 +1804,11 @@ def _request_has_image(body):
     return False
 
 
-async def resolve_gvs5h_auto(app, body, *, allow_125b=True):
+async def resolve_gvs5h_auto(app, body, *, allow_apex=True):
     toks = est_request_tokens(body)
     has_image = _request_has_image(body)
-    if allow_125b:
-        user_text = _last_user_text(body)
+    user_text = _last_user_text(body)
+    if allow_apex:
         cls, b4090, m5, s3080, hard = await asyncio.gather(
             _ps5_classify_auto(app, user_text),
             _probe_basalt_live(app),
@@ -1824,7 +1818,7 @@ async def resolve_gvs5h_auto(app, body, *, allow_125b=True):
         )
         body["_gvs5h_hard"] = hard
         wt = cls["work_type"]
-        needs_125b = cls["needs_125b"]
+        needs_apex = cls["needs_apex"]
         src_tag = cls["source"]
     else:
         b4090, m5, s3080 = await asyncio.gather(
@@ -1832,8 +1826,9 @@ async def resolve_gvs5h_auto(app, body, *, allow_125b=True):
             _probe_m5_live(app),
             _probe_3080_live(app),
         )
+        hard = False
         wt = "daily"
-        needs_125b = False
+        needs_apex = False
         src_tag = "daily"
 
     # 1. RTX 4090 available
@@ -1844,16 +1839,21 @@ async def resolve_gvs5h_auto(app, body, *, allow_125b=True):
         w_ctx = b4090.get("n_ctx", 0)
         w_busy = w_tot > 0 and w_act >= w_tot
 
-        # Escalate to Swift 1.5 125B in Auto mode when PS5 flags needs_125b + hard_coding (or explicit keyword)
-        want_125b = bool(_AUTO_SWIFT_RE.search(user_text)) or (needs_125b and (hard or wt == "hard_reasoning"))
-        if allow_125b and want_125b and toks <= 230000 and (not w_busy or warm in FLASH_NEXT_MODELS):
-            return FLASH_NEXT_MODEL, f"ps5({src_tag}):{wt}/125b(hard={int(hard)}) toks={toks}"
-        if allow_125b and (needs_125b or wt == "hard_reasoning") and (not w_busy or warm == QWEN4_MODEL):
-            return QWEN4_MODEL, f"ps5({src_tag}):{wt}/apex-v3 toks={toks}"
+        # Escalate to Mistral 5 Nano 95B in Auto mode when PS5 flags needs_apex + hard_coding (or explicit keyword)
+        want_apex = bool(_AUTO_NANO_RE.search(user_text)) or (needs_apex and (hard or wt == "hard_reasoning"))
+        if allow_apex and want_apex and (not w_busy or warm in MISTRAL5_NANO_MODELS):
+            if has_image and toks <= 230000:
+                return MISTRAL5_NANO_VISION_MODEL, f"ps5({src_tag}):{wt}/nano-vision(hard={int(hard)}) toks={toks}"
+            if not has_image and toks <= 900000:
+                return MISTRAL5_NANO_MODEL, f"ps5({src_tag}):{wt}/nano-1m(hard={int(hard)}) toks={toks}"
+        if allow_apex and (needs_apex or wt == "hard_reasoning") and (not w_busy or warm == QWEN4_MODEL):
+            return QWEN4_MODEL, f"ps5({src_tag}):{wt}/home-1m toks={toks}"
 
         # Reuse whatever 4090 model is already warm if prompt fits and a slot is free (zero Basalt swap!)
+        # In Daily mode (allow_apex=False), never stay on heavy 95B Nano — prefer light CodeAgent-v3 (32 GiB free RAM).
         if warm and warm in MODELS and not w_busy and (w_ctx <= 0 or toks <= int(w_ctx * 0.78)):
-            return warm, f"ps5({src_tag}):{wt} warm4090({w_act}/{w_tot}) toks={toks}"
+            if allow_apex or warm not in MISTRAL5_NANO_MODELS:
+                return warm, f"ps5({src_tag}):{wt} warm4090({w_act}/{w_tot}) toks={toks}"
 
         # If 4090 is saturated, overflow cleanly to M5 Pro or 3080 using their active profiles (zero swap!)
         if w_busy:
@@ -1870,7 +1870,7 @@ async def resolve_gvs5h_auto(app, body, *, allow_125b=True):
                 if s3080.get("available") and toks <= 58000:
                     return QWEN4_3080_MODEL, f"ps5({src_tag}):{wt} overflow->3080(64k) toks={toks}"
 
-        # Default to 4090 home (1M ctx, 2x 512K)
+        # Default to 4090 home (CodeAgent-v3, 1M ctx, 22 slots, 32 GiB free RAM)
         return QWEN4_MODEL, f"ps5({src_tag}):{wt} default4090 toks={toks}"
 
     # 2. RTX 4090 unavailable (gaming / off / small tier) -> auto-offload to M5 Pro or 3080
@@ -1910,13 +1910,18 @@ async def chat(request):
     routed_from = None
     if m["kind"] == "auto":
         routed_from = mid
-        allow_125b = bool(m.get("allow_125b", True))
-        resolved_mid, route_reason = await resolve_gvs5h_auto(request.app, body, allow_125b=allow_125b)
+        allow_apex = bool(m.get("allow_apex", True))
+        resolved_mid, route_reason = await resolve_gvs5h_auto(request.app, body, allow_apex=allow_apex)
         log(f"[{request.get('client')}] {routed_from} -> {resolved_mid} ({route_reason})")
         mid = resolved_mid
         hard = bool(body.pop("_gvs5h_hard", False))
         body = dict(body, model=resolved_mid)
         m = MODELS[resolved_mid]
+    if mid == MISTRAL5_NANO_MODEL and _request_has_image(body):
+        log(f"[{request.get('client')}] {mid} -> {MISTRAL5_NANO_VISION_MODEL} (image attached, on-demand vision)")
+        mid = MISTRAL5_NANO_VISION_MODEL
+        body = dict(body, model=mid)
+        m = MODELS[mid]
     body = clamp_reasoning_effort(body, mid, m)
     if routed_from:
         body = apply_auto_effort(body, mid, m, hard)

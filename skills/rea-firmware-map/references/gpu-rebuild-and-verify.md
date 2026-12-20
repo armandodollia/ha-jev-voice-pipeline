@@ -1,6 +1,6 @@
 # Phase 3 to 5: GPU Rebuild Batches, Package Verification, and Behavioral Mapping
 
-Reference guide for running the mechanical rebuild and behavioral verification phases across the local 3-GPU GVS5H pool (auto-scaling up to 31 arms: 22x RTX 4090 Basalt `0.7.3` + 1x Apple M5 Pro Splash `1.8.1` + 8x RTX 3080 Strata `0.1.75.2`) using `local-gpu-batch`.
+Reference guide for running the mechanical rebuild and behavioral verification phases across the local 3-GPU GVS5H pool (auto-scaling up to 31 arms: 22x RTX 4090 Basalt `0.10.0` + 1x Apple M5 Pro Splash `1.8.1` + 8x RTX 3080 Strata `0.1.75.2`) using `local-gpu-batch`.
 
 ## 1. Phase 3: Byte-exact source rebuild via `local-gpu-batch`
 
@@ -62,7 +62,7 @@ After code waves finish:
 1. Read ONLY `.local/inv_waves_status.json` and the last 200 chars of `verify.output` for failed tasks in `.local/hard_queue.jsonl` (never load raw transcripts into cloud context).
 2. **Triage by failure class:**
    - **Shared harness/packer error (2+ tasks):** Fix `b_replay_harness.py` (takes effect live on the next verify) or `pack_gvs5h_file_clusters.py`, archive/clear `.local/hard_queue.jsonl`, and re-pack those clusters fresh on `auto` (`cascade-fast-22` / `cascade-32` / `cascade-28-32k` / `cascade-8`, 0 weight swaps).
-   - **Genuine hard tasks:** Batch verified tasks into ONE `--preset swift-solo` pass (125B `qwen3.8-flash-next` **256K/slot** `xhigh`, auto-escalates to `gvs5h-swift-swarm32k` on verify fail, 1 weight swap), use **`gvs5h-swift-swarm32k`** (`<= 120K` chars, 1x 125B lead + 5-peer 32K test swarm) or **`gvs5h-swift-board`** (`> 120K` chars) for weak-verify/spec-heavy failures, use **`gvs5h-qwen4-256k-board`** or **`swarm-board-32k`** for zero-swap 35B rescue, or run a single on-demand cloud escalation shard (per `hybrid-gpu-cloud-batch`). For single large-context reviews (`> 32K` total tokens/slot), route directly to `qwen4-35b-a3b` (1M/slot), `gvs5h-qwen4-256k-board`, or `mbp-1m` (1x M5 Pro 1M standalone).
+   - **Genuine hard tasks:** Batch verified tasks into ONE `--preset nano-solo` pass (Mistral 5 Nano 95B `mistral5-nano` **1M/slot** `xhigh`/`max`, auto-escalates to `gvs5h-nano-swarm32k` on verify fail, 1 weight swap), use **`gvs5h-nano-swarm32k`** (`<= 120K` chars, 1x Mistral 5 Nano 1M lead + 5-peer 32K test swarm) or **`gvs5h-nano-board`** (`> 120K` chars) or **`gvs5h-nano-audit`** (sequential white-box audit) for weak-verify/spec-heavy failures, use **`gvs5h-qwen4-256k-board`** or **`swarm-board-32k`** for zero-swap 35B rescue, or run a single on-demand cloud escalation shard (per `hybrid-gpu-cloud-batch`). For single large-context reviews (`> 32K` total tokens/slot), route directly to `qwen4-35b-a3b` (1M/slot), `gvs5h-qwen4-256k-board`, or `mbp-1m` (1x M5 Pro 1M standalone).
 3. **Final zero-LLM sweeps (recover remaining code tails in seconds):**
    - Run `scripts/verify_b_veneers_and_tbb.py` (or equivalent) to Unicorn-verify ARM/Thumb interworking veneers, verify `tbb`/`tbh` switch jump tables, and close 1 to 3 byte leading zero pads at odd addresses (which immediately unlocks aligned Thumb routines hidden behind NUL-terminated strings or odd-length `tbb` tables).
    - Run `scripts/verify_b_final_thumb_tails.py` (or equivalent) to batch-Unicorn-verify standalone 2-byte Thumb control-flow tails (`bx lr`, `b #target`, `pop {..., pc}`, `nop`) strictly inside code regions.

@@ -27,8 +27,8 @@ mcp = MCPServer(
 @mcp.tool(
     name="gvs5h_presets",
     description=(
-        "List available local GVS5H modes (auto, daily) and active presets (swift-solo, gvs5h-swift-swarm32k, "
-        "gvs5h-swift-board, swift-2x128k-board, home-race, apex-multi, gvs5h-qwen4-256k-board, swarm-board-32k, "
+        "List available local GVS5H modes (auto, daily) and active presets (nano-solo, gvs5h-nano-swarm32k, "
+        "gvs5h-nano-board, gvs5h-nano-audit, home-race, apex-multi, gvs5h-qwen4-256k-board, swarm-board-32k, "
         "cascade-fast-22, cascade-32, cascade-28-32k, cascade-8, daily, daily-race, gvs5h-daily, gvs5h-daily-256k, "
         "daily-board, gvs5h-offload, offload-batch-16k, offload-batch-32k, 3080-micro, 3080-swarm, 3080-only, "
         "micro-board-16k, mbp-1m) along with live home gateway health and Mac M5 Pro memory status."
@@ -66,7 +66,7 @@ def tool_gvs5h_presets(check_health: bool = True) -> dict[str, Any]:
         "fresh-context loop across your 4090 + M5 Pro + 3080 GPUs. Provide output_files and "
         "verify_cmd whenever possible so the loop retries with real compiler/test feedback until "
         "exit code 0. Primary modes: auto (default: PS5 smart cluster + auto-offload), daily (Hermes-safe zero-swap). "
-        "All explicit preset IDs (gvs5h-swift-swarm32k, swift-solo, gvs5h-qwen4-256k-board, gvs5h-daily, etc.) also work."
+        "All explicit preset IDs (gvs5h-nano-swarm32k, nano-solo, gvs5h-nano-audit, gvs5h-qwen4-256k-board, gvs5h-daily, etc.) also work."
     ),
 )
 def tool_gvs5h_solve(
