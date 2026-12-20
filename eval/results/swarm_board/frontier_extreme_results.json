@@ -407,5 +407,87 @@
     "comp_tokens": null,
     "board": null,
     "ps5_events": []
+  },
+  {
+    "task": "ssi_mvcc_engine",
+    "preset": "gvs5h-swift-2x128k-audit",
+    "smoke_passed": true,
+    "hidden_passed": 19,
+    "hidden_total": 20,
+    "hidden_full_pass": false,
+    "hidden_failed": [
+      "ssi_3txn_readonly_anomaly_t1_commits_before_t3_reads(AssertionError)"
+    ],
+    "import_error": null,
+    "elapsed_s": 7351.02,
+    "wall_s": 7351.02,
+    "calls": 14,
+    "prompt_tokens": 10955021,
+    "completion_tokens": 781117,
+    "comp_tokens": 781117,
+    "board": null,
+    "ps5_events": [
+      {
+        "t": 1797734963.857,
+        "role": "test_board_config",
+        "model": "jev-decision",
+        "fanout_tier": "full_pool",
+        "focus_mode": "integration_heavy",
+        "active_peers": 5,
+        "elapsed_s": 0.645
+      },
+      {
+        "t": 1797737822.359,
+        "role": "test_board_triage",
+        "model": "jev-decision",
+        "verdict": "audit_with_lead",
+        "passed": 2,
+        "total": 5,
+        "elapsed_s": 0.356
+      }
+    ],
+    "artifact_dir": "20261219-204749_fe_ssi_mvcc_engine_gvs5h-swift-2x128k-audit"
+  },
+  {
+    "task": "cdcl_euf_smt",
+    "preset": "gvs5h-swift-2x128k-audit",
+    "smoke_passed": true,
+    "hidden_passed": 17,
+    "hidden_total": 20,
+    "hidden_full_pass": false,
+    "hidden_failed": [
+      "cc_deep_nested_congruence_cascade(AssertionError)",
+      "cc_explain_minimal_excludes_noise(AssertionError)",
+      "cc_conflict_explanation_valid_and_relevant(AssertionError)"
+    ],
+    "import_error": null,
+    "elapsed_s": 7134.45,
+    "wall_s": 7134.45,
+    "calls": 14,
+    "prompt_tokens": 11756233,
+    "completion_tokens": 851345,
+    "comp_tokens": 851345,
+    "board": null,
+    "ps5_events": [
+      {
+        "t": 1797742442.074,
+        "role": "test_board_config",
+        "model": "jev-decision",
+        "fanout_tier": "full_pool",
+        "focus_mode": "integration_heavy",
+        "active_peers": 5,
+        "elapsed_s": 0.704
+      },
+      {
+        "t": 1797745268.902,
+        "role": "test_board_triage",
+        "model": "jev-decision",
+        "verdict": "audit_with_lead",
+        "passed": 1,
+        "total": 5,
+        "elapsed_s": 0.517
+      }
+    ],
+    "artifact_dir": "20261219-225105_fe_cdcl_euf_smt_gvs5h-swift-2x128k-audit"
   }
 ]
