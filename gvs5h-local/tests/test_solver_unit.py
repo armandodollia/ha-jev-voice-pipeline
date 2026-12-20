@@ -173,6 +173,7 @@ class TestSolverLoops(unittest.TestCase):
             "gvs5h-swift-swarm32k",
             "gvs5h-swift-board",
             "swift-2x128k-board",
+            "gvs5h-swift-2x128k-audit",
             "home-race",
             "apex-multi",
             "gvs5h-qwen4-256k-board",

@@ -850,7 +850,7 @@ def resolve_session_route(
         solve_preset = board_policy["board_preset"]
         if solve_preset in ("gvs5h-swift-swarm32k", "gvs5h-swift-board", "swift-solo"):
             orch = SWIFT_MODEL
-        elif solve_preset == "swift-2x128k-board":
+        elif solve_preset in ("swift-2x128k-board", "gvs5h-swift-2x128k-audit"):
             orch = SWIFT_2X128K_MODEL
         elif solve_preset == "swarm-board-32k":
             orch = "qwen4-35b-a3b-swarm-32k"
@@ -886,6 +886,7 @@ def resolve_session_route(
         "gvs5h-swift-swarm32k": "4090 Swift 125B GVS5H + PS5 5-peer 32K test swarm",
         "gvs5h-swift-board": "4090 Swift 125B GVS5H + >=256K test board",
         "swift-2x128k-board": "2x 4090 Swift 128K leads + M5/3080 testers",
+        "gvs5h-swift-2x128k-audit": "4090 2x128K Swift Coder + 125B Adversarial Auditor + 4x 3080 fuzzers",
         "apex-multi": "4090 Qwen4 1M fast GVS5H",
         "gvs5h-qwen4-256k-board": "4090 Qwen4 1M GVS5H + >=256K 3-peer test board",
         "swarm-board-32k": "2x 4090 32K + 3080 32K board",

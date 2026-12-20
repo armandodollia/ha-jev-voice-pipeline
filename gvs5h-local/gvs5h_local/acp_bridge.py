@@ -137,7 +137,7 @@ def orchestrator_model_for_preset(preset_name: str) -> str:
         return "qwen4-35b-a3b"
     if name in ("swift-solo", "gvs5h-swift-board", "gvs5h-swift-swarm32k"):
         return "qwen3.8-flash-next"
-    if name == "swift-2x128k-board":
+    if name in ("swift-2x128k-board", "gvs5h-swift-2x128k-audit"):
         return "qwen3.8-flash-next-2x128k"
     if name in ("swarm-board-32k", "cascade-fast-22", "cascade-32", "cascade-28-32k"):
         return "qwen4-35b-a3b-swarm-32k"

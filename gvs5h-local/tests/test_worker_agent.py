@@ -800,6 +800,139 @@ class TestWorkerSandboxAndTools(unittest.TestCase):
             finally:
                 sbx2.cleanup()
 
+    def test_125b_whitebox_auditor_stages_verified_repro_for_round2(self) -> None:
+        from gvs5h_local import acp_bridge, presets
+
+        # Verify preset registration and ACP orchestrator mapping
+        _, p = presets.get_preset("gvs5h-swift-2x128k-audit")
+        self.assertEqual(p["slot_4090"], "qwen3.8-flash-next-2x128k")
+        self.assertEqual(p["auditor_model"], "qwen3.8-flash-next-2x128k")
+        self.assertEqual(p["test_board_pool"][0], "qwen3.8-flash-next-2x128k")
+        self.assertEqual(acp_bridge.orchestrator_model_for_preset("gvs5h-swift-2x128k-audit"), "qwen3.8-flash-next-2x128k")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            seen_roles: list[str] = []
+
+            mgr_calls = {"n": 0}
+
+            def fake_chat(model, messages, **kwargs):
+                flow = (kwargs.get("headers") or {}).get("x-llm-flow-id", "")
+                if flow.endswith(":primary_plan"):
+                    return "### PLAN\nImplement calc.py\n### TASKS\n1. Write calc.py"
+                if flow.endswith(":ideation"):
+                    return "### NOTES\nWatch negative inputs.\n### NEXT\n- Implement f(x)"
+                mgr_calls["n"] += 1
+                if mgr_calls["n"] == 1:
+                    return "### NOTES\nRound 1 start.\n### NEXT\nImplement calc.py cleanly.\n### STATUS\ncontinue"
+                return "### NOTES\nAudit round 1.\n### NEXT\nFix the negative-input bug in _peer_audit/auditor_125b_repro.py.\n### STATUS\ncontinue"
+
+            def fake_stream(model, messages, **kwargs):
+                flow = (kwargs.get("headers") or {}).get("x-llm-flow-id", "")
+                role = flow.split(":")[1] if ":" in flow else ""
+                seen_roles.append(flow)
+                if flow.endswith(":r1") and role == "worker":
+                    # Distinguish Round 1 vs Round 2 by presence of verified auditor repro in prompt
+                    user_txt = messages[1]["content"]
+                    if "auditor_125b_repro.py" in user_txt:
+                        # Round 2 patches the subtle negative bug proven by the 125B auditor!
+                        return {
+                            "content": "",
+                            "reasoning": "Fixing negative bug proven by 125B auditor",
+                            "tool_calls": [
+                                {
+                                    "id": "r2e1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "edit_file",
+                                        "arguments": json.dumps({
+                                            "path": "calc.py",
+                                            "target": "return x * 2",
+                                            "replacement": "return abs(x) * 2",
+                                        }),
+                                    },
+                                }
+                            ],
+                            "finish_reason": "tool_calls",
+                            "cancelled": False,
+                            "usage": {"prompt_tokens": 50, "completion_tokens": 20},
+                        }
+                    # Round 1 writes a solution that passes smoke (x=3) but fails negative edge case (x=-3)
+                    return {
+                        "content": "",
+                        "reasoning": "Writing initial calc.py",
+                        "tool_calls": [
+                            {
+                                "id": "r1w1",
+                                "type": "function",
+                                "function": {
+                                    "name": "write_file",
+                                    "arguments": json.dumps({"path": "calc.py", "content": "def f(x):\n    return x * 2\n"}),
+                                },
+                            }
+                        ],
+                        "finish_reason": "tool_calls",
+                        "cancelled": False,
+                        "usage": {"prompt_tokens": 50, "completion_tokens": 20},
+                    }
+                if flow.endswith(":r1") and role == "adversarial_auditor":
+                    # White-box 125B auditor writes a reproducer proving f(-3) != 6
+                    return {
+                        "content": "",
+                        "reasoning": "Writing reproducer for negative input bug",
+                        "tool_calls": [
+                            {
+                                "id": "aud1",
+                                "type": "function",
+                                "function": {
+                                    "name": "write_file",
+                                    "arguments": json.dumps({
+                                        "path": "_auditor_repro.py",
+                                        "content": "import calc\nassert calc.f(-3) == 6, f'got {calc.f(-3)}'\n",
+                                    }),
+                                },
+                            }
+                        ],
+                        "finish_reason": "tool_calls",
+                        "cancelled": False,
+                        "usage": {"prompt_tokens": 60, "completion_tokens": 25},
+                    }
+                return {
+                    "content": "Done.",
+                    "reasoning": "",
+                    "tool_calls": [],
+                    "finish_reason": "stop",
+                    "cancelled": False,
+                    "usage": {"prompt_tokens": 30, "completion_tokens": 10},
+                }
+
+            fake_cluster = {
+                "rtx4090": {"available": True, "gaming": False, "state": "available", "wakeable": False, "active_model": "qwen3.8-flash-next-2x128k"},
+                "rtx3080": {"available": True, "gaming": False, "state": "available", "wakeable": False, "active_model": "qwen4-3080-swarm"},
+                "m5_pro": {"available": True, "state": "available", "free_pct": 60, "splash_ready": True},
+                "ps5": {"available": True, "state": "available"},
+                "monitor_ok": True,
+            }
+            with mock.patch.dict("os.environ", {"GVS5H_WORKER_TOOLS": "python"}), \
+                 mock.patch.object(solver, "_worker_tool_mode", return_value="python"), \
+                 mock.patch.object(solver, "gateway_chat", side_effect=fake_chat), \
+                 mock.patch.object(worker_agent, "gateway_chat_stream", side_effect=fake_stream), \
+                 mock.patch.object(solver, "gateway_decision", return_value={"fanout_tier": "single_peer", "focus_mode": "balanced"}):
+                res = solver.solve_task(
+                    task="Implement calc.py with f(x) returning abs(x) * 2",
+                    workdir=td,
+                    preset="gvs5h-swift-2x128k-audit",
+                    output_files=["calc.py"],
+                    verify_cmd=f'{sys.executable} -c "import calc; assert calc.f(3) == 6"',
+                    max_iters=2,
+                    cluster_override=fake_cluster,
+                )
+
+            self.assertTrue(res["passed"])
+            # Round 2 must have fixed the bug caught by the 125B white-box auditor!
+            self.assertIn("abs(x) * 2", (root / "calc.py").read_text(encoding="utf-8"))
+            self.assertTrue(any("adversarial_auditor" in r for r in seen_roles), seen_roles)
+
 
 if __name__ == "__main__":
     unittest.main()

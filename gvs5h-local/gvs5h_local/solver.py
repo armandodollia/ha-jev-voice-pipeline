@@ -2610,6 +2610,10 @@ def _run_multiagent(
     test_board_max_tokens: int = 12288,
     test_board_grace_s: float = 20.0,
     test_board_decision_model: str | None = "jev-decision",
+    auditor_model: str | None = None,
+    auditor_effort: str = "high",
+    auditor_max_tokens: int = 32768,
+    auditor_max_rounds: int = 16,
     timeout_s: int = 120,
     verify_lock: threading.Lock | None = None,
     on_progress: Callable[[str], None] | None = None,
@@ -2811,6 +2815,7 @@ def _run_multiagent(
     bg_test_pool: ThreadPoolExecutor | None = None
     bg_test_futs: set[Any] = set()
     bg_test_evaluated = False
+    auditor_ran = False
     if test_board_pool and output_files:
         tb_cfg = _configure_test_board_with_decision(
             ws, full_problem, len(test_board_pool), gate_model=test_board_decision_model or ""
@@ -2833,10 +2838,26 @@ def _run_multiagent(
         )
 
         def _run_bg_tester(idx: int, seat: str, tmodel: str) -> None:
-            slice_name, slice_guide = _TEST_BOARD_SLICES[idx % len(_TEST_BOARD_SLICES)]
-            t_route = build_role_route(tmodel, test_board_effort, "worker", test_board_max_tokens)
+            is_125b_peer = str(tmodel).startswith("qwen3.8-flash-next")
+            if is_125b_peer:
+                slice_name = "deep_invariants"
+                slice_guide = (
+                    "You are the 125B deep-invariant adversarial spec auditor. Focus on subtle algorithmic "
+                    "invariants, multi-step state-machine / timing permutations, proof minimality, "
+                    "negative rejection checks, and worst-case performance traps strictly required by the spec."
+                )
+                t_route = build_role_route(tmodel, "high", "worker", max(24576, int(test_board_max_tokens)))
+                spec_cap = 24000
+                t_max_rounds = 12
+                t_timeout = min(90, timeout_s)
+            else:
+                slice_name, slice_guide = _TEST_BOARD_SLICES[idx % len(_TEST_BOARD_SLICES)]
+                t_route = build_role_route(tmodel, test_board_effort, "worker", test_board_max_tokens)
+                spec_cap = 5000
+                t_max_rounds = 8
+                t_timeout = min(45, timeout_s)
             t_sys = (
-                f"You are adversarial test specialist `{seat}` on a parallel small-context test board "
+                f"You are adversarial test specialist `{seat}` on a parallel adversarial test board "
                 f"(focus slice: `{slice_name}`). Do NOT implement the target module. "
                 f"{slice_guide}\n"
                 f"Write ONE clean, self-contained Python test file named `{slice_name}_tests.py` importing "
@@ -2846,7 +2867,7 @@ def _run_multiagent(
                 f"and post a 1-line summary on the board."
             )
             t_prompt = (
-                f"PROBLEM SPEC:\n{full_problem[:5000]}\n\n"
+                f"PROBLEM SPEC:\n{full_problem[:spec_cap]}\n\n"
                 f"LEAD PLAN:\n{plan_snap}\n\n"
                 f"IDEATION NOTES:\n{notes_snap}\n\n"
                 f"YOUR SLICE: `{slice_name}` — {slice_guide}\n"
@@ -2865,8 +2886,8 @@ def _run_multiagent(
                     user_prompt=t_prompt,
                     temperature=0.3,
                     session_suffix=f"tb_{seat}",
-                    timeout_s=min(45, timeout_s),
-                    max_rounds=8,
+                    timeout_s=t_timeout,
+                    max_rounds=t_max_rounds,
                     cancel_event=bg_test_cancel,
                     on_progress=on_progress,
                     board=bg_test_board,
@@ -3127,6 +3148,116 @@ def _run_multiagent(
                             on_progress,
                             f"[{ws.task_id}] all {p_tot} parallel peer test scripts passed -> handing to manager for quick done check",
                         )
+
+            # Optional white-box adversarial code audit (e.g. 125B audits 125B) once after Round 1 passes smoke
+            if auditor_model and not auditor_ran and it < max(1, max_iters) and best_files and not ws.is_cancelled():
+                auditor_ran = True
+                _emit_progress(
+                    on_progress,
+                    f"[{ws.task_id}] launching white-box adversarial code audit via {auditor_model} (effort={auditor_effort})",
+                )
+                aud_route = build_role_route(auditor_model, auditor_effort, "worker", int(auditor_max_tokens))
+                aud_ro_files = dict(best_files)
+                aud_ro_files.update(peer_audit_sandbox_files)
+                peer_list_note = (
+                    "Failing peer test files staged read-only in your sandbox:\n"
+                    + "\n".join(f"- {k}" for k in sorted(peer_audit_sandbox_files.keys()))
+                    if peer_audit_sandbox_files
+                    else "No failing peer test files were staged."
+                )
+                aud_sys = (
+                    "You are an independent WHITE-BOX ADVERSARIAL CODE AUDITOR (125B peer reviewer). "
+                    "Do NOT edit or rewrite the target implementation file(s). Your job is twofold:\n"
+                    "1. Audit the Round 1 implementation line-by-line against EVERY invariant, edge case, "
+                    "timing/ordering rule, algorithmic complexity requirement, and negative rejection case in the spec.\n"
+                    "2. Audit any failing peer test files under `_peer_audit/`: verify each failure against the EXACT spec. "
+                    "If a 35B peer test asserts behavior that contradicts the spec or is overly strict, explicitly list it as "
+                    "`INVALID_PEER_TEST: <path> — <exact reason>` so Round 2 does NOT break working code for a buggy peer test.\n"
+                    "3. For EVERY genuine spec violation you find (either confirmed from peer tests or newly discovered by your "
+                    "white-box code audit), write ONE self-contained Python reproducer file `_auditor_repro.py` (using `write_file`) "
+                    "that imports the target module from current directory and FAILS (raises AssertionError / exits non-zero) on the "
+                    "current Round 1 implementation. Run `python3 _auditor_repro.py` via `run_python` to prove it actually fails.\n"
+                    "4. If the Round 1 implementation has ZERO genuine spec bugs, write `VERDICT: ALL_CLEAR` and do not write `_auditor_repro.py`."
+                )
+                aud_prompt = (
+                    f"PROBLEM & SPEC:\n{full_problem}\n\n"
+                    f"TARGET FILES STAGED IN SANDBOX (read-only audit, do NOT edit them):\n"
+                    + "\n".join(f"- {k}" for k in sorted(best_files.keys()))
+                    + f"\n\n{peer_list_note}\n\n"
+                    f"LATEST LEDGER NOTES:\n{ws.read('notes.md')[-4000:]}\n\n"
+                    "Inspect the implementation carefully, triage any `_peer_audit/` failures, and if you find any real spec bugs, "
+                    "write & verify `_auditor_repro.py` and summarize each proven bug with exact line numbers and root cause."
+                )
+                try:
+                    aud_res = _execute_tool_worker_attempt(
+                        ws,
+                        role="adversarial_auditor",
+                        model=auditor_model,
+                        route=aud_route,
+                        workdir=workdir,
+                        output_files=[],
+                        verify_cmd=None,
+                        system_intro=aud_sys,
+                        user_prompt=aud_prompt,
+                        temperature=0.25,
+                        session_suffix="auditor",
+                        timeout_s=min(120, timeout_s),
+                        max_rounds=max(4, int(auditor_max_rounds)),
+                        cancel_event=ws.cancel_event,
+                        on_progress=on_progress,
+                        force_tool_mode="python",
+                        readonly_seed_files=aud_ro_files,
+                    )
+                    aud_summary = (aud_res.get("answer") or aud_res.get("notes") or "").strip()
+                    repro_src = (aud_res.get("files") or {}).get("_auditor_repro.py")
+                    repro_verified_fail = False
+                    repro_out = ""
+                    if repro_src and repro_src.strip():
+                        with tempfile.TemporaryDirectory(prefix=f"gvs5h_aud_{ws.task_id}_") as aud_td:
+                            _write_files_to_workdir(aud_td, best_files)
+                            (Path(aud_td) / "_auditor_repro.py").write_text(repro_src, encoding="utf-8")
+                            rv = run_verify_cmd(
+                                aud_td,
+                                f"PYTHONPATH=. {sys.executable} _auditor_repro.py",
+                                timeout_s=min(60, timeout_s),
+                                cancel_event=ws.cancel_event,
+                            )
+                            repro_verified_fail = not rv.get("passed", False)
+                            repro_out = (rv.get("output") or "")[:2000]
+                        if repro_verified_fail:
+                            aud_p = ws.dir / "peer_audit" / "auditor_125b_repro.py"
+                            aud_p.parent.mkdir(parents=True, exist_ok=True)
+                            aud_p.write_text(repro_src, encoding="utf-8")
+                            peer_audit_sandbox_files["_peer_audit/auditor_125b_repro.py"] = repro_src
+                            _emit_progress(
+                                on_progress,
+                                f"[{ws.task_id}] 125B white-box auditor PROVED bug(s) -> staged _peer_audit/auditor_125b_repro.py",
+                            )
+                        else:
+                            _emit_progress(
+                                on_progress,
+                                f"[{ws.task_id}] 125B white-box auditor repro passed (no failing reproducer)",
+                            )
+                    else:
+                        _emit_progress(
+                            on_progress,
+                            f"[{ws.task_id}] 125B white-box auditor finished (no reproducer file)",
+                        )
+                    aud_lines = [
+                        f"\n## 125B White-Box Adversarial Audit ({'PROVEN BUGS' if repro_verified_fail else 'REVIEW NOTES'})"
+                    ]
+                    if repro_verified_fail:
+                        aud_lines.append(
+                            "- VERIFIED FAILING REPRODUCER staged in your sandbox at `_peer_audit/auditor_125b_repro.py` "
+                            "(run `PYTHONPATH=. python3 _peer_audit/auditor_125b_repro.py` and fix every real spec violation)."
+                        )
+                        if repro_out:
+                            aud_lines.append(f"  repro failure:\n{repro_out}")
+                    if aud_summary:
+                        aud_lines.append(aud_summary[:3500])
+                    ws.append("notes.md", "\n".join(aud_lines) + "\n")
+                except Exception as exc:
+                    _emit_progress(on_progress, f"[{ws.task_id}] 125B white-box auditor error (non-blocking): {str(exc)[:140]}")
 
             if it < max(1, max_iters):
                 _emit_progress(
@@ -3599,6 +3730,10 @@ def solve_task(
                     test_board_max_tokens=int(pcfg.get("test_board_max_tokens", 12288)),
                     test_board_grace_s=float(pcfg.get("test_board_grace_s", 20.0)),
                     test_board_decision_model=pcfg.get("test_board_decision_model", "jev-decision"),
+                    auditor_model=pcfg.get("auditor_model"),
+                    auditor_effort=str(pcfg.get("auditor_effort", "high")),
+                    auditor_max_tokens=int(pcfg.get("auditor_max_tokens", 32768)),
+                    auditor_max_rounds=int(pcfg.get("auditor_max_rounds", 16)),
                     timeout_s=timeout_s,
                     verify_lock=verify_lock,
                     on_progress=on_progress,
