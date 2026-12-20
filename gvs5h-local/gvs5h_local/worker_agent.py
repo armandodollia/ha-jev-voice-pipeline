@@ -1646,18 +1646,18 @@ def run_tool_worker(
             final_text = f"Stopped after {stall_streak} consecutive stalled tool rounds (round {r_idx}, {tool_calls_ran} tool call(s))."
             break
         if unlimited and stall_limit > 0:
-            if no_mutation_streak == 10 and not nudge_sent:
+            if no_mutation_streak == 20 and not nudge_sent:
                 nudge_sent = True
                 msgs.append(
                     {
                         "role": "user",
                         "content": (
-                            "You have run 10 inspection turns without modifying any workspace file. "
+                            "You have run 20 inspection turns without modifying any workspace file. "
                             "Apply your fix with `write_file` / `edit_file` now or finish with your final summary."
                         ),
                     }
                 )
-            elif no_mutation_streak >= 16:
+            elif no_mutation_streak >= 36:
                 stalled = True
                 final_text = f"Stopped after {no_mutation_streak} consecutive rounds without workspace changes (round {r_idx}, {tool_calls_ran} tool call(s))."
                 break
