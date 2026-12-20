@@ -967,8 +967,10 @@ class TestAcpBridgeLogic(unittest.TestCase):
             def fake_stream(model, messages, **kwargs):
                 stream_calls["n"] += 1
                 if kwargs.get("tools") is None:
-                    # Wrap-up summary call
+                    # Wrap-up summary call must not truncate inside thinking
                     self.assertIn("PS5 progress watchdog", messages[-1]["content"])
+                    self.assertGreaterEqual(int(kwargs.get("max_tokens") or 0), 12288)
+                    self.assertEqual(kwargs.get("reasoning_effort"), "low")
                     return {"content": "Wrapped up findings cleanly.", "reasoning": "", "tool_calls": [], "finish_reason": "stop", "cancelled": False, "usage": {}}
                 for m in messages:
                     if m.get("role") == "tool":

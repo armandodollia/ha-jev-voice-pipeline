@@ -1395,13 +1395,14 @@ def _tool_swarm_explore(sid: str, s: dict[str, Any], tcid: str, args: dict[str, 
                 req_msgs = [sys_msg] + _trim_history_for_model(model, sys_msg, sub_msgs) + [
                     {"role": "user", "content": "Summarize all concrete findings so far in plain bullet points. No more tool calls."}
                 ]
+                wrap_effort = "low" if effort in ("high", "medium") else effort
                 res = gateway_chat_stream(
                     model,
                     req_msgs,
                     tools=None,
                     temperature=0.2,
-                    reasoning_effort=effort,
-                    max_tokens=2048,
+                    reasoning_effort=wrap_effort,
+                    max_tokens=4096,
                     headers={
                         "x-session-id": exp_session,
                         "x-llm-flow-id": exp_session,
@@ -2505,13 +2506,14 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
                 {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": delta}},
             )
 
+        wrap_effort = "low" if effort in ("high", "medium") else effort
         wrap_res = gateway_chat_stream(
             model,
             req_messages,
             tools=None,
             temperature=0.2,
-            reasoning_effort=effort,
-            max_tokens=4096,
+            reasoning_effort=wrap_effort,
+            max_tokens=12288,
             headers={
                 "x-session-id": acp_session_hdr,
                 "x-llm-flow-id": acp_session_hdr,
