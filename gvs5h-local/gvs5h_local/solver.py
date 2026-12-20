@@ -42,6 +42,7 @@ from .router import (
     resolve_worker_tool_mode,
 )
 from .tooling import build_tooling_guidance
+from .proc_guard import cleanup_orphaned_sandbox_processes, run_guarded_command
 from .worker_agent import WorkerSandbox, run_tool_worker
 
 
@@ -281,10 +282,12 @@ def _execute_tool_worker_attempt(
                     "output": f"Worker omitted required output_files: {', '.join(missing)}",
                 }
             elif verify_cmd:
+                sbx._had_subprocesses = True
                 ver = run_verify_cmd(str(sbx.root), verify_cmd, timeout_s=timeout_s, cancel_event=eff_cancel)
             else:
                 ver = {"ran": False, "passed": bool(files), "returncode": 0, "elapsed_s": 0.0, "output": ""}
         elif verify_cmd:
+            sbx._had_subprocesses = True
             ver = run_verify_cmd(str(sbx.root), verify_cmd, timeout_s=timeout_s, cancel_event=eff_cancel)
         else:
             ver = {"ran": False, "passed": bool(files or reply_text.strip()), "returncode": 0, "elapsed_s": 0.0, "output": ""}
@@ -595,50 +598,31 @@ def run_verify_cmd(
     verify_cmd: str,
     timeout_s: int = 120,
     cancel_event: threading.Event | None = None,
+    *,
+    max_mem_mb: int | None = None,
 ) -> dict[str, Any]:
     t0 = time.monotonic()
     env = dict(os.environ)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     if cancel_event is not None and cancel_event.is_set():
-        return {"ran": False, "passed": False, "returncode": -1, "elapsed_s": 0.0, "output": "CANCELLED"}
+        return {"ran": False, "passed": False, "returncode": -1, "elapsed_s": 0.0, "output": "VERIFY CANCELLED"}
+    eff_timeout = max(1, int(timeout_s or 120))
+    sbx_root = workdir if "gvs5h_sbx_" in str(workdir) else None
     try:
-        proc = subprocess.Popen(
+        res = run_guarded_command(
             verify_cmd,
             cwd=workdir,
             shell=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
             env=env,
+            timeout_s=eff_timeout,
+            max_mem_mb=max_mem_mb,
+            cancel_event=cancel_event,
+            sandbox_root=sbx_root,
         )
-        timed_out = False
-        cancelled = False
-        while proc.poll() is None:
-            if cancel_event is not None and cancel_event.is_set():
-                cancelled = True
-                try:
-                    proc.terminate()
-                except Exception:
-                    pass
-                break
-            if time.monotonic() - t0 > timeout_s:
-                timed_out = True
-                try:
-                    proc.terminate()
-                except Exception:
-                    pass
-                break
-            time.sleep(0.1)
-        try:
-            stdout, stderr = proc.communicate(timeout=2)
-        except subprocess.TimeoutExpired:
-            try:
-                proc.kill()
-            except Exception:
-                pass
-            stdout, stderr = proc.communicate(timeout=2)
-        elapsed = round(time.monotonic() - t0, 3)
-        if cancelled:
+        stdout = res["stdout"]
+        stderr = res["stderr"]
+        elapsed = res["elapsed_s"]
+        if res["cancelled"]:
             return {
                 "ran": True,
                 "passed": False,
@@ -646,13 +630,28 @@ def run_verify_cmd(
                 "elapsed_s": elapsed,
                 "output": "VERIFY CANCELLED",
             }
-        if timed_out:
+        if res["oom_killed"]:
             return {
                 "ran": True,
                 "passed": False,
                 "returncode": -1,
                 "elapsed_s": elapsed,
-                "output": f"VERIFY TIMED OUT after {timeout_s}s\n" + truncate_verify_output((stdout or "") + "\n" + (stderr or ""), 3500),
+                "oom_killed": True,
+                "peak_mem_mb": res["peak_mem_mb"],
+                "output": (
+                    f"VERIFY KILLED: memory footprint {res['peak_mem_mb']:.0f} MB "
+                    f"exceeded limit {res['memory_limit_mb']} MB\n"
+                    + truncate_verify_output((stdout or "") + "\n" + (stderr or ""), 3500)
+                ).strip(),
+            }
+        if res["timed_out"]:
+            return {
+                "ran": True,
+                "passed": False,
+                "returncode": -1,
+                "elapsed_s": elapsed,
+                "timed_out": True,
+                "output": f"VERIFY TIMED OUT after {eff_timeout}s\n" + truncate_verify_output((stdout or "") + "\n" + (stderr or ""), 3500),
             }
         combined = ""
         if stdout:
@@ -663,8 +662,8 @@ def run_verify_cmd(
             combined += stderr
         return {
             "ran": True,
-            "passed": proc.returncode == 0,
-            "returncode": proc.returncode,
+            "passed": res["returncode"] == 0,
+            "returncode": res["returncode"],
             "elapsed_s": elapsed,
             "output": truncate_verify_output(combined, 4000),
         }
@@ -1868,27 +1867,29 @@ def _evaluate_peer_cross_tests(
                 tfile = td_path / "_peer_xtest.py"
                 tfile.write_text(src, encoding="utf-8")
                 try:
-                    proc = subprocess.run(
+                    res = run_guarded_command(
                         [sys.executable, str(tfile)],
                         cwd=td,
+                        shell=False,
                         env=env,
-                        capture_output=True,
-                        text=True,
-                        timeout=timeout_s,
+                        timeout_s=timeout_s,
                     )
-                    combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
-                    if proc.returncode == 0 and not _PEER_SOFT_FAIL_RE.search(combined):
-                        matrix[ref][seat] = ("pass", "")
+                    if res["oom_killed"]:
+                        matrix[ref][seat] = ("fail", f"oom killed ({res['peak_mem_mb']:.0f}MB > {res['memory_limit_mb']}MB)")
+                    elif res["timed_out"]:
+                        matrix[ref][seat] = ("fail", f"timeout after {timeout_s}s")
                     else:
-                        # Exclude peer tests that crash with missing third-party modules or syntax errors.
-                        if "SyntaxError:" in combined or "IndentationError:" in combined:
-                            matrix[ref][seat] = ("invalid", combined[-240:])
+                        combined = ((res["stdout"] or "") + "\n" + (res["stderr"] or "")).strip()
+                        if res["returncode"] == 0 and not _PEER_SOFT_FAIL_RE.search(combined):
+                            matrix[ref][seat] = ("pass", "")
                         else:
-                            lines = [ln.strip() for ln in combined.splitlines() if ln.strip()]
-                            snip = " | ".join(lines[-3:])[:280] if lines else f"rc={proc.returncode}"
-                            matrix[ref][seat] = ("fail", snip)
-                except subprocess.TimeoutExpired:
-                    matrix[ref][seat] = ("fail", f"timeout after {timeout_s}s")
+                            # Exclude peer tests that crash with missing third-party modules or syntax errors.
+                            if "SyntaxError:" in combined or "IndentationError:" in combined:
+                                matrix[ref][seat] = ("invalid", combined[-240:])
+                            else:
+                                lines = [ln.strip() for ln in combined.splitlines() if ln.strip()]
+                                snip = " | ".join(lines[-3:])[:280] if lines else f"rc={res['returncode']}"
+                                matrix[ref][seat] = ("fail", snip)
                 except Exception as exc:
                     matrix[ref][seat] = ("invalid", str(exc)[:200])
 
@@ -4276,19 +4277,25 @@ def solve_batch(
             f"({res.get('primary_model')}, {res.get('elapsed_s', 0)}s)",
         )
 
-    if pending_items:
-        ex = ThreadPoolExecutor(max_workers=len(active_slots))
+    try:
+        if pending_items:
+            ex = ThreadPoolExecutor(max_workers=len(active_slots))
+            try:
+                futs = {ex.submit(_slot_worker, m) for m in active_slots}
+                while futs:
+                    if cancel_event is not None and cancel_event.is_set():
+                        ex.shutdown(wait=False, cancel_futures=True)
+                        break
+                    done_futs, futs = wait(futs, timeout=0.2, return_when=FIRST_COMPLETED)
+                    for f in done_futs:
+                        f.result()
+            finally:
+                ex.shutdown(wait=False, cancel_futures=True)
+    finally:
         try:
-            futs = {ex.submit(_slot_worker, m) for m in active_slots}
-            while futs:
-                if cancel_event is not None and cancel_event.is_set():
-                    ex.shutdown(wait=False, cancel_futures=True)
-                    break
-                done_futs, futs = wait(futs, timeout=0.2, return_when=FIRST_COMPLETED)
-                for f in done_futs:
-                    f.result()
-        finally:
-            ex.shutdown(wait=False, cancel_futures=True)
+            cleanup_orphaned_sandbox_processes()
+        except Exception:
+            pass
 
     # Preserve input order
     order = {str(item.get("id") or item.get("task_id") or f"task_{i + 1}"): i for i, item in enumerate(tasks)}

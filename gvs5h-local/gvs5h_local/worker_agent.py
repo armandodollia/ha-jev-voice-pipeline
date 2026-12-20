@@ -26,6 +26,7 @@ from typing import Any, Callable
 from .board import SwarmBoard
 from .gateway import est_prompt_tokens, gateway_chat_stream
 from .presets import load_config
+from .proc_guard import cleanup_sandbox_processes, record_retired_sandbox, run_guarded_command
 
 # 0 = unlimited tool rounds while advancing (stops on stall or safety cap).
 DEFAULT_WORKER_TOOL_ROUNDS = int(os.environ.get("GVS5H_WORKER_TOOL_ROUNDS", "0"))
@@ -131,6 +132,7 @@ class WorkerSandbox:
         self.touched_files: set[str] = set()
         self._readonly_seed_files: set[str] = set()
         self._materialized_dirs: set[str] = {""}
+        self._had_subprocesses: bool = False
         self._init_overlay()
 
     def _overlay_entry(self, src: Path, dst: Path) -> None:
@@ -379,8 +381,18 @@ class WorkerSandbox:
         return out
 
     def cleanup(self) -> None:
+        root_str = str(self.root)
+        if self._had_subprocesses:
+            try:
+                cleanup_sandbox_processes(root_str)
+            except Exception:
+                pass
         try:
             shutil.rmtree(self.root, ignore_errors=True)
+        except Exception:
+            pass
+        try:
+            record_retired_sandbox(root_str)
         except Exception:
             pass
 
@@ -920,17 +932,122 @@ class _WS:
         return {"path": rel or str(dst), "replacements": count, "lines": len(updated.splitlines())}
 
     def sh(self, cmd: str, timeout: int = 60) -> dict:
-        proc = _subprocess.run(
+        import signal as _signal
+        import threading as _threading
+        import time as _time
+
+        eff_timeout = max(1, min(240, int(timeout or 60)))
+        proc = _subprocess.Popen(
             cmd,
             cwd=str(_SBX_ROOT),
             shell=True,
+            stdin=_subprocess.DEVNULL,
             stdout=_subprocess.PIPE,
             stderr=_subprocess.PIPE,
             text=True,
-            timeout=max(5, min(240, int(timeout or 60))),
+            errors="replace",
         )
-        combined = (proc.stdout or "") + (("\n" if proc.stdout and proc.stderr and not proc.stdout.endswith("\n") else "") + (proc.stderr or ""))
-        return {"returncode": proc.returncode, "output": combined.strip()}
+        out_chunks: list[str] = []
+        err_chunks: list[str] = []
+
+        def _drain(pipe, dst):
+            try:
+                total = 0
+                while True:
+                    c = pipe.read(65536)
+                    if not c:
+                        break
+                    if total < 262144:
+                        dst.append(c[: 262144 - total])
+                        total += len(c)
+            except Exception:
+                pass
+            finally:
+                try:
+                    pipe.close()
+                except Exception:
+                    pass
+
+        def _kill_descendants(root_pid: int, grace: float = 0.2):
+            if _os.name == "nt":
+                try:
+                    _subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(root_pid)],
+                        stdout=_subprocess.DEVNULL,
+                        stderr=_subprocess.DEVNULL,
+                        timeout=5,
+                    )
+                except Exception:
+                    pass
+                return
+            try:
+                ps_out = _subprocess.check_output(
+                    ["ps", "-eo", "pid=,ppid="], text=True, stderr=_subprocess.DEVNULL, timeout=3
+                )
+            except Exception:
+                ps_out = ""
+            children: dict[int, list[int]] = {}
+            for ln in ps_out.splitlines():
+                parts = ln.split()
+                if len(parts) == 2:
+                    try:
+                        p_id, pp_id = int(parts[0]), int(parts[1])
+                        children.setdefault(pp_id, []).append(p_id)
+                    except ValueError:
+                        pass
+            targets: set[int] = set()
+            stack = [root_pid]
+            while stack:
+                cur = stack.pop()
+                if cur in targets or cur <= 1 or cur == _os.getpid():
+                    continue
+                targets.add(cur)
+                stack.extend(children.get(cur, ()))
+            if grace > 0:
+                for p_id in targets:
+                    try:
+                        _os.kill(p_id, _signal.SIGTERM)
+                    except OSError:
+                        pass
+                _time.sleep(grace)
+            for p_id in targets:
+                try:
+                    _os.kill(p_id, _signal.SIGKILL)
+                except OSError:
+                    pass
+
+        t_o = _threading.Thread(target=_drain, args=(proc.stdout, out_chunks), daemon=True)
+        t_e = _threading.Thread(target=_drain, args=(proc.stderr, err_chunks), daemon=True)
+        t_o.start()
+        t_e.start()
+        timed_out = False
+        try:
+            proc.wait(timeout=eff_timeout)
+        except _subprocess.TimeoutExpired:
+            timed_out = True
+            _kill_descendants(proc.pid, grace=0.2)
+        finally:
+            _kill_descendants(proc.pid, grace=0.0)
+            try:
+                proc.wait(timeout=2)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            t_o.join(timeout=1.5)
+            t_e.join(timeout=1.5)
+        out_s = "".join(out_chunks)
+        err_s = "".join(err_chunks)
+        combined = out_s + (("\n" if out_s and err_s and not out_s.endswith("\n") else "") + err_s)
+        if timed_out:
+            prefix = f"COMMAND TIMED OUT after {eff_timeout}s"
+            combined = f"{prefix}\n{combined}" if combined.strip() else prefix
+        return {
+            "returncode": -1 if timed_out else (proc.returncode if proc.returncode is not None else -1),
+            "timed_out": timed_out,
+            "output": combined.strip(),
+        }
 
 
 ws = _WS()
@@ -1127,52 +1244,34 @@ def _sbx_run_command(
     timeout_s = max(5, min(240, int(args.get("timeout_s") or 60)))
     env = dict(os.environ)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
-    t0 = time.monotonic()
-    proc = subprocess.Popen(
+    sbx._had_subprocesses = True
+    res = run_guarded_command(
         cmd,
         cwd=str(sbx.root),
         shell=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
         env=env,
+        timeout_s=timeout_s,
+        cancel_event=cancel_event,
+        sandbox_root=str(sbx.root),
     )
-    timed_out = False
-    cancelled = False
-    while proc.poll() is None:
-        if cancel_event is not None and cancel_event.is_set():
-            cancelled = True
-            try:
-                proc.terminate()
-            except Exception:
-                pass
-            break
-        if time.monotonic() - t0 > timeout_s:
-            timed_out = True
-            try:
-                proc.terminate()
-            except Exception:
-                pass
-            break
-        time.sleep(0.1)
-    try:
-        out, err = proc.communicate(timeout=2)
-    except subprocess.TimeoutExpired:
-        try:
-            proc.kill()
-        except Exception:
-            pass
-        out, err = proc.communicate(timeout=2)
-
+    out = res["stdout"]
+    err = res["stderr"]
     combined = (out or "") + (("\n" if out and err and not out.endswith("\n") else "") + (err or ""))
+    if res["oom_killed"]:
+        oom_msg = (
+            f"COMMAND KILLED: memory footprint {res['peak_mem_mb']:.0f} MB "
+            f"exceeded limit {res['memory_limit_mb']} MB"
+        )
+        combined = f"{oom_msg}\n{combined}" if combined.strip() else oom_msg
     if len(combined) > 8000:
         combined = combined[:3000] + "\n...[truncated]...\n" + combined[-4500:]
     return {
         "command": cmd,
-        "returncode": proc.returncode if proc.returncode is not None else -1,
-        "timed_out": timed_out,
-        "cancelled": cancelled,
-        "elapsed_s": round(time.monotonic() - t0, 2),
+        "returncode": res["returncode"],
+        "timed_out": res["timed_out"],
+        "cancelled": res["cancelled"],
+        "oom_killed": res["oom_killed"],
+        "elapsed_s": round(res["elapsed_s"], 2),
         "output": combined.strip(),
     }
 
@@ -1206,44 +1305,18 @@ def _sbx_run_python(
     if readonly:
         env["GVS5H_PY_READONLY"] = "1"
 
-    t0 = time.monotonic()
-    timed_out = False
-    cancelled = False
+    sbx._had_subprocesses = True
     touched: list[str] = []
     try:
-        proc = subprocess.Popen(
+        res = run_guarded_command(
             [sys.executable, str(runner_file)],
             cwd=str(sbx.root),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
+            shell=False,
             env=env,
+            timeout_s=timeout_s,
+            cancel_event=cancel_event,
+            sandbox_root=str(sbx.root),
         )
-        while proc.poll() is None:
-            if cancel_event is not None and cancel_event.is_set():
-                cancelled = True
-                try:
-                    proc.terminate()
-                except Exception:
-                    pass
-                break
-            if time.monotonic() - t0 > timeout_s:
-                timed_out = True
-                try:
-                    proc.terminate()
-                except Exception:
-                    pass
-                break
-            time.sleep(0.1)
-        try:
-            out, err = proc.communicate(timeout=2)
-        except subprocess.TimeoutExpired:
-            try:
-                proc.kill()
-            except Exception:
-                pass
-            out, err = proc.communicate(timeout=2)
-
         if state_file.exists():
             try:
                 st = json.loads(state_file.read_text(encoding="utf-8"))
@@ -1255,14 +1328,23 @@ def _sbx_run_python(
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
+    out = res["stdout"]
+    err = res["stderr"]
     combined = (out or "") + (("\n" if out and err and not out.endswith("\n") else "") + (err or ""))
+    if res["oom_killed"]:
+        oom_msg = (
+            f"PYTHON KILLED: memory footprint {res['peak_mem_mb']:.0f} MB "
+            f"exceeded limit {res['memory_limit_mb']} MB"
+        )
+        combined = f"{oom_msg}\n{combined}" if combined.strip() else oom_msg
     if len(combined) > 5500:
         combined = combined[:2200] + "\n...[truncated]...\n" + combined[-3200:]
     return {
-        "returncode": proc.returncode if proc.returncode is not None else -1,
-        "timed_out": timed_out,
-        "cancelled": cancelled,
-        "elapsed_s": round(time.monotonic() - t0, 2),
+        "returncode": res["returncode"],
+        "timed_out": res["timed_out"],
+        "cancelled": res["cancelled"],
+        "oom_killed": res["oom_killed"],
+        "elapsed_s": round(res["elapsed_s"], 2),
         "touched": touched,
         "output": combined.strip(),
     }

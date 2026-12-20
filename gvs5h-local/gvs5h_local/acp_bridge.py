@@ -38,6 +38,7 @@ from .gateway import (
     parse_cluster_availability,
 )
 from .presets import list_presets, load_config
+from .proc_guard import kill_process_tree
 from .router import (
     classify_work_ps5,
     is_3080_model,
@@ -844,15 +845,21 @@ def _tool_run_command(s: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     t0 = time.monotonic()
 
-    proc = subprocess.Popen(
-        cmd,
-        cwd=s["cwd"],
-        shell=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        env=env,
-    )
+    popen_kwargs: dict[str, Any] = {
+        "cwd": s["cwd"],
+        "shell": True,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "errors": "replace",
+        "env": env,
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+    else:
+        popen_kwargs["start_new_session"] = True
+    proc = subprocess.Popen(cmd, **popen_kwargs)
     s["active_proc"] = proc
     cancel_ev: threading.Event = s["cancel_event"]
     stdout_buf: list[str] = []
@@ -875,19 +882,21 @@ def _tool_run_command(s: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]
         while proc.poll() is None:
             if cancel_ev.is_set():
                 cancelled = True
-                proc.terminate()
                 break
             if time.monotonic() - t0 > timeout_s:
                 timed_out = True
-                proc.terminate()
                 break
             time.sleep(0.1)
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=5)
     finally:
+        kill_process_tree(proc, pgid=proc.pid, grace_s=0.4 if (cancelled or timed_out) else 0.0)
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            kill_process_tree(proc, pgid=proc.pid, grace_s=0.0)
+            try:
+                proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                pass
         s["active_proc"] = None
         t_out.join(timeout=2)
         t_err.join(timeout=2)
@@ -2225,7 +2234,7 @@ def handle_message(msg: dict[str, Any]) -> None:
                 proc = s.get("active_proc")
                 if proc is not None:
                     try:
-                        proc.terminate()
+                        kill_process_tree(proc, pgid=proc.pid, grace_s=0.1)
                     except Exception:
                         pass
             if mid is not None:
