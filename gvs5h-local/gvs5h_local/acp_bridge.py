@@ -13,6 +13,7 @@ GVS5H solving run locally across the local 4-machine cluster:
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import json
 import os
 import queue
@@ -42,6 +43,7 @@ from .presets import list_presets, load_config
 from .proc_guard import kill_process_tree
 from .router import (
     classify_work_ps5,
+    evaluate_turn_progress_ps5,
     is_3080_model,
     is_4090_model,
     is_m5_model,
@@ -936,7 +938,7 @@ def _tool_cluster_status(s: dict[str, Any]) -> dict[str, Any]:
 
     machines = {
         "rtx_4090_basalt": {
-            "models": [m for m in models if any(m.startswith(p) for p in ("qwen4-35b", "qwen3.8-", "qwen4-cleanup"))],
+            "models": [m for m in models if any(m.startswith(p) for p in ("mistral5-", "qwen4-35b", "qwen4-cleanup"))],
             "tier_4090": (gw.get("health") or {}).get("tier_4090") if isinstance(gw.get("health"), dict) else None,
             **cluster["rtx4090"],
         },
@@ -1385,9 +1387,7 @@ def _tool_swarm_explore(sid: str, s: dict[str, Any], tcid: str, args: dict[str, 
                         out = _tool_run_command(sub_s, targs)
                     else:
                         out = {"error": f"Tool '{tname}' not available in swarm_explore"}
-                    out_str = json.dumps(out, ensure_ascii=False)
-                    if len(out_str) > 8000:
-                        out_str = out_str[:7800] + '..."truncated":true}'
+                    out_str = format_tool_result_compact(tname, out, max_chars=8000)
                     sub_msgs.append({"role": "tool", "tool_call_id": call_id, "name": tname, "content": out_str})
             else:
                 # One final tool-less summary if sub-agent used all max_rounds
@@ -1840,6 +1840,153 @@ def _trim_history_for_model(model: str, sys_msg: dict[str, Any], messages: list[
     return trimmed
 
 
+def _truncate_compact(text: str, max_chars: int) -> str:
+    if len(text) <= max_chars:
+        return text
+    head = max(200, int(max_chars * 0.6))
+    tail = max(120, max_chars - head - 32)
+    omitted = len(text) - head - tail
+    return f"{text[:head]}\n...[+{omitted}c omitted]...\n{text[-tail:]}"
+
+
+def format_tool_result_compact(tool_name: str, result_obj: Any, *, max_chars: int = 12000) -> str:
+    """Serialize tool output in the minimum-token wire format for LLM context (no JSON escaping overhead).
+
+    Uses a 1-line compact k=v header plus raw unescaped newline-delimited body for text/list tools,
+    and minified JSON with empty/false defaults stripped for generic dicts.
+    """
+    if not isinstance(result_obj, dict):
+        return _truncate_compact(str(result_obj), max_chars)
+
+    err = result_obj.get("error")
+    if err:
+        return _truncate_compact(f"ERR:{err}", max_chars)
+
+    if tool_name == "cluster_status":
+        sess = result_obj.get("active_session") or {}
+        mach = result_obj.get("machines") or {}
+        r4090 = mach.get("rtx_4090_basalt") or {}
+        m5 = mach.get("apple_m5_pro_splash") or {}
+        r3080 = mach.get("rtx_3080_strata") or {}
+        ps5 = mach.get("ps5_ps5lm") or {}
+        p_names = sorted((result_obj.get("presets") or {}).keys())
+        m4090 = r4090.get("active_model") or r4090.get("tier_4090") or "-"
+        s4090 = "avail" if r4090.get("available") else str(r4090.get("state") or "off")
+        sm5 = f"avail:{m5.get('free_pct')}%" if m5.get("available") else str(m5.get("state") or "low_ram")
+        s3080 = f"avail:{r3080.get('active_model') or '3080'}" if r3080.get("available") else str(r3080.get("state") or "off")
+        sps5 = "avail" if ps5.get("available") else str(ps5.get("state") or "off")
+        line1 = (
+            f"gw={1 if result_obj.get('gateway_healthy') else 0} "
+            f"mode={sess.get('preset', '-')} orch={sess.get('orchestrator_model', '-')} "
+            f"eff={sess.get('reasoning_effort', '-')}"
+        )
+        if sess.get("sticky_4090_tier"):
+            line1 += f" tier={sess['sticky_4090_tier']}"
+        line2 = f"4090={s4090}:{m4090} m5={sm5} 3080={s3080} ps5={sps5}"
+        mode = str(sess.get("preset") or "")
+        if mode in ("auto", "daily"):
+            line3 = ""
+        else:
+            core = [p for p in ("auto", "daily", "nano-solo", "gvs5h-nano-swarm32k", "gvs5h-nano-audit", "home-race") if p in p_names or p in ("auto", "daily")]
+            line3 = f"presets={','.join(core)} (+{max(0, len(p_names) - len(core))})" if p_names else ""
+        return _truncate_compact("\n".join(x for x in (line1, line2, line3) if x), max_chars)
+
+    if tool_name in ("run_command", "run_python"):
+        hdr = [f"rc={result_obj.get('returncode', 0)}"]
+        if result_obj.get("elapsed_s") is not None:
+            hdr.append(f"t={result_obj['elapsed_s']}s")
+        if result_obj.get("timed_out"):
+            hdr.append("timeout=1")
+        if result_obj.get("cancelled"):
+            hdr.append("cancel=1")
+        touched = result_obj.get("touched_files") or result_obj.get("touched")
+        if touched:
+            hdr.append("touched=" + ",".join(str(x) for x in touched[:12]))
+        out = str(result_obj.get("output") or result_obj.get("stdout") or "").strip()
+        if not out and result_obj.get("stderr"):
+            out = str(result_obj["stderr"]).strip()
+        body = " ".join(hdr) + (f"\n{out}" if out else "")
+        return _truncate_compact(body, max_chars)
+
+    if tool_name == "read_file":
+        hdr = f"{result_obj.get('path', '')} {result_obj.get('start_line', 1)}-{result_obj.get('end_line', 0)}/{result_obj.get('total_lines', 0)}"
+        content = str(result_obj.get("content") or "")
+        return _truncate_compact(f"{hdr}\n{content}" if content else hdr, max_chars)
+
+    if tool_name == "list_files":
+        files = result_obj.get("files") or []
+        hdr = f"n={len(files)}" + (" trunc=1" if result_obj.get("truncated") else "")
+        return _truncate_compact(hdr + ("\n" + "\n".join(str(f) for f in files) if files else ""), max_chars)
+
+    if tool_name == "search_text":
+        matches = result_obj.get("matches") or []
+        hdr = f"n={len(matches)}" + (" trunc=1" if result_obj.get("truncated") else "")
+        return _truncate_compact(hdr + ("\n" + "\n".join(str(m) for m in matches) if matches else ""), max_chars)
+
+    if tool_name == "swarm_explore":
+        hdr = f"ok={result_obj.get('succeeded', 0)}/{result_obj.get('total', 0)} t={result_obj.get('elapsed_s', 0)}s"
+        chunks = [hdr]
+        for r in result_obj.get("results") or []:
+            if not isinstance(r, dict):
+                continue
+            status = "ok" if r.get("ok") else f"err:{r.get('error', 'fail')}"
+            chunks.append(f"@{r.get('id', '?')} {r.get('model', '?')} {status} tc={r.get('tool_calls', 0)} {r.get('elapsed_s', 0)}s")
+            ans = str(r.get("answer") or "").strip()
+            if ans:
+                chunks.append(ans)
+        return _truncate_compact("\n".join(chunks), max_chars)
+
+    if tool_name == "triage_task":
+        parts = [f"tier={result_obj.get('tier', '-')}"]
+        if result_obj.get("elapsed_s") is not None:
+            parts.append(f"t={result_obj['elapsed_s']}s")
+        if result_obj.get("reason"):
+            parts.append(f"reason={result_obj['reason']}")
+        return _truncate_compact(" ".join(parts), max_chars)
+
+    if tool_name == "gvs5h_solve":
+        ver = result_obj.get("verify") or {}
+        hdr = [
+            f"pass={1 if result_obj.get('passed') else 0}",
+            f"preset={result_obj.get('preset', '-')}",
+            f"m={result_obj.get('primary_model', '-')}",
+            f"t={result_obj.get('elapsed_s', 0)}s",
+            f"calls={result_obj.get('calls', 0)}",
+        ]
+        if ver.get("ran"):
+            hdr.append(f"rc={ver.get('returncode', 0)}")
+        files = result_obj.get("files_written") or []
+        if files:
+            hdr.append("files=" + ",".join(str(x) for x in files[:10]))
+        chunks = [" ".join(hdr)]
+        if ver.get("output"):
+            chunks.append("[verify]\n" + str(ver["output"]).strip())
+        if result_obj.get("notes_tail"):
+            chunks.append("[notes]\n" + str(result_obj["notes_tail"]).strip())
+        if result_obj.get("final_text"):
+            chunks.append("[out]\n" + str(result_obj["final_text"]).strip())
+        return _truncate_compact("\n".join(chunks), max_chars)
+
+    if tool_name == "gvs5h_batch":
+        items = result_obj.get("results") or []
+        passed_n = sum(1 for r in items if isinstance(r, dict) and r.get("passed"))
+        chunks = [f"pass={passed_n}/{len(items)} t={result_obj.get('elapsed_s', 0)}s"]
+        for r in items:
+            if not isinstance(r, dict):
+                continue
+            fl = ",".join(str(x) for x in (r.get("files_written") or [])[:5])
+            row = f"{r.get('task_id', '?')} {'ok' if r.get('passed') else 'fail'} m={r.get('primary_model', '-')} {r.get('elapsed_s', 0)}s rc={r.get('verify_rc', '-')}"
+            if fl:
+                row += f" files={fl}"
+            chunks.append(row)
+            if not r.get("passed") and r.get("verify_tail"):
+                chunks.append(str(r["verify_tail"]).strip())
+        return _truncate_compact("\n".join(chunks), max_chars)
+
+    slim = {k: v for k, v in result_obj.items() if v not in (None, "", False, [], {})}
+    return _truncate_compact(json.dumps(slim, ensure_ascii=False, separators=(",", ":")), max_chars)
+
+
 def _tool_title(name: str, args: dict[str, Any]) -> str:
     if name == "read_file":
         return f"read_file: {args.get('path', '')}"[:140]
@@ -2025,9 +2172,23 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
         sys_msg = {"role": "system", "content": _system_prompt(s, orch_model=model)}
         acp_session_hdr = f"acp-{_safe_sid(sid)}"
 
+        # Live stagnation tracker + PS5 jev-decision progress watchdog (no hardcoded round ceiling)
+        seen_call_sigs: set[str] = set()
+        seen_out_sigs: set[str] = set()
+        tool_counts: dict[str, int] = {}
+        recent_rounds: list[str] = []
+        duplicate_hits = 0
+        stall_streak = 0
+        fail_streak = 0
+        nudges_sent = 0
+        last_wd_round = 0
+        wrap_reason = ""
+        clean_goal = _T3_INSTR_RE.sub("", user_text or "").strip()
+
         round_idx = 0
         while True:
             if MAX_TOOL_ROUNDS > 0 and round_idx >= MAX_TOOL_ROUNDS:
+                wrap_reason = f"reached the {MAX_TOOL_ROUNDS}-round tool limit for this turn"
                 break
             round_idx += 1
             if cancel_ev.is_set():
@@ -2105,6 +2266,12 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
                 return {"stopReason": "end_turn"}
 
             # Execute requested tool calls sequentially, emitting ACP tool_call / tool_call_update
+            round_tags: list[str] = []
+            round_novel = False
+            round_any_ok = False
+            round_dup_hit = False
+            round_explored = False
+            round_meta = False
             for tc_idx, tc in enumerate(tool_calls):
                 fn = tc.get("function") or {}
                 tname = str(fn.get("name") or "unknown")
@@ -2121,7 +2288,7 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
                                 "role": "tool",
                                 "tool_call_id": rem_id,
                                 "name": rem_name,
-                                "content": json.dumps({"cancelled": True, "reason": "interrupted by user steering"}),
+                                "content": "ERR:cancelled by user steering",
                             }
                         )
                     _persist_session(s)
@@ -2143,9 +2310,7 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
                 if cancel_ev.is_set():
                     result_obj = dict(result_obj, cancelled=True)
                     ok = False
-                result_str = json.dumps(result_obj, ensure_ascii=False)
-                if len(result_str) > 12000:
-                    result_str = result_str[:11800] + '..."truncated":true}'
+                result_str = format_tool_result_compact(tname, result_obj, max_chars=12000)
 
                 _notify(
                     sid,
@@ -2171,6 +2336,29 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
                         "content": result_str,
                     }
                 )
+
+                # Update live stagnation / duplicate telemetry
+                tool_counts[tname] = tool_counts.get(tname, 0) + 1
+                if ok:
+                    round_any_ok = True
+                if tname == "swarm_explore":
+                    round_explored = True
+                elif tname in ("cluster_status", "triage_task"):
+                    round_meta = True
+                call_sig = hashlib.sha1(
+                    f"{tname}:{json.dumps(targs, sort_keys=True, ensure_ascii=False)}".encode("utf-8", errors="ignore")
+                ).hexdigest()
+                out_sig = hashlib.sha1(f"{tname}:{result_str}".encode("utf-8", errors="ignore")).hexdigest()
+                is_dup = (call_sig in seen_call_sigs) or (out_sig in seen_out_sigs)
+                if is_dup:
+                    duplicate_hits += 1
+                    round_dup_hit = True
+                else:
+                    round_novel = True
+                seen_call_sigs.add(call_sig)
+                seen_out_sigs.add(out_sig)
+                round_tags.append(f"{tname}({'ok' if ok else 'err'},{len(result_str)}c{'*dup' if is_dup else ''})")
+
                 if cancel_ev.is_set():
                     for rem_tc in tool_calls[tc_idx + 1:]:
                         rem_fn = rem_tc.get("function") or {}
@@ -2181,18 +2369,89 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
                                 "role": "tool",
                                 "tool_call_id": rem_id,
                                 "name": rem_name,
-                                "content": json.dumps({"cancelled": True, "reason": "interrupted by user steering"}),
+                                "content": "ERR:cancelled by user steering",
                             }
                         )
                     _persist_session(s)
                     return {"stopReason": "cancelled"}
+
+            recent_rounds.append(f"r{round_idx}:{','.join(round_tags)}")
+            if len(recent_rounds) > 20:
+                recent_rounds = recent_rounds[-20:]
+            if round_novel:
+                stall_streak = 0
+            else:
+                stall_streak += 1
+            if round_any_ok:
+                fail_streak = 0
+            else:
+                fail_streak += 1
+
+            # 2a/2b: Consult PS5 jev-decision watchdog on stagnation signals or periodically (no hardcoded ceiling)
+            solve_calls = tool_counts.get("gvs5h_solve", 0) + tool_counts.get("gvs5h_batch", 0)
+            explore_calls = tool_counts.get("swarm_explore", 0)
+            meta_calls = tool_counts.get("cluster_status", 0) + tool_counts.get("triage_task", 0)
+            anomaly_trigger = (
+                (round_dup_hit and (duplicate_hits >= 2 or stall_streak >= 1))
+                or (round_explored and explore_calls >= 3 and solve_calls == 0)
+                or (round_meta and meta_calls >= 2 and solve_calls == 0)
+                or fail_streak >= 3
+            )
+            periodic_trigger = round_idx >= 8 and (round_idx - last_wd_round) >= 6
+            if anomaly_trigger or periodic_trigger:
+                last_wd_round = round_idx
+                turn_cluster = (s.get("_turn_route") or {}).get("cluster") or {}
+                ps5_avail = bool((turn_cluster.get("ps5") or {}).get("available", True))
+                wd = evaluate_turn_progress_ps5(
+                    clean_goal,
+                    round_idx=round_idx,
+                    tool_counts=tool_counts,
+                    recent_rounds=recent_rounds,
+                    duplicate_hits=duplicate_hits,
+                    stall_streak=stall_streak,
+                    fail_streak=fail_streak,
+                    nudges_sent=nudges_sent,
+                    decision_fn=gateway_decision if ps5_avail else (lambda *a, **kw: {}),
+                )
+                wd_action = wd["action"]
+                wd_reason = wd["reason"]
+                if wd_action == "nudge_synthesize" and nudges_sent >= 2:
+                    wd_action = "force_wrap"
+                if wd_action in ("nudge_synthesize", "force_wrap"):
+                    el = f" {wd['elapsed_s']}s" if wd.get("elapsed_s") is not None else ""
+                    _notify(
+                        sid,
+                        {
+                            "sessionUpdate": "agent_thought_chunk",
+                            "content": {
+                                "type": "text",
+                                "text": f"[ps5-watchdog:{wd['source']}] r{round_idx} -> {wd_action} ({wd_reason}){el}\n",
+                            },
+                        },
+                    )
+                if wd_action == "nudge_synthesize":
+                    nudges_sent += 1
+                    nudge_line = (
+                        f"\n[watchdog:nudge reason={wd_reason}] Stop repeating tools or re-exploring. "
+                        "Either call gvs5h_solve with concrete output_files+verify_cmd, or synthesize "
+                        "your verified findings and answer the user now."
+                    )
+                    if s["messages"] and s["messages"][-1].get("role") == "tool":
+                        s["messages"][-1]["content"] = str(s["messages"][-1].get("content") or "") + nudge_line
+                elif wd_action == "force_wrap":
+                    wrap_reason = f"the PS5 progress watchdog paused tool execution after {round_idx} rounds ({wd_reason})"
+                    _persist_session(s)
+                    break
+
             _persist_session(s)
 
-        # Safety cap reached: run one final tool-less summary turn instead of stopping abruptly
+        # Safety cap or PS5 watchdog wrap-up: run one final tool-less summary turn instead of stopping abruptly
+        if not wrap_reason:
+            wrap_reason = f"reached the {MAX_TOOL_ROUNDS}-round tool limit for this turn"
         wrap_prompt = {
             "role": "user",
             "content": (
-                f"You reached the {MAX_TOOL_ROUNDS}-round tool limit for this turn. "
+                f"You stopped tool execution because {wrap_reason}. "
                 "Do not call any more tools. Give a concise summary of everything found/done so far, "
                 "what remains, and the concrete next step if the user wants you to continue."
             ),
@@ -2234,7 +2493,7 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
                 sid,
                 {
                     "sessionUpdate": "agent_message_chunk",
-                    "content": {"type": "text", "text": f"\n\n[Reached {MAX_TOOL_ROUNDS}-round tool limit for this turn. Reply to continue.]"},
+                    "content": {"type": "text", "text": f"\n\n[Paused tool execution ({wrap_reason}). Reply to continue.]"},
                 },
             )
         _persist_session(s)

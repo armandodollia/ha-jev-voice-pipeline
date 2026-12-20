@@ -447,6 +447,8 @@ class TestAcpBridgeLogic(unittest.TestCase):
         with tempfile.TemporaryDirectory() as state_dir, tempfile.TemporaryDirectory() as workdir:
             # 1) Unlimited default runs past the old 24-round cap until model stops naturally
             sent_messages: list[dict] = []
+            for idx in range(1, 31):
+                (Path(workdir) / f"step_{idx}.txt").write_text(f"unique step {idx}\n", encoding="utf-8")
             call_count = {"n": 0}
 
             def fake_long_stream(model, messages, **kwargs):
@@ -456,7 +458,11 @@ class TestAcpBridgeLogic(unittest.TestCase):
                         "content": "",
                         "reasoning": "",
                         "tool_calls": [
-                            {"id": f"tc_{call_count['n']}", "type": "function", "function": {"name": "list_files", "arguments": "{}"}}
+                            {
+                                "id": f"tc_{call_count['n']}",
+                                "type": "function",
+                                "function": {"name": "read_file", "arguments": json.dumps({"path": f"step_{call_count['n']}.txt"})},
+                            }
                         ],
                         "finish_reason": "tool_calls",
                         "cancelled": False,
@@ -476,6 +482,7 @@ class TestAcpBridgeLogic(unittest.TestCase):
 
             with mock.patch.dict(os.environ, {"GVS5H_ACP_STATE_DIR": state_dir}), \
                  mock.patch.object(acp_bridge, "_send", side_effect=sent_messages.append), \
+                 mock.patch.object(acp_bridge, "evaluate_turn_progress_ps5", return_value={"action": "continue", "reason": "making_progress", "elapsed_s": 0.1, "source": "ps5"}), \
                  mock.patch.object(acp_bridge, "gateway_chat_stream", side_effect=fake_long_stream):
                 acp_bridge._SESSIONS.clear()
                 acp_bridge.handle_message({"id": 1, "method": "session/new", "params": {"cwd": workdir}})
@@ -888,6 +895,95 @@ class TestAcpBridgeLogic(unittest.TestCase):
             self.assertEqual(by_sz["compact_32k"][0], "qwen4-3080-swarm")
             self.assertEqual(by_sz["mid_64k"], ["qwen4-3080", "qwen4-3080"])
             self.assertEqual(by_sz["large_256k"], ["qwen4-3080-256k"])
+
+    def test_compact_tool_wire_format_slashes_cluster_status_and_avoids_json_escaping(self) -> None:
+        raw_cluster = {
+            "active_session": {
+                "session_id": "gvs5h-123",
+                "cwd": "/work",
+                "preset": "auto",
+                "sticky_4090_tier": "apex",
+                "orchestrator_model": "mistral5-nano",
+                "reasoning_effort": "high",
+            },
+            "gateway_healthy": True,
+            "gateway_base": "https://example.ts.net/v1",
+            "machines": {
+                "rtx_4090_basalt": {"models": ["mistral5-nano"], "available": True, "active_model": "mistral5-nano"},
+                "apple_m5_pro_splash": {"models": ["qwen4-m5-pro"], "available": True, "free_pct": 52},
+                "rtx_3080_strata": {"models": ["qwen4-3080"], "available": True, "active_model": "qwen4-3080"},
+                "ps5_ps5lm": {"models": ["jev-decision"], "available": True},
+            },
+            "presets": {f"preset-{i}": {"desc": "Long verbose description " * 6, "engine": "home", "max_parallel": 4} for i in range(20)},
+        }
+        compact_cluster = acp_bridge.format_tool_result_compact("cluster_status", raw_cluster)
+        self.assertLess(len(compact_cluster), 180)
+        self.assertIn("4090=avail:mistral5-nano", compact_cluster)
+        self.assertIn("m5=avail:52%", compact_cluster)
+        self.assertNotIn("Long verbose description", compact_cluster)
+
+        raw_read = {"path": "a.py", "total_lines": 2, "start_line": 1, "end_line": 2, "content": '1: x = "hi"\n2: y = 2'}
+        compact_read = acp_bridge.format_tool_result_compact("read_file", raw_read)
+        self.assertTrue(compact_read.startswith("a.py 1-2/2\n"))
+        self.assertIn('1: x = "hi"\n2: y = 2', compact_read)
+        self.assertNotIn('\\"', compact_read)
+
+        raw_err = {"error": "boom"}
+        self.assertEqual(acp_bridge.format_tool_result_compact("run_command", raw_err), "ERR:boom")
+
+    def test_ps5_watchdog_nudges_then_wraps_spinning_loop_without_hard_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as state_dir, tempfile.TemporaryDirectory() as workdir:
+            (Path(workdir) / "note.txt").write_text("hello world\n", encoding="utf-8")
+            wd_calls: list[dict] = []
+            seen_tool_contents: list[str] = []
+            stream_calls = {"n": 0}
+
+            def fake_wd(goal_text, **kwargs):
+                wd_calls.append(dict(kwargs))
+                if kwargs.get("nudges_sent", 0) == 0:
+                    return {"action": "nudge_synthesize", "reason": "repeating_tools", "elapsed_s": 0.12, "source": "ps5"}
+                return {"action": "force_wrap", "reason": "repeating_tools", "elapsed_s": 0.11, "source": "ps5"}
+
+            def fake_stream(model, messages, **kwargs):
+                stream_calls["n"] += 1
+                if kwargs.get("tools") is None:
+                    # Wrap-up summary call
+                    self.assertIn("PS5 progress watchdog", messages[-1]["content"])
+                    return {"content": "Wrapped up findings cleanly.", "reasoning": "", "tool_calls": [], "finish_reason": "stop", "cancelled": False, "usage": {}}
+                for m in messages:
+                    if m.get("role") == "tool":
+                        seen_tool_contents.append(str(m.get("content") or ""))
+                # Intentionally repeat the exact same read_file call every round
+                return {
+                    "content": "",
+                    "reasoning": "",
+                    "tool_calls": [
+                        {
+                            "id": f"tc_dup_{stream_calls['n']}",
+                            "type": "function",
+                            "function": {"name": "read_file", "arguments": '{"path":"note.txt"}'},
+                        }
+                    ],
+                    "finish_reason": "tool_calls",
+                    "cancelled": False,
+                    "usage": {},
+                }
+
+            fake_route = ("mistral5-nano", {"solve_preset": "nano-solo", "batch_preset": "gvs5h-nano-swarm32k", "work_type": "research", "tooling_domain": "none", "excluded": [], "cluster": {"ps5": {"available": True}}}, "")
+            with mock.patch.dict(os.environ, {"GVS5H_ACP_STATE_DIR": state_dir}), \
+                 mock.patch.object(acp_bridge, "MAX_TOOL_ROUNDS", 0), \
+                 mock.patch.object(acp_bridge, "_triage_prompt_route", return_value=fake_route), \
+                 mock.patch.object(acp_bridge, "evaluate_turn_progress_ps5", side_effect=fake_wd), \
+                 mock.patch.object(acp_bridge, "gateway_chat_stream", side_effect=fake_stream), \
+                 mock.patch.object(acp_bridge, "_notify"):
+                s = acp_bridge._load_or_create_session("wd-spin", cwd=workdir)
+                s["preset"] = "auto"
+                res = acp_bridge._handle_prompt("wd-spin", {"prompt": [{"type": "text", "text": "Check note.txt"}]})
+
+            self.assertEqual(res["stopReason"], "end_turn")
+            self.assertEqual(len(wd_calls), 2)
+            self.assertTrue(any("[watchdog:nudge reason=repeating_tools]" in c for c in seen_tool_contents))
+            self.assertEqual(s["messages"][-1]["content"], "Wrapped up findings cleanly.")
 
 
 class TestPs5lmWatchTool(unittest.TestCase):

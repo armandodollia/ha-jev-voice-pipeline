@@ -14,6 +14,8 @@ from .tooling import TOOLING_DOMAINS
 WORK_TYPES = ("quick_chat", "research", "single_code", "hard_reasoning", "bulk_batch")
 TOOL_MODES = ("none", "python", "standard")
 BOARD_MODES = ("off", "peer_board", "file_shelf_only")
+WATCHDOG_ACTIONS = ("continue", "nudge_synthesize", "force_wrap")
+WATCHDOG_REASONS = ("making_progress", "repeating_tools", "over_exploring", "stuck_errors", "ready_to_answer")
 
 _TIER_RANK = {"home": 1, "swarm": 2, "apex": 3}
 
@@ -204,7 +206,7 @@ def _extract_decision_fields(out: Any) -> dict[str, Any]:
     """Extract fields from either direct dict or PS5LM /v1/decision decisions[0].fields format."""
     if not isinstance(out, dict):
         return {}
-    if isinstance(out.get("work_type"), str):
+    if isinstance(out.get("work_type"), str) or isinstance(out.get("action"), str):
         return dict(out)
     for key in ("decisions", "results", "rows", "outputs"):
         arr = out.get(key)
@@ -220,12 +222,114 @@ def _extract_decision_fields(out: Any) -> dict[str, Any]:
                 if isinstance(nested, dict):
                     for nk, nv in nested.items():
                         extracted.setdefault(nk, nv)
-            for k in ("work_type", "needs_apex", "needs_125b", "needs_manager", "tooling_domain", "tool_mode", "board_mode"):
+            for k in (
+                "work_type",
+                "needs_apex",
+                "needs_125b",
+                "needs_manager",
+                "tooling_domain",
+                "tool_mode",
+                "board_mode",
+                "action",
+                "reason",
+            ):
                 if k in first and k not in extracted:
                     extracted[k] = first[k]
             if extracted:
                 return extracted
     return {}
+
+
+def evaluate_turn_progress_ps5(
+    goal_text: str,
+    *,
+    round_idx: int,
+    tool_counts: dict[str, int],
+    recent_rounds: list[str],
+    duplicate_hits: int = 0,
+    stall_streak: int = 0,
+    fail_streak: int = 0,
+    nudges_sent: int = 0,
+    gate_model: str = "jev-decision",
+    decision_fn: Any = None,
+) -> dict[str, Any]:
+    """Ask PS5 jev-decision (~100ms) whether an ongoing ACP tool loop is progressing or spinning.
+
+    Replaces hardcoded round ceilings: genuinely progressing multi-step runs return 'continue',
+    while spinning/repeating/over-exploring runs return 'nudge_synthesize' or 'force_wrap'.
+    """
+    explore_calls = int(tool_counts.get("swarm_explore", 0))
+    solve_calls = int(tool_counts.get("gvs5h_solve", 0)) + int(tool_counts.get("gvs5h_batch", 0))
+    meta_calls = int(tool_counts.get("cluster_status", 0)) + int(tool_counts.get("triage_task", 0))
+
+    # Deterministic fallback when PS5 is offline/gaming or returns unparseable output
+    spinning = (
+        stall_streak >= 2
+        or duplicate_hits >= 2
+        or fail_streak >= 3
+        or (explore_calls >= 3 and solve_calls == 0)
+        or (meta_calls >= 3 and solve_calls == 0)
+    )
+    if spinning:
+        fb_reason = (
+            "repeating_tools"
+            if (stall_streak >= 2 or duplicate_hits >= 2)
+            else ("stuck_errors" if fail_streak >= 3 else "over_exploring")
+        )
+        fb_action = "force_wrap" if nudges_sent >= 1 else "nudge_synthesize"
+    else:
+        fb_action = "continue"
+        fb_reason = "making_progress"
+
+    counts_kv = ",".join(f"{k}:{v}" for k, v in sorted(tool_counts.items()) if v)
+    recent_blk = "\n".join(recent_rounds[-12:])
+    telemetry = (
+        f"goal={(goal_text or '').strip()[:240]}\n"
+        f"r={round_idx} dup={duplicate_hits} stall={stall_streak} fail={fail_streak} "
+        f"exp={explore_calls} solve={solve_calls} meta={meta_calls} nudges={nudges_sent}\n"
+        f"counts={counts_kv}\n"
+        f"recent:\n{recent_blk}"
+    )
+
+    schema = {
+        "type": "object",
+        "properties": {
+            "action": {"type": "string", "enum": list(WATCHDOG_ACTIONS)},
+            "reason": {"type": "string", "enum": list(WATCHDOG_REASONS)},
+        },
+        "required": ["action", "reason"],
+    }
+    instructions = (
+        "Monitor an AI coding agent's live tool loop and decide if it is making real forward progress or spinning in circles. "
+        "Choose action='continue' when recent rounds run distinct, advancing steps (new files/commands, gvs5h_solve/batch edits, or genuine multi-step investigation). "
+        "Choose action='nudge_synthesize' when nudges=0 and the agent is repeating identical tools (dup>=2 or stall>=1), over-exploring (exp>=3 with solve=0), repeatedly polling cluster_status/triage_task, or stuck on failing commands. "
+        "Choose action='force_wrap' when nudges>=1 and the agent is STILL spinning/repeating/over-exploring/failing without solving or answering, or when it clearly has enough findings to answer now and is stuck looping."
+    )
+
+    meta: dict[str, Any] = {}
+    extracted: dict[str, Any] = {}
+    source = "ps5"
+    call_decision = decision_fn or gateway_decision
+    try:
+        out = call_decision(instructions, [telemetry[:2000]], schema, model=gate_model, meta=meta)
+        extracted = _extract_decision_fields(out)
+    except Exception:
+        source = "fallback"
+
+    action = str(extracted.get("action") or "").strip().lower()
+    reason = str(extracted.get("reason") or "").strip().lower()
+    if action not in WATCHDOG_ACTIONS:
+        action = fb_action
+        source = "fallback"
+    if reason not in WATCHDOG_REASONS:
+        reason = fb_reason
+
+    return {
+        "action": action,
+        "reason": reason,
+        "elapsed_s": meta.get("elapsed_s"),
+        "source": source,
+    }
 
 
 def classify_work_ps5(

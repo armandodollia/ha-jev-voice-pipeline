@@ -692,6 +692,75 @@ class TestAutoDailyRouter(unittest.TestCase):
         self.assertFalse(r_off["board_policy"]["board_enabled"])
         self.assertEqual(r_off["solve_preset"], "nano-solo")
 
+    def test_evaluate_turn_progress_ps5_parsing_and_fallback(self) -> None:
+        # 1) Direct PS5LM decisions[0].fields envelope parsing
+        ps5_envelope = {
+            "decisions": [
+                {
+                    "fields": {
+                        "action": {"value": "nudge_synthesize"},
+                        "reason": {"value": "over_exploring"},
+                    }
+                }
+            ]
+        }
+        out = router.evaluate_turn_progress_ps5(
+            "Analyze logs",
+            round_idx=9,
+            tool_counts={"swarm_explore": 3, "run_command": 4},
+            recent_rounds=["r7:swarm_explore(ok,4000c)", "r8:run_command(ok,500c)", "r9:swarm_explore(ok,4200c)"],
+            duplicate_hits=1,
+            stall_streak=0,
+            fail_streak=0,
+            nudges_sent=0,
+            decision_fn=lambda *a, **kw: ps5_envelope,
+        )
+        self.assertEqual(out["action"], "nudge_synthesize")
+        self.assertEqual(out["reason"], "over_exploring")
+        self.assertEqual(out["source"], "ps5")
+
+        # 2) Fallback when PS5 is offline/empty: progressing -> continue; spinning -> nudge -> force_wrap
+        fb_ok = router.evaluate_turn_progress_ps5(
+            "Implement feature",
+            round_idx=12,
+            tool_counts={"read_file": 4, "gvs5h_solve": 2, "run_command": 3},
+            recent_rounds=["r11:gvs5h_solve(ok,900c)", "r12:run_command(ok,200c)"],
+            duplicate_hits=0,
+            stall_streak=0,
+            fail_streak=0,
+            nudges_sent=0,
+            decision_fn=lambda *a, **kw: {},
+        )
+        self.assertEqual(fb_ok["action"], "continue")
+        self.assertEqual(fb_ok["source"], "fallback")
+
+        fb_nudge = router.evaluate_turn_progress_ps5(
+            "Debug issue",
+            round_idx=6,
+            tool_counts={"run_command": 6},
+            recent_rounds=["r5:run_command(ok,300c*dup)", "r6:run_command(ok,300c*dup)"],
+            duplicate_hits=2,
+            stall_streak=2,
+            fail_streak=0,
+            nudges_sent=0,
+            decision_fn=lambda *a, **kw: {},
+        )
+        self.assertEqual(fb_nudge["action"], "nudge_synthesize")
+        self.assertEqual(fb_nudge["reason"], "repeating_tools")
+
+        fb_wrap = router.evaluate_turn_progress_ps5(
+            "Debug issue",
+            round_idx=8,
+            tool_counts={"run_command": 8},
+            recent_rounds=["r7:run_command(ok,300c*dup)", "r8:run_command(ok,300c*dup)"],
+            duplicate_hits=3,
+            stall_streak=2,
+            fail_streak=0,
+            nudges_sent=1,
+            decision_fn=lambda *a, **kw: {},
+        )
+        self.assertEqual(fb_wrap["action"], "force_wrap")
+
 
 if __name__ == "__main__":
     unittest.main()

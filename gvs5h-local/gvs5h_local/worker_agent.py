@@ -1388,6 +1388,58 @@ def _sandbox_files_digest(sbx: WorkerSandbox) -> str:
     return h.hexdigest()
 
 
+def _format_worker_tool_output(tname: str, out: Any, *, max_out_len: int) -> str:
+    """Serialize sandbox tool output in compact k=v + raw-body wire format (no JSON escaping overhead)."""
+    if not isinstance(out, dict):
+        s = str(out)
+    elif out.get("error"):
+        s = f"ERR:{out['error']}"
+    elif tname in ("run_python", "run_command"):
+        hdr = [f"rc={out.get('returncode', 0)}"]
+        if out.get("elapsed_s") is not None:
+            hdr.append(f"t={out['elapsed_s']}s")
+        if out.get("timed_out"):
+            hdr.append("timeout=1")
+        if out.get("cancelled"):
+            hdr.append("cancel=1")
+        touched = out.get("touched_files") or out.get("touched")
+        if touched:
+            hdr.append("touched=" + ",".join(str(x) for x in touched[:12]))
+        body = str(out.get("output") or out.get("stdout") or "").strip()
+        if not body and out.get("stderr"):
+            body = str(out["stderr"]).strip()
+        s = " ".join(hdr) + (f"\n{body}" if body else "")
+    elif tname == "read_file":
+        hdr = f"{out.get('path', '')} {out.get('start_line', 1)}-{out.get('end_line', 0)}/{out.get('total_lines', 0)}"
+        body = str(out.get("content") or "")
+        s = f"{hdr}\n{body}" if body else hdr
+    elif tname == "list_files":
+        files = out.get("files") or []
+        hdr = f"n={len(files)}" + (" trunc=1" if out.get("truncated") else "")
+        s = hdr + ("\n" + "\n".join(str(f) for f in files) if files else "")
+    elif tname == "search_text":
+        matches = out.get("matches") or []
+        hdr = f"n={len(matches)}" + (" trunc=1" if out.get("truncated") else "")
+        s = hdr + ("\n" + "\n".join(str(m) for m in matches) if matches else "")
+    elif tname in ("write_file", "edit_file"):
+        parts = [f"ok={1 if out.get('ok', True) else 0}"]
+        if out.get("path"):
+            parts.append(f"path={out['path']}")
+        if out.get("bytes") is not None:
+            parts.append(f"b={out['bytes']}")
+        if out.get("replacements") is not None:
+            parts.append(f"n={out['replacements']}")
+        s = " ".join(parts)
+    else:
+        slim = {k: v for k, v in out.items() if v not in (None, "", False, [], {})}
+        s = json.dumps(slim, ensure_ascii=False, separators=(",", ":"))
+    if len(s) > max_out_len:
+        head = max(200, int(max_out_len * 0.6))
+        tail = max(120, max_out_len - head - 32)
+        s = f"{s[:head]}\n...[+{len(s) - head - tail}c omitted]...\n{s[-tail:]}"
+    return s
+
+
 def run_tool_worker(
     *,
     sbx: WorkerSandbox,
@@ -1611,10 +1663,8 @@ def run_tool_worker(
             except Exception as exc:  # noqa: BLE001
                 out = {"error": f"{type(exc).__name__}: {exc}"}
 
-            out_str = json.dumps(out, ensure_ascii=False)
             max_out_len = 6200 if use_python else 10000
-            if len(out_str) > max_out_len:
-                out_str = out_str[: max_out_len - 200] + '..."truncated":true}'
+            out_str = _format_worker_tool_output(tname, out, max_out_len=max_out_len)
             msgs.append({"role": "tool", "tool_call_id": tcid, "name": tname, "content": out_str})
 
             if tname in ("post_message", "share_file") and not (isinstance(out, dict) and out.get("error")):
