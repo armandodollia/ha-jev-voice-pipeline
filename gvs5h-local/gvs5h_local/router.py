@@ -32,6 +32,10 @@ _FORCE_BATCH_RE = re.compile(
     re.IGNORECASE,
 )
 _SWARM_EXPLORE_RE = re.compile(r"\bswarm[_ ]explore\b", re.IGNORECASE)
+_NON_DIRECT_KICKOFF_RE = re.compile(
+    r"\b(cluster_status|triage_task|gvs5h_batch|t3_thread_|ps5lm_watch)\b",
+    re.IGNORECASE,
+)
 _FORCE_BOARD_RE = re.compile(
     r"\b(?:use\s+(?:the\s+)?board|swarm[- ]?board|peer[- ]?board|daily[- ]board|micro[- ]board|nano[- ]board|peer\s+cross[- ]?test|cross[- ]?check\s+with\s+peers)\b",
     re.IGNORECASE,
@@ -403,6 +407,7 @@ def classify_work_ps5(
         "work_type": fallback_type,
         "needs_apex": False,
         "needs_manager": (not has_verify_cmd) or (eff_chars > 64000),
+        "direct_solve": fallback_type in ("single_code", "hard_reasoning"),
         "tooling_domain": "none",
         "tool_mode": fallback_tool_mode,
         "board_mode": "off",
@@ -422,6 +427,7 @@ def classify_work_ps5(
             },
             "needs_apex": {"type": "boolean"},
             "needs_manager": {"type": "boolean"},
+            "direct_solve": {"type": "boolean"},
             "tooling_domain": {
                 "type": "string",
                 "enum": list(TOOLING_DOMAINS),
@@ -435,7 +441,7 @@ def classify_work_ps5(
                 "enum": list(BOARD_MODES),
             },
         },
-        "required": ["work_type", "needs_apex", "needs_manager", "tooling_domain", "tool_mode", "board_mode"],
+        "required": ["work_type", "needs_apex", "needs_manager", "direct_solve", "tooling_domain", "tool_mode", "board_mode"],
     }
     instructions = (
         "Classify this user engineering request for a 4-machine local AI cluster: "
@@ -446,6 +452,7 @@ def classify_work_ps5(
         "'bulk_batch' ONLY for generating, editing, or testing 3+ independent code files or repetitive items via batch tool. "
         "Set needs_apex=true when the frontier 95B Mistral 5 Nano model (1M context window, strongest model at ALL context lengths) is needed (hard reasoning, tough crypto/RE, subtle multi-file bugs, deep algorithms, large/long-context coding or synthesis, or explicit user request for strongest/best/nano/mistral). "
         "Set needs_manager=true when iterative multi-step planning/coordination is needed rather than a direct parallel race. "
+        "Set direct_solve=true when this is an actionable coding, debugging, implementation, or reverse-engineering task that can go straight to the live 4090 frontier solver without an outer orchestrator chat turn; set direct_solve=false for pure Q&A, status checks, open-ended research/swarm_explore, or multi-item batch orchestration. "
         "Set tooling_domain to the primary native-library domain so workers reuse OS/installed tools instead of hand-rolling primitives: "
         "'crypto_hash' (AES/SHA/HMAC/TLS/encryption/decryption), 'binary_re' (firmware/ELF/disassembly/hex/flash dumps), "
         "'data_parse' (JSON/CSV/SQL/XML/plist/YAML), 'media_image' (video/audio/images/RAW/LUT), "
@@ -478,6 +485,7 @@ def classify_work_ps5(
     raw_apex = extracted.get("needs_apex") if "needs_apex" in extracted else extracted.get("needs_125b")
     needs_apex = _coerce_bool(raw_apex, wt == "hard_reasoning")
     needs_manager = _coerce_bool(extracted.get("needs_manager"), fallback["needs_manager"])
+    direct_solve = _coerce_bool(extracted.get("direct_solve"), wt in ("single_code", "hard_reasoning"))
     tooling_domain = str(extracted.get("tooling_domain") or "none").strip().lower()
     if tooling_domain not in TOOLING_DOMAINS:
         tooling_domain = "none"
@@ -513,10 +521,14 @@ def classify_work_ps5(
     elif _SHARED_DISCOVERY_RE.search(clean) and (wt == "bulk_batch" or task_count >= 2):
         board_mode = "file_shelf_only"
 
+    if wt not in ("single_code", "hard_reasoning") or task_count >= 3 or _SWARM_EXPLORE_RE.search(clean) or _FORCE_BATCH_RE.search(clean) or _NON_DIRECT_KICKOFF_RE.search(clean):
+        direct_solve = False
+
     return {
         "work_type": wt,
         "needs_apex": needs_apex,
         "needs_manager": needs_manager,
+        "direct_solve": direct_solve,
         "tooling_domain": tooling_domain,
         "tool_mode": tool_mode,
         "board_mode": board_mode,
@@ -1067,8 +1079,10 @@ def resolve_session_route(
     bm_s = f" board={bm}" if bm != "off" else ""
     warm_s = f" warm={warm_4090_tier}" if warm_4090_tier else (" warm=idle" if r4.get("wakeable") else "")
     excl_s = f" skip=[{', '.join(excluded)}]" if excluded else ""
+    direct_solve = bool(classification.get("direct_solve")) and chosen_tier == "apex" and not needs_vision
+    kick_s = " kickoff=direct" if direct_solve else ""
     summary = (
-        f"[ps5-auto] work={wt} apex={int(needs_apex)} mgr={int(needs_manager)}{dom_s}{tm_s}{bm_s}{el_s}{warm_s}{excl_s} "
+        f"[ps5-auto] work={wt} apex={int(needs_apex)} mgr={int(needs_manager)}{dom_s}{tm_s}{bm_s}{kick_s}{el_s}{warm_s}{excl_s} "
         f"-> {orch} / {solve_preset} ({pool_note})"
     )
     return {
@@ -1080,6 +1094,7 @@ def resolve_session_route(
         "work_type": wt,
         "needs_apex": needs_apex,
         "needs_manager": needs_manager,
+        "direct_solve": direct_solve,
         "tooling_domain": dom,
         "tool_mode": tm,
         "board_policy": board_policy,

@@ -63,6 +63,7 @@ EFFORTS = ["none", "low", "medium", "high"]
 MAX_TOOL_ROUNDS = int(os.environ.get("GVS5H_ACP_MAX_ROUNDS", "0"))
 LARGE_CTX_COMPACT_TOKENS = int(os.environ.get("GVS5H_1M_COMPACT_TOKENS", "750000"))
 LIVE_SOLVER_PRESETS = frozenset({"nano-solo", "gvs5h-nano-board", "gvs5h-nano-swarm32k", "gvs5h-nano-audit"})
+DIRECT_SOLVE_KICKOFF = os.environ.get("GVS5H_DIRECT_SOLVE_KICKOFF", "1").strip().lower() not in ("0", "false", "no", "off")
 SKIP_DIRS = {
     ".git",
     "node_modules",
@@ -2526,6 +2527,7 @@ def _triage_prompt_route(
         "excluded": excluded,
         "cluster": cluster,
         "work_type": wt,
+        "direct_solve": bool(cls.get("direct_solve")) and preset in LIVE_SOLVER_PRESETS and not needs_vision,
         "summary": summary,
     }
     hint = _WORK_TYPE_HINTS.get(wt, "")
@@ -2591,6 +2593,90 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
         clean_goal = _USER_REQ_TAG_RE.sub("", clean_goal).strip()
         s["_last_user_text"] = clean_goal
         _record_user_directive(s, clean_goal)
+
+        # PS5 direct-to-solver kickoff: skip the outer 3080/4090 orchestrator turn on actionable coding/RE turns
+        # and dispatch straight to the persistent live 750K Mistral solver on Basalt, keeping 3080/M5 free.
+        kickoff_preset = str(turn_route.get("solve_preset") or s.get("preset") or "")
+        direct_eligible = (
+            DIRECT_SOLVE_KICKOFF
+            and bool(turn_route.get("direct_solve"))
+            and not image_parts
+            and s.get("preset") != DEEPSEEK_PRESET
+            and bool(clean_goal)
+            and (
+                kickoff_preset in LIVE_SOLVER_PRESETS
+                or (s.get("preset") == "auto" and turn_route.get("sticky_4090_tier") == "apex")
+            )
+            and bool((turn_route.get("cluster") or {}).get("rtx4090", {}).get("available", True))
+        )
+        if direct_eligible:
+            if kickoff_preset not in LIVE_SOLVER_PRESETS:
+                kickoff_preset = "gvs5h-nano-board" if len(clean_goal) > 120000 else "gvs5h-nano-swarm32k"
+            kick_tcid = f"ps5_kickoff_{uuid.uuid4().hex[:8]}"
+            _notify(
+                sid,
+                {
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": {
+                        "type": "text",
+                        "text": f"[ps5-kickoff] direct_solve=1 -> dispatching straight to live 4090 solver ({kickoff_preset}), keeping 3080/M5 free\n",
+                    },
+                },
+            )
+            _notify(
+                sid,
+                {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": kick_tcid,
+                    "title": f"gvs5h_solve ({kickoff_preset})",
+                    "kind": "edit",
+                    "status": "in_progress",
+                    "rawInput": {"task": clean_goal[:500], "preset": kickoff_preset},
+                },
+            )
+            try:
+                kres = _tool_gvs5h_solve(sid, s, kick_tcid, {"task": clean_goal, "preset": kickoff_preset})
+            except Exception as exc:  # noqa: BLE001
+                kres = {"error": str(exc)}
+            if cancel_ev.is_set():
+                _notify(
+                    sid,
+                    {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": kick_tcid,
+                        "status": "failed",
+                        "rawOutput": {"error": "cancelled"},
+                    },
+                )
+                _persist_session(s)
+                return {"stopReason": "cancelled"}
+            k_ok = isinstance(kres, dict) and not kres.get("error")
+            _notify(
+                sid,
+                {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": kick_tcid,
+                    "status": "completed" if k_ok else "failed",
+                    "rawOutput": kres,
+                },
+            )
+            if k_ok:
+                reply_text = str(kres.get("final_text") or kres.get("notes_tail") or "").strip()
+                written = list(kres.get("files_written") or [])
+                if not reply_text:
+                    state_txt = "Completed" if kres.get("passed") else "Finished (unverified/failed)"
+                    files_txt = f" Updated: {', '.join(written)}." if written else ""
+                    reply_text = f"{state_txt} via {kres.get('preset') or kickoff_preset}.{files_txt}"
+                _notify(
+                    sid,
+                    {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": reply_text},
+                    },
+                )
+                s["messages"].append({"role": "assistant", "content": reply_text})
+                _persist_session(s)
+                return {"stopReason": "end_turn"}
 
         round_idx = 0
         while True:

@@ -1704,6 +1704,86 @@ class TestGvs5hOvernightPreset(unittest.TestCase):
             finally:
                 acp_bridge._SESSIONS.pop(sid, None)
 
+    def test_ps5_direct_solve_kickoff_bypasses_outer_orchestrator_and_keeps_3080_free(self) -> None:
+        """When PS5 sets direct_solve=True on a Mistral coding turn, _handle_prompt must dispatch
+        straight to the live 4090 solver with zero outer orchestrator gateway_chat_stream calls."""
+        from gvs5h_local import router, worker_agent
+
+        # 1) Router sets direct_solve=True for coding/RE and False for quick_chat / swarm_explore
+        c_code = router.classify_work_ps5(
+            "Implement AES key recovery in recover.py",
+            decision_fn=lambda *a, **kw: {"work_type": "hard_reasoning", "needs_apex": True, "needs_manager": True, "direct_solve": True},
+        )
+        self.assertTrue(c_code["direct_solve"])
+        c_exp = router.classify_work_ps5(
+            "Use swarm_explore to check logs in parallel",
+            decision_fn=lambda *a, **kw: {"work_type": "hard_reasoning", "needs_apex": True, "direct_solve": True},
+        )
+        self.assertFalse(c_exp["direct_solve"])
+        c_chat = router.classify_work_ps5(
+            "What is the cluster status?",
+            decision_fn=lambda *a, **kw: {"work_type": "quick_chat", "needs_apex": False, "direct_solve": True},
+        )
+        self.assertFalse(c_chat["direct_solve"])
+
+        # 2) End-to-end _handle_prompt bypasses outer orchestrator completely
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = os.path.join(td, "state")
+            workdir = os.path.join(td, "work")
+            os.makedirs(workdir, exist_ok=True)
+            sid = "ps5-kickoff-ut"
+            worker_models: list[str] = []
+
+            def fake_worker_stream(model, messages, **kwargs):
+                worker_models.append(model)
+                return {
+                    "content": "Implemented fix directly on live 4090 solver.",
+                    "reasoning": "",
+                    "tool_calls": [],
+                    "finish_reason": "stop",
+                    "cancelled": False,
+                    "usage": {"prompt_tokens": 400, "completion_tokens": 25},
+                }
+
+            fake_route = (
+                "qwen4-3080-swarm",
+                {
+                    "mode": "auto",
+                    "orchestrator_model": "qwen4-3080-swarm",
+                    "solve_preset": "gvs5h-nano-swarm32k",
+                    "batch_preset": "cascade-28-32k",
+                    "sticky_4090_tier": "apex",
+                    "work_type": "hard_reasoning",
+                    "direct_solve": True,
+                    "tooling_domain": "none",
+                    "tool_mode": "python",
+                    "excluded": [],
+                    "cluster": {
+                        "rtx4090": {"available": True, "state": "available", "active_model": "mistral5-nano"},
+                        "rtx3080": {"available": True, "state": "available"},
+                        "m5_pro": {"available": True, "state": "available", "free_pct": 60},
+                        "ps5": {"available": True, "state": "available"},
+                    },
+                },
+                "",
+            )
+            try:
+                with mock.patch.dict(os.environ, {"GVS5H_ACP_STATE_DIR": state_dir}), \
+                     mock.patch.object(acp_bridge, "_triage_prompt_route", return_value=fake_route), \
+                     mock.patch.object(acp_bridge, "gateway_chat_stream", side_effect=AssertionError("outer orchestrator must not run")), \
+                     mock.patch.object(worker_agent, "gateway_chat_stream", side_effect=fake_worker_stream), \
+                     mock.patch.object(acp_bridge, "_notify"):
+                    s = acp_bridge._load_or_create_session(sid, cwd=workdir)
+                    s["preset"] = "auto"
+                    out = acp_bridge._handle_prompt(sid, {"prompt": [{"type": "text", "text": "Fix protocol parser bug"}]})
+                self.assertEqual(out["stopReason"], "end_turn")
+                self.assertEqual(worker_models, ["mistral5-nano"])
+                self.assertEqual(s["messages"][-1]["role"], "assistant")
+                self.assertIn("live 4090 solver", s["messages"][-1]["content"])
+                self.assertEqual(s["live_solver"]["turns"], 1)
+            finally:
+                acp_bridge._SESSIONS.pop(sid, None)
+
 
 if __name__ == "__main__":
     unittest.main()
