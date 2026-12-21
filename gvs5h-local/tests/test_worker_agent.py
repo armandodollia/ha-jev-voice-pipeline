@@ -1072,6 +1072,72 @@ class TestWorkerSandboxAndTools(unittest.TestCase):
             finally:
                 sbx.cleanup()
 
+    def test_worker_micro_stepping_template_triggers_inline_batch_hint(self):
+        """Consecutive near-identical parameterized tool calls must emit an inline [harness:batch] hint
+        without tripping hard stall termination, and distinct commands must produce distinct templates."""
+        sig1 = worker_agent.tool_template_signature("run_command", {"command": "python3 -c 'print(0x1000, 99)'"})
+        sig2 = worker_agent.tool_template_signature("run_command", {"command": "python3 -c 'print(0x1400, 100)'"})
+        sig3 = worker_agent.tool_template_signature("run_command", {"command": "git status"})
+        self.assertEqual(sig1, sig2)
+        self.assertNotEqual(sig1, sig3)
+
+        with tempfile.TemporaryDirectory() as td:
+            sbx = worker_agent.WorkerSandbox(td, tag="batch-hint")
+            seen_msgs: list[list[dict]] = []
+            step = {"i": 0}
+
+            def fake_stream(model, messages, **kwargs):
+                seen_msgs.append([dict(m) for m in messages])
+                i = step["i"]
+                step["i"] += 1
+                if i < 6:
+                    return {
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": f"p{i}",
+                                "type": "function",
+                                "function": {
+                                    "name": "run_python",
+                                    "arguments": json.dumps({"code": f"print(hex({0x1000 + i * 0x400}))"}),
+                                },
+                            }
+                        ],
+                        "finish_reason": "tool_calls",
+                        "cancelled": False,
+                        "usage": {"prompt_tokens": 20, "completion_tokens": 10},
+                    }
+                return {
+                    "content": "Batched remaining work.",
+                    "tool_calls": [],
+                    "finish_reason": "stop",
+                    "cancelled": False,
+                    "usage": {"prompt_tokens": 20, "completion_tokens": 10},
+                }
+
+            try:
+                with mock.patch.object(worker_agent, "gateway_chat_stream", side_effect=fake_stream):
+                    res = worker_agent.run_tool_worker(
+                        sbx=sbx,
+                        model="mistral5-nano",
+                        system_prompt="sys",
+                        user_prompt="probe",
+                        tool_mode="python",
+                        stall_rounds=4,
+                        max_rounds=0,
+                    )
+                self.assertFalse(res["stalled"], res)
+                self.assertEqual(res["content"], "Batched remaining work.")
+                # Round 7 (index 6) must see the [harness:batch] inline hint on the 6th tool result
+                last_tool_msg = seen_msgs[-1][-1]
+                self.assertEqual(last_tool_msg["role"], "tool")
+                self.assertIn("[harness:batch]", last_tool_msg["content"])
+                # Earlier rounds (<6) must NOT have emitted [harness:batch]
+                for earlier in seen_msgs[:6]:
+                    self.assertFalse(any("[harness:batch]" in str(m.get("content") or "") for m in earlier))
+            finally:
+                sbx.cleanup()
+
 
 if __name__ == "__main__":
     unittest.main()

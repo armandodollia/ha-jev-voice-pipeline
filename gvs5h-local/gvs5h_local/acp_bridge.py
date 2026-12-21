@@ -54,7 +54,7 @@ from .router import (
 )
 from .solver import DEFAULT_ARTIFACT_ROOT, pack_context_files, solve_batch, solve_task, strip_think
 from .tooling import build_tooling_guidance
-from .worker_agent import READONLY_PYTHON_TOOL_SPECS, WorkerSandbox, _sbx_run_python
+from .worker_agent import READONLY_PYTHON_TOOL_SPECS, WorkerSandbox, _sbx_run_python, tool_template_signature
 
 DEFAULT_PRESET = "auto"
 EFFORTS = ["none", "low", "medium", "high"]
@@ -1787,7 +1787,8 @@ def _system_prompt(s: dict[str, Any], *, orch_model: str | None = None, turn_rou
             f"Outer orchestrator model: {eff_orch}\n\n"
             f"{tooling_block}\n\n"
             "Operating guidelines:\n"
-            "1. Quick inspection & running existing commands: use `list_files`, `search_text`, `read_file`, `cluster_status`, or short `run_command` calls.\n"
+            "1. Quick inspection & running existing commands: use `list_files`, `search_text`, `read_file`, `cluster_status`, or short `run_command` calls. "
+            "Never micro-step through a multi-offset sweep, probe range, or file pagination one `run_command`/`read_file` per LLM round — batch the loop into ONE short Python/shell command.\n"
             "2. Parallel research, reverse engineering, or multi-hypothesis analysis: call `swarm_explore` to launch fast Qwen4 sub-agents "
             "on Apple M5 Pro (1M) + RTX 3080 (256K) in parallel without contending with DeepSeek on the 4090.\n"
             "3. Writing or fixing ANY non-trivial script, decrypter, tool, or code file (in workspace OR `/tmp`): NEVER hack large inline scripts inside `run_command`. "
@@ -1809,7 +1810,8 @@ def _system_prompt(s: dict[str, Any], *, orch_model: str | None = None, turn_rou
         f"Outer orchestrator model: {eff_orch}\n\n"
         f"{tooling_block}\n\n"
         "Operating guidelines (actively use ALL available machines, do not solo-hack everything on the 4090):\n"
-        "1. Quick inspection & running existing commands: use `list_files`, `search_text`, `read_file`, `cluster_status`, or short `run_command` calls.\n"
+        "1. Quick inspection & running existing commands: use `list_files`, `search_text`, `read_file`, `cluster_status`, or short `run_command` calls. "
+        "Never micro-step through a multi-offset sweep, probe range, or file pagination one `run_command`/`read_file` per LLM round — batch the loop into ONE short Python/shell command.\n"
         "2. Parallel research, reverse engineering, or multi-hypothesis analysis: call `swarm_explore` to launch 2 to 4 tool-equipped sub-agents "
         "simultaneously across Apple M5 Pro (1x qwen4-m5-pro) + RTX 3080 (2x qwen4-3080 64K), auto-skipping any gaming/unavailable GPU. Each sub-agent can run `gh api`, `grep`, `read_file`, "
         "`search_text`, `xxd`, and short probes in parallel and return verified findings for you to synthesize.\n"
@@ -2493,6 +2495,8 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
         explore_since_solve = 0
         inspect_since_solve = 0
         deferred_solves = 0
+        prev_template_sigs: set[str] = set()
+        template_streak = 0
         nudges_sent = 0
         auto_continues = 0
         last_wd_round = 0
@@ -2614,6 +2618,8 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
             round_meta = False
             round_failed_solve = False
             round_called_solve = False
+            round_template_sigs: set[str] = set()
+            round_tmpl_tool = ""
             for tc_idx, tc in enumerate(tool_calls):
                 fn = tc.get("function") or {}
                 tname = str(fn.get("name") or "unknown")
@@ -2702,6 +2708,8 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
                     seen_call_outs.clear()
                     duplicate_hits = 0
                     stall_streak = 0
+                    template_streak = 0
+                    prev_template_sigs.clear()
                     nudges_sent = 0
                 elif tname == "gvs5h_batch" and isinstance(result_obj, dict) and isinstance(result_obj.get("results"), list):
                     b_items = result_obj["results"]
@@ -2717,6 +2725,8 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
                         seen_call_outs.clear()
                         duplicate_hits = 0
                         stall_streak = 0
+                        template_streak = 0
+                        prev_template_sigs.clear()
                         nudges_sent = 0
                 if effective_ok:
                     round_any_ok = True
@@ -2741,6 +2751,9 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
                 else:
                     round_novel = True
                 seen_call_outs.add(pair_sig)
+                if tname in ("run_command", "read_file"):
+                    round_template_sigs.add(tool_template_signature(tname, targs))
+                    round_tmpl_tool = tname
                 tag_state = "ok" if effective_ok else ("fail" if ok else "err")
                 round_tags.append(f"{tname}({tag_state},{len(result_str)}c{'*dup' if is_dup else ''})")
 
@@ -2763,8 +2776,26 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
             if round_called_solve:
                 inspect_since_solve = 0
                 deferred_solves = 0
+                template_streak = 0
+                prev_template_sigs.clear()
             else:
                 inspect_since_solve += 1
+                if len(round_template_sigs) == 1 and round_template_sigs == prev_template_sigs:
+                    template_streak += 1
+                elif len(round_template_sigs) == 1:
+                    template_streak = 1
+                    prev_template_sigs = set(round_template_sigs)
+                else:
+                    template_streak = 0
+                    prev_template_sigs.clear()
+                if template_streak >= 6 and (template_streak - 6) % 4 == 0 and s["messages"] and s["messages"][-1].get("role") == "tool":
+                    s["messages"][-1]["content"] = (
+                        str(s["messages"][-1].get("content") or "")
+                        + f"\n[harness:batch] You ran {template_streak} consecutive near-identical {round_tmpl_tool} calls "
+                        "differing only by numeric/hex parameters. Batch the remaining sweep, probe, or pagination "
+                        "into ONE short Python/shell loop inside a single run_command (or dispatch gvs5h_solve) "
+                        "instead of stepping one LLM round at a time."
+                    )
                 if content and _PROMISED_SOLVE_RE.search(content):
                     deferred_solves += 1
                     if deferred_solves >= 2 and s["messages"] and s["messages"][-1].get("role") == "tool":
@@ -2802,6 +2833,7 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
                 or (round_meta and meta_calls >= 3 and passed_solves == 0)
                 or (round_failed_solve and failed_solves >= 2)
                 or (not round_called_solve and deferred_solves >= 2)
+                or (not round_called_solve and template_streak >= 10 and (template_streak - 10) % 4 == 0)
                 or coding_inspect_stall
                 or fail_streak >= 4
             )
@@ -2821,6 +2853,7 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
                     failed_solves=failed_solves,
                     inspect_since_solve=inspect_since_solve,
                     deferred_solves=deferred_solves,
+                    template_streak=template_streak,
                     nudges_sent=nudges_sent,
                     decision_fn=gateway_decision if ps5_avail else (lambda *a, **kw: {}),
                 )

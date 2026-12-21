@@ -1438,6 +1438,103 @@ class TestGvs5hOvernightPreset(unittest.TestCase):
                 acp_bridge._tool_gvs5h_solve("ds-test", s, "tc1", {"task": "Edit x.py", "preset": "gvs5h-nano-board"})
             self.assertEqual(captured["preset"], "gvs5h-overnight")
 
+    def test_acp_micro_stepping_emits_batch_hint_and_escalates_to_ps5_watchdog(self) -> None:
+        """Consecutive near-identical parameterized run_command calls must emit an inline [harness:batch] hint
+        at streak 6 and alert the PS5 progress watchdog at streak 10."""
+        from gvs5h_local import router
+
+        # PS5 fallback recognizes template_streak >= 10 as repeating_tools
+        wd = router.evaluate_turn_progress_ps5(
+            "Inspect binary offsets",
+            round_idx=10,
+            tool_counts={"run_command": 10},
+            recent_rounds=[f"r{i}:run_command(ok,1014c)" for i in range(1, 11)],
+            template_streak=10,
+            decision_fn=lambda *a, **kw: {},
+        )
+        self.assertEqual(wd["action"], "nudge_synthesize")
+        self.assertEqual(wd["reason"], "repeating_tools")
+
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = os.path.join(td, "state")
+            workdir = os.path.join(td, "work")
+            os.makedirs(workdir, exist_ok=True)
+            sid = "batch-hint-test"
+            step = {"i": 0}
+            seen_wd_streaks: list[int] = []
+            seen_batch_hints: list[int] = []
+
+            def fake_stream(model, messages, **kwargs):
+                i = step["i"]
+                step["i"] += 1
+                if messages and "[harness:batch]" in str(messages[-1].get("content") or ""):
+                    seen_batch_hints.append(i)
+                if i < 10:
+                    return {
+                        "content": "",
+                        "reasoning": "",
+                        "tool_calls": [
+                            {
+                                "id": f"tc{i}",
+                                "type": "function",
+                                "function": {
+                                    "name": "run_command",
+                                    "arguments": json.dumps({"command": f"echo offset={0x1000 + i * 0x100}"}),
+                                },
+                            }
+                        ],
+                        "finish_reason": "tool_calls",
+                        "cancelled": False,
+                        "usage": {},
+                    }
+                return {
+                    "content": "Finished with batched summary.",
+                    "reasoning": "",
+                    "tool_calls": [],
+                    "finish_reason": "stop",
+                    "cancelled": False,
+                    "usage": {},
+                }
+
+            def fake_wd(*args, **kwargs):
+                seen_wd_streaks.append(int(kwargs.get("template_streak", 0)))
+                return {"action": "continue", "reason": "making_progress", "source": "ps5", "elapsed_s": 0.1}
+
+            fake_route = (
+                "deepseek-v4.1-flash",
+                {
+                    "solve_preset": "gvs5h-overnight",
+                    "batch_preset": "gvs5h-overnight",
+                    "work_type": "research",
+                    "tooling_domain": "none",
+                    "excluded": [],
+                    "cluster": {
+                        "rtx4090": {"available": True},
+                        "rtx3080": {"available": True},
+                        "m5_pro": {"available": True},
+                        "ps5": {"available": True},
+                    },
+                },
+                "",
+            )
+            try:
+                with mock.patch.dict(os.environ, {"GVS5H_ACP_STATE_DIR": state_dir}), \
+                     mock.patch.object(acp_bridge, "MAX_TOOL_ROUNDS", 0), \
+                     mock.patch.object(acp_bridge, "_triage_prompt_route", return_value=fake_route), \
+                     mock.patch.object(acp_bridge, "gateway_chat_stream", side_effect=fake_stream), \
+                     mock.patch.object(acp_bridge, "evaluate_turn_progress_ps5", side_effect=fake_wd), \
+                     mock.patch.object(acp_bridge, "_notify"):
+                    s = acp_bridge._load_or_create_session(sid, cwd=workdir)
+                    s["preset"] = "gvs5h-overnight"
+                    out = acp_bridge._handle_prompt(sid, {"prompt": [{"type": "text", "text": "Sweep offsets"}]})
+                self.assertEqual(out["stopReason"], "end_turn")
+                # Inline [harness:batch] hint fired after rounds 6 and 10 (seen on rounds 7 and 11 -> indices 6 and 10)
+                self.assertEqual(seen_batch_hints, [6, 10])
+                # PS5 watchdog alerted at template_streak == 10
+                self.assertIn(10, seen_wd_streaks)
+            finally:
+                acp_bridge._SESSIONS.pop(sid, None)
+
 
 if __name__ == "__main__":
     unittest.main()

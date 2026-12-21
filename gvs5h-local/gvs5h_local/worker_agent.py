@@ -1455,6 +1455,18 @@ def _format_worker_tool_output(tname: str, out: Any, *, max_out_len: int) -> str
     return s
 
 
+_HEX_LITERAL_RE = re.compile(r"\b0x[0-9a-fA-F]+\b")
+_NUM_OR_HEX_TOKEN_RE = re.compile(r"\b[0-9a-fA-F]*\d[0-9a-fA-F]*\b")
+
+
+def tool_template_signature(tool_name: str, args: dict[str, Any]) -> str:
+    """Return a parameter-normalized signature collapsing numeric/hex literals so single-step sweeps match."""
+    raw = json.dumps(args or {}, sort_keys=True, ensure_ascii=False)
+    norm = _HEX_LITERAL_RE.sub("#", raw)
+    norm = _NUM_OR_HEX_TOKEN_RE.sub("#", norm)
+    return hashlib.sha1(f"{tool_name}:{norm}".encode("utf-8", errors="ignore")).hexdigest()
+
+
 def run_tool_worker(
     *,
     sbx: WorkerSandbox,
@@ -1503,6 +1515,8 @@ def run_tool_worker(
     seen_call_outs: set[tuple[str, str]] = set()
     stall_streak = 0
     no_mutation_streak = 0
+    prev_template_sigs: set[str] = set()
+    template_streak = 0
     nudge_sent = False
     t0 = time.monotonic()
 
@@ -1575,6 +1589,8 @@ def run_tool_worker(
 
         round_mutated = False
         round_novel_obs = False
+        round_template_sigs: set[str] = set()
+        round_tmpl_tool = ""
         for tc in tcs:
             if cancel_event is not None and cancel_event.is_set():
                 cancelled = True
@@ -1695,6 +1711,9 @@ def run_tool_worker(
             if pair_sig not in seen_call_outs:
                 round_novel_obs = True
             seen_call_outs.add(pair_sig)
+            if tname in ("run_python", "run_command", "read_file"):
+                round_template_sigs.add(tool_template_signature(tname, targs))
+                round_tmpl_tool = tname
         if cancelled:
             break
 
@@ -1707,12 +1726,29 @@ def run_tool_worker(
             seen_call_outs.clear()
             stall_streak = 0
             no_mutation_streak = 0
+            template_streak = 0
+            prev_template_sigs.clear()
         else:
             no_mutation_streak += 1
             if round_novel_obs:
                 stall_streak = 0
             else:
                 stall_streak += 1
+            if len(round_template_sigs) == 1 and round_template_sigs == prev_template_sigs:
+                template_streak += 1
+            elif len(round_template_sigs) == 1:
+                template_streak = 1
+                prev_template_sigs = set(round_template_sigs)
+            else:
+                template_streak = 0
+                prev_template_sigs.clear()
+            if template_streak >= 6 and (template_streak - 6) % 4 == 0 and msgs and msgs[-1].get("role") == "tool":
+                msgs[-1]["content"] = (
+                    str(msgs[-1].get("content") or "")
+                    + f"\n[harness:batch] You ran {template_streak} consecutive near-identical {round_tmpl_tool} calls "
+                    "differing only by numeric/hex parameters. Batch the remaining sweep, probe, or pagination "
+                    "into ONE short Python/shell loop inside a single tool call instead of stepping one LLM round at a time."
+                )
 
         if stall_limit > 0 and stall_streak >= stall_limit:
             stalled = True
