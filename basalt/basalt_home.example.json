@@ -56,7 +56,7 @@
       "kv": "fp8",
       "max-context": 1048576,
       "max-running": 1,
-      "vram-reserve-mib": 512,
+      "vram-reserve-mib": 0,
       "ram-reserve-mib": 3072,
       "reasoning-effort": "low",
       "spec": 0,
