@@ -937,6 +937,107 @@ class TestWorkerSandboxAndTools(unittest.TestCase):
             self.assertIn("abs(x) * 2", (root / "calc.py").read_text(encoding="utf-8"))
             self.assertTrue(any("adversarial_auditor" in r for r in seen_roles), seen_roles)
 
+    def test_worker_stall_detector_uses_exact_call_output_pairs_and_resets_on_mutation(self):
+        """Different calls with identical output or re-running a check after mutation must not falsely stall,
+        while repeating the exact same (call, output) pair stall_rounds times must still stall."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "a.txt").write_text("same\n", encoding="utf-8")
+            (root / "b.txt").write_text("same\n", encoding="utf-8")
+            (root / "c.txt").write_text("same\n", encoding="utf-8")
+            (root / "app.py").write_text("X = 1\n", encoding="utf-8")
+
+            # Case 1: 3 different search_text calls returning empty matches (identical out_sig),
+            # then mutate app.py, then re-read app.py (same call_sig, new output) -> must NOT stall.
+            sbx1 = worker_agent.WorkerSandbox(td, tag="stall-ok")
+            seq1 = [
+                ("search_text", {"pattern": "NO_MATCH_1"}),
+                ("search_text", {"pattern": "NO_MATCH_2"}),
+                ("search_text", {"pattern": "NO_MATCH_3"}),
+                ("read_file", {"path": "app.py"}),
+                ("edit_file", {"path": "app.py", "target": "X = 1", "replacement": "X = 2"}),
+                ("read_file", {"path": "app.py"}),
+                ("read_file", {"path": "a.txt"}),
+            ]
+            idx1 = {"i": 0}
+
+            def fake_stream_ok(model, messages, **kwargs):
+                i = idx1["i"]
+                idx1["i"] += 1
+                if i < len(seq1):
+                    tname, targs = seq1[i]
+                    return {
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": f"c{i}",
+                                "type": "function",
+                                "function": {"name": tname, "arguments": json.dumps(targs)},
+                            }
+                        ],
+                        "finish_reason": "tool_calls",
+                        "cancelled": False,
+                        "usage": {"prompt_tokens": 20, "completion_tokens": 10},
+                    }
+                return {
+                    "content": "Finished cleanly.",
+                    "tool_calls": [],
+                    "finish_reason": "stop",
+                    "cancelled": False,
+                    "usage": {"prompt_tokens": 20, "completion_tokens": 10},
+                }
+
+            try:
+                with mock.patch.object(worker_agent, "gateway_chat_stream", side_effect=fake_stream_ok):
+                    res1 = worker_agent.run_tool_worker(
+                        sbx=sbx1,
+                        model="mistral5-nano",
+                        system_prompt="sys",
+                        user_prompt="check",
+                        tool_mode="standard",
+                        stall_rounds=2,
+                        max_rounds=0,
+                    )
+                self.assertFalse(res1["stalled"], res1)
+                self.assertEqual(res1["content"], "Finished cleanly.")
+            finally:
+                sbx1.cleanup()
+
+            # Case 2: exact same (read_file a.txt, same output) repeated stall_rounds+1 times MUST stall.
+            sbx2 = worker_agent.WorkerSandbox(td, tag="stall-hit")
+
+            def fake_stream_loop(model, messages, **kwargs):
+                return {
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "loop",
+                            "type": "function",
+                            "function": {"name": "read_file", "arguments": json.dumps({"path": "a.txt"})},
+                        }
+                    ],
+                    "finish_reason": "tool_calls",
+                    "cancelled": False,
+                    "usage": {"prompt_tokens": 20, "completion_tokens": 10},
+                }
+
+            try:
+                with mock.patch.object(worker_agent, "gateway_chat_stream", side_effect=fake_stream_loop):
+                    res2 = worker_agent.run_tool_worker(
+                        sbx=sbx2,
+                        model="mistral5-nano",
+                        system_prompt="sys",
+                        user_prompt="loop",
+                        tool_mode="standard",
+                        stall_rounds=2,
+                        max_rounds=0,
+                    )
+                self.assertTrue(res2["stalled"], res2)
+                self.assertEqual(res2["finish_reason"], "stalled")
+                self.assertEqual(res2["rounds_ran"], 3)  # 1 novel + 2 stalled repeats
+            finally:
+                sbx2.cleanup()
+
 
 if __name__ == "__main__":
     unittest.main()

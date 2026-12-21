@@ -1485,8 +1485,7 @@ def run_tool_worker(
     cancelled = False
     stalled = False
     prev_files_digest = _sandbox_files_digest(sbx)
-    seen_call_sigs: set[str] = set()
-    seen_out_sigs: set[str] = set()
+    seen_call_outs: set[tuple[str, str]] = set()
     stall_streak = 0
     no_mutation_streak = 0
     nudge_sent = False
@@ -1672,11 +1671,15 @@ def run_tool_worker(
             call_sig = hashlib.sha1(
                 f"{tname}:{json.dumps(targs, sort_keys=True, ensure_ascii=False)}".encode("utf-8", errors="ignore")
             ).hexdigest()
-            out_sig = hashlib.sha1(f"{tname}:{out_str}".encode("utf-8", errors="ignore")).hexdigest()
-            if call_sig not in seen_call_sigs and out_sig not in seen_out_sigs:
+            hdr_line, nl, body_rest = out_str.partition("\n")
+            norm_out = re.sub(r"\s*\bt=\d+(?:\.\d+)?s\b", "", hdr_line) + nl + body_rest
+            out_sig = hashlib.sha1(f"{tname}:{norm_out}".encode("utf-8", errors="ignore")).hexdigest()
+            # Only an identical (call, semantic output) pair since the last workspace mutation is a true no-op duplicate;
+            # different commands returning identical output or re-running checks with new output are progress.
+            pair_sig = (call_sig, out_sig)
+            if pair_sig not in seen_call_outs:
                 round_novel_obs = True
-            seen_call_sigs.add(call_sig)
-            seen_out_sigs.add(out_sig)
+            seen_call_outs.add(pair_sig)
         if cancelled:
             break
 
@@ -1686,6 +1689,7 @@ def run_tool_worker(
             round_mutated = True
 
         if round_mutated:
+            seen_call_outs.clear()
             stall_streak = 0
             no_mutation_streak = 0
         else:

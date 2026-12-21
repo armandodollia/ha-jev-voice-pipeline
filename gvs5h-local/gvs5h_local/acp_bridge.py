@@ -2193,8 +2193,7 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
         acp_session_hdr = f"acp-{_safe_sid(sid)}"
 
         # Live stagnation tracker + PS5 jev-decision progress watchdog (no hardcoded round ceiling)
-        seen_call_sigs: set[str] = set()
-        seen_out_sigs: set[str] = set()
+        seen_call_outs: set[tuple[str, str]] = set()
         tool_counts: dict[str, int] = {}
         recent_rounds: list[str] = []
         duplicate_hits = 0
@@ -2393,8 +2392,7 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
                     failed_solves = 0
                     passed_solves += 1
                     explore_since_solve = 0
-                    seen_call_sigs.clear()
-                    seen_out_sigs.clear()
+                    seen_call_outs.clear()
                     duplicate_hits = 0
                     stall_streak = 0
                     nudges_sent = 0
@@ -2409,8 +2407,7 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
                         failed_solves = 0
                         passed_solves += b_passed
                         explore_since_solve = 0
-                        seen_call_sigs.clear()
-                        seen_out_sigs.clear()
+                        seen_call_outs.clear()
                         duplicate_hits = 0
                         stall_streak = 0
                         nudges_sent = 0
@@ -2424,17 +2421,19 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
                 call_sig = hashlib.sha1(
                     f"{tname}:{json.dumps(targs, sort_keys=True, ensure_ascii=False)}".encode("utf-8", errors="ignore")
                 ).hexdigest()
-                out_sig = hashlib.sha1(f"{tname}:{result_str}".encode("utf-8", errors="ignore")).hexdigest()
-                # Only an identical call returning identical output is a true no-op duplicate;
+                hdr_line, nl, body_rest = result_str.partition("\n")
+                norm_out = re.sub(r"\s*\bt=\d+(?:\.\d+)?s\b", "", hdr_line) + nl + body_rest
+                out_sig = hashlib.sha1(f"{tname}:{norm_out}".encode("utf-8", errors="ignore")).hexdigest()
+                # Only an identical (call, semantic output) pair is a true no-op duplicate;
                 # different commands returning rc=0 or re-running a test after edits with new output are progress.
-                is_dup = (call_sig in seen_call_sigs) and (out_sig in seen_out_sigs)
+                pair_sig = (call_sig, out_sig)
+                is_dup = pair_sig in seen_call_outs
                 if is_dup:
                     duplicate_hits += 1
                     round_dup_hit = True
                 else:
                     round_novel = True
-                seen_call_sigs.add(call_sig)
-                seen_out_sigs.add(out_sig)
+                seen_call_outs.add(pair_sig)
                 tag_state = "ok" if effective_ok else ("fail" if ok else "err")
                 round_tags.append(f"{tname}({tag_state},{len(result_str)}c{'*dup' if is_dup else ''})")
 
