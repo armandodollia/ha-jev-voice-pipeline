@@ -178,6 +178,7 @@ def _persist_session(s: dict[str, Any]) -> None:
         "preset": s["preset"],
         "effort": s["effort"],
         "sticky_4090_tier": s.get("sticky_4090_tier"),
+        "user_directives": list(s.get("user_directives") or []),
         "created_at": s.get("created_at"),
         "updated_at": time.time(),
         "messages": s.get("messages") or [],
@@ -231,12 +232,18 @@ def _load_or_create_session(sid: str, cwd: str | None = None) -> dict[str, Any]:
         while msgs and msgs[-1].get("role") == "assistant" and msgs[-1].get("tool_calls"):
             msgs.pop()
 
+        saved_directives = saved.get("user_directives")
+        if not isinstance(saved_directives, list):
+            saved_directives = []
+        user_directives = [str(d).strip() for d in saved_directives if isinstance(d, str) and d.strip()]
+
         s: dict[str, Any] = {
             "id": sid,
             "cwd": effective_cwd,
             "preset": preset,
             "effort": effort,
             "sticky_4090_tier": sticky_tier,
+            "user_directives": user_directives,
             "created_at": saved.get("created_at") or time.time(),
             "messages": msgs,
             "lock": threading.Lock(),

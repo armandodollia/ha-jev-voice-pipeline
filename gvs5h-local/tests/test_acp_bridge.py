@@ -1220,6 +1220,14 @@ class TestAcpBridgeLogic(unittest.TestCase):
             self.assertIn("I do not want custom firmware or Thingino. Stock firmware only.", captured_solve_task["task"])
             self.assertIn("override any repo docs", captured_solve_task["task"])
 
+            # Verify user_directives persist across ACP process restarts
+            with mock.patch.dict(os.environ, {"GVS5H_ACP_STATE_DIR": td}):
+                s["effort"] = None
+                acp_bridge._persist_session(s)
+                acp_bridge._SESSIONS.clear()
+                reloaded = acp_bridge._load_or_create_session("pin-ut", cwd=td)
+                self.assertIn("I do not want custom firmware or Thingino. Stock firmware only.", reloaded["user_directives"])
+
 
 class TestPs5lmWatchTool(unittest.TestCase):
     def _run(self, args, stdout='{"paused": true}', rc=0, local=False):
