@@ -1,3 +1,8 @@
+try:
+    from tests import _test_env  # noqa: F401
+except ImportError:
+    import _test_env  # noqa: F401
+
 import tempfile
 import threading
 import time

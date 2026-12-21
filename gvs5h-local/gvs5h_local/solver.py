@@ -324,6 +324,13 @@ DEFAULT_ARTIFACT_ROOT = Path(
     os.path.expanduser(os.environ.get("GVS5H_STATE_DIR", "~/.local/state/gvs5h-local/runs"))
 )
 
+
+def _artifact_root() -> Path:
+    env_dir = os.environ.get("GVS5H_STATE_DIR")
+    if env_dir:
+        return Path(os.path.expanduser(env_dir))
+    return DEFAULT_ARTIFACT_ROOT
+
 _VERIFY_LOCKS_GUARD = threading.Lock()
 _VERIFY_LOCKS: dict[str, threading.Lock] = {}
 
@@ -3594,7 +3601,7 @@ def solve_task(
     tid = task_id or hashlib.sha1(f"{time.time()}-{task[:200]}".encode("utf-8")).hexdigest()[:10]
     tid_safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", tid)[:48]
     run_stamp = time.strftime("%Y%m%d-%H%M%S")
-    artifact_dir = DEFAULT_ARTIFACT_ROOT / f"{run_stamp}_{tid_safe}"
+    artifact_dir = _artifact_root() / f"{run_stamp}_{tid_safe}"
     ws = LedgerWorkspace(
         artifact_dir,
         tid_safe,
@@ -4167,7 +4174,7 @@ def solve_batch(
     batch_escalate_board = batch_board_policy.get("escalate_board_preset")
     batch_shared_shelf_dir: str | None = None
     if batch_board_policy.get("shared_shelf_batch"):
-        shelf_path = DEFAULT_ARTIFACT_ROOT / f"batch_shelf_{time.strftime('%Y%m%d-%H%M%S')}"
+        shelf_path = _artifact_root() / f"batch_shelf_{time.strftime('%Y%m%d-%H%M%S')}"
         shelf_path.mkdir(parents=True, exist_ok=True)
         batch_shared_shelf_dir = str(shelf_path)
     if (batch_tooling_domain == "none" or not batch_tool_mode) and tasks:

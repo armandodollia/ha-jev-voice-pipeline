@@ -5,6 +5,11 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+try:
+    from tests import _test_env  # noqa: F401
+except ImportError:
+    import _test_env  # noqa: F401
+
 from gvs5h_local import presets, router
 
 
@@ -102,6 +107,22 @@ class TestAutoBatchTable(unittest.TestCase):
         self.assertEqual(t["compact_verified"], "cascade-fast-28")
         self.assertEqual(t["mid"], "cascade-28-32k")
         self.assertEqual(t["large"], "cascade-8")
+
+
+class TestUnitTestIsolation(unittest.TestCase):
+    def test_unit_tests_block_live_network_and_isolate_state_dirs(self):
+        import urllib.error
+        import urllib.request
+
+        state_dir = os.environ.get("GVS5H_STATE_DIR", "")
+        acp_dir = os.environ.get("GVS5H_ACP_STATE_DIR", "")
+        self.assertTrue(state_dir, "GVS5H_STATE_DIR must be set to an isolated temp dir in unit tests")
+        self.assertTrue(acp_dir, "GVS5H_ACP_STATE_DIR must be set to an isolated temp dir in unit tests")
+        self.assertNotIn(os.path.expanduser("~/.local/state/gvs5h-local"), state_dir)
+        self.assertNotIn(os.path.expanduser("~/.local/state/gvs5h-local"), acp_dir)
+        with self.assertRaises(urllib.error.URLError) as cm:
+            urllib.request.urlopen("https://example.invalid/v1/decision", timeout=1)
+        self.assertIn("live network blocked in unit tests", str(cm.exception))
 
 
 if __name__ == "__main__":

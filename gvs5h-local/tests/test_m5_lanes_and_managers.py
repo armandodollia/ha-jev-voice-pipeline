@@ -1,5 +1,10 @@
 """The M5 gets at most its safe lane count in every pool, and managers run at the preset's mgr_effort."""
 
+try:
+    from tests import _test_env  # noqa: F401
+except ImportError:
+    import _test_env  # noqa: F401
+
 import unittest
 from unittest import mock
 
