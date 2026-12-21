@@ -194,6 +194,45 @@ def model_for_4090_tier(tier: str | None) -> str:
     return "qwen4-35b-a3b"
 
 
+def pick_3080_orchestrator_model(
+    cluster: dict[str, Any] | None,
+    solve_preset: str = "",
+    *,
+    prompt_chars: int = 0,
+    needs_vision: bool = False,
+) -> str:
+    """Choose a 3080 Qwen4 arm to orchestrate heavy 4090 Mistral sessions with zero 4090 KV eviction.
+
+    Matches the preset's 3080 profile when possible so the 3080 avoids unnecessary profile swaps,
+    and falls back cleanly to M5 Pro -> Mistral 5 Nano if the 3080 is gaming or offline.
+    """
+    c = cluster or {}
+    r4 = c.get("rtx4090") or {}
+    r3 = c.get("rtx3080") or {}
+    m5 = c.get("m5_pro") or {}
+    if needs_vision:
+        if r4.get("available", True):
+            return NANO_VISION_MODEL
+        if m5.get("available", True):
+            return "qwen4-m5-pro-1m"
+        return "qwen4-3080"
+    if r3.get("available", True):
+        sp = (solve_preset or "").strip()
+        if sp == "gvs5h-nano-board" or prompt_chars > 120000:
+            return "qwen4-3080-256k"
+        if sp in ("gvs5h-nano-swarm32k", "gvs5h-nano-audit") and prompt_chars <= 48000:
+            return "qwen4-3080-swarm"
+        active = str(r3.get("active_model") or "")
+        if active in ("qwen4-3080", "qwen4-3080-256k"):
+            return active
+        if active == "qwen4-3080-swarm" and prompt_chars <= 48000:
+            return active
+        return "qwen4-3080"
+    if m5.get("available", True):
+        return "qwen4-m5-pro"
+    return NANO_MODEL
+
+
 def _coerce_bool(val: Any, default: bool = False) -> bool:
     if isinstance(val, bool):
         return val
@@ -970,21 +1009,21 @@ def resolve_session_route(
     # Pick concrete solve_preset + batch_preset from benchmark-proven Auto matrix
     if wants_audit:
         solve_preset = "gvs5h-nano-audit"
-        orch = NANO_MODEL
+        orch = pick_3080_orchestrator_model(cluster, solve_preset, prompt_chars=prompt_chars, needs_vision=needs_vision)
     elif board_policy["board_enabled"] and board_policy["board_preset"]:
         solve_preset = board_policy["board_preset"]
         if solve_preset in ("gvs5h-nano-swarm32k", "gvs5h-nano-board", "nano-solo", "gvs5h-nano-audit"):
-            orch = NANO_MODEL
+            orch = pick_3080_orchestrator_model(cluster, solve_preset, prompt_chars=prompt_chars, needs_vision=needs_vision)
         elif solve_preset == "swarm-board-32k":
             orch = "qwen4-35b-a3b-swarm-32k"
     elif chosen_tier == "apex":
-        orch = NANO_MODEL
         if has_verify_cmd and not needs_manager and prompt_chars <= 700000:
             solve_preset = "nano-solo"
         elif prompt_chars <= 120000 and has_3080:
             solve_preset = "gvs5h-nano-swarm32k"
         else:
             solve_preset = "gvs5h-nano-board"
+        orch = pick_3080_orchestrator_model(cluster, solve_preset, prompt_chars=prompt_chars, needs_vision=needs_vision)
     elif chosen_tier == "swarm" and prompt_chars <= SWARM_32K_PROMPT_CHARS:
         solve_preset = "swarm-board-32k"
         orch = "qwen4-35b-a3b-swarm-32k"

@@ -48,11 +48,12 @@ from .router import (
     is_4090_model,
     is_m5_model,
     model_for_4090_tier,
+    pick_3080_orchestrator_model,
     resolve_session_route,
     resolve_worker_tool_mode,
     tier_for_4090_model,
 )
-from .solver import DEFAULT_ARTIFACT_ROOT, pack_context_files, solve_batch, solve_task, strip_think
+from .solver import DEFAULT_ARTIFACT_ROOT, LIVE_SOLVER_MAX_TOKENS, pack_context_files, solve_batch, solve_task, strip_think
 from .tooling import build_tooling_guidance
 from .worker_agent import READONLY_PYTHON_TOOL_SPECS, WorkerSandbox, _sbx_run_python, tool_template_signature
 
@@ -60,6 +61,8 @@ DEFAULT_PRESET = "auto"
 EFFORTS = ["none", "low", "medium", "high"]
 # 0 = unlimited tool rounds per turn (stops only when model finishes or user cancels).
 MAX_TOOL_ROUNDS = int(os.environ.get("GVS5H_ACP_MAX_ROUNDS", "0"))
+LARGE_CTX_COMPACT_TOKENS = int(os.environ.get("GVS5H_1M_COMPACT_TOKENS", "750000"))
+LIVE_SOLVER_PRESETS = frozenset({"nano-solo", "gvs5h-nano-board", "gvs5h-nano-swarm32k", "gvs5h-nano-audit"})
 SKIP_DIRS = {
     ".git",
     "node_modules",
@@ -144,8 +147,13 @@ def orchestrator_model_for_preset(preset_name: str) -> str:
         return DEEPSEEK_MODEL
     if name in ("auto", "daily", "daily-race", "daily-board", "gvs5h-daily", "gvs5h-daily-256k", "gvs5h-qwen4-256k-board", "home-race", "apex-multi"):
         return "qwen4-35b-a3b"
-    if name in ("nano-solo", "gvs5h-nano-board", "gvs5h-nano-swarm32k", "gvs5h-nano-audit"):
-        return "mistral5-nano"
+    # Dedicated 3080 arm orchestrates Mistral 5 Nano sessions so the single-slot 4090 stays warm for live 750K solving.
+    if name == "gvs5h-nano-board":
+        return "qwen4-3080-256k"
+    if name in ("gvs5h-nano-swarm32k", "gvs5h-nano-audit"):
+        return "qwen4-3080-swarm"
+    if name == "nano-solo":
+        return "qwen4-3080"
     if name in ("swarm-board-32k", "cascade-fast-22", "cascade-32", "cascade-28-32k"):
         return "qwen4-35b-a3b-swarm-32k"
     if name == "cascade-8":
@@ -174,6 +182,39 @@ def orchestrator_model_for_preset(preset_name: str) -> str:
 
 def default_effort_for_preset(preset_name: str) -> str:
     return "medium"
+
+
+def _solver_state_path(sid: str) -> Path:
+    d = _state_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    return d / f"{_safe_sid(sid)}.solver.json"
+
+
+def _load_live_solver_state(sid: str) -> dict[str, Any] | None:
+    p = _solver_state_path(sid)
+    if not p.exists():
+        return None
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _persist_live_solver_state(sid: str, state: dict[str, Any] | None) -> None:
+    p = _solver_state_path(sid)
+    if not state:
+        try:
+            p.unlink(missing_ok=True)
+        except Exception:
+            pass
+        return
+    tmp = p.with_suffix(".json.tmp")
+    try:
+        tmp.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, p)
+    except Exception as e:  # noqa: BLE001
+        _log("live solver persist failed:", e)
 
 
 def _persist_session(s: dict[str, Any]) -> None:
@@ -258,6 +299,7 @@ def _load_or_create_session(sid: str, cwd: str | None = None) -> dict[str, Any]:
             "inspected_files": inspected_files,
             "created_at": saved.get("created_at") or time.time(),
             "messages": msgs,
+            "live_solver": _load_live_solver_state(sid),
             "lock": threading.Lock(),
             "cancel_event": threading.Event(),
             "active_proc": None,
@@ -1263,25 +1305,48 @@ def _tool_gvs5h_solve(sid: str, s: dict[str, Any], tcid: str, args: dict[str, An
     turn_cluster = turn_route.get("cluster")
     turn_domain = turn_route.get("tooling_domain")
     explicit_tool_mode = str(args.get("tool_mode") or "").strip().lower() or None
-    res = solve_task(
-        task=task,
-        workdir=workdir,
-        preset=preset,
-        output_files=output_files,
-        context_files=context_files,
-        verify_cmd=verify_cmd,
-        max_iters=max_iters,
-        timeout_s=timeout_s,
-        apply_on_pass_only=apply_on_pass_only,
-        on_progress=on_progress,
-        sticky_4090_tier=s.get("sticky_4090_tier"),
-        cluster_override=turn_cluster,
-        cancel_event=s.get("cancel_event"),
-        tooling_domain=turn_domain if (preset not in ("auto", "daily") and turn_domain and turn_domain != "none") else None,
-        tool_mode=explicit_tool_mode,
+    use_live_solver = (
+        preset in LIVE_SOLVER_PRESETS
+        or (preset == "auto" and s.get("sticky_4090_tier") == "apex")
     )
+    live_in: dict[str, Any] | None = None
+    if use_live_solver:
+        cur_live = s.get("live_solver")
+        if isinstance(cur_live, dict) and cur_live.get("workdir") == workdir:
+            if int(cur_live.get("est_tokens") or 0) >= LIVE_SOLVER_MAX_TOKENS:
+                s["live_solver"] = None
+                _persist_live_solver_state(sid, None)
+                live_in = {}
+            else:
+                live_in = cur_live
+        else:
+            live_in = {}
+    solve_kwargs: dict[str, Any] = {
+        "task": task,
+        "workdir": workdir,
+        "preset": preset,
+        "output_files": output_files,
+        "context_files": context_files,
+        "verify_cmd": verify_cmd,
+        "max_iters": max_iters,
+        "timeout_s": timeout_s,
+        "apply_on_pass_only": apply_on_pass_only,
+        "on_progress": on_progress,
+        "sticky_4090_tier": s.get("sticky_4090_tier"),
+        "cluster_override": turn_cluster,
+        "cancel_event": s.get("cancel_event"),
+        "tooling_domain": turn_domain if (preset not in ("auto", "daily") and turn_domain and turn_domain != "none") else None,
+        "tool_mode": explicit_tool_mode,
+    }
+    if live_in is not None:
+        solve_kwargs["live_solver_state"] = live_in
+    res = solve_task(**solve_kwargs)
+    if isinstance(res.get("live_solver_state"), dict):
+        s["live_solver"] = res["live_solver_state"]
+        _persist_live_solver_state(sid, s["live_solver"])
     ver = res.get("verify") or {}
-    # If gvs5h_solve escalated the 4090 (e.g. to frontier 95B gvs5h-nano-swarm32k) in Auto mode, keep session sticky on it
+    # If gvs5h_solve escalated the 4090 (e.g. to frontier 95B gvs5h-nano-swarm32k) in Auto mode, keep session sticky on apex
+    # and hand the outer orchestrator to a 3080 arm so Basalt 4090 stays warm for the live 750K Mistral solver.
     if s.get("preset") == "auto":
         used_4090 = tier_for_4090_model(res.get("slot_4090"))
         rank = {"home": 1, "swarm": 2, "apex": 3}
@@ -1289,7 +1354,14 @@ def _tool_gvs5h_solve(sid: str, s: dict[str, Any], tcid: str, args: dict[str, An
         if used_4090 and rank.get(used_4090, 0) > rank.get(cur_tier or "", 0):
             s["sticky_4090_tier"] = used_4090
             if isinstance(s.get("_turn_route"), dict):
-                s["_turn_route"]["orchestrator_model"] = model_for_4090_tier(used_4090)
+                if used_4090 == "apex":
+                    next_orch = pick_3080_orchestrator_model(
+                        turn_cluster,
+                        str(res.get("preset") or ""),
+                    )
+                else:
+                    next_orch = model_for_4090_tier(used_4090)
+                s["_turn_route"]["orchestrator_model"] = next_orch
                 s["_turn_route"]["sticky_4090_tier"] = used_4090
     return {
         "task_id": res.get("task_id"),
@@ -1918,14 +1990,22 @@ def _maybe_compact_session(sid: str, s: dict[str, Any], model: str, sys_msg: dic
 
     cfg = load_config()
     model_ctx = int((cfg.get("model_ctx") or {}).get(model, 131072))
-    # Scale compaction threshold to model context so 1M models (mistral5-nano, qwen4-35b-a3b) keep Basalt KV
-    # prefix cache hot across long runs instead of thrashing compaction every 1-2 turns at 46K.
+    # Use the full 750K runway on 1M models (mistral5-nano, deepseek-v4.1-flash, qwen4 1M) instead of compacting early.
     if model_ctx >= 524288:
-        trigger_tokens = 140000
+        trigger_tokens = LARGE_CTX_COMPACT_TOKENS
+        tail_keep = 24
+        summary_max_tokens = 2560
+        summary_word_cap = 1500
     elif model_ctx >= 262144:
-        trigger_tokens = 96000
+        trigger_tokens = 180000
+        tail_keep = 16
+        summary_max_tokens = 1800
+        summary_word_cap = 900
     else:
-        trigger_tokens = min(46000, max(14000, int(model_ctx * 0.55)))
+        trigger_tokens = min(46000, max(14000, int(model_ctx * 0.65)))
+        tail_keep = 10
+        summary_max_tokens = 1536
+        summary_word_cap = 600
     active_tools = _tool_specs_for_preset(s.get("preset"))
     before_tokens = est_prompt_tokens([sys_msg] + msgs, tools=active_tools)
     if before_tokens <= trigger_tokens:
@@ -1934,7 +2014,6 @@ def _maybe_compact_session(sid: str, s: dict[str, Any], model: str, sys_msg: dic
     # Keep messages[0] (original user goal) and a recent suffix starting on a user/assistant boundary.
     # Target shrinking kept tail below 55% of trigger_tokens so compaction does not immediately re-trigger.
     keep_first = 1 if (msgs and msgs[0].get("role") == "user") else 0
-    tail_keep = 10
     target_tail_tokens = int(trigger_tokens * 0.55)
     tail_start = max(keep_first + 2, len(msgs) - tail_keep)
     while tail_start < len(msgs) and msgs[tail_start].get("role") == "tool":
@@ -2033,14 +2112,14 @@ def _maybe_compact_session(sid: str, s: dict[str, Any], model: str, sys_msg: dic
                             "scope boundary, and 'do not' constraint, and explicitly mark any approach the user "
                             "rejected as REJECTED BY USER (DO NOT PROPOSE OR IMPLEMENT), even if repo reports "
                             "recommended it. Also preserve exact file paths, verified findings, dead ends already "
-                            "ruled out, key commands/outputs, and current open hypotheses. Keep under 600 words."
+                            f"ruled out, key commands/outputs, and current open hypotheses. Keep under {summary_word_cap} words."
                         ),
                     },
                     {"role": "user", "content": transcript},
                 ],
                 temperature=0.1,
                 reasoning_effort="none",
-                max_tokens=1536,
+                max_tokens=summary_max_tokens,
                 headers={"x-session-id": f"acp-compact-{_safe_sid(sid)}"},
             )
         )
@@ -2090,7 +2169,10 @@ def _maybe_compact_session(sid: str, s: dict[str, Any], model: str, sys_msg: dic
 def _trim_history_for_model(model: str, sys_msg: dict[str, Any], messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     cfg = load_config()
     model_ctx = int((cfg.get("model_ctx") or {}).get(model, 131072))
-    budget_tokens = max(6000, int(model_ctx * 0.72))
+    if model_ctx >= 524288:
+        budget_tokens = min(int(model_ctx * 0.80), max(LARGE_CTX_COMPACT_TOKENS + 60000, 810000))
+    else:
+        budget_tokens = max(6000, int(model_ctx * 0.72))
     trimmed = [dict(m) for m in messages]
 
     # Phase 1: compact old bulky tool results (> 12 messages ago) before dropping any turns

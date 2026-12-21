@@ -32,6 +32,7 @@ from .proc_guard import cleanup_sandbox_processes, record_retired_sandbox, run_g
 DEFAULT_WORKER_TOOL_ROUNDS = int(os.environ.get("GVS5H_WORKER_TOOL_ROUNDS", "0"))
 DEFAULT_WORKER_STALL_ROUNDS = int(os.environ.get("GVS5H_WORKER_STALL_ROUNDS", "4"))
 DEFAULT_WORKER_SAFETY_CAP = int(os.environ.get("GVS5H_WORKER_SAFETY_CAP", "80"))
+PERSISTENT_SOLVER_MAX_TOKENS = int(os.environ.get("GVS5H_LIVE_SOLVER_MAX_TOKENS", "750000"))
 
 SKIP_DIRS = {
     ".git",
@@ -1375,7 +1376,10 @@ def _trim_worker_history(
     specs = tool_specs if tool_specs is not None else WORKER_TOOL_SPECS
     cfg = load_config()
     model_ctx = int((cfg.get("model_ctx") or {}).get(model, 65536))
-    budget = max(8000, int(model_ctx * 0.72))
+    if model_ctx >= 524288:
+        budget = min(int(model_ctx * 0.78), max(PERSISTENT_SOLVER_MAX_TOKENS, 750000))
+    else:
+        budget = max(8000, int(model_ctx * 0.72))
     if est_prompt_tokens([sys_msg] + msgs, tools=specs) <= budget:
         return list(msgs)
     # Compact older tool outputs first while keeping initial task + recent turns intact
@@ -1489,6 +1493,7 @@ def run_tool_worker(
     wake_prompt: str | None = None,
     max_wakes: int = 1,
     capture_messages: bool = False,
+    prior_messages: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Execute a full agentic tool-calling loop inside `sbx` until the worker finishes, stalls, or cancels."""
     use_python = (tool_mode or "standard").strip().lower() in ("python", "codeact", "py")
@@ -1499,7 +1504,11 @@ def run_tool_worker(
     rounds_cap = max(8, DEFAULT_WORKER_SAFETY_CAP) if unlimited else max(1, raw_cap)
     stall_limit = int(stall_rounds if stall_rounds is not None else DEFAULT_WORKER_STALL_ROUNDS)
     sys_msg = {"role": "system", "content": system_prompt}
-    msgs: list[dict[str, Any]] = [{"role": "user", "content": user_prompt}]
+    if prior_messages:
+        msgs = [dict(m) for m in prior_messages if isinstance(m, dict) and m.get("role") != "system"]
+        msgs.append({"role": "user", "content": user_prompt})
+    else:
+        msgs = [{"role": "user", "content": user_prompt}]
 
     total_ptok = 0
     peak_ptok = 0

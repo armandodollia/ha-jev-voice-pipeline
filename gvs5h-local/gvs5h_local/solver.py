@@ -20,6 +20,7 @@ from typing import Any, Callable
 from .board import SwarmBoard, evaluate_smolswarm_trajectory, write_trajectories_jsonl
 from .gateway import (
     check_mac_resources,
+    est_prompt_tokens,
     fetch_monitor_state,
     gateway_chat,
     gateway_decision,
@@ -87,6 +88,9 @@ def _execute_tool_worker_attempt(
     capture_messages: bool = False,
     seed_files: dict[str, str] | None = None,
     readonly_seed_files: dict[str, str] | None = None,
+    prior_messages: list[dict[str, Any]] | None = None,
+    pinned_system_prompt: str | None = None,
+    pinned_session_id: str | None = None,
 ) -> dict[str, Any]:
     """Run a full tool-calling worker inside an isolated copy-on-write sandbox and verify its result."""
     eff_cancel = cancel_event if cancel_event is not None else ws.cancel_event
@@ -196,13 +200,28 @@ def _execute_tool_worker_attempt(
                 + verify_clause
             )
 
-        session_id = f"gvs5h-{ws.task_id}-{session_suffix}" if session_suffix else f"gvs5h-{ws.task_id}"
-        flow_id = f"{session_id}:{role}"
+        eff_user_prompt = user_prompt
+        if pinned_system_prompt:
+            tool_sys = pinned_system_prompt
+            # Keep system_prompt byte-identical across live turns so 4090 KV prefix hits 100%;
+            # pass this turn's target files and verify_cmd inside the appended user turn instead.
+            turn_clauses: list[str] = []
+            if target_clause:
+                turn_clauses.append(target_clause)
+            if verify_clause:
+                turn_clauses.append(verify_clause.lstrip("\n"))
+            if seed_note:
+                turn_clauses.append(seed_note.lstrip("\n"))
+            if turn_clauses:
+                eff_user_prompt = f"{user_prompt}\n\n" + "\n\n".join(turn_clauses)
+
+        session_id = pinned_session_id or (f"gvs5h-{ws.task_id}-{session_suffix}" if session_suffix else f"gvs5h-{ws.task_id}")
+        flow_id = f"{session_id}:live" if pinned_session_id else f"{session_id}:{role}"
         res = run_tool_worker(
             sbx=sbx,
             model=model,
             system_prompt=tool_sys,
-            user_prompt=user_prompt,
+            user_prompt=eff_user_prompt,
             tool_mode=tool_mode,
             reasoning_effort=route.get("reasoning_effort"),
             reasoning_budget_tokens=route.get("reasoning_budget_tokens"),
@@ -222,6 +241,7 @@ def _execute_tool_worker_attempt(
             wake_prompt=wake_prompt,
             max_wakes=max_wakes,
             capture_messages=capture_messages,
+            prior_messages=prior_messages,
         )
         ws.record_call({
             "t": round(time.time(), 3),
@@ -313,6 +333,9 @@ def _execute_tool_worker_attempt(
         }
         if capture_messages:
             attempt_out["messages"] = res.get("messages") or []
+            attempt_out["system_prompt"] = tool_sys
+            attempt_out["session_id"] = session_id
+            attempt_out["tool_mode"] = res.get("tool_mode", tool_mode)
         return attempt_out
     finally:
         sbx.cleanup()
@@ -320,6 +343,202 @@ def _execute_tool_worker_attempt(
 MAX_TASKS = 12
 MAX_PLAN_CHARS = 4000
 MAX_NOTES_CHARS = 12000
+LIVE_SOLVER_MAX_TOKENS = int(os.environ.get("GVS5H_LIVE_SOLVER_MAX_TOKENS", "750000"))
+LIVE_SOLVER_MODELS = frozenset({"mistral5-nano", "mistral5-nano-vision", "deepseek-v4.1-flash"})
+
+
+def _build_live_solver_system_prompt(ws: LedgerWorkspace, *, tool_mode: str) -> str:
+    """Stable task-agnostic system prompt for a persistent 1M live solver so Basalt 4090 KV prefix hits across turns."""
+    use_py = (tool_mode or "standard").strip().lower() in ("python", "codeact", "py")
+    if use_py:
+        return (
+            "You are a persistent frontier software and systems engineer working continuously across turns "
+            "on this repository inside an isolated copy-on-write sandbox.\n\n"
+            "You have agentic tools: `run_python`, `write_file`, and `edit_file`.\n"
+            "Use `write_file` to write full source files directly and `edit_file` for targeted patches "
+            "(do NOT wrap large source files in triple-quoted string chunks inside `run_python`).\n"
+            "Inside `run_python`, a pre-imported `ws` helper is already in scope (no import needed): "
+            "`ws.files(subdir='.', glob='')`, `ws.grep(pattern, subdir='.', glob='')`, "
+            "`ws.read(path, start=1, end=None)`, `ws.read_bytes(path)`, "
+            "`ws.write(path, content)`, `ws.edit(path, old, new)`, and `ws.sh(cmd, timeout=60)`.\n"
+            "Remember files you already inspected, constraints from earlier turns, and verified findings so you "
+            "never re-derive or loop on prior work. Each new user turn specifies that turn's concrete task, "
+            "target files, and verification command. Fix any errors you observe and finish with a short factual summary."
+            + ws.tooling_suffix()
+        )
+    return (
+        "You are a persistent frontier software and systems engineer working continuously across turns "
+        "on this repository inside an isolated copy-on-write sandbox.\n\n"
+        "You have full agentic tools: `list_files`, `search_text`, `read_file`, `write_file`, `edit_file`, and `run_command`.\n"
+        "Remember files you already inspected, constraints from earlier turns, and verified findings so you "
+        "never re-derive or loop on prior work. Each new user turn specifies that turn's concrete task, "
+        "target files, and verification command. Fix any errors you observe and finish with a short factual summary."
+        + ws.tooling_suffix()
+    )
+
+
+def _run_live_solver_turn(
+    ws: LedgerWorkspace,
+    full_problem: str,
+    workdir: str,
+    output_files: list[str],
+    verify_cmd: str | None,
+    route: dict[str, Any],
+    *,
+    live_state: dict[str, Any],
+    max_iters: int = 2,
+    timeout_s: int = 120,
+    on_progress: Callable[[str], None] | None = None,
+    worker_max_rounds: int | None = None,
+    max_context_tokens: int = LIVE_SOLVER_MAX_TOKENS,
+) -> tuple[bool, dict[str, str], str, dict[str, Any] | None, dict[str, Any]]:
+    """Continue a persistent 1M live solver conversation across gvs5h_solve turns, resetting only at `max_context_tokens`."""
+    model = str(route["model"])
+    eff_tm = _worker_tool_mode(ws, model=model)
+    if eff_tm == "off":
+        eff_tm = "python"
+
+    prior_msgs: list[dict[str, Any]] = []
+    pinned_sys: str = ""
+    pinned_sid: str = str(live_state.get("session_id") or f"gvs5h-live-{ws.task_id}")
+    turns_so_far = int(live_state.get("turns") or 0)
+
+    same_session = (
+        isinstance(live_state, dict)
+        and live_state.get("model") == model
+        and live_state.get("workdir") == workdir
+        and live_state.get("tool_mode") == eff_tm
+        and isinstance(live_state.get("messages"), list)
+        and len(live_state.get("messages") or []) > 0
+        and isinstance(live_state.get("system_prompt"), str)
+        and bool(live_state.get("system_prompt"))
+    )
+    if same_session:
+        cand_sys = str(live_state["system_prompt"])
+        cand_msgs = [dict(m) for m in live_state["messages"] if isinstance(m, dict) and m.get("role") != "system"]
+        est_tok = est_prompt_tokens([{"role": "system", "content": cand_sys}] + cand_msgs + [{"role": "user", "content": full_problem}])
+        if est_tok >= max_context_tokens:
+            _emit_progress(
+                on_progress,
+                f"[{ws.task_id}] [live-solver] context ~{est_tok:,} tok >= {max_context_tokens:,} limit -> resetting fresh solver context on {model}",
+            )
+            turns_so_far = 0
+            pinned_sid = f"gvs5h-live-{ws.task_id}"
+        else:
+            pinned_sys = cand_sys
+            prior_msgs = cand_msgs
+            _emit_progress(
+                on_progress,
+                f"[{ws.task_id}] [live-solver] continuing warm {model} turn {turns_so_far + 1} (~{est_tok:,}/{max_context_tokens:,} tok)",
+            )
+
+    if not pinned_sys:
+        pinned_sys = _build_live_solver_system_prompt(ws, tool_mode=eff_tm)
+
+    best_files: dict[str, str] = {}
+    final_text = ""
+    last_verify: dict[str, Any] | None = None
+    cur_msgs = list(prior_msgs)
+    cur_turns = turns_so_far
+
+    for it in range(1, max(1, min(3, max_iters)) + 1):
+        if ws.is_cancelled():
+            break
+        if it == 1:
+            turn_prompt = (
+                f"FOLLOW-UP TURN {cur_turns + 1} (the workspace on disk already reflects any passed edits from earlier turns):\n\n{full_problem}"
+                if cur_msgs
+                else full_problem
+            )
+        else:
+            v_out = (last_verify or {}).get("output") or ""
+            turn_prompt = (
+                f"Previous attempt failed verification (rc={(last_verify or {}).get('returncode', -1)}).\n"
+                f"LATEST VERIFY OUTPUT:\n{v_out[-3000:]}\n\n"
+                "Fix the failure cleanly without repeating the same bug, then re-verify."
+            )
+        tr = _execute_tool_worker_attempt(
+            ws,
+            role=f"live:{cur_turns + 1}.{it}",
+            model=model,
+            route=route,
+            workdir=workdir,
+            output_files=output_files,
+            verify_cmd=verify_cmd,
+            system_intro="",
+            user_prompt=turn_prompt,
+            temperature=0.2,
+            session_suffix=f"live{cur_turns + 1}_{it}",
+            timeout_s=timeout_s,
+            max_rounds=worker_max_rounds,
+            force_tool_mode=eff_tm,
+            cancel_event=ws.cancel_event,
+            on_progress=on_progress,
+            capture_messages=True,
+            seed_files=(best_files if (it > 1 and best_files) else None),
+            prior_messages=(cur_msgs if cur_msgs else None),
+            pinned_system_prompt=pinned_sys,
+            pinned_session_id=pinned_sid,
+        )
+        captured = tr.get("messages") or []
+        if captured:
+            cur_msgs = [dict(m) for m in captured if isinstance(m, dict) and m.get("role") != "system"]
+        if ws.is_cancelled() or tr.get("cancelled"):
+            break
+        cur_turns += 1
+        if tr.get("files"):
+            best_files = tr["files"]
+            ws.save_candidate(tr["files"])
+        if tr.get("notes"):
+            ws.append("notes.md", f"\n## live:{cur_turns}\n{tr['notes']}\n")
+        last_verify = tr.get("verify")
+        if last_verify and last_verify.get("ran"):
+            _emit_progress(
+                on_progress,
+                f"[{ws.task_id}] live turn {cur_turns} verify {'PASSED' if last_verify.get('passed') else 'FAILED'} "
+                f"(rc={last_verify.get('returncode')}, {last_verify.get('elapsed_s', 0)}s, tools={tr.get('tool_calls_ran', 0)})",
+            )
+        if last_verify and last_verify.get("passed"):
+            final_text = tr.get("answer") or tr.get("notes") or "Passed verification."
+            new_est = est_prompt_tokens([{"role": "system", "content": pinned_sys}] + cur_msgs)
+            new_state = {
+                "model": model,
+                "system_prompt": pinned_sys,
+                "messages": cur_msgs,
+                "workdir": workdir,
+                "tool_mode": eff_tm,
+                "session_id": pinned_sid,
+                "turns": cur_turns,
+                "est_tokens": new_est,
+            }
+            return True, best_files, final_text, last_verify, new_state
+        if not verify_cmd and (best_files or (tr.get("answer") or "").strip()):
+            final_text = tr.get("answer") or tr.get("notes") or ""
+            new_est = est_prompt_tokens([{"role": "system", "content": pinned_sys}] + cur_msgs)
+            new_state = {
+                "model": model,
+                "system_prompt": pinned_sys,
+                "messages": cur_msgs,
+                "workdir": workdir,
+                "tool_mode": eff_tm,
+                "session_id": pinned_sid,
+                "turns": cur_turns,
+                "est_tokens": new_est,
+            }
+            return True, best_files, final_text, last_verify, new_state
+
+    new_est = est_prompt_tokens([{"role": "system", "content": pinned_sys}] + cur_msgs)
+    new_state = {
+        "model": model,
+        "system_prompt": pinned_sys,
+        "messages": cur_msgs,
+        "workdir": workdir,
+        "tool_mode": eff_tm,
+        "session_id": pinned_sid,
+        "turns": cur_turns,
+        "est_tokens": new_est,
+    }
+    return False, best_files, final_text, last_verify, new_state
 DEFAULT_ARTIFACT_ROOT = Path(
     os.path.expanduser(os.environ.get("GVS5H_STATE_DIR", "~/.local/state/gvs5h-local/runs"))
 )
@@ -3546,6 +3765,7 @@ def solve_task(
     prior_verify: dict[str, Any] | None = None,
     board_escalate_preset: str | None = None,
     shared_shelf_dir: str | None = None,
+    live_solver_state: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Solve one task using a named GVS5H local preset (or 'auto' / 'daily' smart router).
 
@@ -3659,6 +3879,7 @@ def solve_task(
     last_verify: dict[str, Any] | None = None
     gate_tier: str | None = None
     board_summary: dict[str, Any] | None = None
+    out_live_state: dict[str, Any] | None = None
 
     _emit_progress(
         on_progress,
@@ -3666,13 +3887,39 @@ def solve_task(
     )
 
     try:
-        gate_model = pcfg.get("gate_model", "jev-decision")
-        if gate_model:
-            _emit_progress(on_progress, f"[{tid_safe}] triaging via {gate_model}")
-            gate_tier = _triage_complexity(ws, full_problem, gate_model)
-            _emit_progress(on_progress, f"[{tid_safe}] triage ({gate_model}) -> tier={gate_tier}")
+        use_live_solver = (
+            live_solver_state is not None
+            and primary_model in LIVE_SOLVER_MODELS
+            and engine in ("single_retry", "multiagent", "multiagent_pool")
+            and _worker_tools_enabled(ws, model=primary_model)
+        )
+        if use_live_solver:
+            live_effort = str(pcfg.get("wrk_effort") or "xhigh")
+            w_max_rounds = int(pcfg["worker_max_rounds"]) if pcfg.get("worker_max_rounds") is not None else None
+            live_route = build_role_route(primary_model, live_effort, "worker", max_tokens)
+            passed, best_files, final_text, last_verify, out_live_state = _run_live_solver_turn(
+                ws,
+                full_problem,
+                workdir,
+                norm_outputs,
+                verify_cmd,
+                live_route,
+                live_state=live_solver_state,
+                max_iters=max(1, min(3, int(pcfg.get("multi_max_iters") or max_iters))),
+                timeout_s=timeout_s,
+                on_progress=on_progress,
+                worker_max_rounds=w_max_rounds,
+            )
+        else:
+            gate_model = pcfg.get("gate_model", "jev-decision")
+            if gate_model:
+                _emit_progress(on_progress, f"[{tid_safe}] triaging via {gate_model}")
+                gate_tier = _triage_complexity(ws, full_problem, gate_model)
+                _emit_progress(on_progress, f"[{tid_safe}] triage ({gate_model}) -> tier={gate_tier}")
 
-        if engine == "single_retry":
+        if use_live_solver:
+            pass
+        elif engine == "single_retry":
             base_effort = pcfg.get("wrk_effort", "high")
             w_max_rounds = int(pcfg["worker_max_rounds"]) if pcfg.get("worker_max_rounds") is not None else None
             if gate_tier == "fast_single" and base_effort == "high" and max_iters > 1 and verify_cmd:
@@ -4126,6 +4373,8 @@ def solve_task(
         result["deferred_escalation"] = True
     if board_summary is not None:
         result["board"] = board_summary
+    if out_live_state is not None:
+        result["live_solver_state"] = out_live_state
     ws.write("result.json", json.dumps(result, indent=2))
     return result
 

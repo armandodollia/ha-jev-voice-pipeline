@@ -167,10 +167,10 @@ class TestAcpBridgeLogic(unittest.TestCase):
         self.assertEqual(acp_bridge.orchestrator_model_for_preset("gvs5h-daily-256k"), "qwen4-35b-a3b")
         self.assertEqual(acp_bridge.orchestrator_model_for_preset("apex-multi"), "qwen4-35b-a3b")
         self.assertEqual(acp_bridge.orchestrator_model_for_preset("gvs5h-qwen4-256k-board"), "qwen4-35b-a3b")
-        self.assertEqual(acp_bridge.orchestrator_model_for_preset("nano-solo"), "mistral5-nano")
-        self.assertEqual(acp_bridge.orchestrator_model_for_preset("gvs5h-nano-swarm32k"), "mistral5-nano")
-        self.assertEqual(acp_bridge.orchestrator_model_for_preset("gvs5h-nano-board"), "mistral5-nano")
-        self.assertEqual(acp_bridge.orchestrator_model_for_preset("gvs5h-nano-audit"), "mistral5-nano")
+        self.assertEqual(acp_bridge.orchestrator_model_for_preset("nano-solo"), "qwen4-3080")
+        self.assertEqual(acp_bridge.orchestrator_model_for_preset("gvs5h-nano-swarm32k"), "qwen4-3080-swarm")
+        self.assertEqual(acp_bridge.orchestrator_model_for_preset("gvs5h-nano-board"), "qwen4-3080-256k")
+        self.assertEqual(acp_bridge.orchestrator_model_for_preset("gvs5h-nano-audit"), "qwen4-3080-swarm")
         self.assertEqual(acp_bridge.orchestrator_model_for_preset("cascade-fast-22"), "qwen4-35b-a3b-swarm-32k")
         self.assertEqual(acp_bridge.orchestrator_model_for_preset("cascade-28-32k"), "qwen4-35b-a3b-swarm-32k")
         self.assertEqual(acp_bridge.orchestrator_model_for_preset("cascade-8"), "qwen4-35b-a3b-swarm")
@@ -689,7 +689,7 @@ class TestAcpBridgeLogic(unittest.TestCase):
             self.assertNotIn("OLD_DUP", s_med["messages"][0]["content"])
             self.assertIn("NEW_ONE", s_med["messages"][-1]["content"])
 
-            # 3) Verify 1M model DOES compact once past 140K tokens, shrinks well below trigger, and does NOT thrash
+            # 3) Verify 1M model does NOT compact at ~190K tokens and DOES compact once past 750K tokens without thrashing
             big_msgs: list[dict] = [
                 {"role": "user", "content": "<t3_code_instructions>OLD_DUP</t3_code_instructions>\nOriginal task"},
             ]
@@ -704,12 +704,45 @@ class TestAcpBridgeLogic(unittest.TestCase):
                 big_msgs.append({"role": "tool", "tool_call_id": f"tc_{i}", "name": "read_file", "content": "R" * 8000})
             big_msgs.append({"role": "user", "content": "<t3_code_instructions>NEW_ONE</t3_code_instructions>\nContinue"})
 
+            s_under = {
+                "id": "compact-ut-under750",
+                "cwd": workdir,
+                "preset": "apex-cascade",
+                "effort": "low",
+                "messages": list(big_msgs),
+                "lock": threading.Lock(),
+                "cancel_event": threading.Event(),
+                "active_proc": None,
+            }
+            with mock.patch.dict(os.environ, {"GVS5H_ACP_STATE_DIR": state_dir}), \
+                 mock.patch.object(acp_bridge, "check_mac_resources", return_value=(True, {"free_pct": 50})), \
+                 mock.patch.object(acp_bridge, "gateway_chat", side_effect=fake_compact), \
+                 mock.patch.object(acp_bridge, "_notify"):
+                acp_bridge._maybe_compact_session("compact-ut-under750", s_under, "mistral5-nano", {"role": "system", "content": "sys"})
+            # ~200K tokens must NOT trigger compaction on a 1M model (threshold is 750K)
+            self.assertEqual(comp_models, [])
+
+            # Push past 750K tokens -> must compact cleanly and not re-trigger
+            huge_msgs: list[dict] = [
+                {"role": "user", "content": "<t3_code_instructions>OLD_DUP</t3_code_instructions>\nOriginal task"},
+            ]
+            for i in range(60):
+                huge_msgs.append(
+                    {
+                        "role": "assistant",
+                        "content": f"Step {i} " + ("detail " * 3000),
+                        "tool_calls": [{"id": f"tc_{i}", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}],
+                    }
+                )
+                huge_msgs.append({"role": "tool", "tool_call_id": f"tc_{i}", "name": "read_file", "content": "R" * 24000})
+            huge_msgs.append({"role": "user", "content": "<t3_code_instructions>NEW_ONE</t3_code_instructions>\nContinue"})
+
             s = {
                 "id": "compact-ut",
                 "cwd": workdir,
                 "preset": "apex-cascade",
                 "effort": "low",
-                "messages": big_msgs,
+                "messages": huge_msgs,
                 "lock": threading.Lock(),
                 "cancel_event": threading.Event(),
                 "active_proc": None,
@@ -726,7 +759,7 @@ class TestAcpBridgeLogic(unittest.TestCase):
             self.assertNotIn("OLD_DUP", s["messages"][0]["content"])
             self.assertIn("Original task", s["messages"][0]["content"])
             self.assertIn("NEW_ONE", s["messages"][-1]["content"])
-            self.assertLess(len(s["messages"]), 25)
+            self.assertLess(len(s["messages"]), 32)
             self.assertIn("Compacted", s["messages"][1]["content"])
 
     def test_swarm_explore_enforces_single_m5_lane_and_stable_flow_headers(self) -> None:
@@ -1598,6 +1631,76 @@ class TestGvs5hOvernightPreset(unittest.TestCase):
                 persisted = [m.get("content") for m in s["messages"]]
                 self.assertNotIn("Partial text before loop", persisted)
                 self.assertEqual(s["messages"][-1]["content"], "Clean final answer.")
+            finally:
+                acp_bridge._SESSIONS.pop(sid, None)
+
+    def test_persistent_live_mistral_solver_reuses_warm_history_and_resets_at_750k(self) -> None:
+        """Consecutive gvs5h_solve calls on Mistral 5 Nano must reuse the exact same system prompt,
+        session_id, and prior conversation history on Basalt 4090, and reset once est_tokens >= 750K."""
+        from gvs5h_local import worker_agent
+
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = os.path.join(td, "state")
+            workdir = os.path.join(td, "work")
+            os.makedirs(workdir, exist_ok=True)
+            sid = "live-mistral-ut"
+            calls_seen: list[dict[str, Any]] = []
+
+            def fake_worker_stream(model, messages, **kwargs):
+                calls_seen.append({
+                    "model": model,
+                    "sys": messages[0]["content"],
+                    "msg_count": len(messages),
+                    "flow": (kwargs.get("headers") or {}).get("x-llm-flow-id", ""),
+                    "sid": (kwargs.get("headers") or {}).get("x-session-id", ""),
+                })
+                return {
+                    "content": f"Done turn {len(calls_seen)}",
+                    "reasoning": "",
+                    "tool_calls": [],
+                    "finish_reason": "stop",
+                    "cancelled": False,
+                    "usage": {"prompt_tokens": 500, "completion_tokens": 20},
+                }
+
+            fake_cluster = {
+                "rtx4090": {"available": True, "state": "available", "active_model": "mistral5-nano"},
+                "rtx3080": {"available": True, "state": "available", "active_model": "qwen4-3080-256k"},
+                "m5_pro": {"available": True, "state": "available", "free_pct": 60},
+                "ps5": {"available": True, "state": "available"},
+            }
+            try:
+                with mock.patch.dict(os.environ, {"GVS5H_ACP_STATE_DIR": state_dir}), \
+                     mock.patch.object(worker_agent, "gateway_chat_stream", side_effect=fake_worker_stream), \
+                     mock.patch.object(acp_bridge, "_notify"):
+                    s = acp_bridge._load_or_create_session(sid, cwd=workdir)
+                    s["preset"] = "gvs5h-nano-board"
+                    s["_turn_route"] = {"cluster": fake_cluster, "orchestrator_model": "qwen4-3080-256k"}
+
+                    # Turn 1: starts live solver session on mistral5-nano
+                    r1 = acp_bridge._tool_gvs5h_solve(sid, s, "tc1", {"task": "Inspect protocol step 1"})
+                    self.assertTrue(r1["passed"])
+                    self.assertEqual(calls_seen[0]["model"], "mistral5-nano")
+                    self.assertEqual(calls_seen[0]["msg_count"], 2)
+                    self.assertIsInstance(s.get("live_solver"), dict)
+                    self.assertEqual(s["live_solver"]["turns"], 1)
+
+                    # Turn 2: continues warm solver with byte-identical system prompt, flow_id, and appended history
+                    r2 = acp_bridge._tool_gvs5h_solve(sid, s, "tc2", {"task": "Implement protocol step 2"})
+                    self.assertTrue(r2["passed"])
+                    self.assertEqual(calls_seen[1]["model"], "mistral5-nano")
+                    self.assertEqual(calls_seen[1]["sys"], calls_seen[0]["sys"])
+                    self.assertEqual(calls_seen[1]["flow"], calls_seen[0]["flow"])
+                    self.assertEqual(calls_seen[1]["sid"], calls_seen[0]["sid"])
+                    self.assertGreater(calls_seen[1]["msg_count"], calls_seen[0]["msg_count"])
+                    self.assertEqual(s["live_solver"]["turns"], 2)
+
+                    # Turn 3: once live_solver reaches 750K tokens, it resets cleanly to a fresh solver context
+                    s["live_solver"]["est_tokens"] = 750000
+                    r3 = acp_bridge._tool_gvs5h_solve(sid, s, "tc3", {"task": "Fresh task after 750k"})
+                    self.assertTrue(r3["passed"])
+                    self.assertEqual(calls_seen[2]["msg_count"], 2)
+                    self.assertEqual(s["live_solver"]["turns"], 1)
             finally:
                 acp_bridge._SESSIONS.pop(sid, None)
 

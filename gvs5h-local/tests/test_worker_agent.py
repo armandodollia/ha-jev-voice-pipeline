@@ -814,7 +814,7 @@ class TestWorkerSandboxAndTools(unittest.TestCase):
         self.assertEqual(p["auditor_model"], "mistral5-nano")
         self.assertEqual(p["auditor_max_rounds"], 0)
         self.assertEqual(len(p["test_board_pool"]), 5)
-        self.assertEqual(acp_bridge.orchestrator_model_for_preset("gvs5h-nano-audit"), "mistral5-nano")
+        self.assertEqual(acp_bridge.orchestrator_model_for_preset("gvs5h-nano-audit"), "qwen4-3080-swarm")
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

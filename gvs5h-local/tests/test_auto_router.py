@@ -99,18 +99,18 @@ class TestAutoDailyRouter(unittest.TestCase):
         )
         self.assertEqual(r2b["solve_preset"], "apex-multi")
 
-        # hard_reasoning -> auto-escalates to Mistral 5 Nano gvs5h-nano-swarm32k (peak 100% frontier)
+        # hard_reasoning -> auto-escalates to Mistral 5 Nano gvs5h-nano-swarm32k (3080 arm orchestrates so 4090 stays warm)
         r3 = router.resolve_session_route(
             "auto",
             {"work_type": "hard_reasoning", "needs_apex": True, "needs_manager": True},
             c_home,
             sticky_4090_tier="home",
         )
-        self.assertEqual(r3["orchestrator_model"], "mistral5-nano")
+        self.assertEqual(r3["orchestrator_model"], "qwen4-3080-swarm")
         self.assertEqual(r3["solve_preset"], "gvs5h-nano-swarm32k")
         self.assertEqual(r3["sticky_4090_tier"], "apex")
 
-        # hard_reasoning with strong verify & no manager -> fast Mistral 5 Nano nano-solo (76/76 Suite 4)
+        # hard_reasoning with strong verify & no manager -> fast Mistral 5 Nano nano-solo orchestrated by 3080 arm
         r3b = router.resolve_session_route(
             "auto",
             {"work_type": "hard_reasoning", "needs_apex": True, "needs_manager": False},
@@ -118,17 +118,17 @@ class TestAutoDailyRouter(unittest.TestCase):
             has_verify_cmd=True,
             prompt_chars=12000,
         )
-        self.assertEqual(r3b["orchestrator_model"], "mistral5-nano")
+        self.assertEqual(r3b["orchestrator_model"], "qwen4-3080")
         self.assertEqual(r3b["solve_preset"], "nano-solo")
 
-        # Next turn is quick_chat -> stays sticky on apex (never thrashes back down mid-chat)
+        # Next turn is quick_chat -> stays sticky on apex (3080 orchestrator preserves warm 4090 Mistral KV cache)
         r4 = router.resolve_session_route(
             "auto",
             {"work_type": "quick_chat", "needs_apex": False, "needs_manager": False},
             c_home,
             sticky_4090_tier=r3["sticky_4090_tier"],
         )
-        self.assertEqual(r4["orchestrator_model"], "mistral5-nano")
+        self.assertEqual(r4["orchestrator_model"], "qwen4-3080-swarm")
         self.assertEqual(r4["sticky_4090_tier"], "apex")
 
         # bulk_batch context autoscaling (aligned to Basalt max-running=22 + Splash m5_max_lanes=2):
@@ -222,8 +222,17 @@ class TestAutoDailyRouter(unittest.TestCase):
             {"work_type": "quick_chat", "needs_apex": False, "needs_manager": False},
             c_warm_nano,
         )
-        self.assertEqual(r["orchestrator_model"], "mistral5-nano")
+        self.assertEqual(r["orchestrator_model"], "qwen4-3080-swarm")
         self.assertEqual(r["sticky_4090_tier"], "apex")
+        # If 3080 is gaming while 4090 holds mistral5-nano, fall back to M5 Pro so 4090 stays warm
+        c_warm_nano_no3080 = _cluster(r4_state="available", r4_model="mistral5-nano", r3_state="gaming", m5_ok=True)
+        r_m5 = router.resolve_session_route(
+            "auto",
+            {"work_type": "quick_chat", "needs_apex": False, "needs_manager": False},
+            c_warm_nano_no3080,
+        )
+        self.assertEqual(r_m5["orchestrator_model"], "qwen4-m5-pro")
+        self.assertEqual(r_m5["sticky_4090_tier"], "apex")
 
     def test_daily_mode_never_swaps_4090_and_caps_home_to_one_slot(self) -> None:
         c_home = _cluster(r4_state="available", r4_model="qwen4-35b-a3b")
@@ -329,16 +338,16 @@ class TestAutoDailyRouter(unittest.TestCase):
             {"work_type": "hard_reasoning", "needs_apex": True, "needs_manager": True, "wants_nano": True},
             _cluster(),
         )
-        self.assertEqual(r["orchestrator_model"], "mistral5-nano")
+        self.assertEqual(r["orchestrator_model"], "qwen4-3080-swarm")
         self.assertEqual(r["solve_preset"], "gvs5h-nano-swarm32k")
 
-        # Explicit white-box audit request -> gvs5h-nano-audit (1-slot sequential auditor)
+        # Explicit white-box audit request -> gvs5h-nano-audit (1-slot sequential auditor), 3080 orchestrator
         r_aud = router.resolve_session_route(
             "auto",
             {"work_type": "hard_reasoning", "needs_apex": True, "wants_audit": True},
             _cluster(),
         )
-        self.assertEqual(r_aud["orchestrator_model"], "mistral5-nano")
+        self.assertEqual(r_aud["orchestrator_model"], "qwen4-3080-swarm")
         self.assertEqual(r_aud["solve_preset"], "gvs5h-nano-audit")
 
     def test_classify_work_ps5_parses_ps5lm_fields_and_apex_steering(self) -> None:
@@ -406,7 +415,7 @@ class TestAutoDailyRouter(unittest.TestCase):
                  mock.patch.object(acp_bridge, "solve_task", return_value=fake_solve_res):
                 acp_bridge._tool_gvs5h_solve("s_esc", s, "tc1", {"task": "Solve hard crypto", "output_files": ["a.py"]})
             self.assertEqual(s["sticky_4090_tier"], "apex")
-            self.assertEqual(s["_turn_route"]["orchestrator_model"], "mistral5-nano")
+            self.assertEqual(s["_turn_route"]["orchestrator_model"], "qwen4-3080-swarm")
 
     def test_steering_cancel_aborts_parallel_gvs5h_solve_fast(self) -> None:
         import threading
@@ -605,11 +614,11 @@ class TestAutoDailyRouter(unittest.TestCase):
             has_verify_cmd=False,
         )
         self.assertEqual(r_auto_b["solve_preset"], "gvs5h-nano-swarm32k")
-        self.assertEqual(r_auto_b["orchestrator_model"], "mistral5-nano")
+        self.assertEqual(r_auto_b["orchestrator_model"], "qwen4-3080-swarm")
         self.assertTrue(r_auto_b["board_policy"]["board_enabled"])
         self.assertIn("board=peer_board", r_auto_b["summary"])
 
-        # 2. Auto + peer_board on long-context (>120K) hard_reasoning -> gvs5h-nano-board (>=256K testers)
+        # 2. Auto + peer_board on long-context (>120K) hard_reasoning -> gvs5h-nano-board (3080 256K orchestrator)
         r_nano_b = router.resolve_session_route(
             "auto",
             {"work_type": "hard_reasoning", "needs_apex": True, "wants_nano": True, "board_mode": "peer_board"},
@@ -617,7 +626,7 @@ class TestAutoDailyRouter(unittest.TestCase):
             prompt_chars=150000,
         )
         self.assertEqual(r_nano_b["solve_preset"], "gvs5h-nano-board")
-        self.assertEqual(r_nano_b["orchestrator_model"], "mistral5-nano")
+        self.assertEqual(r_nano_b["orchestrator_model"], "qwen4-3080-256k")
 
         # 3. Auto warm on 32K swarm + peer_board (<=56K chars) -> swarm-board-32k (3x 32K seats, zero swap)
         r_sw32 = router.resolve_session_route(
