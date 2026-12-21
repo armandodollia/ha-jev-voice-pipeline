@@ -48,5 +48,76 @@ class SharedPresets(unittest.TestCase):
         self.assertEqual(r.status, 503)
 
 
+@unittest.skipIf(gateway is None, SKIP)
+class Heavy4090Preservation(unittest.TestCase):
+    def test_auto_routes_qwen4_to_m5_or_3080_when_4090_holds_heavy_model(self):
+        b4090 = {
+            "available": True,
+            "warm_model": gateway.DEEPSEEK_V41_MODEL,
+            "slots_total": 1,
+            "slots_active": 0,
+            "n_ctx": 1048576,
+        }
+        m5 = {"available": True, "model": gateway.QWEN4_M5_MODEL, "ctx": 1048576, "profile": "1m"}
+        s3080 = {"available": True, "model": gateway.QWEN4_3080_MODEL, "ctx": 65536, "profile": "64k"}
+        cls = {"work_type": "quick_chat", "needs_apex": False, "hard": False, "source": "ps5"}
+        body = {"messages": [{"role": "user", "content": "Say hello"}]}
+
+        async def _run(m5_state, s3080_state, b_state=b4090):
+            with mock.patch.object(gateway, "_ps5_classify_auto", new=mock.AsyncMock(return_value=cls)), \
+                 mock.patch.object(gateway, "_ps5_hard_coding", new=mock.AsyncMock(return_value=False)), \
+                 mock.patch.object(gateway, "_probe_basalt_live", new=mock.AsyncMock(return_value=b_state)), \
+                 mock.patch.object(gateway, "_probe_m5_live", new=mock.AsyncMock(return_value=m5_state)), \
+                 mock.patch.object(gateway, "_probe_3080_live", new=mock.AsyncMock(return_value=s3080_state)):
+                return await gateway.resolve_gvs5h_auto({}, body, allow_apex=True)
+
+        # Idle 4090 holding DeepSeek V4.1 -> routes quick_chat to M5 Pro instead of evicting DeepSeek
+        model1, reason1 = asyncio.run(_run(m5, s3080))
+        self.assertEqual(model1, gateway.QWEN4_M5_MODEL)
+        self.assertIn("preserve4090(deepseek-v4.1-flash)->m5", reason1)
+
+        # If M5 Pro is unavailable -> routes to 3080 Qwen4 instead of evicting DeepSeek
+        model2, reason2 = asyncio.run(_run({"available": False}, s3080))
+        self.assertEqual(model2, gateway.QWEN4_3080_MODEL)
+        self.assertIn("preserve4090(deepseek-v4.1-flash)->3080", reason2)
+
+        # Same when 4090 holds Mistral 5 Nano and request is non-apex quick_chat
+        b_nano = dict(b4090, warm_model=gateway.MISTRAL5_NANO_MODEL)
+        model3, reason3 = asyncio.run(_run(m5, s3080, b_state=b_nano))
+        self.assertEqual(model3, gateway.QWEN4_M5_MODEL)
+        self.assertIn("preserve4090(mistral5-nano)->m5", reason3)
+
+    def test_strata_routes_home_to_m5_or_3080_when_heavy_model_loaded_on_4090(self):
+        class _FakeReq(dict):
+            def __init__(self, app, client="hermes-pc"):
+                super().__init__(client=client, telemetry={})
+                self.app = app
+
+        body = {"model": gateway.QWEN4_MODEL, "messages": [{"role": "user", "content": "hi"}]}
+        m = gateway.MODELS[gateway.QWEN4_MODEL]
+
+        async def _run(m5_ok, s3080_ok):
+            req = _FakeReq({"alt_basalt_inflight": 0, "alt_basalt_last_ts": 0.0})
+            with mock.patch.object(gateway, "alt_basalt_active", new=mock.AsyncMock(return_value=False)), \
+                 mock.patch.object(gateway, "heavy_basalt_loaded", new=mock.AsyncMock(return_value=gateway.DEEPSEEK_V41_MODEL)), \
+                 mock.patch.object(gateway, "m5_splash_up", new=mock.AsyncMock(return_value=m5_ok)), \
+                 mock.patch.object(gateway, "strata_3080_up", new=mock.AsyncMock(return_value=s3080_ok)), \
+                 mock.patch.object(gateway, "external", new=mock.AsyncMock(return_value="M5_OK")) as m_ext, \
+                 mock.patch.object(gateway, "strata3080", new=mock.AsyncMock(return_value="3080_OK")) as m_3080, \
+                 mock.patch.object(gateway, "to_basalt", new=mock.AsyncMock(return_value="4090_OK")) as m_4090:
+                res = await gateway.strata(req, body, m)
+                return res, req["telemetry"], m_ext.called, m_3080.called, m_4090.called
+
+        res1, tel1, ext1, s1, b1 = asyncio.run(_run(True, True))
+        self.assertEqual(res1, "M5_OK")
+        self.assertEqual(tel1["target"], gateway.QWEN4_M5_MODEL)
+        self.assertFalse(b1)
+
+        res2, tel2, ext2, s2, b2 = asyncio.run(_run(False, True))
+        self.assertEqual(res2, "3080_OK")
+        self.assertEqual(tel2["target"], gateway.QWEN4_3080_MODEL)
+        self.assertFalse(b2)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -124,6 +124,7 @@ STRATA_3080_PROFILES = {
 MISTRAL5_NANO_MODEL = "mistral5-nano"
 MISTRAL5_NANO_VISION_MODEL = "mistral5-nano-vision"
 DEEPSEEK_V41_MODEL = "deepseek-v4.1-flash"
+HEAVY_BASALT_MODELS = frozenset({DEEPSEEK_V41_MODEL, MISTRAL5_NANO_MODEL, MISTRAL5_NANO_VISION_MODEL})
 BASALT_SESSION_HEADERS = (
     "x-llm-flow-id",
     "x-claude-code-session-id",
@@ -720,9 +721,25 @@ async def m5_splash_up(app):
         return False
 
 
+async def heavy_basalt_loaded(app):
+    """Return the loaded/loading heavy model id (DeepSeek V4.1 / Mistral 5 Nano) on Basalt, else None."""
+    try:
+        async with app["session"].get(f"{STRATA}/v1/models", timeout=ClientTimeout(total=2)) as r:
+            if r.status == 200:
+                data = (await r.json()).get("data") or []
+                for item in data:
+                    mid = item.get("id")
+                    st = (item.get("status") or {}).get("value")
+                    if mid in HEAVY_BASALT_MODELS and st in ("loaded", "loading"):
+                        return mid
+    except Exception:
+        pass
+    return None
+
+
 async def alt_basalt_active(app):
-    """True while a non-'home' Basalt model (e.g. qwen4-swarm, mistral5-nano) is in-flight,
-    within its idle cooldown, or currently loading on Basalt."""
+    """True while a non-'home' Basalt model (e.g. qwen4-swarm, mistral5-nano, deepseek-v4.1-flash)
+    is in-flight, within its idle cooldown, or currently loading on Basalt."""
     if app.get("alt_basalt_inflight", 0) > 0:
         return True
     last_ts = app.get("alt_basalt_last_ts", 0.0)
@@ -764,16 +781,27 @@ async def strata(request, body, m):
             app["alt_basalt_inflight"] = max(0, app.get("alt_basalt_inflight", 1) - 1)
             app["alt_basalt_last_ts"] = time.monotonic()
 
-    if client in HERMES_CLIENTS and await alt_basalt_active(app):
-        est = est_tokens(body.get("messages", []))
+    alt_active = await alt_basalt_active(app)
+    heavy_loaded = await heavy_basalt_loaded(app)
+    if heavy_loaded or (client in HERMES_CLIENTS and alt_active):
+        est = est_request_tokens(body)
+        why = f"holding {heavy_loaded}" if heavy_loaded else "busy with alt model"
         if est <= M5_SPLASH_PROMPT_BUDGET and await m5_splash_up(app):
-            log(f"[{client}] Basalt busy with alt model: routing to qwen4-m5-pro (MacBook, ~{est} tokens)")
+            log(f"[{client}] Basalt {why}: routing to {QWEN4_M5_MODEL} (MacBook, ~{est} tokens)")
             if tel is not None:
                 tel["machine"] = "m5"
-                tel["target"] = "qwen4-m5-pro"
+                tel["target"] = QWEN4_M5_MODEL
                 tel["state"] = "overflow"
-            return await external(request, body, MODELS["qwen4-m5-pro"])
-        return await hold(request, body, m, tier(), est, wait_for_alt=True)
+            return await external(request, body, MODELS[QWEN4_M5_MODEL])
+        if fits_3080(body) and await strata_3080_up(app):
+            log(f"[{client}] Basalt {why}: routing to {QWEN4_3080_MODEL} (3080, ~{est} tokens)")
+            if tel is not None:
+                tel["machine"] = "3080"
+                tel["target"] = QWEN4_3080_MODEL
+                tel["state"] = "overflow"
+            return await strata3080(request, body, MODELS[QWEN4_3080_MODEL])
+        if client in HERMES_CLIENTS and alt_active:
+            return await hold(request, body, m, tier(), est, wait_for_alt=True)
 
     if await basalt_up(app):
         return await to_basalt(request, body, m)
@@ -1855,26 +1883,30 @@ async def resolve_gvs5h_auto(app, body, *, allow_apex=True):
             return QWEN4_MODEL, f"ps5({src_tag}):{wt}/home-1m toks={toks}"
 
         # Reuse whatever 4090 model is already warm if prompt fits and a slot is free (zero Basalt swap!)
-        # In Daily mode (allow_apex=False), never stay on heavy 95B Nano — prefer light CodeAgent-v3 (32 GiB free RAM).
-        # Never auto-reuse deepseek-v4.1-flash (explicit overnight opt-in only).
-        if warm and warm in MODELS and warm != DEEPSEEK_V41_MODEL and not w_busy and (w_ctx <= 0 or toks <= int(w_ctx * 0.78)):
-            if allow_apex or warm not in MISTRAL5_NANO_MODELS:
-                return warm, f"ps5({src_tag}):{wt} warm4090({w_act}/{w_tot}) toks={toks}"
+        # Never auto-reuse heavy models (deepseek-v4.1-flash / mistral5-nano) for lighter Qwen4 work —
+        # preserve their warm KV cache on the 4090 and route Qwen4 traffic to M5 Pro or 3080 instead.
+        if warm and warm in MODELS and warm not in HEAVY_BASALT_MODELS and not w_busy and (w_ctx <= 0 or toks <= int(w_ctx * 0.78)):
+            return warm, f"ps5({src_tag}):{wt} warm4090({w_act}/{w_tot}) toks={toks}"
 
-        # If 4090 is saturated, overflow cleanly to M5 Pro or 3080 using their active profiles (zero swap!)
-        if w_busy:
+        # If 4090 is saturated OR currently holding a larger model (DeepSeek V4.1 / Mistral 5 Nano),
+        # route Qwen4 traffic to M5 Pro or 3080 using their active profiles instead of evicting 4090 KV cache.
+        heavy_alt_loaded = bool(warm and warm in HEAVY_BASALT_MODELS)
+        if w_busy or heavy_alt_loaded:
+            tag = "overflow" if w_busy else f"preserve4090({warm})"
             if has_image:
                 if m5.get("available") and toks <= 900000:
-                    return QWEN4_M5_1M_MODEL, f"ps5({src_tag}):{wt} overflow->m5(1m,vision) toks={toks}"
+                    return QWEN4_M5_1M_MODEL, f"ps5({src_tag}):{wt} {tag}->m5(1m,vision) toks={toks}"
             else:
                 if m5.get("available") and toks <= int(m5["ctx"] * 0.78):
-                    return m5["model"], f"ps5({src_tag}):{wt} overflow->m5({m5['profile']}) toks={toks}"
+                    return m5["model"], f"ps5({src_tag}):{wt} {tag}->m5({m5['profile']}) toks={toks}"
                 if s3080.get("available") and toks <= int(s3080["ctx"] * 0.78):
-                    return s3080["model"], f"ps5({src_tag}):{wt} overflow->3080({s3080['profile']}) toks={toks}"
+                    return s3080["model"], f"ps5({src_tag}):{wt} {tag}->3080({s3080['profile']}) toks={toks}"
                 if m5.get("available") and toks <= 230000:
-                    return QWEN4_M5_MODEL, f"ps5({src_tag}):{wt} overflow->m5(256k) toks={toks}"
+                    return QWEN4_M5_MODEL, f"ps5({src_tag}):{wt} {tag}->m5(256k) toks={toks}"
+                if m5.get("available") and toks <= 900000:
+                    return QWEN4_M5_1M_MODEL, f"ps5({src_tag}):{wt} {tag}->m5(1m) toks={toks}"
                 if s3080.get("available") and toks <= 58000:
-                    return QWEN4_3080_MODEL, f"ps5({src_tag}):{wt} overflow->3080(64k) toks={toks}"
+                    return QWEN4_3080_MODEL, f"ps5({src_tag}):{wt} {tag}->3080(64k) toks={toks}"
 
         # Default to 4090 home (CodeAgent-v3, 1M ctx, 22 slots, 32 GiB free RAM)
         return QWEN4_MODEL, f"ps5({src_tag}):{wt} default4090 toks={toks}"
