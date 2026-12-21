@@ -548,5 +548,50 @@ class TestSolverLoops(unittest.TestCase):
         self.assertEqual(seen_models, [m4090] * 4)
 
 
+class TestRepetitionGuardAndSampling(unittest.TestCase):
+    def test_detect_and_trim_lt_loop(self) -> None:
+        from gvs5h_local.gateway import detect_repetition_loop, trim_repetition_tail
+
+        prefix = "Let me write /tmp/mcp_call.py compactly (~700 chars)."
+        looped = prefix + ("\n\n<" * 20)
+        hit = detect_repetition_loop(looped)
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit[0], 3)
+        self.assertEqual(trim_repetition_tail(looped, hit[0]), prefix)
+
+    def test_detect_phrase_loop(self) -> None:
+        from gvs5h_local.gateway import detect_repetition_loop
+
+        phrase = "Let me retry this step.\n"
+        self.assertIsNone(detect_repetition_loop(phrase * 4))
+        hit = detect_repetition_loop("Start.\n" + phrase * 12)
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit[0], len(phrase))
+
+    def test_no_false_positive_on_markdown_dividers_or_hex(self) -> None:
+        from gvs5h_local.gateway import detect_repetition_loop
+
+        self.assertIsNone(detect_repetition_loop("Header\n" + "-" * 120 + "\nBody"))
+        self.assertIsNone(detect_repetition_loop("00 " * 120))
+        self.assertIsNotNone(detect_repetition_loop("-" * 650))
+
+    def test_deepseek_v41_sampling_defaults(self) -> None:
+        from gvs5h_local.gateway import _apply_model_sampling_defaults
+
+        b_ds: dict = {}
+        _apply_model_sampling_defaults(b_ds, "deepseek-v4.1-flash", temperature=0.2)
+        self.assertEqual(b_ds["temperature"], 1.0)
+        self.assertEqual(b_ds["top_p"], 0.95)
+        self.assertEqual(b_ds["presence_penalty"], 0.15)
+
+        b_greedy: dict = {}
+        _apply_model_sampling_defaults(b_greedy, "deepseek-v4.1-flash", temperature=0.0)
+        self.assertEqual(b_greedy["temperature"], 0.0)
+
+        b_qwen: dict = {}
+        _apply_model_sampling_defaults(b_qwen, "qwen4-35b-a3b", temperature=0.2)
+        self.assertEqual(b_qwen, {"temperature": 0.2})
+
+
 if __name__ == "__main__":
     unittest.main()

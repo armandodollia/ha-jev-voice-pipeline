@@ -2499,6 +2499,8 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
         template_streak = 0
         nudges_sent = 0
         auto_continues = 0
+        loop_retries = 0
+        loop_retry_nudge = False
         last_wd_round = 0
         wrap_reason = ""
         clean_goal = _T3_INSTR_RE.sub("", user_text or "").strip()
@@ -2527,6 +2529,22 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
 
             _maybe_compact_session(sid, s, model, sys_msg)
             req_messages = [sys_msg] + _trim_history_for_model(model, sys_msg, _render_messages_for_model(s["messages"]))
+            stream_extra_kwargs: dict[str, Any] = {}
+            round_temp = 0.2
+            if loop_retry_nudge:
+                loop_retry_nudge = False
+                round_temp = 1.0
+                stream_extra_kwargs["top_p"] = 0.95
+                stream_extra_kwargs["presence_penalty"] = 0.5
+                req_messages = req_messages + [
+                    {
+                        "role": "user",
+                        "content": (
+                            "Your previous attempt entered a degenerate repetition loop and was aborted. "
+                            "Continue cleanly: either invoke a tool call or give a concise direct answer."
+                        ),
+                    }
+                ]
             need_para_break = round_idx > 1 and any(
                 m.get("role") == "assistant" and (m.get("content") or "").strip()
                 for m in s["messages"][-6:]
@@ -2555,7 +2573,7 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
                 req_messages,
                 tools=_tool_specs_for_preset(s.get("preset")),
                 tool_choice="auto",
-                temperature=0.2,
+                temperature=round_temp,
                 reasoning_effort=effort,
                 max_tokens=16384,
                 headers={
@@ -2566,6 +2584,7 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
                 on_content_delta=_on_content,
                 on_reasoning_delta=_on_reasoning,
                 cancel_event=cancel_ev,
+                **stream_extra_kwargs,
             )
 
             if res.get("cancelled") or cancel_ev.is_set():
@@ -2578,6 +2597,35 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
             tool_calls = list(res.get("tool_calls") or [])
             if not tool_calls and "<tool_call>" in content:
                 content, tool_calls = extract_fallback_tool_calls(content)
+
+            if res.get("loop_detected") and not tool_calls:
+                ldetail = str(res.get("loop_detail") or "repetition")
+                if loop_retries < 1:
+                    loop_retries += 1
+                    loop_retry_nudge = True
+                    _notify(
+                        sid,
+                        {
+                            "sessionUpdate": "agent_thought_chunk",
+                            "content": {
+                                "type": "text",
+                                "text": f"[loop-guard] aborted degenerate loop ({ldetail}) on {model}; retrying cleanly\n",
+                            },
+                        },
+                    )
+                    continue
+                _notify(
+                    sid,
+                    {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {
+                            "type": "text",
+                            "text": f"\n\n[Aborted degenerate repetition loop ({ldetail}) on {model}. Reply to continue or switch presets.]",
+                        },
+                    },
+                )
+                _persist_session(s)
+                return {"stopReason": "end_turn"}
 
             assistant_msg: dict[str, Any] = {"role": "assistant", "content": content}
             if tool_calls:

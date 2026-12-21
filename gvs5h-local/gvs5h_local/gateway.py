@@ -740,11 +740,92 @@ def _apply_reasoning_params(
             body["thinking_token_budget"] = rb
 
 
+_SAFE_REPEAT_CHARS = frozenset(" \t\r\n-=*#_~|.+/\\0x,:")
+
+
+def detect_repetition_loop(buf: str) -> tuple[int, int] | None:
+    """Detect a degenerate periodic repetition at the end of `buf`.
+
+    Returns ``(period, run_chars)`` when tripped, else ``None``.
+    - Non-decorative units:
+      - period 1..4: >= 16 consecutive reps and >= 48 chars (e.g. ``\\n\\n<`` x 16)
+      - period 5..64: >= 10 consecutive reps and >= max(120, 10 * period) chars
+    - Pure decorative/whitespace/hex units (e.g. ``---``, ``00 ``, indentation):
+      require >= 600 chars so markdown dividers, indentation, and hex dumps never false-trigger.
+    """
+    if len(buf) < 48:
+        return None
+    tail = buf[-1024:]
+    tn = len(tail)
+    max_p = min(64, tn // 10)
+    for p in range(1, max_p + 1):
+        unit = tail[tn - p :]
+        if tail[tn - 2 * p : tn - p] != unit:
+            continue
+        decorative = all(ch in _SAFE_REPEAT_CHARS for ch in unit)
+        min_reps = 16 if p <= 4 else 10
+        min_chars = 600 if decorative else (48 if p <= 4 else max(120, 10 * p))
+        need_reps = max(min_reps, (min_chars + p - 1) // p)
+        if tn < need_reps * p:
+            continue
+        reps = 2
+        pos = tn - 2 * p
+        while pos >= p and tail[pos - p : pos] == unit:
+            reps += 1
+            pos -= p
+        if reps >= need_reps:
+            return p, reps * p
+    return None
+
+
+def trim_repetition_tail(text: str, period: int) -> str:
+    """Strip the degenerate repeating `period`-char suffix from `text`."""
+    if not text or period <= 0 or len(text) < period * 2:
+        return text
+    unit = text[-period:]
+    end = len(text)
+    while end >= period and text[end - period : end] == unit:
+        end -= period
+    return text[:end].rstrip()
+
+
+def _apply_model_sampling_defaults(
+    body: dict[str, Any],
+    model: str,
+    *,
+    temperature: float,
+    top_p: float | None = None,
+    presence_penalty: float | None = None,
+    repetition_penalty: float | None = None,
+) -> None:
+    """Apply model-appropriate sampling defaults (DeepSeek V4.1 Flash needs temp=1.0/top_p=0.95)."""
+    eff_temp = float(temperature)
+    is_deepseek_v4 = (model or "").strip().lower().startswith("deepseek-v4")
+    if is_deepseek_v4:
+        # DeepSeek-V4.1-Flash (especially 1.5-bit UD-IQ1_M at long ctx) locks into `<` loops at greedy temp=0.2.
+        if 0.0 < eff_temp <= 0.35:
+            eff_temp = 1.0
+        if top_p is None:
+            top_p = 0.95
+        if presence_penalty is None:
+            presence_penalty = 0.15
+    body["temperature"] = eff_temp
+    if top_p is not None:
+        body["top_p"] = float(top_p)
+    if presence_penalty is not None:
+        body["presence_penalty"] = float(presence_penalty)
+    if repetition_penalty is not None:
+        body["repetition_penalty"] = float(repetition_penalty)
+
+
 def gateway_chat(
     model: str,
     messages: list[dict[str, Any]],
     *,
     temperature: float = 0.2,
+    top_p: float | None = None,
+    presence_penalty: float | None = None,
+    repetition_penalty: float | None = None,
     reasoning_effort: str | None = None,
     reasoning_budget_tokens: int | None = None,
     max_tokens: int | None = None,
@@ -789,11 +870,18 @@ def gateway_chat(
         body: dict[str, Any] = {
             "model": req_model,
             "messages": req_messages,
-            "temperature": temperature,
             "stream": True,
             "stream_options": {"include_usage": True},
             "max_tokens": cur_max,
         }
+        _apply_model_sampling_defaults(
+            body,
+            "qwen4-m5-pro" if is_direct else model,
+            temperature=temperature,
+            top_p=top_p,
+            presence_penalty=presence_penalty,
+            repetition_penalty=repetition_penalty,
+        )
         _apply_reasoning_params(body, "qwen4-m5-pro" if is_direct else model, reasoning_effort, reasoning_budget_tokens)
         if is_direct:
             body.pop("reasoning_budget_tokens", None)
@@ -809,6 +897,9 @@ def gateway_chat(
         t_first: float | None = None
         content_parts: list[str] = []
         reasoning_parts: list[str] = []
+        content_tail = ""
+        reasoning_tail = ""
+        loop_hit: tuple[str, int, int] | None = None
         finish_reason: str | None = None
         saw_tool_calls = False
         usage: dict[str, Any] = {}
@@ -854,10 +945,22 @@ def gateway_chat(
                         if t_first is None:
                             t_first = time.monotonic()
                         content_parts.append(dc)
+                        content_tail = (content_tail + dc)[-2048:]
+                        hit = detect_repetition_loop(content_tail)
+                        if hit is not None:
+                            loop_hit = ("content", hit[0], hit[1])
+                            finish_reason = "repetition_loop"
+                            break
                     if dr:
                         if t_first is None:
                             t_first = time.monotonic()
                         reasoning_parts.append(dr)
+                        reasoning_tail = (reasoning_tail + dr)[-2048:]
+                        hit = detect_repetition_loop(reasoning_tail)
+                        if hit is not None:
+                            loop_hit = ("reasoning", hit[0], hit[1])
+                            finish_reason = "repetition_loop"
+                            break
                     if delta.get("tool_calls"):
                         saw_tool_calls = True
         except urllib.error.HTTPError as e:
@@ -933,6 +1036,23 @@ def gateway_chat(
         ttft_s = (t_first - t_start) if t_first is not None else elapsed_s
         content = "".join(content_parts)
         reasoning = "".join(reasoning_parts)
+        if loop_hit is not None:
+            lkind, lperiod, lchars = loop_hit
+            if lkind == "content":
+                content = trim_repetition_tail(content, lperiod)
+            else:
+                reasoning = trim_repetition_tail(reasoning, lperiod)
+            if meta is not None:
+                meta["loop_detected"] = True
+                meta["loop_detail"] = f"{lkind} period={lperiod} run={lchars}c"
+                meta.setdefault("discarded", []).append({
+                    "attempt": attempt + 1,
+                    "why": f"repetition_loop:{lkind}:p{lperiod}",
+                })
+            if attempt + 1 < attempts_limit and not content.strip():
+                presence_penalty = max(float(presence_penalty or 0.0), 0.5)
+                temperature = max(float(temperature), 0.9)
+                continue
 
         # If a non-tool call (planner/manager/ideation/cutoff) hallucinated a tool_call with empty content,
         # retry with a direct text-only reminder instead of returning tiny <think> text as the answer.
@@ -997,6 +1117,9 @@ def gateway_chat_stream(
     tools: list[dict[str, Any]] | None = None,
     tool_choice: str | dict[str, Any] | None = None,
     temperature: float = 0.2,
+    top_p: float | None = None,
+    presence_penalty: float | None = None,
+    repetition_penalty: float | None = None,
     reasoning_effort: str | None = None,
     reasoning_budget_tokens: int | None = None,
     max_tokens: int | None = None,
@@ -1043,11 +1166,18 @@ def gateway_chat_stream(
         body: dict[str, Any] = {
             "model": req_model,
             "messages": messages,
-            "temperature": temperature,
             "stream": True,
             "stream_options": {"include_usage": True},
             "max_tokens": cur_max,
         }
+        _apply_model_sampling_defaults(
+            body,
+            "qwen4-m5-pro" if is_direct else model,
+            temperature=temperature,
+            top_p=top_p,
+            presence_penalty=presence_penalty,
+            repetition_penalty=repetition_penalty,
+        )
         if tools:
             body["tools"] = tools
             body["tool_choice"] = tool_choice if tool_choice is not None else "auto"
@@ -1064,6 +1194,9 @@ def gateway_chat_stream(
         t_first: float | None = None
         content_parts: list[str] = []
         reasoning_parts: list[str] = []
+        content_tail = ""
+        reasoning_tail = ""
+        loop_hit: tuple[str, int, int] | None = None
         tool_calls_by_idx: dict[int, dict[str, Any]] = {}
         finish_reason: str | None = None
         usage: dict[str, Any] = {}
@@ -1170,6 +1303,12 @@ def gateway_chat_stream(
                         if t_first is None:
                             t_first = time.monotonic()
                         reasoning_parts.append(dr)
+                        reasoning_tail = (reasoning_tail + dr)[-2048:]
+                        hit = detect_repetition_loop(reasoning_tail)
+                        if hit is not None:
+                            loop_hit = ("reasoning", hit[0], hit[1])
+                            finish_reason = "repetition_loop"
+                            break
                         if on_reasoning_delta is not None:
                             emitted_any = True
                             on_reasoning_delta(dr)
@@ -1177,6 +1316,12 @@ def gateway_chat_stream(
                         if t_first is None:
                             t_first = time.monotonic()
                         content_parts.append(dc)
+                        content_tail = (content_tail + dc)[-2048:]
+                        hit = detect_repetition_loop(content_tail)
+                        if hit is not None:
+                            loop_hit = ("content", hit[0], hit[1])
+                            finish_reason = "repetition_loop"
+                            break
                         if on_content_delta is not None:
                             emitted_any = True
                             on_content_delta(dc)
@@ -1244,12 +1389,27 @@ def gateway_chat_stream(
                 tc["id"] = f"call_{int(time.time() * 1000)}_{idx}"
             assembled_calls.append(tc)
 
+        final_content = "".join(content_parts)
+        final_reasoning = "".join(reasoning_parts)
+        loop_detected = False
+        loop_detail = ""
+        if loop_hit is not None:
+            loop_detected = True
+            lkind, lperiod, lchars = loop_hit
+            loop_detail = f"{lkind} period={lperiod} run={lchars}c"
+            if lkind == "content":
+                final_content = trim_repetition_tail(final_content, lperiod)
+            else:
+                final_reasoning = trim_repetition_tail(final_reasoning, lperiod)
+
         return {
-            "content": "".join(content_parts),
-            "reasoning": "".join(reasoning_parts),
+            "content": final_content,
+            "reasoning": final_reasoning,
             "tool_calls": assembled_calls,
             "finish_reason": "cancelled" if cancelled else finish_reason,
             "cancelled": cancelled,
+            "loop_detected": loop_detected,
+            "loop_detail": loop_detail,
             "usage": usage,
             "model": model,
             "elapsed_s": round(elapsed_s, 3),

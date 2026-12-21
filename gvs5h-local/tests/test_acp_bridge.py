@@ -1540,6 +1540,67 @@ class TestGvs5hOvernightPreset(unittest.TestCase):
             finally:
                 acp_bridge._SESSIONS.pop(sid, None)
 
+    def test_loop_detected_retries_cleanly_without_poisoning_history(self) -> None:
+        with tempfile.TemporaryDirectory() as state_dir, tempfile.TemporaryDirectory() as workdir:
+            sid = "test-loop-recover"
+            calls: list[dict] = []
+
+            def fake_stream(model, messages, **kwargs):
+                calls.append({
+                    "model": model,
+                    "temp": kwargs.get("temperature"),
+                    "top_p": kwargs.get("top_p"),
+                    "presence_penalty": kwargs.get("presence_penalty"),
+                    "last_user": messages[-1].get("content"),
+                })
+                if len(calls) == 1:
+                    return {
+                        "content": "Partial text before loop",
+                        "reasoning": "",
+                        "tool_calls": [],
+                        "finish_reason": "repetition_loop",
+                        "cancelled": False,
+                        "loop_detected": True,
+                        "loop_detail": "content period=3 run=48c",
+                        "usage": {},
+                    }
+                return {
+                    "content": "Clean final answer.",
+                    "reasoning": "",
+                    "tool_calls": [],
+                    "finish_reason": "stop",
+                    "cancelled": False,
+                    "loop_detected": False,
+                    "loop_detail": "",
+                    "usage": {},
+                }
+
+            fake_route = (
+                "deepseek-v4.1-flash",
+                {"solve_preset": "gvs5h-overnight", "batch_preset": "gvs5h-overnight", "work_type": "hard_reasoning", "tooling_domain": "none", "excluded": [], "cluster": {}},
+                "",
+            )
+            try:
+                with mock.patch.dict(os.environ, {"GVS5H_ACP_STATE_DIR": state_dir}), \
+                     mock.patch.object(acp_bridge, "_triage_prompt_route", return_value=fake_route), \
+                     mock.patch.object(acp_bridge, "gateway_chat_stream", side_effect=fake_stream), \
+                     mock.patch.object(acp_bridge, "_notify"):
+                    s = acp_bridge._load_or_create_session(sid, cwd=workdir)
+                    s["preset"] = "gvs5h-overnight"
+                    out = acp_bridge._handle_prompt(sid, {"prompt": [{"type": "text", "text": "Fix camera"}]})
+                self.assertEqual(out["stopReason"], "end_turn")
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(calls[1]["temp"], 1.0)
+                self.assertEqual(calls[1]["top_p"], 0.95)
+                self.assertEqual(calls[1]["presence_penalty"], 0.5)
+                self.assertIn("degenerate repetition loop", str(calls[1]["last_user"]))
+                # Persisted history must not contain the aborted partial text or transient nudge
+                persisted = [m.get("content") for m in s["messages"]]
+                self.assertNotIn("Partial text before loop", persisted)
+                self.assertEqual(s["messages"][-1]["content"], "Clean final answer.")
+            finally:
+                acp_bridge._SESSIONS.pop(sid, None)
+
 
 if __name__ == "__main__":
     unittest.main()
