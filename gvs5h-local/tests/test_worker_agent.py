@@ -1038,6 +1038,40 @@ class TestWorkerSandboxAndTools(unittest.TestCase):
             finally:
                 sbx2.cleanup()
 
+    def test_worker_sandbox_blocks_recursive_gvs5h_solve_and_batch(self):
+        """Workers inside a sandbox must never recursively spawn gvs5h-solve/gvs5h-batch
+        (which steals the parent's GPU slot and bypasses COW isolation)."""
+        with tempfile.TemporaryDirectory() as td:
+            sbx = worker_agent.WorkerSandbox(td, tag="no-recurse")
+            try:
+                cmd_out = worker_agent._sbx_run_command(
+                    sbx,
+                    {"command": "gvs5h-solve --task 'nested' --workdir ."},
+                )
+                self.assertIn("error", cmd_out)
+                self.assertIn("recursive", cmd_out["error"].lower())
+
+                py_out = worker_agent._sbx_run_python(
+                    sbx,
+                    {
+                        "code": (
+                            "import os\n"
+                            "assert os.environ.get('GVS5H_IN_WORKER_SANDBOX') == '1'\n"
+                            "from gvs5h_local.solver import solve_task\n"
+                            "try:\n"
+                            "    solve_task(task='nested', workdir='.')\n"
+                            "    raise AssertionError('should have raised')\n"
+                            "except RuntimeError as e:\n"
+                            "    assert 'recursive' in str(e).lower()\n"
+                            "    print('GUARD_OK')\n"
+                        )
+                    },
+                )
+                self.assertEqual(py_out["returncode"], 0, py_out)
+                self.assertIn("GUARD_OK", py_out["output"])
+            finally:
+                sbx.cleanup()
+
 
 if __name__ == "__main__":
     unittest.main()

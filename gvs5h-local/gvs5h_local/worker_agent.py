@@ -1232,6 +1232,12 @@ def _sbx_read_file(sbx: WorkerSandbox, args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+_RECURSIVE_GVS5H_CMD_RE = re.compile(
+    r"(?:^|[;&|(\s`'\"/])(?:gvs5h-(?:solve|batch|acp)|gvs5h_local\.(?:cli|acp_bridge))\b",
+    re.IGNORECASE,
+)
+
+
 def _sbx_run_command(
     sbx: WorkerSandbox,
     args: dict[str, Any],
@@ -1241,9 +1247,17 @@ def _sbx_run_command(
     cmd = str(args.get("command") or "").strip()
     if not cmd:
         return {"error": "command is required"}
+    if _RECURSIVE_GVS5H_CMD_RE.search(cmd):
+        return {
+            "error": (
+                "Refusing recursive gvs5h-solve/gvs5h-batch/gvs5h-acp inside a worker sandbox. "
+                "You ARE the solver worker — edit files directly with write_file/edit_file and run verify_cmd."
+            )
+        }
     timeout_s = max(5, min(240, int(args.get("timeout_s") or 60)))
     env = dict(os.environ)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["GVS5H_IN_WORKER_SANDBOX"] = "1"
     sbx._had_subprocesses = True
     res = run_guarded_command(
         cmd,
@@ -1298,6 +1312,7 @@ def _sbx_run_python(
 
     env = dict(os.environ)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["GVS5H_IN_WORKER_SANDBOX"] = "1"
     env["GVS5H_SBX_ROOT"] = str(sbx.root)
     env["GVS5H_REAL_WORKDIR"] = str(sbx.real_workdir)
     env["GVS5H_PY_SCRIPT_FILE"] = str(script_file)

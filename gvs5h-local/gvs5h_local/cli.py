@@ -50,7 +50,18 @@ def main_presets(argv: list[str] | None = None) -> None:
         print(f"Mac M5:  ok={mac.get('ok')} free={mac.get('free_pct')}% splash_ready={mac.get('splash_ready')}")
 
 
+def _guard_no_recursive_worker(cmd_name: str) -> None:
+    if os.environ.get("GVS5H_IN_WORKER_SANDBOX") == "1":
+        print(
+            f"ERROR: Refusing recursive {cmd_name} inside an active GVS5H worker sandbox. "
+            "You ARE the solver worker — edit files directly with write_file/edit_file and run verify_cmd.",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
+
 def main_solve(argv: list[str] | None = None) -> None:
+    _guard_no_recursive_worker("gvs5h-solve")
     p = argparse.ArgumentParser(description="Solve one verified task with the local GVS5H solver.")
     p.add_argument("--preset", default="auto", help="Preset name: auto (default), daily, or any explicit preset ID")
     p.add_argument("--workdir", default=".", help="Working directory for files and verify_cmd")
@@ -99,6 +110,7 @@ def main_solve(argv: list[str] | None = None) -> None:
 
 
 def main_batch(argv: list[str] | None = None) -> None:
+    _guard_no_recursive_worker("gvs5h-batch")
     p = argparse.ArgumentParser(description="Run a parallel batch of independent tasks across local GPUs.")
     p.add_argument("manifest", help="Path to JSON array or JSONL file of task objects")
     p.add_argument("--preset", default="auto", help="Preset name: auto (default), daily, or any explicit preset ID")

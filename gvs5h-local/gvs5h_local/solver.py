@@ -3542,6 +3542,11 @@ def solve_task(
     result comes back with deferred_escalation=True instead of running the 4090 escalation in the
     slow slot's thread, and solve_batch hands the task to a 4090 slot with skip_fast=True.
     """
+    if os.environ.get("GVS5H_IN_WORKER_SANDBOX") == "1":
+        raise RuntimeError(
+            "Refusing recursive solve_task inside an active GVS5H worker sandbox. "
+            "Edit files directly with write_file/edit_file and run verify_cmd instead."
+        )
     t_start = time.monotonic()
     cluster = cluster_override if cluster_override is not None else _cluster_availability(min_mac_free_pct)
     requested_preset = (preset or "auto").strip()
@@ -4127,6 +4132,11 @@ def solve_batch(
     cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Run multiple independent tasks concurrently across the preset's GPU slot pool (zero mid-batch 4090 swaps)."""
+    if os.environ.get("GVS5H_IN_WORKER_SANDBOX") == "1":
+        raise RuntimeError(
+            "Refusing recursive solve_batch inside an active GVS5H worker sandbox. "
+            "Edit files directly with write_file/edit_file and run verify_cmd instead."
+        )
     t0 = time.monotonic()
     cluster = cluster_override if cluster_override is not None else _cluster_availability(min_mac_free_pct)
     requested_preset = (preset or "auto").strip()
