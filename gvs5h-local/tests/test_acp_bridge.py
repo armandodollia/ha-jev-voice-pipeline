@@ -1162,6 +1162,64 @@ class TestAcpBridgeLogic(unittest.TestCase):
         s_daily = {"preset": "daily", "cwd": "/tmp", "sticky_4090_tier": "home", "_last_user_text": "fix it"}
         self.assertEqual(acp_bridge._guard_sticky_apex_preset(s_daily, "gvs5h-qwen4-256k-board"), "gvs5h-qwen4-256k-board")
 
+    def test_compaction_pins_user_constraints_verbatim_and_forwards_to_solve(self):
+        """Mid-thread user rejections ('I do not want custom firmware') must survive repeated
+        compactions verbatim and be forwarded into fresh-context gvs5h_solve prompts."""
+        with tempfile.TemporaryDirectory() as td:
+            s: dict = {
+                "id": "pin-ut",
+                "cwd": td,
+                "preset": "auto",
+                "messages": [
+                    {"role": "user", "content": "Investigate camera local boot flow"},
+                ],
+                "_turn_route": {"cluster": {"m5_pro": {"available": True}, "rtx3080": {"available": True}}},
+            }
+            # Add mid-thread user constraint + bulky tool outputs to exceed compaction trigger
+            for i in range(8):
+                s["messages"].append({"role": "assistant", "content": f"Step {i}", "tool_calls": [{"id": f"tc{i}", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]})
+                s["messages"].append({"role": "tool", "tool_call_id": f"tc{i}", "name": "read_file", "content": "X" * 35000})
+                if i == 2:
+                    s["messages"].append({"role": "user", "content": "<t3_code_instructions>ignored</t3_code_instructions>\nI do not want custom firmware or Thingino. Stock firmware only."})
+                    s["messages"].append({"role": "user", "_internal": True, "content": "Continue autonomously: execute next step"})
+            for i in range(6):
+                s["messages"].append({"role": "assistant", "content": f"Tail {i}"})
+                s["messages"].append({"role": "user", "_internal": True, "content": "Continue autonomously: keep going"})
+
+            sys_msg = {"role": "system", "content": "sys"}
+            captured_comp_prompts: list[str] = []
+
+            def fake_gateway_chat(model, messages, **kwargs):
+                captured_comp_prompts.append(messages[1]["content"])
+                return "Technical handoff summary (without repeating constraints)."
+
+            with mock.patch.object(acp_bridge, "gateway_chat", side_effect=fake_gateway_chat), \
+                 mock.patch.object(acp_bridge, "_persist_session"), \
+                 mock.patch.object(acp_bridge, "_notify"):
+                acp_bridge._maybe_compact_session("pin-ut", s, "qwen4-3080", sys_msg)
+
+            self.assertEqual(len(captured_comp_prompts), 1)
+            self.assertIn("I do not want custom firmware or Thingino. Stock firmware only.", captured_comp_prompts[0])
+            comp_msg = s["messages"][1]["content"]
+            self.assertIn("Pinned User Instructions & Hard Constraints", comp_msg)
+            self.assertIn("I do not want custom firmware or Thingino. Stock firmware only.", comp_msg)
+            self.assertNotIn("Continue autonomously", comp_msg)
+            self.assertNotIn("<t3_code_instructions>", comp_msg)
+
+            # Verify _tool_gvs5h_solve automatically forwards the session's hard constraint into solve_task
+            captured_solve_task: dict = {}
+
+            def fake_solve(**kwargs):
+                captured_solve_task.update(kwargs)
+                return {"passed": True, "preset": "nano-solo", "primary_model": "mistral5-nano", "verify": {}}
+
+            with mock.patch.object(acp_bridge, "solve_task", side_effect=fake_solve), \
+                 mock.patch.object(acp_bridge, "_notify"):
+                acp_bridge._tool_gvs5h_solve("pin-ut", s, "tc_s", {"task": "Update registry and stream generator"})
+
+            self.assertIn("I do not want custom firmware or Thingino. Stock firmware only.", captured_solve_task["task"])
+            self.assertIn("override any repo docs", captured_solve_task["task"])
+
 
 class TestPs5lmWatchTool(unittest.TestCase):
     def _run(self, args, stdout='{"paused": true}', rc=0, local=False):

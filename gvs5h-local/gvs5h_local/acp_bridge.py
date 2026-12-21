@@ -1132,10 +1132,91 @@ def _guard_sticky_apex_preset(s: dict[str, Any], preset: str) -> str:
     return preset
 
 
+_RUNTIME_INFO_RE = re.compile(r"<runtime_info>.*?</runtime_info>\s*", re.DOTALL)
+_WORKSPACE_FOLDERS_RE = re.compile(r"<workspace_folders>.*?</workspace_folders>\s*", re.DOTALL)
+_USER_REQ_TAG_RE = re.compile(r"</?user_request>\s*")
+_USER_CONSTRAINT_RE = re.compile(
+    r"\b(?:do\s+not|don['’]t|never|must\s+not|cannot|can['’]t|not\s+want|avoid|without|instead\s+of|"
+    r"no\s+custom|stock\s+only|only\s+use|stop\s+(?:using|mentioning|proposing)|off[- ]limits|forbid|reject)\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_clean_user_text(msg: dict[str, Any]) -> str:
+    """Extract clean human prompt text from a user message, skipping internal harness nudges and T3 boilerplate."""
+    if msg.get("role") != "user" or msg.get("_internal"):
+        return ""
+    raw = msg.get("content")
+    if isinstance(raw, list):
+        raw = "\n".join(str(b.get("text") or "") for b in raw if isinstance(b, dict) and b.get("type") == "text")
+    text = str(raw or "")
+    text = _T3_INSTR_RE.sub("", text)
+    text = _RUNTIME_INFO_RE.sub("", text)
+    text = _WORKSPACE_FOLDERS_RE.sub("", text)
+    text = _USER_REQ_TAG_RE.sub("", text).strip()
+    if not text or text.startswith("Continue autonomously:"):
+        return ""
+    if len(text) > 1200:
+        text = text[:900].rstrip() + " ... " + text[-250:].lstrip()
+    return text
+
+
+def _record_user_directive(s: dict[str, Any], text: str) -> None:
+    """Append a cleaned human directive to the session's persistent verbatim directive list."""
+    clean = (text or "").strip()
+    if not clean:
+        return
+    if len(clean) > 1200:
+        clean = clean[:900].rstrip() + " ... " + clean[-250:].lstrip()
+    directives: list[str] = list(s.get("user_directives") or [])
+    if directives and directives[-1] == clean:
+        return
+    if clean in directives:
+        directives.remove(clean)
+    directives.append(clean)
+    # Keep newest directives within a compact 5000-char budget so repeated compactions never drop corrections.
+    while len(directives) > 15 or (len(directives) > 1 and sum(len(d) for d in directives) > 5000):
+        directives.pop(0)
+    s["user_directives"] = directives
+
+
+def _session_constraint_block(s: dict[str, Any], task_text: str) -> str:
+    """Collect explicit user constraints/rejections from session directives to forward into fresh-context solvers."""
+    directives = list(s.get("user_directives") or [])
+    if not directives:
+        for m in s.get("messages") or []:
+            c = _extract_clean_user_text(m)
+            if c and c not in directives:
+                directives.append(c)
+    matched: list[str] = []
+    low_task = (task_text or "").lower()
+    for d in directives:
+        if _USER_CONSTRAINT_RE.search(d) and d.lower() not in low_task:
+            matched.append(d)
+    if not matched:
+        return ""
+    lines: list[str] = []
+    used = 0
+    for d in reversed(matched):
+        item = f"- {d}"
+        if used + len(item) > 1400 and lines:
+            break
+        lines.append(item)
+        used += len(item)
+    lines.reverse()
+    return (
+        "\n\nHard user constraints from this session (MUST OBEY — override any repo docs, reports, or files on disk):\n"
+        + "\n".join(lines)
+    )
+
+
 def _tool_gvs5h_solve(sid: str, s: dict[str, Any], tcid: str, args: dict[str, Any]) -> dict[str, Any]:
     task = str(args.get("task") or "").strip()
     if not task:
         return {"error": "task is required"}
+    constraint_block = _session_constraint_block(s, task)
+    if constraint_block:
+        task = task + constraint_block
     preset = _guard_sticky_apex_preset(s, str(args.get("preset") or s["preset"]).strip())
     output_files = args.get("output_files")
     if isinstance(output_files, str):
@@ -1219,6 +1300,10 @@ def _tool_gvs5h_batch(sid: str, s: dict[str, Any], tcid: str, args: dict[str, An
     safe_tasks: list[dict[str, Any]] = []
     for item in tasks:
         t = dict(item)
+        if t.get("task"):
+            cb = _session_constraint_block(s, str(t["task"]))
+            if cb:
+                t["task"] = str(t["task"]) + cb
         if t.get("workdir") or t.get("output_files"):
             outs = t.get("output_files")
             if isinstance(outs, str):
@@ -1667,7 +1752,8 @@ def _system_prompt(s: dict[str, Any], *, orch_model: str | None = None, turn_rou
         "or `gvs5h_batch` (fan out independent tasks across all available GPU slots).\n"
         "4. Always pass exact `output_files`, relevant `context_files`, and a concrete `verify_cmd` to `gvs5h_solve` / `gvs5h_batch` whenever possible.\n"
         "5. After a solve passes, report concisely what changed, which files were updated, and the verification result. Keep chat responses crisp.\n"
-        "6. Work autonomously through the user's ENTIRE requested goal until verified end-to-end. Do NOT stop early after an intermediate milestone just to narrate what you plan to do next — invoke the next tool directly in the same turn, and end your turn only when the full goal is verified or you hit a real blocker that requires user input."
+        "6. Work autonomously through the user's ENTIRE requested goal until verified end-to-end. Do NOT stop early after an intermediate milestone just to narrate what you plan to do next — invoke the next tool directly in the same turn, and end your turn only when the full goal is verified or you hit a real blocker that requires user input.\n"
+        "7. User instructions, constraints, and rejections ALWAYS override repo docs, investigation reports, and findings on disk. If the user says they do not want an approach (for example, no custom firmware), treat it as strictly off-limits: never propose, keep, or implement support for it, and repeat those hard constraints explicitly inside every `gvs5h_solve`, `gvs5h_batch`, and `swarm_explore` prompt."
     )
 
 
@@ -1783,8 +1869,21 @@ def _maybe_compact_session(sid: str, s: dict[str, Any], model: str, sys_msg: dic
         return
 
     middle = msgs[keep_first:tail_start]
+    # Harvest every real human user turn in `middle` verbatim into persistent `user_directives`
+    # so repeated compactions NEVER lose mid-thread corrections or "do not" constraints.
+    for m in middle:
+        clean_u = _extract_clean_user_text(m)
+        if clean_u:
+            _record_user_directive(s, clean_u)
+    pinned_directives = list(s.get("user_directives") or [])
+
     # Build a compact transcript of middle turns for the summarizer
     parts: list[str] = []
+    if pinned_directives:
+        parts.append("=== VERBATIM USER INSTRUCTIONS & HARD CONSTRAINTS (HIGHEST PRIORITY) ===")
+        for idx_d, d_txt in enumerate(pinned_directives, start=1):
+            parts.append(f"[user-directive-{idx_d}] {d_txt}")
+        parts.append("=== EARLIER TURNS ===")
     for m in middle:
         role = str(m.get("role") or "")
         content = str(m.get("content") or "").strip()
@@ -1796,10 +1895,14 @@ def _maybe_compact_session(sid: str, s: dict[str, Any], model: str, sys_msg: dic
             head = f"[assistant tools={tc_names}]" if tc_names else "[assistant]"
             parts.append(f"{head} {content[:600]}")
         else:
-            parts.append(f"[{role}] {content[:800]}")
+            clean_u = _extract_clean_user_text(m)
+            if clean_u:
+                parts.append(f"[user] {clean_u}")
+            elif content:
+                parts.append(f"[{role}] {content[:800]}")
     transcript = "\n".join(parts)
     if len(transcript) > 48000:
-        transcript = transcript[:18000] + "\n...[middle omitted]...\n" + transcript[-28000:]
+        transcript = transcript[:20000] + "\n...[middle omitted]...\n" + transcript[-26000:]
 
     turn_cluster = (s.get("_turn_route") or {}).get("cluster")
     if turn_cluster is not None:
@@ -1826,8 +1929,11 @@ def _maybe_compact_session(sid: str, s: dict[str, Any], model: str, sys_msg: dic
                         "role": "system",
                         "content": (
                             "Compact this earlier agent session history into a dense, factual technical handoff "
-                            "for the orchestrator. Preserve exact file paths, verified findings, dead ends already ruled out, "
-                            "key commands/outputs, and current open hypotheses. Keep under 600 words."
+                            "for the orchestrator. HIGHEST PRIORITY: preserve every user requirement, correction, "
+                            "scope boundary, and 'do not' constraint, and explicitly mark any approach the user "
+                            "rejected as REJECTED BY USER (DO NOT PROPOSE OR IMPLEMENT), even if repo reports "
+                            "recommended it. Also preserve exact file paths, verified findings, dead ends already "
+                            "ruled out, key commands/outputs, and current open hypotheses. Keep under 600 words."
                         ),
                     },
                     {"role": "user", "content": transcript},
@@ -1843,9 +1949,20 @@ def _maybe_compact_session(sid: str, s: dict[str, Any], model: str, sys_msg: dic
     if not summary:
         return
 
+    pinned_block = ""
+    if pinned_directives:
+        numbered = "\n".join(f"{i}. {d}" for i, d in enumerate(pinned_directives, start=1))
+        pinned_block = (
+            "## Pinned User Instructions & Hard Constraints (MUST OBEY — override any repo docs/reports)\n"
+            f"{numbered}\n\n"
+        )
     compacted_msg = {
         "role": "assistant",
-        "content": f"[Compacted {len(middle)} earlier messages via {comp_model}]\n{summary}",
+        "content": (
+            f"[Compacted {len(middle)} earlier messages via {comp_model}]\n"
+            f"{pinned_block}"
+            f"## Compacted Technical Handoff\n{summary}"
+        ),
     }
     s["messages"] = msgs[:keep_first] + [compacted_msg] + msgs[tail_start:]
     after_tokens = est_prompt_tokens([sys_msg] + s["messages"], tools=TOOL_SPECS)
@@ -1876,14 +1993,26 @@ def _trim_history_for_model(model: str, sys_msg: dict[str, Any], messages: list[
                 m["content"] = m["content"][:500] + ' ... [older tool output compacted]'
 
     # Phase 2: drop oldest middle turns while preserving the initial user goal (index 0)
+    # and carrying forward any dropped human user corrections so constraints are never lost.
     keep_first = 1 if (trimmed and trimmed[0].get("role") == "user") else 0
+    dropped_user_notes: list[str] = []
     while len(trimmed) > keep_first + 2 and est_prompt_tokens([sys_msg] + trimmed, tools=TOOL_SPECS) > budget_tokens:
         dropped = trimmed.pop(keep_first)
+        if dropped.get("role") == "user":
+            clean_u = _extract_clean_user_text(dropped)
+            if clean_u and clean_u not in dropped_user_notes:
+                dropped_user_notes.append(clean_u)
         if dropped.get("role") == "assistant" and dropped.get("tool_calls"):
             while len(trimmed) > keep_first and trimmed[keep_first].get("role") == "tool":
                 trimmed.pop(keep_first)
         while len(trimmed) > keep_first and trimmed[keep_first].get("role") == "tool":
             trimmed.pop(keep_first)
+    if dropped_user_notes and keep_first == 1 and isinstance(trimmed[0].get("content"), str):
+        pinned = "\n".join(f"- {u}" for u in dropped_user_notes[-8:])
+        trimmed[0] = dict(trimmed[0])
+        trimmed[0]["content"] = (
+            f"{trimmed[0]['content']}\n\n[Pinned later user instructions (MUST OBEY)]\n{pinned}"
+        )
     return trimmed
 
 
@@ -2238,7 +2367,11 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
         last_wd_round = 0
         wrap_reason = ""
         clean_goal = _T3_INSTR_RE.sub("", user_text or "").strip()
+        clean_goal = _RUNTIME_INFO_RE.sub("", clean_goal)
+        clean_goal = _WORKSPACE_FOLDERS_RE.sub("", clean_goal)
+        clean_goal = _USER_REQ_TAG_RE.sub("", clean_goal).strip()
         s["_last_user_text"] = clean_goal
+        _record_user_directive(s, clean_goal)
 
         round_idx = 0
         while True:
@@ -2329,6 +2462,7 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
                     s["messages"].append(
                         {
                             "role": "user",
+                            "_internal": True,
                             "content": (
                                 "Continue autonomously: execute that next step with tools now instead of "
                                 "stopping early to narrate it. Keep going until the full goal is verified."
