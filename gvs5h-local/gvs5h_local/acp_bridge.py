@@ -472,9 +472,14 @@ TOOL_SPECS: list[dict[str, Any]] = [
             "name": "gvs5h_solve",
             "description": (
                 "Dispatch a focused code edit, bug fix, or implementation through the local GVS5H fresh-context "
-                "solver with automatic verify_cmd retries. Uses the session's active mode (auto or daily) by default, "
-                "or pass preset to force a specific mode (e.g. gvs5h-nano-swarm32k, nano-solo, gvs5h-nano-audit, "
-                "gvs5h-qwen4-256k-board, apex-multi, gvs5h-daily, gvs5h-offload, mbp-1m, 3080-only)."
+                "solver with automatic verify_cmd retries. Uses the session's active mode (auto or daily) by default — "
+                "omit preset in auto mode so PS5 selects the best preset automatically. "
+                "Mistral 5 Nano (mistral5-nano, 95B) runs at full 1M context and is the strongest model at ALL context "
+                "lengths: gvs5h-nano-board (strongest long-context 1M Mistral 5 Nano + M5 Pro 1M + 3080 256K peer board), "
+                "nano-solo (1M Mistral 5 Nano solo), gvs5h-nano-swarm32k (<=120K chars 5-peer swarm), gvs5h-nano-audit "
+                "(sequential white-box audit). Do NOT downgrade to 35B presets (gvs5h-qwen4-256k-board, apex-multi) when "
+                "you want the strongest or long-context solver; 35B presets are only for zero-swap daily/fallback use "
+                "(gvs5h-daily, gvs5h-offload, mbp-1m, 3080-only)."
             ),
             "parameters": {
                 "type": "object",
@@ -1104,11 +1109,34 @@ def _make_progress_emitter(sid: str, tcid: str, label: str) -> Any:
     return _emit
 
 
+_AUTO_APEX_UPGRADE: dict[str, str] = {
+    "gvs5h-qwen4-256k-board": "gvs5h-nano-board",
+    "apex-multi": "nano-solo",
+    "home-race": "nano-solo",
+}
+_EXPLICIT_QWEN35B_RE = re.compile(
+    r"\b(?:qwen\s*4|qwen4[- ]35b|35b|gvs5h[- ]qwen4|apex[- ]multi|home[- ]race)\b",
+    re.IGNORECASE,
+)
+
+
+def _guard_sticky_apex_preset(s: dict[str, Any], preset: str) -> str:
+    """In auto mode when already sticky on Mistral 5 Nano 95B 1M, prevent unasked 35B downgrades."""
+    if (
+        s.get("preset") == "auto"
+        and s.get("sticky_4090_tier") == "apex"
+        and preset in _AUTO_APEX_UPGRADE
+        and not _EXPLICIT_QWEN35B_RE.search(str(s.get("_last_user_text") or ""))
+    ):
+        return _AUTO_APEX_UPGRADE[preset]
+    return preset
+
+
 def _tool_gvs5h_solve(sid: str, s: dict[str, Any], tcid: str, args: dict[str, Any]) -> dict[str, Any]:
     task = str(args.get("task") or "").strip()
     if not task:
         return {"error": "task is required"}
-    preset = str(args.get("preset") or s["preset"]).strip()
+    preset = _guard_sticky_apex_preset(s, str(args.get("preset") or s["preset"]).strip())
     output_files = args.get("output_files")
     if isinstance(output_files, str):
         output_files = [output_files]
@@ -1179,7 +1207,7 @@ def _tool_gvs5h_batch(sid: str, s: dict[str, Any], tcid: str, args: dict[str, An
     tasks = args.get("tasks")
     if not isinstance(tasks, list) or not tasks:
         return {"error": "tasks must be a non-empty array"}
-    preset = str(args.get("preset") or s["preset"]).strip()
+    preset = _guard_sticky_apex_preset(s, str(args.get("preset") or s["preset"]).strip())
     default_workdir = str(_resolve_solve_workdir(s["cwd"], args.get("default_workdir") or "."))
     max_parallel = int(args["max_parallel"]) if args.get("max_parallel") is not None else None
     max_iters = max(1, min(10, int(args.get("max_iters") or 5)))
@@ -1632,7 +1660,10 @@ def _system_prompt(s: dict[str, Any], *, orch_model: str | None = None, turn_rou
         "`search_text`, `xxd`, and short probes in parallel and return verified findings for you to synthesize.\n"
         "3. Writing or fixing ANY non-trivial script, decrypter, tool, or code file (in workspace OR `/tmp`): NEVER hack large inline scripts inside `run_command`. "
         "Instead, identify a real `verify_cmd` (test vector, pytest, unittest, build, or check command) and call `gvs5h_solve` "
-        "(in `auto` or `daily`, preset selection and gaming-GPU offload happen automatically via PS5) "
+        "(in `auto` or `daily`, leave `preset` unset so PS5 routes automatically and handles gaming-GPU offload; "
+        "`mistral5-nano` 95B runs at full 1M context and is the strongest model at ALL context lengths — use `gvs5h-nano-board` "
+        "for the strongest long-context board, `nano-solo` for fast verified 1M solves, `gvs5h-nano-swarm32k` for <=120K 5-peer swarm, "
+        "and NEVER downgrade to 35B `gvs5h-qwen4-256k-board` when strongest/long-context quality is wanted) "
         "or `gvs5h_batch` (fan out independent tasks across all available GPU slots).\n"
         "4. Always pass exact `output_files`, relevant `context_files`, and a concrete `verify_cmd` to `gvs5h_solve` / `gvs5h_batch` whenever possible.\n"
         "5. After a solve passes, report concisely what changed, which files were updated, and the verification result. Keep chat responses crisp.\n"
@@ -2207,6 +2238,7 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
         last_wd_round = 0
         wrap_reason = ""
         clean_goal = _T3_INSTR_RE.sub("", user_text or "").strip()
+        s["_last_user_text"] = clean_goal
 
         round_idx = 0
         while True:

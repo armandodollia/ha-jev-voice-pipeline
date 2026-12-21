@@ -3672,6 +3672,8 @@ def solve_task(
                 )
             if not passed and verify_cmd and pcfg.get("fallback_preset") and not ws.is_cancelled():
                 fb = str(pcfg["fallback_preset"])
+                if preset_name == "nano-solo" and fb == "gvs5h-nano-swarm32k" and len(full_problem) > 120000:
+                    fb = "gvs5h-nano-board"
                 _emit_progress(on_progress, f"[{tid_safe}] single_retry verify failed -> auto-escalating {preset_name} to {fb}")
                 return solve_task(
                     task=task,

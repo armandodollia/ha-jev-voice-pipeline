@@ -393,7 +393,7 @@ def classify_work_ps5(
         "'single_code' for writing/editing/fixing one focused script, feature, or bug; "
         "'hard_reasoning' for deep cryptography, reverse engineering, complex algorithms, tricky multi-file debugging, or architecture design; "
         "'bulk_batch' ONLY for generating, editing, or testing 3+ independent code files or repetitive items via batch tool. "
-        "Set needs_apex=true ONLY when the frontier 95B Mistral 5 Nano model is genuinely needed (hard reasoning, tough crypto/RE, subtle multi-file bugs, deep algorithms, or explicit user request). "
+        "Set needs_apex=true when the frontier 95B Mistral 5 Nano model (1M context window, strongest model at ALL context lengths) is needed (hard reasoning, tough crypto/RE, subtle multi-file bugs, deep algorithms, large/long-context coding or synthesis, or explicit user request for strongest/best/nano/mistral). "
         "Set needs_manager=true when iterative multi-step planning/coordination is needed rather than a direct parallel race. "
         "Set tooling_domain to the primary native-library domain so workers reuse OS/installed tools instead of hand-rolling primitives: "
         "'crypto_hash' (AES/SHA/HMAC/TLS/encryption/decryption), 'binary_re' (firmware/ELF/disassembly/hex/flash dumps), "
@@ -540,6 +540,8 @@ def resolve_board_policy(
             if has_3080:
                 return "micro-board-16k" if (tools_off and prompt_chars <= MICRO_16K_PROMPT_CHARS) else None
             return None
+        if chosen_tier == "apex" or wants_nano:
+            return "gvs5h-nano-swarm32k" if (prompt_chars <= 120000 and has_3080) else "gvs5h-nano-board"
         if prompt_chars <= MICRO_16K_PROMPT_CHARS and tools_off:
             return "micro-board-16k"
         if prompt_chars <= SWARM_32K_PROMPT_CHARS:

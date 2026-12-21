@@ -66,7 +66,9 @@ def tool_gvs5h_presets(check_health: bool = True) -> dict[str, Any]:
         "fresh-context loop across your 4090 + M5 Pro + 3080 GPUs. Provide output_files and "
         "verify_cmd whenever possible so the loop retries with real compiler/test feedback until "
         "exit code 0. Primary modes: auto (default: PS5 smart cluster + auto-offload), daily (Hermes-safe zero-swap). "
-        "All explicit preset IDs (gvs5h-nano-swarm32k, nano-solo, gvs5h-nano-audit, gvs5h-qwen4-256k-board, gvs5h-daily, etc.) also work."
+        "All explicit preset IDs work — Mistral 5 Nano 95B runs at full 1M ctx and is the strongest model at all context lengths "
+        "(gvs5h-nano-board for strongest long-context 1M board, nano-solo for 1M solo, gvs5h-nano-swarm32k for <=120K 5-peer swarm, "
+        "gvs5h-nano-audit for white-box audit; 35B zero-swap options: gvs5h-qwen4-256k-board, gvs5h-daily, etc.)."
     ),
 )
 def tool_gvs5h_solve(

@@ -1139,6 +1139,29 @@ class TestAcpBridgeLogic(unittest.TestCase):
             self.assertEqual(wd_calls, [])
             self.assertEqual(s["messages"][-1]["content"], "Verified f.txt updated to v2.")
 
+    def test_sticky_apex_blocks_accidental_35b_downgrade_and_prompts_advertise_nano_1m(self):
+        """When already sticky on Mistral 5 Nano 1M in auto mode, unasked 35B overrides upgrade to Nano 1M."""
+        solve_spec = next(t for t in acp_bridge.TOOL_SPECS if t["function"]["name"] == "gvs5h_solve")
+        desc = solve_spec["function"]["description"]
+        self.assertIn("gvs5h-nano-board", desc)
+        self.assertIn("1M", desc)
+
+        s = {"preset": "auto", "cwd": "/tmp", "sticky_4090_tier": "apex", "_last_user_text": "Implement the full feature end to end"}
+        sys_p = acp_bridge._system_prompt(s, orch_model="mistral5-nano")
+        self.assertIn("gvs5h-nano-board", sys_p)
+        self.assertIn("1M", sys_p)
+
+        # Unasked 35B preset override in auto+apex mode upgrades to Mistral 5 Nano 1M equivalents
+        self.assertEqual(acp_bridge._guard_sticky_apex_preset(s, "gvs5h-qwen4-256k-board"), "gvs5h-nano-board")
+        self.assertEqual(acp_bridge._guard_sticky_apex_preset(s, "apex-multi"), "nano-solo")
+        self.assertEqual(acp_bridge._guard_sticky_apex_preset(s, "home-race"), "nano-solo")
+        # Explicit user request for qwen4/35B is honored
+        s_explicit = dict(s, _last_user_text="Please run this on gvs5h-qwen4-256k-board")
+        self.assertEqual(acp_bridge._guard_sticky_apex_preset(s_explicit, "gvs5h-qwen4-256k-board"), "gvs5h-qwen4-256k-board")
+        # Non-apex or daily mode leaves preset untouched
+        s_daily = {"preset": "daily", "cwd": "/tmp", "sticky_4090_tier": "home", "_last_user_text": "fix it"}
+        self.assertEqual(acp_bridge._guard_sticky_apex_preset(s_daily, "gvs5h-qwen4-256k-board"), "gvs5h-qwen4-256k-board")
+
 
 class TestPs5lmWatchTool(unittest.TestCase):
     def _run(self, args, stdout='{"paused": true}', rc=0, local=False):

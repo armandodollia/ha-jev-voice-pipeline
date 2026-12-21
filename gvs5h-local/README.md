@@ -20,10 +20,9 @@ The control-plane gateway serves its shared `presets.json` at `GET /v1/gvs5h/pre
 - **`auto` (default on Mac):** PS5 `jev-decision` classifies each request and picks the best preset automatically:
   - Simple verified code: `home-race` (2x 4090 `home` + M5 + 2x 3080 64K race, falls back to `gvs5h-qwen4-256k-board`)
   - Multi-step 35B verified: `apex-multi` (4090 `home` 1M fast GVS5H)
-  - Weak-verify / long-context 35B (>180K chars): `gvs5h-qwen4-256k-board` (4090 1M slot 1 GVS5H + >=256K 3-peer test board: 4090 slot 2 + M5 1M + 3080 256K)
+  - Zero-swap 35B fallback board (>180K chars): `gvs5h-qwen4-256k-board` (4090 35B 1M slot 1 GVS5H + >=256K 3-peer test board: 4090 slot 2 + M5 1M + 3080 256K)
   - Warm 32K swarm single task: `swarm-board-32k` (2x 4090 32K + 1x 3080 32K)
-  - Hard reasoning / frontier 95B (strong verify): `nano-solo` (4090 Mistral 5 Nano 1M `xhigh`/`max`, verified 76/76 Suite 4, auto-escalates to `gvs5h-nano-swarm32k` on verify fail)
-  - Hard reasoning / frontier 95B (weak verify or board): `gvs5h-nano-swarm32k` (<=120K chars: 4090 Mistral 5 Nano 1M GVS5H + PS5 5-peer 32K test swarm, verified 80/80 Suite 6) or `gvs5h-nano-board` (>120K chars: M5 1M + 3080 256K test board)
+  - Strongest overall & 1M long-context (frontier 95B Mistral 5 Nano, 1M ctx): `nano-solo` (verified tasks up to 1M ctx, 76/76 Suite 4, auto-escalates to `gvs5h-nano-swarm32k` <=120K or `gvs5h-nano-board` >120K on verify fail), `gvs5h-nano-board` (strongest long-context configuration: 4090 Mistral 5 Nano 95B 1M GVS5H + M5 1M + 3080 256K test board), or `gvs5h-nano-swarm32k` (<=120K chars: 4090 Mistral 5 Nano 1M GVS5H + PS5 5-peer 32K test swarm, verified 80/80 Suite 6)
   - Explicit sequential white-box audit: `gvs5h-nano-audit` (1-slot 4090 Mistral 5 Nano 1M Coder + 5-peer 32K fuzzing swarm + sequential Mistral 5 Nano White-Box Adversarial Auditor before Round 2)
   - Bulk batches (`auto_batch`, with slow-slot handoff and wave-tail 4090 escalation):
     - `cascade-fast-22`: 31 arms (22x 4090 32K + 1x M5 + 8x 3080 16K), `minimal`, no gate (verified, tools off, <=20K chars)

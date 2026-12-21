@@ -204,8 +204,8 @@ def get_preset(name: str | None = None) -> tuple[str, dict[str, Any]]:
     presets = cfg.get("presets") or {}
     chosen = (name or "").strip() or cfg.get("default_preset", "auto")
     if chosen == "auto":
-        default_p = cfg.get("default_preset", "gvs5h-qwen4-256k-board")
-        chosen = default_p if default_p in presets else "gvs5h-qwen4-256k-board"
+        default_p = cfg.get("default_preset", "gvs5h-nano-board")
+        chosen = default_p if default_p in presets else "gvs5h-nano-board"
     if chosen not in presets:
         valid = ", ".join(sorted(presets.keys()))
         raise ValueError(f"Unknown preset '{chosen}'. Valid presets: {valid}")
