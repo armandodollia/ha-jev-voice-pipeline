@@ -1047,6 +1047,31 @@ class TestAcpBridgeLogic(unittest.TestCase):
             self.assertIsNone(seen_kwargs.get("tool_mode"))
             self.assertEqual(seen_kwargs.get("tooling_domain"), "web_api")
 
+    def test_triage_task_uses_ps5lm_strict_enum_schema(self) -> None:
+        captured: dict = {}
+
+        def fake_decision(instructions, contexts, schema, **kwargs):
+            captured["schema"] = schema
+            return {
+                "decisions": [
+                    {
+                        "fields": {
+                            "tier": {"value": "multiagent_standard"},
+                            "reason": {"value": "iterative_verification"},
+                        }
+                    }
+                ]
+            }
+
+        with mock.patch.object(acp_bridge, "gateway_decision", side_effect=fake_decision):
+            out = acp_bridge._tool_triage_task({"task": "Build and verify multi-file service"})
+        self.assertEqual(out["tier"], "multiagent_standard")
+        self.assertEqual(out["reason"], "iterative_verification")
+        props = (captured.get("schema") or {}).get("properties") or {}
+        for field_name, spec in props.items():
+            if spec.get("type") == "string":
+                self.assertIn("enum", spec, f"PS5LM rejects free-text string field {field_name!r}")
+
 
 class TestPs5lmWatchTool(unittest.TestCase):
     def _run(self, args, stdout='{"paused": true}', rc=0, local=False):

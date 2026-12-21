@@ -1018,15 +1018,23 @@ def _tool_triage_task(args: dict[str, Any]) -> dict[str, Any]:
         "type": "object",
         "properties": {
             "tier": {"type": "string", "enum": ["fast_single", "multiagent_standard"]},
-            "reason": {"type": "string"},
+            "reason": {
+                "type": "string",
+                "enum": [
+                    "simple_single_pass",
+                    "multi_file_or_planning",
+                    "tricky_logic_or_debug",
+                    "iterative_verification",
+                ],
+            },
         },
-        "required": ["tier"],
+        "required": ["tier", "reason"],
     }
     instructions = (
         "Classify this engineering task by difficulty. "
-        "Choose 'fast_single' if a single clean pass is likely to succeed. "
-        "Choose 'multiagent_standard' if it needs multi-step planning, tricky logic, or iterative verification. "
-        "Give a brief reason."
+        "Choose tier='fast_single' if a single clean pass is likely to succeed. "
+        "Choose tier='multiagent_standard' if it needs multi-step planning, tricky logic, or iterative verification. "
+        "Pick the matching reason enum."
     )
     meta: dict[str, Any] = {}
     out = gateway_decision(instructions, [task[:6000]], schema, model="jev-decision", meta=meta)
