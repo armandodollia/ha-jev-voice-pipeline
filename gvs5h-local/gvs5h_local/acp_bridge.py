@@ -179,6 +179,7 @@ def _persist_session(s: dict[str, Any]) -> None:
         "effort": s["effort"],
         "sticky_4090_tier": s.get("sticky_4090_tier"),
         "user_directives": list(s.get("user_directives") or []),
+        "inspected_files": list(s.get("inspected_files") or []),
         "created_at": s.get("created_at"),
         "updated_at": time.time(),
         "messages": s.get("messages") or [],
@@ -236,6 +237,10 @@ def _load_or_create_session(sid: str, cwd: str | None = None) -> dict[str, Any]:
         if not isinstance(saved_directives, list):
             saved_directives = []
         user_directives = [str(d).strip() for d in saved_directives if isinstance(d, str) and d.strip()]
+        saved_inspected = saved.get("inspected_files")
+        if not isinstance(saved_inspected, list):
+            saved_inspected = []
+        inspected_files = [str(p).strip() for p in saved_inspected if isinstance(p, str) and p.strip()][:40]
 
         s: dict[str, Any] = {
             "id": sid,
@@ -244,6 +249,7 @@ def _load_or_create_session(sid: str, cwd: str | None = None) -> dict[str, Any]:
             "effort": effort,
             "sticky_4090_tier": sticky_tier,
             "user_directives": user_directives,
+            "inspected_files": inspected_files,
             "created_at": saved.get("created_at") or time.time(),
             "messages": msgs,
             "lock": threading.Lock(),
@@ -1756,11 +1762,14 @@ def _system_prompt(s: dict[str, Any], *, orch_model: str | None = None, turn_rou
         "`mistral5-nano` 95B runs at full 1M context and is the strongest model at ALL context lengths — use `gvs5h-nano-board` "
         "for the strongest long-context board, `nano-solo` for fast verified 1M solves, `gvs5h-nano-swarm32k` for <=120K 5-peer swarm, "
         "and NEVER downgrade to 35B `gvs5h-qwen4-256k-board` when strongest/long-context quality is wanted) "
-        "or `gvs5h_batch` (fan out independent tasks across all available GPU slots).\n"
+        "or `gvs5h_batch` (fan out independent tasks across all available GPU slots). "
+        "Do NOT hoard 6+ full files in the orchestrator before calling `gvs5h_solve` — solver workers have full `read_file`/`run_python` sandbox tools "
+        "and receive `context_files` directly. Once you know the target `output_files`, `context_files`, and `verify_cmd`, call `gvs5h_solve` IMMEDIATELY.\n"
         "4. Always pass exact `output_files`, relevant `context_files`, and a concrete `verify_cmd` to `gvs5h_solve` / `gvs5h_batch` whenever possible.\n"
         "5. After a solve passes, report concisely what changed, which files were updated, and the verification result. Keep chat responses crisp.\n"
         "6. Work autonomously through the user's ENTIRE requested goal until verified end-to-end. Do NOT stop early after an intermediate milestone just to narrate what you plan to do next — invoke the next tool directly in the same turn, and end your turn only when the full goal is verified or you hit a real blocker that requires user input.\n"
-        "7. User instructions, constraints, and rejections ALWAYS override repo docs, investigation reports, and findings on disk. If the user says they do not want an approach (for example, no custom firmware), treat it as strictly off-limits: never propose, keep, or implement support for it, and repeat those hard constraints explicitly inside every `gvs5h_solve`, `gvs5h_batch`, and `swarm_explore` prompt."
+        "7. User instructions, constraints, and rejections ALWAYS override repo docs, investigation reports, and findings on disk. If the user says they do not want an approach (for example, no custom firmware), treat it as strictly off-limits: never propose, keep, or implement support for it, and repeat those hard constraints explicitly inside every `gvs5h_solve`, `gvs5h_batch`, and `swarm_explore` prompt.\n"
+        "8. Keep tool-calling rounds silent: when invoking tools, leave assistant text empty instead of posting repetitive status paragraphs ('I'm reviewing X, then I'll dispatch Y') on every round. Only write visible chat text on real phase milestones or the final verified summary."
     )
 
 
@@ -1803,6 +1812,12 @@ _T3_INSTR_RE = re.compile(r"<t3_code_instructions>.*?</t3_code_instructions>\s*"
 _PREMATURE_NARRATION_RE = re.compile(
     r"\b(?:i['’]ll now|i will now|i am now|i['’]m now|next,?\s+i['’]ll|let me now|now i['’]ll|"
     r"proceeding to|i['’]m going to|i['’]m launching|i['’]m dispatching|i['’]m checking|i['’]m running)\b",
+    re.IGNORECASE,
+)
+_PROMISED_SOLVE_RE = re.compile(
+    r"\b(?:dispatch(?:ing)?\b.{0,80}\b(?:gvs5h|nano[- ]board|nano[- ]solo|swarm32k|solver|implementation|coding|code\s+change)|"
+    r"start(?:ing)?\s+the\s+solver|launch(?:ing)?\s+(?:gvs5h[_-]solve|gvs5h[- ]nano)|"
+    r"call(?:ing)?\s+gvs5h[_-]solve)\b",
     re.IGNORECASE,
 )
 
@@ -1877,11 +1892,22 @@ def _maybe_compact_session(sid: str, s: dict[str, Any], model: str, sys_msg: dic
 
     middle = msgs[keep_first:tail_start]
     # Harvest every real human user turn in `middle` verbatim into persistent `user_directives`
-    # so repeated compactions NEVER lose mid-thread corrections or "do not" constraints.
+    # and track files already read so post-compaction turns don't re-read the same files in circles.
+    inspected: list[str] = list(s.get("inspected_files") or [])
     for m in middle:
         clean_u = _extract_clean_user_text(m)
         if clean_u:
             _record_user_directive(s, clean_u)
+        if m.get("role") == "assistant":
+            for tc in m.get("tool_calls") or []:
+                fn = tc.get("function") or {}
+                if fn.get("name") == "read_file":
+                    p = str(parse_tool_arguments(fn.get("arguments")).get("path") or "").strip()
+                    if p and p not in inspected:
+                        inspected.append(p)
+    if len(inspected) > 40:
+        inspected = inspected[-40:]
+    s["inspected_files"] = inspected
     pinned_directives = list(s.get("user_directives") or [])
 
     # Build a compact transcript of middle turns for the summarizer
@@ -1963,11 +1989,19 @@ def _maybe_compact_session(sid: str, s: dict[str, Any], model: str, sys_msg: dic
             "## Pinned User Instructions & Hard Constraints (MUST OBEY — override any repo docs/reports)\n"
             f"{numbered}\n\n"
         )
+    files_block = ""
+    if inspected:
+        files_block = (
+            "## Files Already Inspected (pass in context_files to gvs5h_solve instead of re-reading)\n"
+            + ", ".join(inspected[-25:])
+            + "\n\n"
+        )
     compacted_msg = {
         "role": "assistant",
         "content": (
             f"[Compacted {len(middle)} earlier messages via {comp_model}]\n"
             f"{pinned_block}"
+            f"{files_block}"
             f"## Compacted Technical Handoff\n{summary}"
         ),
     }
@@ -2369,6 +2403,8 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
         failed_solves = 0
         passed_solves = 0
         explore_since_solve = 0
+        inspect_since_solve = 0
+        deferred_solves = 0
         nudges_sent = 0
         auto_continues = 0
         last_wd_round = 0
@@ -2489,6 +2525,7 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
             round_explored = False
             round_meta = False
             round_failed_solve = False
+            round_called_solve = False
             for tc_idx, tc in enumerate(tool_calls):
                 fn = tc.get("function") or {}
                 tname = str(fn.get("name") or "unknown")
@@ -2556,6 +2593,15 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
 
                 # Update live stagnation / duplicate telemetry
                 tool_counts[tname] = tool_counts.get(tname, 0) + 1
+                if tname == "read_file":
+                    rp = str(targs.get("path") or "").strip()
+                    if rp:
+                        insp = list(s.get("inspected_files") or [])
+                        if rp not in insp:
+                            insp.append(rp)
+                            s["inspected_files"] = insp[-40:]
+                if tname in ("gvs5h_solve", "gvs5h_batch"):
+                    round_called_solve = True
                 effective_ok = ok
                 if tname == "gvs5h_solve" and isinstance(result_obj, dict) and result_obj.get("passed") is False:
                     effective_ok = False
@@ -2626,6 +2672,21 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
                     _persist_session(s)
                     return {"stopReason": "cancelled"}
 
+            if round_called_solve:
+                inspect_since_solve = 0
+                deferred_solves = 0
+            else:
+                inspect_since_solve += 1
+                if content and _PROMISED_SOLVE_RE.search(content):
+                    deferred_solves += 1
+                    if deferred_solves >= 2 and s["messages"] and s["messages"][-1].get("role") == "tool":
+                        s["messages"][-1]["content"] = (
+                            str(s["messages"][-1].get("content") or "")
+                            + "\n[harness:dispatch] You announced dispatching gvs5h_solve multiple times without calling it. "
+                            "Workers inside gvs5h_solve already have read_file/run_python and receive context_files directly — "
+                            "stop reading more files in the orchestrator and invoke gvs5h_solve NOW with output_files, context_files, and verify_cmd."
+                        )
+
             recent_rounds.append(f"r{round_idx}:{','.join(round_tags)}")
             if len(recent_rounds) > 20:
                 recent_rounds = recent_rounds[-20:]
@@ -2640,11 +2701,20 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
 
             # 2a/2b: Consult PS5 jev-decision watchdog on stagnation signals or periodically (no hardcoded ceiling)
             meta_calls = tool_counts.get("cluster_status", 0) + tool_counts.get("triage_task", 0)
+            turn_wt = str((s.get("_turn_route") or {}).get("work_type") or "")
+            coding_inspect_stall = (
+                not round_called_solve
+                and turn_wt in ("single_code", "hard_reasoning", "bulk_batch")
+                and inspect_since_solve >= 8
+                and (inspect_since_solve - 8) % 4 == 0
+            )
             anomaly_trigger = (
                 (round_dup_hit and (duplicate_hits >= 3 or stall_streak >= 2))
                 or (round_explored and explore_since_solve >= 4)
                 or (round_meta and meta_calls >= 3 and passed_solves == 0)
                 or (round_failed_solve and failed_solves >= 2)
+                or (not round_called_solve and deferred_solves >= 2)
+                or coding_inspect_stall
                 or fail_streak >= 4
             )
             periodic_trigger = round_idx >= 14 and (round_idx - last_wd_round) >= 8
@@ -2661,6 +2731,8 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
                     stall_streak=stall_streak,
                     fail_streak=fail_streak,
                     failed_solves=failed_solves,
+                    inspect_since_solve=inspect_since_solve,
+                    deferred_solves=deferred_solves,
                     nudges_sent=nudges_sent,
                     decision_fn=gateway_decision if ps5_avail else (lambda *a, **kw: {}),
                 )

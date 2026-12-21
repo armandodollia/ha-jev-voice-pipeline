@@ -250,6 +250,8 @@ def evaluate_turn_progress_ps5(
     stall_streak: int = 0,
     fail_streak: int = 0,
     failed_solves: int = 0,
+    inspect_since_solve: int = 0,
+    deferred_solves: int = 0,
     nudges_sent: int = 0,
     gate_model: str = "jev-decision",
     decision_fn: Any = None,
@@ -269,6 +271,8 @@ def evaluate_turn_progress_ps5(
         or duplicate_hits >= 2
         or fail_streak >= 3
         or failed_solves >= 2
+        or deferred_solves >= 2
+        or (inspect_since_solve >= 10 and solve_calls == 0)
         or (explore_calls >= 3 and solve_calls == 0)
         or (meta_calls >= 3 and solve_calls == 0)
     )
@@ -288,7 +292,7 @@ def evaluate_turn_progress_ps5(
     telemetry = (
         f"goal={(goal_text or '').strip()[:240]}\n"
         f"r={round_idx} dup={duplicate_hits} stall={stall_streak} fail={fail_streak} fail_solves={failed_solves} "
-        f"exp={explore_calls} solve={solve_calls} meta={meta_calls} nudges={nudges_sent}\n"
+        f"exp={explore_calls} ins={inspect_since_solve} def_solve={deferred_solves} solve={solve_calls} meta={meta_calls} nudges={nudges_sent}\n"
         f"counts={counts_kv}\n"
         f"recent:\n{recent_blk}"
     )
@@ -304,7 +308,7 @@ def evaluate_turn_progress_ps5(
     instructions = (
         "Monitor an AI coding agent's live tool loop and decide if it is making real forward progress or genuinely stuck in circles. "
         "Prefer action='continue' whenever recent rounds run distinct steps, verify edits after a solve, or advance a multi-step build/investigation toward the user's goal. "
-        "Choose action='nudge_synthesize' when nudges=0 and the agent is genuinely repeating identical no-op calls (dup>=3 or stall>=2), over-exploring (exp>=4 without passing solves), repeatedly polling status/triage, stuck on failing commands (fail>=4), or failed 2+ consecutive gvs5h_solve runs (fail_solves>=2). "
+        "Choose action='nudge_synthesize' when nudges=0 and the agent is genuinely repeating identical no-op calls (dup>=3 or stall>=2), over-exploring (exp>=4 or ins>=10 with solve=0), repeatedly announcing a gvs5h_solve dispatch without calling it (def_solve>=2), repeatedly polling status/triage, stuck on failing commands (fail>=4), or failed 2+ consecutive gvs5h_solve runs (fail_solves>=2). "
         "Choose action='force_wrap' ONLY when nudges>=1 AND the agent is STILL repeating identical no-op calls, failing consecutive solves, or stuck in an unbroken loop after being nudged."
     )
 

@@ -1228,6 +1228,87 @@ class TestAcpBridgeLogic(unittest.TestCase):
                 reloaded = acp_bridge._load_or_create_session("pin-ut", cwd=td)
                 self.assertIn("I do not want custom firmware or Thingino. Stock firmware only.", reloaded["user_directives"])
 
+    def test_deferred_solve_promises_trigger_dispatch_nudge_and_compaction_tracks_inspected_files(self):
+        """Promising to dispatch gvs5h-nano-board twice while only calling read_file must inject an inline
+        [harness:dispatch] nudge and notify the watchdog with deferred_solves=2."""
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = str(Path(td) / "state")
+            workdir = str(Path(td) / "work")
+            Path(workdir).mkdir()
+            (Path(workdir) / "a.py").write_text("A = 1\n", encoding="utf-8")
+            (Path(workdir) / "b.py").write_text("B = 2\n", encoding="utf-8")
+
+            step = {"n": 0}
+            wd_seen: list[dict] = []
+
+            def fake_stream(model, messages, **kwargs):
+                step["n"] += 1
+                if step["n"] == 1:
+                    return {
+                        "content": "I am dispatching the implementation to gvs5h-nano-board now.",
+                        "reasoning": "",
+                        "tool_calls": [
+                            {"id": "r1", "type": "function", "function": {"name": "read_file", "arguments": '{"path":"a.py"}'}}
+                        ],
+                        "finish_reason": "tool_calls",
+                        "cancelled": False,
+                        "usage": {},
+                    }
+                if step["n"] == 2:
+                    return {
+                        "content": "I'm reviewing the routes, then I'll dispatch the code change with gvs5h-nano-board.",
+                        "reasoning": "",
+                        "tool_calls": [
+                            {"id": "r2", "type": "function", "function": {"name": "read_file", "arguments": '{"path":"b.py"}'}}
+                        ],
+                        "finish_reason": "tool_calls",
+                        "cancelled": False,
+                        "usage": {},
+                    }
+                return {
+                    "content": "Done.",
+                    "reasoning": "",
+                    "tool_calls": [],
+                    "finish_reason": "stop",
+                    "cancelled": False,
+                    "usage": {},
+                }
+
+            fake_route = (
+                "mistral5-nano",
+                {
+                    "solve_preset": "gvs5h-nano-board",
+                    "batch_preset": "cascade-8",
+                    "work_type": "hard_reasoning",
+                    "tooling_domain": "none",
+                    "excluded": [],
+                    "cluster": {"ps5": {"available": True}},
+                },
+                "",
+            )
+            with mock.patch.dict(os.environ, {"GVS5H_ACP_STATE_DIR": state_dir}), \
+                 mock.patch.object(acp_bridge, "MAX_TOOL_ROUNDS", 0), \
+                 mock.patch.object(acp_bridge, "_triage_prompt_route", return_value=fake_route), \
+                 mock.patch.object(
+                     acp_bridge,
+                     "evaluate_turn_progress_ps5",
+                     side_effect=lambda *a, **kw: wd_seen.append(kw) or {"action": "continue", "reason": "making_progress", "source": "ps5"},
+                 ), \
+                 mock.patch.object(acp_bridge, "gateway_chat_stream", side_effect=fake_stream), \
+                 mock.patch.object(acp_bridge, "_notify"):
+                acp_bridge._SESSIONS.clear()
+                s = acp_bridge._load_or_create_session("def-ut", cwd=workdir)
+                s["preset"] = "auto"
+                res = acp_bridge._handle_prompt("def-ut", {"prompt": [{"type": "text", "text": "Fix the shim"}]})
+
+            self.assertEqual(res["stopReason"], "end_turn")
+            self.assertEqual(len(wd_seen), 1)
+            self.assertEqual(wd_seen[0]["deferred_solves"], 2)
+            self.assertEqual(wd_seen[0]["inspect_since_solve"], 2)
+            tool_msgs = [m["content"] for m in s["messages"] if m.get("role") == "tool"]
+            self.assertTrue(any("[harness:dispatch]" in t for t in tool_msgs), tool_msgs)
+            self.assertEqual(s["inspected_files"], ["a.py", "b.py"])
+
 
 class TestPs5lmWatchTool(unittest.TestCase):
     def _run(self, args, stdout='{"paused": true}', rc=0, local=False):
