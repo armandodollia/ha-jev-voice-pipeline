@@ -302,10 +302,10 @@ def evaluate_turn_progress_ps5(
         "required": ["action", "reason"],
     }
     instructions = (
-        "Monitor an AI coding agent's live tool loop and decide if it is making real forward progress or spinning in circles. "
-        "Choose action='continue' when recent rounds run distinct, advancing steps (new files/commands, passing gvs5h_solve/batch edits, or genuine multi-step investigation). "
-        "Choose action='nudge_synthesize' when nudges=0 and the agent is repeating identical tools (dup>=2 or stall>=1), over-exploring (exp>=3 with solve=0), repeatedly polling cluster_status/triage_task, stuck on failing commands, or failed 2+ consecutive gvs5h_solve runs (fail_solves>=2) without fixing verify_cmd. "
-        "Choose action='force_wrap' when nudges>=1 and the agent is STILL spinning/repeating/over-exploring/failing solves without answering, or when it clearly has enough findings to answer now and is stuck looping."
+        "Monitor an AI coding agent's live tool loop and decide if it is making real forward progress or genuinely stuck in circles. "
+        "Prefer action='continue' whenever recent rounds run distinct steps, verify edits after a solve, or advance a multi-step build/investigation toward the user's goal. "
+        "Choose action='nudge_synthesize' when nudges=0 and the agent is genuinely repeating identical no-op calls (dup>=3 or stall>=2), over-exploring (exp>=4 without passing solves), repeatedly polling status/triage, stuck on failing commands (fail>=4), or failed 2+ consecutive gvs5h_solve runs (fail_solves>=2). "
+        "Choose action='force_wrap' ONLY when nudges>=1 AND the agent is STILL repeating identical no-op calls, failing consecutive solves, or stuck in an unbroken loop after being nudged."
     )
 
     meta: dict[str, Any] = {}

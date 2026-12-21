@@ -1072,6 +1072,73 @@ class TestAcpBridgeLogic(unittest.TestCase):
             if spec.get("type") == "string":
                 self.assertIn("enum", spec, f"PS5LM rejects free-text string field {field_name!r}")
 
+    def test_premature_mid_turn_narration_auto_continues_and_distinct_cmds_not_dup(self) -> None:
+        with tempfile.TemporaryDirectory() as state_dir, tempfile.TemporaryDirectory() as workdir:
+            (Path(workdir) / "f.txt").write_text("v1\n", encoding="utf-8")
+            wd_calls: list[dict] = []
+            step = {"n": 0}
+
+            def fake_stream(model, messages, **kwargs):
+                step["n"] += 1
+                if step["n"] == 1:
+                    return {
+                        "content": "",
+                        "reasoning": "",
+                        "tool_calls": [
+                            {"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": '{"path":"f.txt"}'}}
+                        ],
+                        "finish_reason": "tool_calls",
+                        "cancelled": False,
+                        "usage": {},
+                    }
+                if step["n"] == 2:
+                    # Simulate model narrating next step without emitting tool_calls
+                    return {
+                        "content": "I'll now run the verification check on f.txt.",
+                        "reasoning": "",
+                        "tool_calls": [],
+                        "finish_reason": "stop",
+                        "cancelled": False,
+                        "usage": {},
+                    }
+                if step["n"] == 3:
+                    # After auto-continue, file changed -> same read_file now returns NEW output (must NOT trip dup)
+                    (Path(workdir) / "f.txt").write_text("v2 updated\n", encoding="utf-8")
+                    return {
+                        "content": "",
+                        "reasoning": "",
+                        "tool_calls": [
+                            {"id": "c2", "type": "function", "function": {"name": "read_file", "arguments": '{"path":"f.txt"}'}}
+                        ],
+                        "finish_reason": "tool_calls",
+                        "cancelled": False,
+                        "usage": {},
+                    }
+                return {
+                    "content": "Verified f.txt updated to v2.",
+                    "reasoning": "",
+                    "tool_calls": [],
+                    "finish_reason": "stop",
+                    "cancelled": False,
+                    "usage": {},
+                }
+
+            fake_route = ("mistral5-nano", {"solve_preset": "nano-solo", "batch_preset": "gvs5h-nano-swarm32k", "work_type": "single_code", "tooling_domain": "none", "excluded": [], "cluster": {"ps5": {"available": True}}}, "")
+            with mock.patch.dict(os.environ, {"GVS5H_ACP_STATE_DIR": state_dir}), \
+                 mock.patch.object(acp_bridge, "MAX_TOOL_ROUNDS", 0), \
+                 mock.patch.object(acp_bridge, "_triage_prompt_route", return_value=fake_route), \
+                 mock.patch.object(acp_bridge, "evaluate_turn_progress_ps5", side_effect=lambda *a, **kw: wd_calls.append(kw) or {"action": "continue", "reason": "making_progress", "source": "ps5"}), \
+                 mock.patch.object(acp_bridge, "gateway_chat_stream", side_effect=fake_stream), \
+                 mock.patch.object(acp_bridge, "_notify"):
+                s = acp_bridge._load_or_create_session("cont-ut", cwd=workdir)
+                s["preset"] = "auto"
+                res = acp_bridge._handle_prompt("cont-ut", {"prompt": [{"type": "text", "text": "Update and verify f.txt"}]})
+
+            self.assertEqual(res["stopReason"], "end_turn")
+            self.assertEqual(step["n"], 4)
+            self.assertEqual(wd_calls, [])
+            self.assertEqual(s["messages"][-1]["content"], "Verified f.txt updated to v2.")
+
 
 class TestPs5lmWatchTool(unittest.TestCase):
     def _run(self, args, stdout='{"paused": true}', rc=0, local=False):

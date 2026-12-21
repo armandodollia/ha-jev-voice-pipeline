@@ -1635,7 +1635,8 @@ def _system_prompt(s: dict[str, Any], *, orch_model: str | None = None, turn_rou
         "(in `auto` or `daily`, preset selection and gaming-GPU offload happen automatically via PS5) "
         "or `gvs5h_batch` (fan out independent tasks across all available GPU slots).\n"
         "4. Always pass exact `output_files`, relevant `context_files`, and a concrete `verify_cmd` to `gvs5h_solve` / `gvs5h_batch` whenever possible.\n"
-        "5. After a solve passes, report concisely what changed, which files were updated, and the verification result. Keep chat responses crisp."
+        "5. After a solve passes, report concisely what changed, which files were updated, and the verification result. Keep chat responses crisp.\n"
+        "6. Work autonomously through the user's ENTIRE requested goal until verified end-to-end. Do NOT stop early after an intermediate milestone just to narrate what you plan to do next — invoke the next tool directly in the same turn, and end your turn only when the full goal is verified or you hit a real blocker that requires user input."
     )
 
 
@@ -1675,6 +1676,11 @@ def _render_messages_for_model(messages: list[dict[str, Any]]) -> list[dict[str,
 
 
 _T3_INSTR_RE = re.compile(r"<t3_code_instructions>.*?</t3_code_instructions>\s*", re.DOTALL)
+_PREMATURE_NARRATION_RE = re.compile(
+    r"\b(?:i['’]ll now|i will now|i am now|i['’]m now|next,?\s+i['’]ll|let me now|now i['’]ll|"
+    r"proceeding to|i['’]m going to|i['’]m launching|i['’]m dispatching|i['’]m checking|i['’]m running)\b",
+    re.IGNORECASE,
+)
 
 
 def _strip_duplicate_t3_instructions(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -2196,7 +2202,9 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
         fail_streak = 0
         failed_solves = 0
         passed_solves = 0
+        explore_since_solve = 0
         nudges_sent = 0
+        auto_continues = 0
         last_wd_round = 0
         wrap_reason = ""
         clean_goal = _T3_INSTR_RE.sub("", user_text or "").strip()
@@ -2278,6 +2286,26 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
             s["messages"].append(assistant_msg)
 
             if not tool_calls:
+                stripped = content.strip()
+                if (
+                    round_idx >= 2
+                    and auto_continues < 1
+                    and 0 < len(stripped) < 450
+                    and _PREMATURE_NARRATION_RE.search(stripped)
+                    and "?" not in stripped
+                ):
+                    auto_continues += 1
+                    s["messages"].append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "Continue autonomously: execute that next step with tools now instead of "
+                                "stopping early to narrate it. Keep going until the full goal is verified."
+                            ),
+                        }
+                    )
+                    _persist_session(s)
+                    continue
                 _persist_session(s)
                 return {"stopReason": "end_turn"}
 
@@ -2364,6 +2392,12 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
                 elif tname == "gvs5h_solve" and isinstance(result_obj, dict) and result_obj.get("passed") is True:
                     failed_solves = 0
                     passed_solves += 1
+                    explore_since_solve = 0
+                    seen_call_sigs.clear()
+                    seen_out_sigs.clear()
+                    duplicate_hits = 0
+                    stall_streak = 0
+                    nudges_sent = 0
                 elif tname == "gvs5h_batch" and isinstance(result_obj, dict) and isinstance(result_obj.get("results"), list):
                     b_items = result_obj["results"]
                     b_passed = sum(1 for r in b_items if isinstance(r, dict) and r.get("passed"))
@@ -2374,17 +2408,26 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
                     elif b_passed > 0:
                         failed_solves = 0
                         passed_solves += b_passed
+                        explore_since_solve = 0
+                        seen_call_sigs.clear()
+                        seen_out_sigs.clear()
+                        duplicate_hits = 0
+                        stall_streak = 0
+                        nudges_sent = 0
                 if effective_ok:
                     round_any_ok = True
                 if tname == "swarm_explore":
                     round_explored = True
+                    explore_since_solve += 1
                 elif tname in ("cluster_status", "triage_task"):
                     round_meta = True
                 call_sig = hashlib.sha1(
                     f"{tname}:{json.dumps(targs, sort_keys=True, ensure_ascii=False)}".encode("utf-8", errors="ignore")
                 ).hexdigest()
                 out_sig = hashlib.sha1(f"{tname}:{result_str}".encode("utf-8", errors="ignore")).hexdigest()
-                is_dup = (call_sig in seen_call_sigs) or (out_sig in seen_out_sigs)
+                # Only an identical call returning identical output is a true no-op duplicate;
+                # different commands returning rc=0 or re-running a test after edits with new output are progress.
+                is_dup = (call_sig in seen_call_sigs) and (out_sig in seen_out_sigs)
                 if is_dup:
                     duplicate_hits += 1
                     round_dup_hit = True
@@ -2424,16 +2467,15 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
                 fail_streak += 1
 
             # 2a/2b: Consult PS5 jev-decision watchdog on stagnation signals or periodically (no hardcoded ceiling)
-            explore_calls = tool_counts.get("swarm_explore", 0)
             meta_calls = tool_counts.get("cluster_status", 0) + tool_counts.get("triage_task", 0)
             anomaly_trigger = (
-                (round_dup_hit and (duplicate_hits >= 2 or stall_streak >= 1))
-                or (round_explored and explore_calls >= 3 and passed_solves == 0)
-                or (round_meta and meta_calls >= 2 and passed_solves == 0)
+                (round_dup_hit and (duplicate_hits >= 3 or stall_streak >= 2))
+                or (round_explored and explore_since_solve >= 4)
+                or (round_meta and meta_calls >= 3 and passed_solves == 0)
                 or (round_failed_solve and failed_solves >= 2)
-                or fail_streak >= 3
+                or fail_streak >= 4
             )
-            periodic_trigger = round_idx >= 8 and (round_idx - last_wd_round) >= 6
+            periodic_trigger = round_idx >= 14 and (round_idx - last_wd_round) >= 8
             if anomaly_trigger or periodic_trigger:
                 last_wd_round = round_idx
                 turn_cluster = (s.get("_turn_route") or {}).get("cluster") or {}
@@ -2452,6 +2494,9 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
                 )
                 wd_action = wd["action"]
                 wd_reason = wd["reason"]
+                # Always give at least 1 nudge before force_wrap can terminate an active turn
+                if wd_action == "force_wrap" and nudges_sent < 1:
+                    wd_action = "nudge_synthesize"
                 if wd_action == "nudge_synthesize" and nudges_sent >= 2:
                     wd_action = "force_wrap"
                 if wd_action in ("nudge_synthesize", "force_wrap"):
