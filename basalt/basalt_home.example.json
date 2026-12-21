@@ -61,6 +61,7 @@
       "reasoning-effort": "low",
       "spec": 0,
       "route-prior": 0.1,
+      "script-filter": "auto",
       "conversation-cache-disk-mib": 51200,
       "conversation-cache-dir": "D:/llm-models/conv-cache-deepseek41"
     }
