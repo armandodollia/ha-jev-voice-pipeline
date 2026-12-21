@@ -69,6 +69,14 @@ class Clamp(unittest.TestCase):
                                               gateway.MODELS[gateway.MISTRAL5_NANO_VISION_MODEL])
         self.assertEqual(out2["reasoning_effort"], "max")
 
+    def test_deepseek_v41_keeps_xhigh_and_max(self):
+        out = gateway.clamp_reasoning_effort({"reasoning_effort": "xhigh"}, gateway.DEEPSEEK_V41_MODEL,
+                                             gateway.MODELS[gateway.DEEPSEEK_V41_MODEL])
+        self.assertEqual(out["reasoning_effort"], "xhigh")
+        out2 = gateway.clamp_reasoning_effort({"reasoning_effort": "max"}, gateway.DEEPSEEK_V41_MODEL,
+                                              gateway.MODELS[gateway.DEEPSEEK_V41_MODEL])
+        self.assertEqual(out2["reasoning_effort"], "max")
+
 
 if __name__ == "__main__":
     unittest.main()

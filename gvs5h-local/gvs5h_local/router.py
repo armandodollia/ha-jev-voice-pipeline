@@ -50,6 +50,7 @@ _SHARED_DISCOVERY_RE = re.compile(
 APEX_MODEL = "mistral5-nano"
 NANO_MODEL = "mistral5-nano"
 NANO_VISION_MODEL = "mistral5-nano-vision"
+DEEPSEEK_MODEL = "deepseek-v4.1-flash"
 _FORCE_NANO_RE = re.compile(r"\b(?:use\s+(?:95b|nano|mistral|apex|frontier)|95b|mistral\s*5|mistral5[- ]nano|nano[- ]solo|gvs5h[- ]nano)\b", re.IGNORECASE)
 
 # Per-slot input char thresholds leaving comfortable headroom for thinking + output tokens:
@@ -146,6 +147,7 @@ def is_4090_model(model: str | None) -> bool:
         "qwen4-35b-a3b-micro",
         "mistral5-nano",
         "mistral5-nano-vision",
+        "deepseek-v4.1-flash",
     )
 
 
@@ -166,6 +168,8 @@ def is_m5_model(model: str | None) -> bool:
 
 def tier_for_4090_model(model: str | None) -> str | None:
     m = (model or "").strip()
+    if m == "deepseek-v4.1-flash":
+        return "deepseek"
     if m in ("mistral5-nano", "mistral5-nano-vision"):
         return "apex"
     if m in (
@@ -181,6 +185,8 @@ def tier_for_4090_model(model: str | None) -> str | None:
 
 
 def model_for_4090_tier(tier: str | None) -> str:
+    if tier == "deepseek":
+        return DEEPSEEK_MODEL
     if tier == "apex":
         return APEX_MODEL
     if tier == "swarm":

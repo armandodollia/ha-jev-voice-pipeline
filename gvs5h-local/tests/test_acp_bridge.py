@@ -145,14 +145,16 @@ class TestAcpBridgeLogic(unittest.TestCase):
     def test_preset_ordering_and_zero_swap_mapping(self) -> None:
         opts = acp_bridge.preset_options()
         keys = [k for k, _ in opts]
-        # Dropdown collapsed to 2 clean modes; legacy presets remain valid aliases
-        self.assertEqual(keys, ["auto", "daily"])
+        # Dropdown shows Auto, Daily, and 4090-only DeepSeek; legacy presets remain valid aliases
+        self.assertEqual(keys, ["auto", "daily", "gvs5h-overnight"])
         all_valid = acp_bridge.valid_preset_names()
         self.assertTrue(set(presets.list_presets().keys()).issubset(all_valid))
         self.assertIn("auto", all_valid)
         self.assertIn("daily", all_valid)
+        self.assertIn("gvs5h-overnight", all_valid)
 
         # Verify zero-swap mapping across all active preset families
+        self.assertEqual(acp_bridge.orchestrator_model_for_preset("gvs5h-overnight"), "deepseek-v4.1-flash")
         self.assertEqual(acp_bridge.orchestrator_model_for_preset("auto"), "qwen4-35b-a3b")
         self.assertEqual(acp_bridge.orchestrator_model_for_preset("daily"), "qwen4-35b-a3b")
         self.assertEqual(acp_bridge.orchestrator_model_for_preset("daily-race"), "qwen4-35b-a3b")
@@ -301,7 +303,7 @@ class TestAcpBridgeLogic(unittest.TestCase):
                 new_resp = sent_messages[-1]["result"]
                 sid = new_resp["sessionId"]
                 self.assertEqual(new_resp["configOptions"][0]["currentValue"], "auto")
-                self.assertEqual([o["value"] for o in new_resp["configOptions"][0]["options"]], ["auto", "daily"])
+                self.assertEqual([o["value"] for o in new_resp["configOptions"][0]["options"]], ["auto", "daily", "gvs5h-overnight"])
 
                 acp_bridge.handle_message(
                     {
@@ -385,7 +387,7 @@ class TestAcpBridgeLogic(unittest.TestCase):
                 r2 = json.loads(proc.stdout.readline())
                 sid = r2["result"]["sessionId"]
                 self.assertEqual(r2["result"]["configOptions"][0]["currentValue"], "auto")
-                self.assertEqual([o["value"] for o in r2["result"]["configOptions"][0]["options"]], ["auto", "daily"])
+                self.assertEqual([o["value"] for o in r2["result"]["configOptions"][0]["options"]], ["auto", "daily", "gvs5h-overnight"])
 
                 proc.stdin.write(
                     json.dumps(
@@ -1343,6 +1345,98 @@ class TestPs5lmWatchTool(unittest.TestCase):
         names = [t["function"]["name"] for t in acp_bridge.TOOL_SPECS]
         self.assertIn("ps5lm_watch", names)
         self.assertEqual(acp_bridge.TOOL_KINDS["ps5lm_watch"], "other")
+
+
+class TestGvs5hOvernightPreset(unittest.TestCase):
+    def test_preset_config_matches_strongest_nano_with_max_ctx_helpers(self) -> None:
+        with mock.patch.dict(os.environ, {"GVS5H_PRESETS_URL": "off"}):
+            all_p = presets.list_presets()
+            cfg = presets.load_config()
+        self.assertIn("gvs5h-overnight", all_p)
+        ds = all_p["gvs5h-overnight"]
+        nano = all_p["gvs5h-nano-audit"]
+        self.assertEqual(ds["slot_4090"], "deepseek-v4.1-flash")
+        self.assertEqual(ds["model"], "deepseek-v4.1-flash")
+        self.assertEqual(ds["auditor_model"], "deepseek-v4.1-flash")
+        self.assertEqual(ds["cutoff_model"], "qwen4-m5-pro")
+        self.assertEqual(ds["engine"], nano["engine"])
+        self.assertEqual(ds["mgr_effort"], nano["mgr_effort"])
+        self.assertEqual(ds["wrk_effort"], nano["wrk_effort"])
+        self.assertEqual(ds["multi_max_iters"], nano["multi_max_iters"])
+        self.assertEqual(ds["auditor_effort"], nano["auditor_effort"])
+        self.assertEqual(ds["auditor_max_tokens"], nano["auditor_max_tokens"])
+        self.assertEqual(ds["max_tokens"], nano["max_tokens"])
+        self.assertTrue(ds["uses_m5"])
+        # Max-context helper pool only: M5 Pro 1M + RTX 3080 256K (no 64K/32K downgrade)
+        self.assertEqual(ds["test_board_pool"], ["qwen4-m5-pro", "qwen4-3080-256k"])
+        self.assertEqual(ds["test_board_decision_model"], "jev-decision")
+        self.assertEqual(cfg["model_ctx"]["deepseek-v4.1-flash"], 1048576)
+        self.assertEqual(cfg["model_ctx"]["qwen4-m5-pro"], 1048576)
+        self.assertEqual(cfg["model_ctx"]["qwen4-3080-256k"], 262144)
+        self.assertEqual(cfg["model_hard_max_tokens"]["deepseek-v4.1-flash"], 240000)
+
+    def test_triage_swarm_explore_and_solves_use_max_ctx_helpers_and_lock_4090_to_deepseek(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            s = {
+                "id": "ds-test",
+                "cwd": td,
+                "preset": "gvs5h-overnight",
+                "effort": "high",
+                "messages": [],
+                "user_directives": [],
+                "inspected_files": [],
+                "cancel_event": threading.Event(),
+            }
+            full_cluster = {
+                "rtx4090": {"available": True, "state": "idle"},
+                "m5_pro": {"available": True},
+                "rtx3080": {"available": True},
+                "ps5": {"available": True},
+            }
+            with mock.patch.object(acp_bridge, "_poll_cluster_availability", return_value=full_cluster), \
+                 mock.patch.object(acp_bridge, "_notify"):
+                model, route, hint = acp_bridge._triage_prompt_route("ds-test", s, "Solve this hard bug")
+            self.assertEqual(model, "deepseek-v4.1-flash")
+            self.assertEqual(route["solve_preset"], "gvs5h-overnight")
+            self.assertEqual(route["batch_preset"], "gvs5h-overnight")
+            self.assertEqual(hint, "")
+
+            # Full toolset enabled including swarm_explore
+            tool_names = [t["function"]["name"] for t in acp_bridge._tool_specs_for_preset("gvs5h-overnight")]
+            self.assertIn("swarm_explore", tool_names)
+            self.assertIn("gvs5h_solve", tool_names)
+            self.assertIn("gvs5h_batch", tool_names)
+
+            # swarm_explore uses max-ctx M5 Pro (1M) + 3080 (256K), never 64K qwen4-3080
+            s["_turn_route"] = route
+            explore_models: list[str] = []
+            def fake_explore_chat(m: str, *a: Any, **kw: Any) -> dict[str, Any]:
+                explore_models.append(m)
+                return {"content": "done", "tool_calls": []}
+
+            with mock.patch.object(acp_bridge, "gateway_chat_stream", side_effect=fake_explore_chat), \
+                 mock.patch.object(acp_bridge, "gateway_chat", side_effect=lambda m, *a, **kw: (explore_models.append(m), "done")[1]), \
+                 mock.patch.object(acp_bridge, "_notify"):
+                acp_bridge._tool_swarm_explore(
+                    "ds-test",
+                    s,
+                    "tc-exp",
+                    {"tasks": [{"id": "a", "prompt": "check a"}, {"id": "b", "prompt": "check b"}]},
+                )
+            self.assertTrue(explore_models)
+            self.assertTrue(set(explore_models).issubset({"qwen4-m5-pro", "qwen4-3080-256k"}), explore_models)
+            self.assertNotIn("qwen4-3080", explore_models)
+
+            # gvs5h_solve stays locked to gvs5h-overnight on the 4090
+            captured: dict[str, Any] = {}
+            def fake_solve(**kwargs: Any) -> dict[str, Any]:
+                captured.update(kwargs)
+                return {"passed": True, "preset": kwargs["preset"], "primary_model": "deepseek-v4.1-flash"}
+
+            with mock.patch.object(acp_bridge, "solve_task", side_effect=fake_solve), \
+                 mock.patch.object(acp_bridge, "_notify"):
+                acp_bridge._tool_gvs5h_solve("ds-test", s, "tc1", {"task": "Edit x.py", "preset": "gvs5h-nano-board"})
+            self.assertEqual(captured["preset"], "gvs5h-overnight")
 
 
 if __name__ == "__main__":

@@ -29,11 +29,13 @@
     "qwen4-3080-micro": 16384,
     "mistral5-nano": 1048576,
     "mistral5-nano-vision": 262144,
+    "deepseek-v4.1-flash": 1048576,
     "jev-decision": 4096
   },
   "model_hard_max_tokens": {
     "mistral5-nano": 240000,
     "mistral5-nano-vision": 240000,
+    "deepseek-v4.1-flash": 240000,
     "jev-decision": 1024
   },
   "role_budgets": {
@@ -174,6 +176,36 @@
       "auditor_max_tokens": 32768,
       "auditor_max_rounds": 0,
       "cutoff_model": "mistral5-nano",
+      "uses_m5": true,
+      "max_tokens": 40960
+    },
+    "gvs5h-overnight": {
+      "desc": "Overnight DeepSeek V4.1 Flash 1214 Uncensored (max-context cluster): DeepSeek 4090 1M 2-rd xhigh GVS5H + parallel max-ctx Qwen4 test board (M5 Pro 1M + 3080 256K) + PS5 triage + sequential DeepSeek white-box audit",
+      "slot_4090": "deepseek-v4.1-flash",
+      "engine": "multiagent",
+      "model": "deepseek-v4.1-flash",
+      "max_parallel": 1,
+      "parallel_workers": 1,
+      "gate_model": null,
+      "mgr_effort": "xhigh",
+      "wrk_effort": "xhigh",
+      "worker_max_rounds": 0,
+      "use_json_mgr": false,
+      "manager_decides_done": true,
+      "multi_max_iters": 2,
+      "test_board_pool": [
+        "qwen4-m5-pro",
+        "qwen4-3080-256k"
+      ],
+      "test_board_effort": "medium",
+      "test_board_max_tokens": 12288,
+      "test_board_grace_s": 25,
+      "test_board_decision_model": "jev-decision",
+      "auditor_model": "deepseek-v4.1-flash",
+      "auditor_effort": "high",
+      "auditor_max_tokens": 32768,
+      "auditor_max_rounds": 0,
+      "cutoff_model": "qwen4-m5-pro",
       "uses_m5": true,
       "max_tokens": 40960
     },

@@ -53,6 +53,7 @@ Never throw raw work straight at an LLM. Split every large queue into four stage
      - Weak-verify / spec-heavy hard failures (`<= 120K` chars): **`gvs5h-nano-swarm32k`** (1x Mistral 5 Nano 1M lead + PS5-controlled 5-peer 32K test swarm `4x 3080 32K + 1x M5 Pro 1M`; **80/80 = 100%** Suite 6 Frontier Extreme).
      - Long-context hard failures (`> 120K` chars): **`gvs5h-nano-board`** (1x Mistral 5 Nano 1M lead + M5 Pro 1M + 3080 256K test board).
      - Sequential white-box adversarial audit: **`gvs5h-nano-audit`** (1-slot Mistral 5 Nano 1M coder + 5-peer 32K fuzzing swarm + sequential Mistral 5 Nano white-box adversarial auditor before Round 2).
+     - Explicit overnight extreme single-task escalation (slow, ~7.7 to 9.5 tok/s, never for bulk queues): **`gvs5h-overnight`** (4090 `deepseek-v4.1-flash` 763B MoE 1M lead + sequential white-box auditor + max-context `qwen4-m5-pro` 1M & `qwen4-3080-256k` 256K helpers).
      - Zero-4090-swap stubborn single-task rescue: **`gvs5h-qwen4-256k-board`** or **`swarm-board-32k`**.
    - **Automatic native tooling & fallback roles:** `solve_batch` runs one PS5 `tooling_domain` + `tool_mode` check per batch so workers reuse native host libraries (`CommonCrypto`, `OpenSSL 3`, `zlib`, `xxd`, `objdump`, `otool`, `jq`, `sqlite3`, `ffmpeg`) and repo helpers (`tools/`, `scripts/`). If the 4090 is offline, `gateway.py` falls back to `qwen4-3080` (`64K` ctx) for requests up to ~60K tokens. PS5 `jev-decision` falls back to the 4090, not the 3080.
 6. **Make `verify_cmd` fast, strict, and shell-safe:**

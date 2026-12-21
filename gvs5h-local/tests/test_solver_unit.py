@@ -173,6 +173,7 @@ class TestSolverLoops(unittest.TestCase):
             "gvs5h-nano-swarm32k",
             "gvs5h-nano-board",
             "gvs5h-nano-audit",
+            "gvs5h-overnight",
             "home-race",
             "apex-multi",
             "gvs5h-qwen4-256k-board",

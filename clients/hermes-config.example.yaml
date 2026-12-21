@@ -40,6 +40,14 @@ providers:
         context_length: 32768
       qwen4-3080-micro:
         context_length: 16384
+      qwen4-3080-256k:
+        context_length: 262144
+      mistral5-nano:
+        context_length: 1048576
+      mistral5-nano-vision:
+        context_length: 262144
+      deepseek-v4.1-flash:
+        context_length: 1048576
       qwen3.8-flash-next:
         context_length: 262144
       qwen3.8-flash-next-uncensored:

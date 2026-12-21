@@ -376,6 +376,7 @@ _BASALT_MODEL_MAP: dict[str, str] = {
     "qwen4-35b-a3b-micro": "qwen4-35b-a3b-micro",
     "mistral5-nano": "mistral5-nano",
     "mistral5-nano-vision": "mistral5-nano-vision",
+    "deepseek-v4.1-flash": "deepseek-v4.1-flash",
 }
 
 

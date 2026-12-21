@@ -1,5 +1,5 @@
 {
-  "_comment": "basalt_ada v0.10.0 (armandodollia/basalt_ada branch main / ada-home-0.10.0, based on KurrynDev13/Basalt-Ada v0.10.0-ada.1 + host_pin_one_card) on an RTX 4090 (24 GB VRAM, 64 GB RAM). Three live models: (1) 'home' (CodeAgent-v3-BF16-MTP, 22 unified slots up to 1M ctx, 32.2 GiB free OS RAM) serves every Qwen4 alias and gvs5h-daily; (2) 'mistral5-nano' (Mistral-5-Nano-Uncensored-MXFP4 95B-A7B, 1M ctx, max-running: 1, fp8 KV, vision off, ~136.7 tok/s warm) is the sole frontier escalation model for gvs5h-auto; (3) 'mistral5-nano-vision' (256K ctx, vision: dynamic, own conv-cache dir) is auto-promoted by gateway.py whenever a mistral5-nano request carries an image. Keep packs and conversation caches on a cool NVMe drive (not an overheating OS SSD).",
+  "_comment": "basalt_ada v0.10.0 (armandodollia/basalt_ada branch main / ada-home-0.10.0, based on KurrynDev13/Basalt-Ada v0.10.0-ada.1 + host_pin_one_card, built with -DBASALT_MODELS=qwen4exp;mistral5;deepseek41) on an RTX 4090 (24 GB VRAM, 64 GB RAM). Four live models: (1) 'home' (CodeAgent-v3-BF16-MTP, 22 unified slots up to 1M ctx, 32.2 GiB free OS RAM) serves every Qwen4 alias and gvs5h-daily, (2) 'mistral5-nano' (Mistral-5-Nano-Uncensored-MXFP4 95B-A7B, 1M ctx, max-running: 1, fp8 KV, vision off, ~136.7 tok/s warm) is the frontier escalation model for gvs5h-auto, (3) 'mistral5-nano-vision' (256K ctx, vision: dynamic, own conv-cache dir) is auto-promoted by gateway.py whenever a mistral5-nano request carries an image, and (4) 'deepseek-v4.1-flash' (DeepSeek-V4.1-Flash-1214-Uncensored-UD-IQ1_M 763B MoE, 1M ctx, max-running: 1, fp8 KV, spec: 0 on sm_89, ~7.7 to 9.5 tok/s) is the explicit overnight opt-in model for gvs5h-overnight. Keep packs and conversation caches on a cool NVMe drive (not an overheating OS SSD).",
   "version": 2,
   "models": [
     {
@@ -47,6 +47,21 @@
       "spec": 4,
       "conversation-cache-disk-mib": 51200,
       "conversation-cache-dir": "D:/llm-models/conv-cache-mistral5-vision"
+    },
+    {
+      "model": "D:/llm-models/DeepSeek-V4.1-Flash-1214-Uncensored-UD-IQ1_M.basalt",
+      "alias": "deepseek-v4.1-flash",
+      "idle-unload": 600,
+      "gpu": "0",
+      "kv": "fp8",
+      "max-context": 1048576,
+      "max-running": 1,
+      "vram-reserve-mib": 512,
+      "ram-reserve-mib": 3072,
+      "reasoning-effort": "low",
+      "spec": 0,
+      "conversation-cache-disk-mib": 51200,
+      "conversation-cache-dir": "D:/llm-models/conv-cache-deepseek41"
     }
   ],
   "server": {

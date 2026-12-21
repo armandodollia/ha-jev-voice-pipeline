@@ -1,5 +1,5 @@
 {
-  "_comment": "Example T3 Code registration for gvs5h-local as both an MCP server (gvs5h-mcp) and native ACP provider (gvs5h-acp with 2-mode auto/daily dropdown). Install gvs5h-local with `pip install -e ./gvs5h-local` first.",
+  "_comment": "Example T3 Code registration for gvs5h-local as both an MCP server (gvs5h-mcp) and native ACP provider (gvs5h-acp with 3-mode auto/daily/gvs5h-overnight dropdown). Install gvs5h-local with `pip install -e ./gvs5h-local` first.",
   "mcpServers": {
     "gvs5h-local": {
       "command": "gvs5h-mcp",
@@ -22,7 +22,8 @@
       },
       "modes": [
         { "id": "auto", "label": "Auto (PS5 cluster router: daily / swarm / apex)" },
-        { "id": "daily", "label": "Daily (fast single-model Qwen4)" }
+        { "id": "daily", "label": "Daily (fast single-model Qwen4)" },
+        { "id": "gvs5h-overnight", "label": "Overnight (DeepSeek V4.1 Flash 1M + max-ctx Qwen4 M5/3080 helpers)" }
       ]
     }
   }

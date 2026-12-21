@@ -6,7 +6,7 @@ It runs fresh-context manager/worker loops, parallel adversarial test boards, an
 
 ## Live Gateway Models
 
-- **RTX 4090 (Basalt v0.10.0):** `qwen4-35b-a3b` (`home`, `CodeAgent-v3-BF16-MTP`, 1M ctx, 22x `max-running`, 32.2 GiB free OS RAM, vision dynamic), `qwen4-35b-a3b-swarm` (256K ctx, 6x), `qwen4-35b-a3b-swarm-32k` (32K ctx, up to 22x), `qwen4-35b-a3b-micro` (16K ctx), `mistral5-nano` (`Mistral-5-Nano-Uncensored-MXFP4`, 95B-A7B, 1M ctx, 1x `max-running`, text, `~137 t/s` warm), `mistral5-nano-vision` (256K ctx, 1x, on-demand Pixtral vision auto-promoted by gateway when an image is attached), plus `qwen4-cleanup`.
+- **RTX 4090 (Basalt v0.10.0):** `qwen4-35b-a3b` (`home`, `CodeAgent-v3-BF16-MTP`, 1M ctx, 22x `max-running`, 32.2 GiB free OS RAM, vision dynamic), `qwen4-35b-a3b-swarm` (256K ctx, 6x), `qwen4-35b-a3b-swarm-32k` (32K ctx, up to 22x), `qwen4-35b-a3b-micro` (16K ctx), `mistral5-nano` (`Mistral-5-Nano-Uncensored-MXFP4`, 95B-A7B, 1M ctx, 1x `max-running`, text, `~137 t/s` warm), `mistral5-nano-vision` (256K ctx, 1x, on-demand Pixtral vision auto-promoted by gateway when an image is attached), `deepseek-v4.1-flash` (`DeepSeek-V4.1-Flash-1214-Uncensored-UD-IQ1_M`, 763B MoE, 1M ctx, 1x `max-running`, `fp8` KV, `spec: 0`, `~7.7 to 9.5 t/s` overnight opt-in), plus `qwen4-cleanup`.
 - **Apple M5 Pro (Splash, 15 GiB cap, `m5_max_lanes: 1`):** `qwen4-m5-pro` / `qwen4-m5-pro-1m` (1 lane x 1M ctx, ~117 tok/s, text + vision in `1m` profile).
 - **RTX 3080 (Strata, 4-mode auto-swap):** `qwen4-3080-256k` (256K ctx, 1x), `qwen4-3080` (64K ctx, 2x), `qwen4-3080-swarm` (32K ctx, 4x), `qwen4-3080-micro` (16K ctx, 8x).
 - **PS5 (`PS5LM` via HomeRouter):** `jev-decision` (4K ctx, `/v1/decision` router, live ACP progress watchdog, board coach, test-board config/triage, and winner selection).
@@ -15,7 +15,7 @@ It runs fresh-context manager/worker loops, parallel adversarial test boards, an
 
 The control-plane gateway serves its shared `presets.json` at `GET /v1/gvs5h/presets`. Every client loads that copy, caches it for 60s, and keeps its own `default_preset` (`auto` on Mac, `daily` on Steam Deck), `default_gateway_base`, and `default_gateway_key_file`.
 
-### Primary Modes (`auto` and `daily`)
+### Primary Modes (`auto`, `daily`, and `gvs5h-overnight`)
 
 - **`auto` (default on Mac):** PS5 `jev-decision` classifies each request and picks the best preset automatically:
   - Simple verified code: `home-race` (2x 4090 `home` + M5 + 2x 3080 64K race, falls back to `gvs5h-qwen4-256k-board`)
@@ -34,6 +34,9 @@ The control-plane gateway serves its shared `presets.json` at `GET /v1/gvs5h/pre
   - Multi-step / hard reasoning: `gvs5h-daily` (<=180K chars: 1x 4090 `home` GVS5H + M5 + 2x 3080 64K test board) or `gvs5h-daily-256k` (>180K chars: M5 + 3080 256K test board)
   - Explicit peer board: `daily-board`
   - Bulk batch: `daily` (4 arms: 1x 4090 `home` + M5 + 2x 3080 64K)
+- **`gvs5h-overnight` (explicit overnight deep-work mode, max context on every machine):**
+  - Lead / manager / worker / sequential white-box auditor: `deepseek-v4.1-flash` on RTX 4090 (`1M` ctx, 2-rd `xhigh` GVS5H + sequential `high` 32K white-box audit before Round 2, `max_tokens: 40960`)
+  - Max-context Qwen4 helper subagents: `qwen4-m5-pro` (`1M` ctx on Apple M5 Pro) + `qwen4-3080-256k` (`256K` ctx on RTX 3080) handle parallel `swarm_explore`, test boards, cutoff summaries, and session compaction without downgrading either machine's context profile, plus PS5 `jev-decision` (`4K` ctx) for triage and progress watchdog
 - **4090 Gaming / Offline Auto-Offload & Standalone Zero-4090 Pools:**
   - `gvs5h-offload` (M5 1M GVS5H + size-tiered 3080 test board: 4x 32K / 2x 64K / 1x 256K)
   - `offload-batch-16k` (9 arms: M5 + 8x 3080 16K), `offload-batch-32k` (5 arms: M5 + 4x 3080 32K)
@@ -68,7 +71,7 @@ gvs5h-acp --check
 
 - **PS5 `jev-decision` progress watchdog & worker stall guard (no hardcoded round cap):** `GVS5H_ACP_MAX_ROUNDS` defaults to `0` (unlimited rounds while making real progress). Both `_handle_prompt` and `worker_agent.run_tool_worker` track exact `(call, output)` no-op duplicate pairs (never false-triggering when different commands return identical output or when checks re-run with new output) and reset their seen-pair state after workspace mutations or any passing solve. `_handle_prompt` also tracks non-solve inspection rounds (`inspect_since_solve`), repeated unfulfilled solver-dispatch announcements (`deferred_solves`), and `inspected_files` (carried across compactions so the orchestrator passes `context_files` to `gvs5h_solve` instead of re-reading files in circles). It calls `evaluate_turn_progress_ps5()` (`~0.2s`, strict enum `continue` / `nudge_synthesize` / `force_wrap`, deterministic offline fallback) on genuine stagnation (`dup>=3` or `stall>=2`, `exp>=4`, `inspect_since_solve>=8` on coding turns, `deferred_solves>=2`, `failed_solves>=2`, `fail>=4`) or periodically from round 14 onward (every 8 rounds), always nudging at least once before `force_wrap`. A 1-shot mid-turn narration guard also auto-continues if the model emits a short "I'll now..." status line without a tool call.
 - **Basalt KV prefix cache & multi-slot affinity:**
-  - Context-scaled compaction triggers at `140K` tokens for `>=512K` models (`mistral5-nano`, `qwen4-35b-a3b`), `96K` for `>=256K`, and up to `46K` for smaller models, shrinking the kept tail below `55%` of trigger with a 6-message middle guard to prevent compaction thrashing. Every real human user directive/correction is pinned verbatim across repeated compactions (and explicit session constraints are forwarded into `gvs5h_solve` worker prompts) so mid-thread "do not" constraints are never summarized away or overridden by docs on disk.
+  - Context-scaled compaction triggers at `140K` tokens for `>=512K` models (`deepseek-v4.1-flash`, `mistral5-nano`, `qwen4-35b-a3b`, `qwen4-m5-pro`), `96K` for `>=256K`, and up to `46K` for smaller models, shrinking the kept tail below `55%` of trigger with a 6-message middle guard to prevent compaction thrashing. Every real human user directive/correction is pinned verbatim across repeated compactions (and explicit session constraints are forwarded into `gvs5h_solve` worker prompts) so mid-thread "do not" constraints are never summarized away or overridden by docs on disk.
   - System prompts stay static across turns for a given `(cwd, preset, model)` by attaching volatile per-turn routing notes onto the user turn and stripping repeated identical `<t3_code_instructions>` blocks from the later turn rather than mutating turn 1.
   - `x-llm-flow-id` stays constant across all rounds of a session or worker arm (and includes `session_suffix` for parallel solver arms so Basalt spreads arms across slots), while per-round labels go in `x-client-request-id`.
 - **Worker sandbox recursion guard:** `worker_agent` sets `GVS5H_IN_WORKER_SANDBOX=1` in every sandbox subprocess and blocks nested `gvs5h-solve` / `gvs5h-batch` / `gvs5h-acp` calls at the command, CLI, and Python API layers so a worker can never steal its parent's GPU slot or write outside its copy-on-write sandbox.

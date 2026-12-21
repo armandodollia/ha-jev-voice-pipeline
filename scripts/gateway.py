@@ -4,6 +4,7 @@
   qwen4-35b-a3b / home                Qwen4 35B-A3B (Basalt, 4090), the default.
   mistral5-nano                       Mistral 5 Nano Uncensored MXFP4 (Basalt, 4090, 1M, text, 1-slot).
   mistral5-nano-vision                Mistral 5 Nano Vision (Basalt, 4090, 256K, on-demand Pixtral when image attached).
+  deepseek-v4.1-flash                 DeepSeek V4.1 Flash 1214 Uncensored UD-IQ1_M (Basalt, 4090, 1M, text, 1-slot, overnight).
 
 Basalt down (2026-11-19: a game or stream runs, or the supervisor is between tiers): a request that fits the 3080
 (prompt + tools within STRATA_3080_PROMPT_BUDGET, ~60K est. tokens) goes to qwen4-3080 (Strata) there; any other
@@ -122,6 +123,7 @@ STRATA_3080_PROFILES = {
 }
 MISTRAL5_NANO_MODEL = "mistral5-nano"
 MISTRAL5_NANO_VISION_MODEL = "mistral5-nano-vision"
+DEEPSEEK_V41_MODEL = "deepseek-v4.1-flash"
 BASALT_SESSION_HEADERS = (
     "x-llm-flow-id",
     "x-claude-code-session-id",
@@ -192,6 +194,8 @@ MODELS = {
                           "name": "Mistral 5 Nano Uncensored MXFP4 (Basalt, 4090, 1M, text)"},
     MISTRAL5_NANO_VISION_MODEL: {"kind": "strata", "basalt_model": MISTRAL5_NANO_VISION_MODEL, "effort": None, "ctx": 262144,
                                  "name": "Mistral 5 Nano Uncensored MXFP4 Vision (Basalt, 4090, 256K, on-demand Pixtral)"},
+    DEEPSEEK_V41_MODEL: {"kind": "strata", "basalt_model": DEEPSEEK_V41_MODEL, "effort": None, "ctx": 1048576,
+                         "name": "DeepSeek V4.1 Flash 1214 Uncensored UD-IQ1_M (Basalt, 4090, 1M, text)"},
     QWEN4_3080_MODEL: {"kind": "strata3080", "backend_model": QWEN4_3080_MODEL, "ctx": 65536,
                        "strata_profile": "64k",
                        "name": "CodeAgent-v3 Qwen4 35B-A3B IQ3_XXS (Strata, 3080, 2x 64K)"},
@@ -862,9 +866,9 @@ MISTRAL5_NANO_MODELS = {MISTRAL5_NANO_MODEL, MISTRAL5_NANO_VISION_MODEL}
 
 
 def clamp_reasoning_effort(body, mid, m):
-    """Explicit Qwen4 model names: clamp xhigh/max to high (everyday level). Mistral 5 Nano keeps what it asked for.
+    """Explicit Qwen4 model names: clamp xhigh/max to high (everyday level). Mistral 5 Nano and DeepSeek V4.1 Flash keep what they asked for.
     gvs5h-auto requests are re-set afterwards by apply_auto_effort (max/xhigh only for hard coding)."""
-    if mid in MISTRAL5_NANO_MODELS or m.get("kind") not in ("strata", "strata3080", "external"):
+    if mid in MISTRAL5_NANO_MODELS or mid == DEEPSEEK_V41_MODEL or m.get("kind") not in ("strata", "strata3080", "external"):
         return body
     changed = False
     eff = body.get("reasoning_effort")
@@ -1590,6 +1594,7 @@ _AUTO_BASALT_TO_GATEWAY = {
     "qwen4-micro": QWEN4_MICRO_MODEL,
     MISTRAL5_NANO_MODEL: MISTRAL5_NANO_MODEL,
     MISTRAL5_NANO_VISION_MODEL: MISTRAL5_NANO_VISION_MODEL,
+    DEEPSEEK_V41_MODEL: DEEPSEEK_V41_MODEL,
 }
 
 
@@ -1851,7 +1856,8 @@ async def resolve_gvs5h_auto(app, body, *, allow_apex=True):
 
         # Reuse whatever 4090 model is already warm if prompt fits and a slot is free (zero Basalt swap!)
         # In Daily mode (allow_apex=False), never stay on heavy 95B Nano — prefer light CodeAgent-v3 (32 GiB free RAM).
-        if warm and warm in MODELS and not w_busy and (w_ctx <= 0 or toks <= int(w_ctx * 0.78)):
+        # Never auto-reuse deepseek-v4.1-flash (explicit overnight opt-in only).
+        if warm and warm in MODELS and warm != DEEPSEEK_V41_MODEL and not w_busy and (w_ctx <= 0 or toks <= int(w_ctx * 0.78)):
             if allow_apex or warm not in MISTRAL5_NANO_MODELS:
                 return warm, f"ps5({src_tag}):{wt} warm4090({w_act}/{w_tot}) toks={toks}"
 

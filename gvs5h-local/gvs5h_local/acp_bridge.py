@@ -77,7 +77,11 @@ SKIP_DIRS = {
 PRESET_ORDER: list[tuple[str, str]] = [
     ("auto", "GVS5H · Auto (PS5 smart cluster, swaps + auto-offload)"),
     ("daily", "GVS5H · Daily (Hermes-safe, PC-friendly, zero 4090 swap)"),
+    ("gvs5h-overnight", "GVS5H · Overnight (DeepSeek 4090 1M + M5 1M / 3080 256K helpers)"),
 ]
+
+DEEPSEEK_PRESET = "gvs5h-overnight"
+DEEPSEEK_MODEL = "deepseek-v4.1-flash"
 
 _OUT_LOCK = threading.Lock()
 _SESSIONS_LOCK = threading.Lock()
@@ -124,18 +128,20 @@ def _notify(sid: str, update: dict[str, Any]) -> None:
 
 
 def preset_options() -> list[tuple[str, str]]:
-    """Return the 2 visible T3 Code dropdown modes (Auto + Daily); legacy presets remain valid aliases."""
+    """Return the visible T3 Code dropdown modes (Auto + Daily + DeepSeek 4090-only); legacy presets remain valid aliases."""
     return list(PRESET_ORDER)
 
 
 def valid_preset_names() -> set[str]:
-    """All accepted preset IDs: the 2 visible modes plus every legacy preset in presets.json."""
+    """All accepted preset IDs: the visible modes plus every legacy preset in presets.json."""
     return {k for k, _ in PRESET_ORDER} | set(list_presets().keys())
 
 
 def orchestrator_model_for_preset(preset_name: str) -> str:
     """Choose the outer chat orchestrator model so Basalt 4090 does ZERO unintended swaps."""
     name = (preset_name or DEFAULT_PRESET).strip()
+    if name == DEEPSEEK_PRESET:
+        return DEEPSEEK_MODEL
     if name in ("auto", "daily", "daily-race", "daily-board", "gvs5h-daily", "gvs5h-daily-256k", "gvs5h-qwen4-256k-board", "home-race", "apex-multi"):
         return "qwen4-35b-a3b"
     if name in ("nano-solo", "gvs5h-nano-board", "gvs5h-nano-swarm32k", "gvs5h-nano-audit"):
@@ -595,6 +601,12 @@ EXPLORE_TOOL_NAMES = {"list_files", "search_text", "read_file", "run_command"}
 EXPLORE_TOOL_SPECS: list[dict[str, Any]] = [
     spec for spec in TOOL_SPECS if spec.get("function", {}).get("name") in EXPLORE_TOOL_NAMES
 ]
+DS_ONLY_EXCLUDED_TOOLS = {"swarm_explore", "triage_task", "ps5lm_watch"}
+
+
+def _tool_specs_for_preset(preset: str | None) -> list[dict[str, Any]]:
+    del preset
+    return TOOL_SPECS
 
 
 def _allowed_tmp_roots() -> list[str]:
@@ -957,7 +969,7 @@ def _tool_cluster_status(s: dict[str, Any]) -> dict[str, Any]:
 
     machines = {
         "rtx_4090_basalt": {
-            "models": [m for m in models if any(m.startswith(p) for p in ("mistral5-", "qwen4-35b", "qwen4-cleanup"))],
+            "models": [m for m in models if any(m.startswith(p) for p in ("deepseek-", "mistral5-", "qwen4-35b", "qwen4-cleanup"))],
             "tier_4090": (gw.get("health") or {}).get("tier_4090") if isinstance(gw.get("health"), dict) else None,
             **cluster["rtx4090"],
         },
@@ -1230,7 +1242,10 @@ def _tool_gvs5h_solve(sid: str, s: dict[str, Any], tcid: str, args: dict[str, An
     constraint_block = _session_constraint_block(s, task)
     if constraint_block:
         task = task + constraint_block
-    preset = _guard_sticky_apex_preset(s, str(args.get("preset") or s["preset"]).strip())
+    if s.get("preset") == DEEPSEEK_PRESET:
+        preset = DEEPSEEK_PRESET
+    else:
+        preset = _guard_sticky_apex_preset(s, str(args.get("preset") or s["preset"]).strip())
     output_files = args.get("output_files")
     if isinstance(output_files, str):
         output_files = [output_files]
@@ -1301,7 +1316,10 @@ def _tool_gvs5h_batch(sid: str, s: dict[str, Any], tcid: str, args: dict[str, An
     tasks = args.get("tasks")
     if not isinstance(tasks, list) or not tasks:
         return {"error": "tasks must be a non-empty array"}
-    preset = _guard_sticky_apex_preset(s, str(args.get("preset") or s["preset"]).strip())
+    if s.get("preset") == DEEPSEEK_PRESET:
+        preset = DEEPSEEK_PRESET
+    else:
+        preset = _guard_sticky_apex_preset(s, str(args.get("preset") or s["preset"]).strip())
     default_workdir = str(_resolve_solve_workdir(s["cwd"], args.get("default_workdir") or "."))
     max_parallel = int(args["max_parallel"]) if args.get("max_parallel") is not None else None
     max_iters = max(1, min(10, int(args.get("max_iters") or 5)))
@@ -1383,7 +1401,17 @@ def _tool_swarm_explore(sid: str, s: dict[str, Any], tcid: str, args: dict[str, 
     cfg_exp = load_config()
     m5_lanes = max(1, int(cfg_exp.get("m5_max_lanes", 1)))
     slots: list[str] = []
-    if mac_ok and has_3080:
+    if s.get("preset") == DEEPSEEK_PRESET:
+        # Keep every helper machine at its maximum context window: M5 Pro 1M + RTX 3080 256K (no 64K/32K swap).
+        if mac_ok and has_3080:
+            slots = ["qwen4-m5-pro"] * m5_lanes + ["qwen4-3080-256k"]
+        elif mac_ok:
+            slots = ["qwen4-m5-pro"] * m5_lanes
+        elif has_3080:
+            slots = ["qwen4-3080-256k"]
+        else:
+            slots = [DEEPSEEK_MODEL]
+    elif mac_ok and has_3080:
         slots = ["qwen4-m5-pro"] * m5_lanes + ["qwen4-3080", "qwen4-3080"]
     elif mac_ok:
         slots = ["qwen4-m5-pro"] * m5_lanes
@@ -1418,6 +1446,11 @@ def _tool_swarm_explore(sid: str, s: dict[str, Any], tcid: str, args: dict[str, 
         leased_slot = slot_queue.get()
         model = leased_slot
         if model == "qwen4-3080" and len(full_user) > 115000:
+            if mac_ok:
+                model = "qwen4-m5-pro"
+            elif has_4090:
+                model = (s.get("_turn_route") or {}).get("orchestrator_model") or orchestrator_model_for_preset(s["preset"])
+        elif model == "qwen4-3080-256k" and len(full_user) > 480000:
             if mac_ok:
                 model = "qwen4-m5-pro"
             elif has_4090:
@@ -1744,6 +1777,30 @@ def _system_prompt(s: dict[str, Any], *, orch_model: str | None = None, turn_rou
     preset = s["preset"]
     eff_orch = orch_model or orchestrator_model_for_preset(preset)
     tooling_block = build_tooling_guidance("none", workdir=s["cwd"])
+    if preset == DEEPSEEK_PRESET:
+        return (
+            "You are the local GVS5H Overnight orchestrator running DeepSeek V4.1 Flash (`deepseek-v4.1-flash`, 1M context) "
+            "on the RTX 4090 Basalt, backed by maximum-context Qwen4 helper subagents on Apple M5 Pro (`qwen4-m5-pro`, 1M) "
+            "and RTX 3080 (`qwen4-3080-256k`, 256K) + PS5 `jev-decision`, with ZERO cloud models and ZERO 4090 model swaps.\n\n"
+            f"Active workspace (cwd): {s['cwd']}\n"
+            f"Active GVS5H mode: {DEEPSEEK_PRESET} (DeepSeek 4090 1M + max-ctx Qwen4 helpers)\n"
+            f"Outer orchestrator model: {eff_orch}\n\n"
+            f"{tooling_block}\n\n"
+            "Operating guidelines:\n"
+            "1. Quick inspection & running existing commands: use `list_files`, `search_text`, `read_file`, `cluster_status`, or short `run_command` calls.\n"
+            "2. Parallel research, reverse engineering, or multi-hypothesis analysis: call `swarm_explore` to launch fast Qwen4 sub-agents "
+            "on Apple M5 Pro (1M) + RTX 3080 (256K) in parallel without contending with DeepSeek on the 4090.\n"
+            "3. Writing or fixing ANY non-trivial script, decrypter, tool, or code file (in workspace OR `/tmp`): NEVER hack large inline scripts inside `run_command`. "
+            "Instead, identify exact `output_files`, relevant `context_files`, and a concrete `verify_cmd`, and call `gvs5h_solve` "
+            "(locked to `gvs5h-overnight`: DeepSeek 4090 1M 2-round xhigh GVS5H + parallel M5 Pro 1M & 3080 256K adversarial test board + sequential DeepSeek white-box audit) "
+            "or `gvs5h_batch`.\n"
+            "4. Do NOT hoard 6+ full files before calling `gvs5h_solve` — solver workers have full `read_file`/`run_python` sandbox tools "
+            "and receive `context_files` directly. Once you know `output_files`, `context_files`, and `verify_cmd`, call `gvs5h_solve` IMMEDIATELY.\n"
+            "5. After a solve passes, report concisely what changed, which files were updated, and the verification result. Keep chat responses crisp.\n"
+            "6. Work autonomously through the user's ENTIRE requested goal until verified end-to-end. Do NOT stop early just to narrate the next step.\n"
+            "7. User instructions, constraints, and rejections ALWAYS override repo docs, reports, and files on disk. Forward hard constraints into every `gvs5h_solve` and `swarm_explore` prompt.\n"
+            "8. Keep tool-calling rounds silent: leave assistant text empty while invoking tools and write visible chat text only on real phase milestones or the final verified summary."
+        )
     return (
         "You are the local GVS5H Apex/Swarm orchestrator agent running natively on the local 4-machine cluster "
         "(RTX 4090 Basalt + Apple M5 Pro Splash + RTX 3080 Strata qwen4-3080 + PS5 PS5LM jev-decision) with ZERO cloud models.\n\n"
@@ -1867,7 +1924,8 @@ def _maybe_compact_session(sid: str, s: dict[str, Any], model: str, sys_msg: dic
         trigger_tokens = 96000
     else:
         trigger_tokens = min(46000, max(14000, int(model_ctx * 0.55)))
-    before_tokens = est_prompt_tokens([sys_msg] + msgs, tools=TOOL_SPECS)
+    active_tools = _tool_specs_for_preset(s.get("preset"))
+    before_tokens = est_prompt_tokens([sys_msg] + msgs, tools=active_tools)
     if before_tokens <= trigger_tokens:
         return
 
@@ -1880,7 +1938,7 @@ def _maybe_compact_session(sid: str, s: dict[str, Any], model: str, sys_msg: dic
     while tail_start < len(msgs) and msgs[tail_start].get("role") == "tool":
         tail_start += 1
     while tail_start < len(msgs) - 4:
-        if est_prompt_tokens([sys_msg] + msgs[:keep_first] + msgs[tail_start:], tools=TOOL_SPECS) <= target_tail_tokens:
+        if est_prompt_tokens([sys_msg] + msgs[:keep_first] + msgs[tail_start:], tools=active_tools) <= target_tail_tokens:
             break
         tail_start += 1
         while tail_start < len(msgs) and msgs[tail_start].get("role") == "tool":
@@ -1944,7 +2002,14 @@ def _maybe_compact_session(sid: str, s: dict[str, Any], model: str, sys_msg: dic
     else:
         mac_ok, _ = check_mac_resources()
         has_3080 = True
-    if mac_ok:
+    if s.get("preset") == DEEPSEEK_PRESET:
+        if mac_ok:
+            comp_model = "qwen4-m5-pro"
+        elif has_3080:
+            comp_model = "qwen4-3080-256k"
+        else:
+            comp_model = DEEPSEEK_MODEL
+    elif mac_ok:
         comp_model = "qwen4-m5-pro"
     elif has_3080:
         comp_model = "qwen4-3080"
@@ -2274,6 +2339,29 @@ def _triage_prompt_route(
     cluster = _poll_cluster_availability()
     preset = s["preset"]
 
+    if preset == DEEPSEEK_PRESET:
+        summary = f"[gvs5h-overnight] 4090={DEEPSEEK_MODEL}(1M) + max-ctx helpers (M5 1M / 3080 256K)"
+        _notify(
+            sid,
+            {
+                "sessionUpdate": "agent_thought_chunk",
+                "content": {"type": "text", "text": summary + "\n"},
+            },
+        )
+        route = {
+            "mode": DEEPSEEK_PRESET,
+            "orchestrator_model": DEEPSEEK_MODEL,
+            "solve_preset": DEEPSEEK_PRESET,
+            "batch_preset": DEEPSEEK_PRESET,
+            "tooling_domain": "none",
+            "tool_mode": "python",
+            "excluded": [],
+            "cluster": cluster,
+            "work_type": "hard_reasoning",
+            "summary": summary,
+        }
+        return DEEPSEEK_MODEL, route, ""
+
     if not clean and not needs_vision:
         base_model = orchestrator_model_for_preset(preset)
         return base_model, {"cluster": cluster, "solve_preset": preset, "batch_preset": preset, "excluded": []}, ""
@@ -2461,7 +2549,7 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
             res = gateway_chat_stream(
                 model,
                 req_messages,
-                tools=TOOL_SPECS,
+                tools=_tool_specs_for_preset(s.get("preset")),
                 tool_choice="auto",
                 temperature=0.2,
                 reasoning_effort=effort,

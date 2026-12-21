@@ -201,6 +201,34 @@
             "high":   { "reasoningEffort": "high" }
           }
         },
+        "mistral5-nano": {
+          "name": "Mistral 5 Nano 95B-A7B Uncensored MXFP4 (Basalt, 4090, 1M)",
+          "tool_call": true,
+          "reasoning": true,
+          "attachment": true,
+          "limit": { "context": 1048576, "output": 40960 },
+          "options": { "reasoningEffort": "high" },
+          "variants": {
+            "none":   { "reasoningEffort": "none" },
+            "low":    { "reasoningEffort": "low" },
+            "high":   { "reasoningEffort": "high" },
+            "max":    { "reasoningEffort": "max" }
+          }
+        },
+        "deepseek-v4.1-flash": {
+          "name": "DeepSeek V4.1 Flash 1214 Uncensored UD-IQ1_M (Basalt, 4090, 1M, overnight)",
+          "tool_call": true,
+          "reasoning": true,
+          "attachment": false,
+          "limit": { "context": 1048576, "output": 40960 },
+          "options": { "reasoningEffort": "high" },
+          "variants": {
+            "none":   { "reasoningEffort": "none" },
+            "low":    { "reasoningEffort": "low" },
+            "high":   { "reasoningEffort": "high" },
+            "max":    { "reasoningEffort": "max" }
+          }
+        },
         "jev-decision": {
           "name": "Jev decision (PS5) - fixed-choice answers",
           "tool_call": false,

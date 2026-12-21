@@ -2,17 +2,18 @@
 
 [README](../../README.md) · [Benchmarks](../BENCHMARKS.md#qwen4-and-swift-on-basalt) · [Splash (Apple Silicon)](splash.md) · [Basalt (Blackwell)](basalt.md) · [Strata](strata.md) · [Strata-HotRod](hotrod.md)
 
-[Basalt](https://github.com/jesdga95/basalt) is Blackwell-only upstream. [KurrynDev13/Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) (`v0.10.0-ada.1`) and [Ex3c4Def/basalt_ada](https://github.com/Ex3c4Def/basalt_ada) (`fork_4090`) port it to Ada (RTX 4090, `sm_89`). [armandodollia/basalt_ada](https://github.com/armandodollia/basalt_ada) (`main` / `ada-home-0.10.0`) carries this kit's production **v0.10.0** build on top of `v0.10.0-ada.1` + `host_pin_one_card()` + 4 Python server patches (`BASALT_ANY_MODEL_NAME=1`, Qwen4 JSON tool-call repair, repeated-phrase thinking-loop guard, per-entry `experimental-speed-projection`). Since December 20, 2026 it serves **CodeAgent-v3** (`home`, 22 slots, daily default) and **Mistral 5 Nano 95B-A7B Uncensored MXFP4** (`mistral5-nano` 1M text + `mistral5-nano-vision` 256K on-demand Pixtral), replacing Swift 1.5 125B completely.
+[Basalt](https://github.com/jesdga95/basalt) is Blackwell-only upstream. [KurrynDev13/Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) (`v0.10.0-ada.1`) and [Ex3c4Def/basalt_ada](https://github.com/Ex3c4Def/basalt_ada) (`fork_4090`) port it to Ada (RTX 4090, `sm_89`). [armandodollia/basalt_ada](https://github.com/armandodollia/basalt_ada) (`main` / `ada-home-0.10.0`) carries this kit's production **v0.10.0** build (`basalt-0100-ada2`, built with `-DBASALT_MODELS="qwen4exp;mistral5;deepseek41"`) on top of `v0.10.0-ada.1` + `host_pin_one_card()` + 4 Python server patches (`BASALT_ANY_MODEL_NAME=1`, Qwen4 JSON tool-call repair, repeated-phrase thinking-loop guard, per-entry `experimental-speed-projection`). It serves **CodeAgent-v3** (`home`, 22 slots, daily default), **Mistral 5 Nano 95B-A7B Uncensored MXFP4** (`mistral5-nano` 1M text + `mistral5-nano-vision` 256K on-demand Pixtral), and on-demand overnight **DeepSeek-V4.1-Flash-1214 Uncensored UD-IQ1_M** (`deepseek-v4.1-flash`, 1M text, `spec: 0` on `sm_89`).
 
 | Setting | Value |
 |---|---|
 | GPU | RTX 40 (sm_89). Tested on an RTX 4090 24 GB |
 | OS | Windows (tested here). Linux builds are untested by us |
 | RAM | 64 GB tested |
-| Disk | ~60 GB for `CodeAgent-v3-BF16-MTP.basalt`, **55.1 GiB** for `Mistral-5-Nano-Uncensored-MXFP4.basalt`, plus 50 GB NVMe conversation caches on a cool NVMe drive (see [Pack placement](#pack-placement-ssd-temperature)) |
+| Disk | ~60 GB for `CodeAgent-v3-BF16-MTP.basalt`, **55.1 GiB** for `Mistral-5-Nano-Uncensored-MXFP4.basalt`, **241.2 GiB** for `DeepSeek-V4.1-Flash-1214-Uncensored-UD-IQ1_M.basalt`, plus 50 GB NVMe conversation caches on a cool NVMe drive (see [Pack placement](#pack-placement-ssd-temperature)) |
 | Toolchain | Visual Studio 2022 C++ tools, CUDA 13 toolkit (no-admin redistributable tree works), CMake 3.24+, Ninja, Python 3.10+ with Basalt's `requirements.txt` |
 | Measured CodeAgent-v3 (0.10.0) | **152 to 172 tok/s** (1 to 2 streams), **820 tok/s decode / 643 E2E at 22 slots**, **32.2 GiB** free OS RAM. All experts on the GPU, loads in ~19 s from a cool NVMe |
 | Measured Mistral 5 Nano MXFP4 (0.10.0) | **136.7 tok/s** warm (**159.8 tok/s** answer, `kv: fp8`, `696` experts on SSD = `2.2 GiB`, 25/29 layers pinned via `host_pin_one_card()`), **126.4 tok/s** end-to-end on Suite 4 `sql_3vl`, **1M** context, `max-running: 1`. Loads in ~20 to 33 s from a cool NVMe |
+| Measured DeepSeek-V4.1-Flash-1214 UD-IQ1_M (0.10.0) | **7.72 to 9.49 tok/s** decode (cold 8.21, warm 9.49, uncensored 7.72), **11.3 to 13.9 s** TTFT, **28.7 s** cold load from cool NVMe, **7.72 GiB** free OS RAM (`cuda0=10.2 GiB`, `ram=39.8 GiB`, `79.5 GiB` experts on SSD, `kv: fp8`, `1M` context, `max-running: 1`, `spec: 0` on `sm_89`). Beats Magnitude 0.3.46 (228 s load, 7.14 to 8.08 tok/s, 0.27 GiB free RAM) |
 | API | OpenAI and Anthropic, `bin\basalt.exe serve --python <release>\.venv\Scripts\python.exe --config <json>`, host/port from the config's `server` block |
 
 ## Production build: 0.10.0 (`main` / `ada-home-0.10.0`)
@@ -22,6 +23,7 @@ Rebased onto `KurrynDev13/Basalt-Ada` `v0.10.0-ada.1` plus `host_pin_one_card()`
 - **Mistral 5 Nano 95B-A7B (`mistral5-nano` + `mistral5-nano-vision`):** converted from `OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored` v2 into a single 55.1 GiB MXFP4 `.basalt` pack (`kv: fp8` beats `int8` by +9.1% warm on the 4090). Text requests use `mistral5-nano` (`max-context: 1048576`, `max-running: 1`, vision off, zero KV pre-reservation hit vs 256K). Image requests auto-promote in `gateway.py` to `mistral5-nano-vision` (`256K`, `vision: "dynamic"`, own `conversation-cache-dir`), avoiding 3.11 GiB of page-locked vision RAM during text coding.
 - **Why `max-running: 1` for Mistral 5 Nano:** testing `max-running: 2` on `v0.10.0` at `1M`, `524K`, `256K`, and `128K` (even 1,000-token prompts with 3.86 GiB free RAM and 0 RAM guard warnings) crashes the `mistral5` engine with exit code 1 as soon as the second slot starts prefill. Keeping `max-running: 1` is rock-solid.
 - **Why `home` (`CodeAgent-v3`) stays `gvs5h-daily` default:** `mistral5-nano` leaves ~3.2 to 4.4 GiB free OS RAM on a 64 GB desktop (with `ram-reserve-mib: 3072`), whereas `home` leaves **32.2 GiB** free OS RAM across 22 concurrent slots.
+- **On-demand overnight DeepSeek-V4.1-Flash-1214 (`deepseek-v4.1-flash`):** converted from `etemiz/DeepSeek-V4.1-Flash-1214-uncensored-GGUF` (`UD-IQ1_M`, itself quantized from `benthecarman`'s 1214 release) into a single **241.2 GiB** `.basalt` pack on cool NVMe (`kv: fp8`, `max-context: 1048576`, `max-running: 1`, `spec: 0`, `idle-unload: 600`). Keep `"spec": 0` on `sm_89`: DSpark drafter weights fail the Ada decode kernel check. Note that `Xylolabs` `IQ2_XXS` uses a `Q2_K` Engram table that `deepseek41` in `v0.10.0` rejects (it requires `IQ4_NL`, `Q5_K`, `Q6_K`, `MXFP4`, or `MXFP8`), and `etemiz` `UD-IQ1_M` is faster on both Basalt and Magnitude anyway. `gateway.py` never auto-reuses `deepseek-v4.1-flash` for `gvs5h-auto` or `gvs5h-daily` requests (it is explicit opt-in via `deepseek-v4.1-flash` or `gvs5h-overnight`).
 
 ### Inherited CodeAgent-v3 (`home`) notes (since 0.7.3)
 
@@ -55,7 +57,7 @@ The production branch is `ada-home` (0.7.3 plus this kit's ports). Build it into
 
 Copy [`basalt/build_ada_local.bat`](../../basalt/build_ada_local.bat) into the checkout, set its `CUDA`, `VENV`, and `VCVARS` paths, and run it. It configures CMake with `-DCMAKE_CUDA_ARCHITECTURES=89` into `build-ada` and ends with `BUILD OK` in `build_local.log`. Executables land in `bin\`.
 
-When building for both Qwen4 and Swift Flash-Next, make sure your `-DBASALT_MODELS` list includes Qwen4 as well as `qwen4exp` (or omit `-DBASALT_MODELS` to build all supported architectures).
+When building for Qwen4, Mistral 5 Nano, and DeepSeek V4.1 Flash together, pass `-DBASALT_MODELS="qwen4exp;mistral5;deepseek41"` (or omit `-DBASALT_MODELS` to build all supported architectures).
 
 ## 3. Models
 
@@ -77,7 +79,7 @@ IQ3_S has about 40% less error than IQ3_XXS (KLD 0.145 vs 0.240, from the model 
 
 ## 4. Basalt Config
 
-Start from [`basalt/basalt_home.example.json`](../../basalt/basalt_home.example.json), the production `v0.10.0` profile: one CodeAgent-v3 `home` entry (`max-running: 22`, up to 1M per slot, `idle-unload: 1200`) plus `mistral5-nano` (`1x 1M` text, `fp8` KV, vision off, `idle-unload: 600`) and `mistral5-nano-vision` (`1x 256K`, `vision: "dynamic"`, own `conversation-cache-dir`).
+Start from [`basalt/basalt_home.example.json`](../../basalt/basalt_home.example.json), the production `v0.10.0` profile: one CodeAgent-v3 `home` entry (`max-running: 22`, up to 1M per slot, `idle-unload: 1200`), `mistral5-nano` (`1x 1M` text, `fp8` KV, vision off, `idle-unload: 600`), `mistral5-nano-vision` (`1x 256K`, `vision: "dynamic"`, own `conversation-cache-dir`), and `deepseek-v4.1-flash` (`1x 1M` text, `fp8` KV, `spec: 0`, `idle-unload: 600`, own `conversation-cache-dir`).
 
 Replace the `<you>` paths and keep `server.port` matched to `cluster.localPorts.llm` (`8081`). The learned expert profile (`expert-profile-save`) improves which Swift experts stay in VRAM over the first few sessions. Vision image reads take 1.1 s for the first image and 0.11 s after.
 
@@ -102,7 +104,7 @@ In `config.json`:
 
 - Put `llm._exampleStrataTier` first in `llm.tiers`. Its `processMatch` already recognizes Basalt's processes, so the supervisor counts Basalt's VRAM as its own instead of treating it like a game.
 - Re-run `install.ps1` to register the `HomeLLM Strata` task for your user.
-- **Gateway aliases:** every Qwen4 name (`qwen4-35b-a3b`, `-swarm`, `-micro`, `-swarm-32k`, the legacy `-uncensored` names, `qwen4-cleanup` with `effort: "low"`) goes to Basalt model `home`. `mistral5-nano` (`1x 1M` text) and `mistral5-nano-vision` (`1x 256K` on-demand vision) serve Mistral 5 Nano 95B-A7B, which `gvs5h-auto` auto-escalates to when PS5 flags `needs_apex=true` plus hard coding or hard reasoning.
+- **Gateway aliases:** every Qwen4 name (`qwen4-35b-a3b`, `-swarm`, `-micro`, `-swarm-32k`, the legacy `-uncensored` names, `qwen4-cleanup` with `effort: "low"`) goes to Basalt model `home`. `mistral5-nano` (`1x 1M` text) and `mistral5-nano-vision` (`1x 256K` on-demand vision) serve Mistral 5 Nano 95B-A7B, which `gvs5h-auto` auto-escalates to when PS5 flags `needs_apex=true` plus hard coding or hard reasoning. `deepseek-v4.1-flash` (`1x 1M` text, `spec: 0`) serves DeepSeek-V4.1-Flash-1214 Uncensored UD-IQ1_M for explicit overnight runs (`gvs5h-overnight`) and is excluded from `gvs5h-auto` / `gvs5h-daily` warm-reuse.
 - **Switching builds:** stop Basalt (supervisor override `none`), swap `strata-serve`'s release folder and the config's `max-running` / `parallel` key together (each build refuses the other's), then release the override.
 - **Switching back to Strata:** set `strata.engine` to `"strata"` and run `.\status.ps1 -Mode none` followed by `.\status.ps1 -Mode auto`. Both installs stay intact.
 
