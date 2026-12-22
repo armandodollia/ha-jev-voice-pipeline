@@ -385,7 +385,7 @@ async def infer(request: web.Request) -> web.StreamResponse:
             problem = f"{ep.id} {e}"
             ep.cool_until = time.monotonic() + COOL_DOWN_S
             log.warning("%s", problem)
-        except (aiohttp.ClientError, ConnectionResetError, asyncio.TimeoutError) as e:
+        except (aiohttp.ClientError, asyncio.TimeoutError) as e:
             if request.transport is None or request.transport.is_closing():
                 raise                     # our client left, the backend is fine
             problem = f"{ep.id} is not reachable ({type(e).__name__})"

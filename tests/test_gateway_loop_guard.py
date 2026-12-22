@@ -30,6 +30,7 @@ class LoopGuardInGateway(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.seen, self.loops, self.left, self.reply = [], 0, 0, {"content": "fine", "reasoning_content": "hm"}
         self.hang = self.fails = False
+        self.crashes = 0
         engine = web.Application()
         engine.router.add_get("/v1/models", lambda _: web.json_response({"data": []}))
         engine.router.add_post("/{path:.*}", self.engine)
@@ -67,6 +68,9 @@ class LoopGuardInGateway(unittest.IsolatedAsyncioTestCase):
         head = {"id": "x", "created": 5, "model": body["model"]}
         tail = {"usage": {"prompt_tokens": 3, "completion_tokens": 7, "total_tokens": 10}, "timings": {"predicted_per_second": 50.0}}
         finish = "tool_calls" if self.reply.get("tool_calls") else "stop"
+        crash = len(self.seen) <= self.crashes
+        if crash and not body.get("stream"):
+            request.transport.abort()                 # it dies while it works on the reply, so nothing was sent yet
         if not body.get("stream"):
             message = {"role": "assistant", "content": None, **self.reply} if not looping else {"role": "assistant", "content": "", "reasoning_content": THOUGHT * 90}
             return web.json_response({**head, "object": "chat.completion", "choices": [{"index": 0, "message": message, "finish_reason": finish}], **tail})
@@ -78,6 +82,9 @@ class LoopGuardInGateway(unittest.IsolatedAsyncioTestCase):
                 {"index": 0, "delta": delta, "finish_reason": end}], **more}).encode() + b"\n\n")
         try:
             await event({"role": "assistant", "content": ""})
+            if crash:
+                request.transport.abort()
+                return out
             if self.hang and not looping:
                 await asyncio.sleep(30)
             if looping:
@@ -154,6 +161,24 @@ class LoopGuardInGateway(unittest.IsolatedAsyncioTestCase):
                 self.seen.clear()
                 text = await (await self.ask(gateway.QWEN4_MODEL, headers, stream=stream, **body)).text()
                 self.assertEqual((len(self.seen), bool(self.seen[0].get("stream")), text.count(THOUGHT)), (1, stream, 90))
+
+    async def test_an_engine_that_crashes_is_handled_as_without_the_guard(self):
+        for model in self.MODELS.values():
+            for crashes in (1, 2):
+                got = []
+                for on in (True, False):
+                    self.crashes = crashes
+                    self.seen.clear()
+                    self.app["gw_breaker"] = {}
+                    self.coordinator.release.reset_mock()
+                    with mock.patch.object(gateway, "LOOP_GUARD", on):
+                        r = await self.ask(model)
+                        text = await r.text()
+                    got.append((r.status, "fine" in text, len(self.seen), {k: len(v) for k, v in self.app["gw_breaker"].items()},
+                                [c.kwargs.get("invalidate") for c in self.coordinator.release.await_args_list]))
+                with self.subTest(model=model, crashes=crashes):
+                    self.assertEqual(got[0], got[1])
+                    self.assertEqual(got[0][:3], (200, True, 2) if crashes == 1 else (502, False, 2))
 
     async def test_an_engine_that_fails_after_its_reply_started_counts_as_failed(self):
         self.fails = True

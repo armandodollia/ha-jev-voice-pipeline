@@ -10,7 +10,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 try:
-    from aiohttp import ClientSession, web
+    from aiohttp import ClientSession, ServerDisconnectedError, web
     from aiohttp.test_utils import TestServer
 except ImportError as e:  # needs aiohttp, which only the control plane venv has
     loop_guard, SKIP = None, f"not importable: {e}"
@@ -210,7 +210,7 @@ class Guard(unittest.IsolatedAsyncioTestCase):
                 await out.prepare(request)
                 await out.write(b'data: {"choices": [{"index": 0, "delta": {"content": "half"}}]}\n\n')
                 return out
-        with mock.patch(f"{__name__}.Engine", Dies), self.assertRaises(ConnectionResetError):
+        with mock.patch(f"{__name__}.Engine", Dies), self.assertRaises(ServerDisconnectedError):
             await self.ask([])
 
     # --- streamed replies ---

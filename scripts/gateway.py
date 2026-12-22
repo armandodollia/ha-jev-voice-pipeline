@@ -965,18 +965,19 @@ async def proxy(request, url, body, headers=None, response_headers=None):
         upstream_replied = False
         try:
             async with guard.send(guard.body) as up:
-                upstream_replied = True
+                # A plain reply that is read as a stream only counts once it is whole, as it would without the guard.
+                upstream_replied = not guard.rebuilds(up)
                 if tel is not None:
                     tel["status_code"] = up.status
                 if up.status >= 500:
                     _record_gw_upstream_error(request.app, served_mid_for_brk)
-                elif 200 <= up.status < 400:
+                elif 200 <= up.status < 400 and upstream_replied:
                     _record_gw_upstream_success(request.app, served_mid_for_brk)
                 try:
                     if not body.get("stream"):
                         status, content_type, data = await guard.read(up)
-                        if status >= 500 > up.status:       # it failed after the reply had started
-                            _record_gw_upstream_error(request.app, served_mid_for_brk)
+                        if guard.rebuilds(up):
+                            (_record_gw_upstream_success if status < 500 else _record_gw_upstream_error)(request.app, served_mid_for_brk)
                         if tel is not None:
                             tel["status_code"] = status
                             if not tel.get("ttft_s"):

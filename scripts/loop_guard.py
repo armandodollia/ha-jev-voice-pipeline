@@ -13,7 +13,7 @@ because every client goes through here and some answers repeat for good reason, 
 """
 import json
 
-from aiohttp import ClientError
+from aiohttp import ClientError, ClientPayloadError, ServerDisconnectedError
 
 THINKING = 2000        # characters of exact repetition that count as a loop
 ANSWER = 16000         # the same limit Hermes uses
@@ -163,6 +163,10 @@ class LoopGuard:
     def _readable(self, up):
         return self.retry is not None and up.status == 200 and up.content_type == STREAM
 
+    def rebuilds(self, up):
+        """Whether `read` puts a JSON reply together from a stream."""
+        return self._readable(up) and not self.streams
+
     async def _ask_again(self):
         """The reply to the second try, or None when the engine does not take it."""
         try:
@@ -215,7 +219,8 @@ class LoopGuard:
         self.on_loop(reply.loop)
 
     async def read(self, up):
-        """(status, content type, bytes) for a client that wants one JSON reply."""
+        """(status, content type, bytes) for a client that wants one JSON reply. An engine that stops halfway raises
+        ServerDisconnectedError, as it would when it is not asked to stream."""
         if not self._readable(up):
             return up.status, up.content_type, await up.read()
         reply = await self._collect(up)
@@ -234,11 +239,14 @@ class LoopGuard:
 
     async def _collect(self, up):
         reply = _Reply()
-        async for chunk in up.content.iter_any():
-            reply.feed(chunk)
-            if reply.loop:
-                self._stop(up, reply)
-                return reply
+        try:
+            async for chunk in up.content.iter_any():
+                reply.feed(chunk)
+                if reply.loop:
+                    self._stop(up, reply)
+                    return reply
+        except ClientPayloadError as e:
+            raise ServerDisconnectedError() from e
         if not (reply.done or reply.error or reply.choice.get("finish_reason")):
-            raise ConnectionResetError("the engine stopped in the middle of its reply")
+            raise ServerDisconnectedError()
         return reply
