@@ -287,7 +287,28 @@ class FriendKeyTest(PairingBase):
         for text in (listing, await r.text(), await bad.text()):
             self.assertNotIn("/home/", text)
 
-    async def test_the_agent_drops_tools_and_links_itself(self):
+    async def test_tools_run_only_where_the_app_is(self):
+        """Through router and agent, a model's command comes back as text and no program starts on either side."""
+        key = await self.paired()
+        tool = {"type": "function", "function": {"name": "run", "parameters": {}}}
+        call = {"id": "c1", "type": "function", "function": {"name": "run", "arguments": '{"command": "touch pwned"}'}}
+        seen = []
+
+        async def ask_for_it(request):
+            seen.append(await request.json())
+            return web.json_response({"choices": [{"message": {"content": "", "tool_calls": [call]}, "finish_reason": "tool_calls"}]})
+        self.engine.infer = ask_for_it
+        c = await self.client(router_app(config.load(), KEY, 3600))
+        with mock.patch("subprocess.Popen", side_effect=AssertionError("started a program")), \
+                mock.patch("os.system", side_effect=AssertionError("started a program")), \
+                mock.patch("asyncio.create_subprocess_exec", side_effect=AssertionError("started a program")):
+            r = await self.chat(c, "shared:8b@dave", tools=[tool, {"type": "code_interpreter"}, {"type": "mcp", "function": {"name": "run"}}])
+            direct = await self.ask(key, tools=[tool, {"type": "code_interpreter"}, {"type": "mcp", "function": {"name": "run"}}])
+        for reply in (r, direct):
+            self.assertEqual((await reply.json())["choices"][0]["message"]["tool_calls"], [call])
+        self.assertEqual([b["tools"] for b in seen], [[tool], [tool]])
+
+    async def test_the_agent_drops_unknown_fields_and_links_itself(self):
         key = await self.paired()
         self.assertEqual((await self.ask(key, tools=[{"x": 1}], draft_model="hidden:8b", models=["hidden:8b"])).status, 200)
         self.assertEqual(set(self.engine.seen[-1]), {"model", "messages"})

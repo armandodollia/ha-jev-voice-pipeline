@@ -143,9 +143,19 @@ Marking a request covers all of it, including earlier messages in the chat.
 
 - After one private message, that chat stays private, also after a restart. Start a new one to share. The router recognises a chat by the session id header that many clients send, such as `X-Session-Id`.
 - Without a session id, you can continue a chat only with the friend who already has all of it. The router compares the earlier messages with what it sent there. If anything differs, or the router was restarted, start a new chat.
-- Tool definitions, user ids and metadata are never sent. Requests that hold tool calls or tool results are refused, and so are image links and `/v1/completions`.
-- Replies are cut down to plain text, reasoning text and token counts. Tool calls in them are dropped.
+- User ids and metadata are never sent. Image links and `/v1/completions` are refused.
+- Replies are cut down to text, reasoning text, token counts and tool calls.
 - Friends' models are not in the solver's presets or catalog, so solver runs don't use them.
+
+### Where tools run
+
+A model never runs anything. It can only ask for a tool, and the app that sent the request decides whether to run it, on the machine that app is on. The router and the agent pass the question and the answer along as text.
+
+- If you use a friend's model in your coding app, its tools work on your files, and never on your friend's machine.
+- If a friend uses your model, its tools work on their machine, and never on yours.
+- Only tools that the app runs itself are passed on, and a friend's model can only ask for those.
+
+What a tool can reach on the app's machine is up to the app. If that machine can log in to your other machines, for example with an SSH key, a command run there can reach them too. Keep your app's permission prompts on for models you don't fully trust. What a tool returns, such as the text of a file, is sent to the model with the next message.
 
 ## Settings
 
@@ -177,12 +187,13 @@ Marking a request covers all of it, including earlier messages in the chat.
 ## Limits
 
 - Your own machines all hold the same key and can read the prompts sent to them. Never give that key to a friend. If you did, delete `cluster.key` everywhere and run `gvs5h-router init` for a new one.
-- The router can't tell whether a friend's machine really runs the model it lists, or what happens to a prompt once it is there. Treat its answers as text from a stranger. Text that looks like a command or a tool call is still passed on as text.
+- The router can't tell whether a friend's machine really runs the model it lists, or what happens to a prompt once it is there. Treat its answers as text from a stranger. A model on a friend's machine can ask your app to run harmful commands, like any other model.
 - The router only knows the messages that went through it. If a chat with a session id also used another provider, those messages are sent along when you mark the next one as shareable.
 - The router's memory of a private chat is deleted 180 days after it was last used.
 - Sharing a machine in Tailscale can expose its other ports too. The agent only guards its own port, so your friend should limit access for shared users to port 8791 in their Tailscale access rules.
 - Sharing has no allowed hours, and doesn't pause by itself when a game starts.
 - Traffic is plain HTTP. Tailscale encrypts it between machines. On a normal network, others could read it.
+- The router can't switch off tools that a model server runs by itself. Leave such features off in the server, for example built-in web search or MCP tools.
 - It doesn't start or stop model servers, or free the GPU when a game starts. `scripts/gateway.py` in this repo does that for its own machines.
 - The solver runs the code its models write on your machine, without a container.
 

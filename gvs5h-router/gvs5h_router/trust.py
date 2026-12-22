@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from .registry import Endpoint
+from .toolcalls import same_form
 
 log = logging.getLogger("gvs5h_router")
 
@@ -99,15 +100,18 @@ class Transcripts:
     """Hashes of whole chats that one friend already has: what we sent, plus the reply they gave.
 
     A client without a session id resends the chat on each turn. When everything up to the last reply is
-    byte for byte what this friend received and answered, sending it again tells them nothing new.
+    what this friend received and answered, sending it again tells them nothing new.
     """
 
     def __init__(self, limit: int = MAX_TRANSCRIPTS) -> None:
         self.limit = limit
         self._seen: OrderedDict[str, None] = OrderedDict()
 
-    def add(self, pairing: str, messages: list[dict[str, Any]], reply: str) -> None:
-        self._seen[self._key(pairing, [*messages, {"role": "assistant", "content": reply.strip()}])] = None
+    def add(self, pairing: str, messages: list[dict[str, Any]], reply: dict[str, Any]) -> None:
+        answer = {"role": "assistant", "content": reply["content"].strip()}
+        if reply.get("tool_calls"):
+            answer["tool_calls"] = reply["tool_calls"]
+        self._seen[self._key(pairing, [*messages, answer])] = None
         while len(self._seen) > self.limit:
             self._seen.popitem(last=False)
 
@@ -118,7 +122,7 @@ class Transcripts:
 
     @staticmethod
     def _key(pairing: str, messages: list[dict[str, Any]]) -> str:
-        return _hash(json.dumps([pairing, [[m["role"], m["content"]] for m in messages]]))
+        return _hash(json.dumps([pairing, [same_form(m) for m in messages]], sort_keys=True))
 
 
 def _hash(text: str) -> str:

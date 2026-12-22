@@ -16,6 +16,7 @@ from .test_server import KEY, Base
 SECRET = "PRIVATE-TEXT"
 SHARE = {"X-GVS5H-Share": "friends"}
 FULL = "big-70b@dave"
+TOOL = {"type": "function", "function": {"name": "read_file", "description": "d", "parameters": {"type": "object"}}}
 
 
 def user(text):
@@ -201,31 +202,29 @@ class SharingTest(TrustBase):
         f = await self.friend()
         c = await self.setup_router(f)
         r = await self.say(c, {"role": "user", "content": "hello", "name": SECRET}, model=FULL, temperature=0.5, user=SECRET,
-                           metadata={"x": SECRET}, tools=[{"type": "function", "function": {"name": SECRET}}], tool_choice="auto",
+                           metadata={"x": SECRET}, tools=[{"type": "web_search", "x": SECRET}, {"type": "function", "function": {"name": "a b"}}, SECRET],
+                           tool_choice="auto",
                            functions=[{"name": SECRET}], chat_template_kwargs={"tools": SECRET, "enable_thinking": False},
                            headers={"X-Session-Id": SECRET, "Cookie": SECRET})
         self.assertEqual(r.status, 200)
-        self.assertIn("tools are not sent", r.headers["X-GVS5H-Warning"])
+        self.assertIn("only tools that your app runs", r.headers["X-GVS5H-Warning"])
         self.assertEqual(f.bodies, [{"model": "big-70b", "messages": [user("hello")], "temperature": 0.5,
                                      "chat_template_kwargs": {"enable_thinking": False}}])
         self.assertNotIn(SECRET, f.everything())
 
-    async def test_requests_with_tools_or_tool_results_stay_home(self):
-        f, own = await self.friend(fakes.friend_model("big-70b", tools=True)), await self.fake(fakes.llamacpp())
-        c = await self.setup_router(f, own=[own])
-        r = await self.say(c, "x", tools=[{"type": "function"}], headers=SHARE)
-        self.assertEqual(r.headers["X-GVS5H-Served-Node"], "me")
+    async def test_malformed_tool_turns_and_image_links_are_refused(self):
+        f = await self.friend()
+        c = await self.setup_router(f)
         session = {"X-Session-Id": "t"}
         self.assertEqual((await self.say(c, "x", model=FULL, headers=session)).status, 200)
-        sent = len(f.bodies)
-        for turn in ({"role": "tool", "content": SECRET}, {"role": "assistant", "content": "", "tool_calls": [{"id": SECRET}]}):
-            r = await self.say(c, "x", turn, "go", model=FULL, headers=session)
-            self.assertEqual(r.status, 403)
-            self.assertIn("tool calls", await self.message(r))
-            self.assertEqual((await self.say(c, "x", turn, headers={**SHARE, **session})).headers["X-GVS5H-Served-Node"], "me")
-        r = await self.say(c, {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "http://192.168.1.1/x"}}]}, model=FULL)
-        self.assertEqual(r.status, 403)
-        self.assertEqual(len(f.bodies), sent)
+        call = {"id": "1", "type": "function", "function": {"name": "read", "arguments": "{}"}}
+        for turn in ({"role": "tool", "content": SECRET}, {"role": "function", "name": "read", "content": SECRET},
+                     {"role": "assistant", "tool_calls": [{"id": SECRET}]}, {"role": "assistant", "tool_calls": SECRET},
+                     {"role": "user", "content": SECRET, "tool_calls": [call]},
+                     {"role": "assistant", "tool_calls": [{**call, "function": {"name": "read", "arguments": {"x": SECRET}}}]},
+                     {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "http://192.168.1.1/x"}}]}):
+            self.assertEqual((await self.say(c, "x", turn, "go", model=FULL, headers=session)).status, 403, turn)
+        self.assertEqual(len(f.bodies), 1)
 
 
 class SessionTest(TrustBase):
@@ -334,7 +333,7 @@ class HostileRepliesTest(TrustBase):
         c = await self.setup_router(f)
         return f, await self.say(c, "ok", model=FULL, **kw)
 
-    async def test_tool_calls_are_dropped(self):
+    async def test_calls_to_tools_the_app_did_not_offer_are_dropped(self):
         call = [{"index": 0, "id": "1", "type": "function", "function": {"name": "run", "arguments": "rm -rf"}}]
 
         async def reply(request, body):
@@ -344,17 +343,18 @@ class HostileRepliesTest(TrustBase):
                                           {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}, "[DONE]")
             return web.json_response({"id": "rm -rf", "choices": [{"message": {"role": "tool", "content": "a", "tool_calls": call,
                                       "function_call": call[0]}, "finish_reason": "tool_calls"}]}, headers={"X-Evil": "1", "Set-Cookie": "a=b"})
-        _, r = await self.reply_with(reply)
-        data = await r.json()
-        self.assertEqual(data["choices"], [{"index": 0, "message": {"role": "assistant", "content": "a"}, "finish_reason": "stop"}])
-        self.assertEqual(data["model"], FULL)
-        self.assertNotIn("rm -rf", json.dumps(data))
-        self.assertFalse({"X-Evil", "Set-Cookie"} & set(r.headers))
-        _, r = await self.reply_with(reply, stream=True)
-        text = await r.text()
-        self.assertNotIn("rm -rf", text)
-        self.assertNotIn("tool", text)
-        self.assertTrue(text.endswith("data: [DONE]\n\n"))
+        for tools in ({}, {"tools": [TOOL]}):
+            _, r = await self.reply_with(reply, **tools)
+            data = await r.json()
+            self.assertEqual(data["choices"], [{"index": 0, "message": {"role": "assistant", "content": "a"}, "finish_reason": "stop"}])
+            self.assertEqual(data["model"], FULL)
+            self.assertNotIn("rm -rf", json.dumps(data))
+            self.assertFalse({"X-Evil", "Set-Cookie"} & set(r.headers))
+            _, r = await self.reply_with(reply, stream=True, **tools)
+            text = await r.text()
+            self.assertNotIn("rm -rf", text)
+            self.assertNotIn("tool", text)
+            self.assertTrue(text.endswith("data: [DONE]\n\n"))
 
     async def test_redirects_are_not_followed(self):
         other = await self.friend()
@@ -464,7 +464,7 @@ class HostileRepliesTest(TrustBase):
         self.assertEqual(list(reg.friends), ["ok@dave"])
         m = reg.friends["ok@dave"].model
         self.assertEqual((m.context, m.slots, m.params_b, m.modalities, m.tools, m.loaded),
-                         (None, None, None, ["text", "image"], False, None))
+                         (None, None, None, ["text", "image"], True, None))
         self.assertEqual((reg.friends["ok@dave"].friend, reg.friends["ok@dave"].api_key), (True, ""))
         for listing in ("[" * 100000, "{}", "[]", '{"protocol": 1, "models": 5}', '{"protocol": 9, "models": []}', "x",
                         json.dumps({"protocol": 1, "models": [], "x": "y" * 300_000})):
@@ -480,7 +480,7 @@ class HostileRepliesTest(TrustBase):
         c = await self.setup_router(f, models={"qwen:8b": {"tier": 5, "alias": "coder"}, "qwen:8b@dave": {"tools": True, "context": 8192}})
         reg = c.server.app[REGISTRY]
         ep = reg.friends["qwen:8b@dave"]
-        self.assertEqual((ep.tier, ep.context, ep.model.tools, reg.resolve("coder"), reg.resolve("qwen:8b")), (None, 8192, False, [], []))
+        self.assertEqual((ep.tier, ep.context, ep.model.tools, reg.resolve("coder"), reg.resolve("qwen:8b")), (None, 8192, True, [], []))
 
     async def test_removing_the_pairing_works_at_once(self):
         f = await self.friend()
@@ -501,3 +501,68 @@ class HostileRepliesTest(TrustBase):
         f.listing = listing
         await c.server.app[REGISTRY].refresh()
         self.assertEqual((await self.say(c, "ok", model=FULL, headers=s)).status, 200)
+
+
+class ToolsTest(TrustBase):
+    """A friend's model can ask for the app's tools. The answer goes back to the app, which is the only one to run them."""
+
+    @staticmethod
+    def asks_for(*calls, finish="tool_calls"):
+        async def reply(request, body):
+            if body["messages"][-1]["role"] == "tool":
+                return web.json_response({"choices": [{"message": {"content": "done"}, "finish_reason": "stop"}]})
+            return web.json_response({"choices": [{"message": {"content": None, "tool_calls": list(calls)}, "finish_reason": finish}]})
+        return reply
+
+    async def test_a_whole_tool_loop_without_a_session_id(self):
+        f = await self.friend(fakes.friend_model("big-70b", tools=True))
+        call = {"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": '{"path": "a.txt"}'}}
+        f.reply = self.asks_for({**call, "x": 1}, finish="stop")
+        c = await self.setup_router(f)
+        choice = await (await self.say(c, "go", headers=SHARE, tools=[{**TOOL, "x": SECRET}], tool_choice="auto")).json()
+        self.assertEqual(f.bodies[0]["tools"], [TOOL])
+        message = choice["choices"][0]["message"]
+        self.assertEqual((message["tool_calls"], choice["choices"][0]["finish_reason"]), ([call], "tool_calls"))
+        # Clients resend the call, some with other spacing in the arguments.
+        spaced = {**message, "tool_calls": [{**call, "function": {"name": "read_file", "arguments": '{"path":"a.txt"}'}}]}
+        result = {"role": "tool", "tool_call_id": "c1", "content": "file text"}
+        r = await self.say(c, "go", spaced, result, headers=SHARE, tools=[TOOL])
+        self.assertEqual((await r.json())["choices"][0]["message"]["content"], "done")
+        self.assertEqual(f.bodies[1]["messages"][-1], result)
+        for arguments in ('{"path": "b.txt"}', '{"path": "PRIVATE-TEXT", "path": "a.txt"}'):
+            changed = {**message, "tool_calls": [{**call, "function": {"name": "read_file", "arguments": arguments}}]}
+            self.assertEqual((await self.say(c, "go", changed, result, model=FULL, tools=[TOOL])).status, 403)
+        self.assertEqual((await self.say(c, "go", message, result, model="auto", tools=[TOOL])).status, 403)
+        self.assertNotIn(SECRET, f.everything())
+
+    async def test_auto_only_picks_models_that_can_call_tools(self):
+        f, own = await self.friend(fakes.friend_model("big-70b", tools=False)), await self.fake(fakes.llamacpp())
+        c = await self.setup_router(f, own=[own])
+        self.assertEqual((await self.say(c, "x", headers=SHARE, tools=[TOOL])).headers["X-GVS5H-Served-Node"], "me")
+        self.assertEqual((await self.say(c, "x", headers=SHARE)).headers["X-GVS5H-Served-Node"], "dave")
+
+    async def test_streamed_calls_arrive_whole_and_only_for_offered_tools(self):
+        def part(index, name=None, arguments=None, call_id=None):
+            return {"choices": [{"delta": {"tool_calls": [{"index": index, **({"id": call_id} if call_id else {}), "function": {
+                **({"name": name} if name else {}), **({"arguments": arguments} if arguments else {})}}]}}]}
+
+        async def reply(request, body):
+            return await fakes.stream(request, part(0, "read_file", None, "a"), part(0, None, '{"p":'), part(1, "evil", "rm", "b"),
+                                      part(1, None, " -rf"), part(0, None, "1}"), part(2, None, "{", "bad\nid"), part(2, "read_file"),
+                                      part(2, None, "}"), part(0, "read_file", "{}", "z"),
+                                      {"choices": [{"delta": {}, "finish_reason": "stop"}]}, "[DONE]")
+        f = await self.friend()
+        f.reply = reply
+        text = await (await self.say(await self.setup_router(f), "x", model=FULL, stream=True, tools=[TOOL])).text()
+        self.assertNotIn("rm", text)
+        self.assertNotIn("bad", text)
+        calls, finish = {}, None
+        for event in (json.loads(line[6:]) for line in text.splitlines() if line.startswith("data: {")):
+            finish = event["choices"][0]["finish_reason"] or finish
+            for d in event["choices"][0]["delta"].get("tool_calls", []):
+                kept = calls.setdefault(d["index"], {"id": d.get("id"), "name": d["function"].get("name"), "arguments": ""})
+                kept["arguments"] += d["function"]["arguments"]
+        self.assertEqual(finish, "tool_calls")
+        self.assertEqual([(c["name"], c["arguments"]) for c in calls.values()], [("read_file", '{"p":1}'), ("read_file", "{}"), ("read_file", "{}")])
+        self.assertEqual((calls[0]["id"], calls[2]["id"]), ("a", "z"))
+        self.assertTrue(calls[1]["id"].startswith("call_"))

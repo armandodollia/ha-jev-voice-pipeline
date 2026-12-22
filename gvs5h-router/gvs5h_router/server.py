@@ -19,6 +19,7 @@ from .config import ConfigError
 from .presets import build_catalog, build_presets
 from .registry import Endpoint, Registry, friend_session
 from .selection import AUTO, AUTO_FAST, MARGIN, Need, NoModel, need_of, rank, spread
+from .toolcalls import Calls, names as tool_names
 from .trust import Label, PrivateRequest, Sessions, Transcripts, label_for
 from .untrusted import BadReply, NotSendable
 
@@ -163,20 +164,22 @@ def _stopped_event() -> bytes:
 
 
 async def _relay_rebuilt(request: web.Request, up: aiohttp.ClientResponse, kind: str, body: dict[str, Any], model: str,
-                         headers: dict[str, str], completed: Callable[[str], None] = lambda text: None) -> web.StreamResponse:
-    """Write our own reply from the text or vectors in `up`. No header, field or tool call is copied.
+                         headers: dict[str, str], completed: Callable[[dict[str, Any]], None] = lambda reply: None) -> web.StreamResponse:
+    """Write our own reply from the text, tool calls or vectors in `up`. No header or unknown field is copied.
 
-    Raises BadReply only while our client has not received anything yet. `completed` gets the text of a whole reply.
+    Tool calls are only passed on, for the app at the other end to run or refuse. Raises BadReply only while our
+    client has not received anything yet. `completed` gets the message of a whole reply.
     """
     if kind == "embedding":
         wanted = len(body["input"]) if isinstance(body["input"], list) else 1
         data = await untrusted.read_json(up.content, untrusted.MAX_JSON)
         return web.json_response(untrusted.clean_embeddings(data, model, wanted), headers=headers)
+    calls = Calls(tool_names(body))
     if not body.get("stream"):
-        reply = untrusted.clean_chat(await untrusted.read_json(up.content, untrusted.MAX_JSON), model)
-        completed(reply["choices"][0]["message"]["content"])
+        reply = untrusted.clean_chat(await untrusted.read_json(up.content, untrusted.MAX_JSON), model, calls)
+        completed(reply["choices"][0]["message"])
         return web.json_response(reply, headers=headers)
-    async with aclosing(untrusted.clean_stream(up.content, model)) as chunks:
+    async with aclosing(untrusted.clean_stream(up.content, model, calls)) as chunks:
         first = await anext(chunks, None)
         if first is None:
             raise BadReply("sent an empty reply")
@@ -193,7 +196,7 @@ async def _relay_rebuilt(request: web.Request, up: aiohttp.ClientResponse, kind:
             await send(first)
             async for chunk in chunks:
                 await send(chunk)
-            completed("".join(text))
+            completed({"content": "".join(text), "tool_calls": calls.calls})
             await out.write(b"data: [DONE]\n\n")
         except (aiohttp.ClientError, asyncio.TimeoutError, BadReply) as e:
             log.warning("%s stopped mid-reply (%s)", model, type(e).__name__)
@@ -307,9 +310,9 @@ async def _ask_friend(request: web.Request, ep: Endpoint, kind: str, label: Labe
     key = _key_for_friend(registry, ep, label)
     body = _backend_body(outgoing, ep, need_of(outgoing, kind).prompt_tokens)
 
-    def remember(text: str) -> None:
+    def remember(reply: dict[str, Any]) -> None:
         if kind == "chat":
-            request.app[TRANSCRIPTS].add(ep.pairing, outgoing["messages"], text)
+            request.app[TRANSCRIPTS].add(ep.pairing, outgoing["messages"], reply)
 
     async with registry.to_friends.post(ep.url + request.path, json=body, headers={"Authorization": f"Bearer {key}"},
                                         timeout=FRIEND_TIMEOUT, allow_redirects=False) as up:
@@ -341,8 +344,8 @@ async def infer(request: web.Request) -> web.StreamResponse:
         headers = {"X-GVS5H-Served-Model": ep.id, "X-GVS5H-Served-Node": ep.node}
         if ep.friend:
             headers["X-GVS5H-Served-Owner"] = "friend"
-        if ep.friend and body.get("tools"):
-            headers["X-GVS5H-Warning"] = "tools are not sent to a friend's machine"
+        if ep.friend and isinstance(body.get("tools"), list) and len(body["tools"]) > len((outgoing or {}).get("tools", [])):
+            headers["X-GVS5H-Warning"] = "only tools that your app runs itself are sent to a friend's machine"
         elif warning:
             headers["X-GVS5H-Warning"] = warning
         ep.inflight += 1

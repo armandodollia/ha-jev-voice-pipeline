@@ -15,7 +15,9 @@ from typing import Any
 
 import aiohttp
 
+from . import toolcalls
 from .engines import EngineInfo, ModelInfo
+from .toolcalls import Calls, text as _text
 
 FRIEND_PROTOCOL = 1
 MAX_JSON = 16 * 1024 * 1024               # one whole reply
@@ -63,11 +65,6 @@ async def read_json(content: aiohttp.StreamReader, limit: int) -> dict[str, Any]
     return data
 
 
-def _text(value: Any) -> str:
-    """A string that can be encoded, or "" for anything else."""
-    return value.encode("utf-8", "replace").decode() if isinstance(value, str) else ""
-
-
 def _count(value: Any, highest: int) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) and 0 < value <= highest else None
 
@@ -78,7 +75,7 @@ def _count(value: Any, highest: int) -> int | None:
 def sendable(body: dict[str, Any], kind: str) -> dict[str, Any]:
     """The part of a request that may go to a friend's machine. Raises NotSendable when it cannot go at all.
 
-    Tool definitions, metadata, user ids and unknown settings are left out.
+    Metadata, user ids and unknown settings are left out, and so are tools that the app does not run itself.
     """
     if kind == "embedding":
         texts = body.get("input")
@@ -103,6 +100,14 @@ def sendable(body: dict[str, Any], kind: str) -> dict[str, Any]:
     stop = body.get("stop")
     if isinstance(stop, str) or (isinstance(stop, list) and all(isinstance(s, str) for s in stop)):
         out["stop"] = stop
+    tools = toolcalls.offered(body.get("tools"))
+    if tools:
+        out["tools"] = tools
+        choice = toolcalls.choice(body.get("tool_choice"), toolcalls.names(out))
+        if choice:
+            out["tool_choice"] = choice
+        if isinstance(body.get("parallel_tool_calls"), bool):
+            out["parallel_tool_calls"] = body["parallel_tool_calls"]
     if isinstance(body.get("reasoning_effort"), str):
         out["reasoning_effort"] = body["reasoning_effort"]
     if isinstance(body.get("response_format"), dict):
@@ -116,20 +121,33 @@ def sendable(body: dict[str, Any], kind: str) -> dict[str, Any]:
 
 
 def _message(message: Any) -> dict[str, Any]:
-    if not isinstance(message, dict):
-        raise NotSendable("a message in the request is malformed")
-    if message.get("role") not in ("system", "developer", "user", "assistant") \
-            or message.get("tool_calls") or message.get("function_call"):
-        raise NotSendable("tool calls and their results are not sent to a friend's machine")
+    malformed = NotSendable("a message in the request is malformed")
+    if not isinstance(message, dict) or message.get("role") not in ("system", "developer", "user", "assistant", "tool") \
+            or message.get("function_call"):
+        raise malformed
+    out = {"role": message["role"], "content": _content(message)}
+    if message["role"] == "tool":
+        if not isinstance(message.get("tool_call_id"), str):
+            raise malformed
+        out["tool_call_id"] = message["tool_call_id"]
+    if message.get("tool_calls"):
+        calls = toolcalls.earlier_calls(message["tool_calls"]) if message["role"] == "assistant" else None
+        if calls is None:
+            raise malformed
+        out["tool_calls"] = calls
+    return out
+
+
+def _content(message: dict[str, Any]) -> str | list[dict[str, Any]]:
     content = message.get("content")
     if content is None:
         content = ""
     if isinstance(content, str):
         # Clients trim replies when they send them back. Trimming here too keeps both forms equal.
-        return {"role": message["role"], "content": content.strip() if message["role"] == "assistant" else content}
+        return content.strip() if message["role"] == "assistant" else content
     if not isinstance(content, list):
         raise NotSendable("a message in the request is malformed")
-    return {"role": message["role"], "content": [_part(p) for p in content]}
+    return [_part(p) for p in content]
 
 
 def _part(part: Any) -> dict[str, Any]:
@@ -175,7 +193,7 @@ def _model(row: dict[str, Any]) -> ModelInfo | None:
         context=_count(row.get("context"), 2 ** 24), context_max=_count(row.get("context_max"), 2 ** 24),
         slots=_count(row.get("slots"), 64),
         modalities=["text", "image"] if isinstance(listed, list) and "image" in listed else ["text"],
-        tools=False,                      # never, whatever the other side says
+        tools=row["tools"] if isinstance(row.get("tools"), bool) else None,
         params_b=float(size) if isinstance(size, (int, float)) and not isinstance(size, bool) and 0 < size < 10000 else None,
     )
 
@@ -183,7 +201,8 @@ def _model(row: dict[str, Any]) -> ModelInfo | None:
 def describe(name: str, model: ModelInfo, slots: int) -> dict[str, Any]:
     """The agent's side of `listing`: nothing about paths, engines or the machine itself."""
     return {"id": name, "kind": model.kind, "loaded": model.loaded, "context": model.context,
-            "context_max": model.context_max, "slots": slots, "modalities": model.modalities, "params_b": model.params_b}
+            "context_max": model.context_max, "slots": slots, "modalities": model.modalities,
+            "tools": model.tools, "params_b": model.params_b}
 
 
 # --- replies --------------------------------------------------------------------------------------
@@ -204,9 +223,11 @@ def _said(inner: dict[str, Any]) -> dict[str, str]:
     return {**out, "reasoning_content": thinking} if thinking else out
 
 
-def _finish(choice: dict[str, Any]) -> str | None:
+def _finish(choice: dict[str, Any], calls: Calls) -> str | None:
     reason = choice.get("finish_reason")
-    return None if reason is None else ("length" if reason == "length" else "stop")
+    if reason is None or reason == "length":
+        return reason
+    return "tool_calls" if calls.calls else "stop"
 
 
 def _usage(data: dict[str, Any]) -> dict[str, Any]:
@@ -217,14 +238,16 @@ def _usage(data: dict[str, Any]) -> dict[str, Any]:
     return {"usage": {"prompt_tokens": sent, "completion_tokens": made, "total_tokens": sent + made}}
 
 
-def clean_chat(data: dict[str, Any], model: str) -> dict[str, Any]:
-    """A chat reply holding text only. Tool calls and unknown fields are gone because nothing copies them."""
+def clean_chat(data: dict[str, Any], model: str, calls: Calls) -> dict[str, Any]:
+    """A chat reply holding text and calls to the app's own tools. Unknown fields are gone because nothing copies them."""
     found = _first_choice(data, "message")
     if not found or not isinstance(found[0].get("message"), dict):
         raise BadReply("sent a malformed reply")
+    pieces = found[1].get("tool_calls")
+    calls.feed([{**p, "index": i} for i, p in enumerate(pieces) if isinstance(p, dict)] if isinstance(pieces, list) else None)
+    message = {"role": "assistant", **_said(found[1]), **({"tool_calls": calls.calls} if calls.calls else {})}
     return {"id": f"chatcmpl-{uuid.uuid4().hex}", "object": "chat.completion", "created": int(time.time()), "model": model,
-            "choices": [{"index": 0, "message": {"role": "assistant", **_said(found[1])},
-                         "finish_reason": _finish(found[0]) or "stop"}], **_usage(data)}
+            "choices": [{"index": 0, "message": message, "finish_reason": _finish(found[0], calls) or "stop"}], **_usage(data)}
 
 
 def clean_embeddings(data: dict[str, Any], model: str, wanted: int) -> dict[str, Any]:
@@ -260,8 +283,8 @@ async def _events(content: aiohttp.StreamReader) -> AsyncIterator[str]:
         yield line[5:].decode("utf-8", "replace").strip()
 
 
-async def clean_stream(content: aiohttp.StreamReader, model: str) -> AsyncIterator[dict[str, Any]]:
-    """Chat chunks holding text only. Ends normally when the reply is complete, and raises BadReply otherwise."""
+async def clean_stream(content: aiohttp.StreamReader, model: str, calls: Calls) -> AsyncIterator[dict[str, Any]]:
+    """Chat chunks holding text and calls to the app's own tools. Ends normally when the reply is complete, and raises BadReply otherwise."""
     base = {"id": f"chatcmpl-{uuid.uuid4().hex}", "object": "chat.completion.chunk", "created": int(time.time()), "model": model}
     finished = False
     async for event in _events(content):
@@ -273,7 +296,11 @@ async def clean_stream(content: aiohttp.StreamReader, model: str) -> AsyncIterat
         usage = _usage(data)
         found = _first_choice(data, "delta")
         if found and not finished:
-            said, reason = {k: v for k, v in _said(found[1]).items() if v}, _finish(found[0])
+            said: dict[str, Any] = {k: v for k, v in _said(found[1]).items() if v}
+            passed = calls.feed(found[1].get("tool_calls"))
+            if passed:
+                said["tool_calls"] = passed
+            reason = _finish(found[0], calls)
             finished = reason is not None
             if said or finished:
                 yield {**base, "choices": [{"index": 0, "delta": said, "finish_reason": reason}]}

@@ -191,7 +191,7 @@ class Registry:
             for eng in node.engines if node.friend else []:
                 for info in eng.models:
                     ep_id = f"{info.backend_id}@{node.name}"
-                    o = {k: v for k, v in overrides.get(ep_id.lower(), {}).items() if k != "tools"}
+                    o = overrides.get(ep_id.lower(), {})
                     if o.get("hidden"):
                         continue
                     if o.get("alias"):
