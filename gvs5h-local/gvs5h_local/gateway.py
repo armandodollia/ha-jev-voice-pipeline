@@ -375,7 +375,11 @@ _BASALT_MODEL_MAP: dict[str, str] = {
     "qwen4-35b-a3b-swarm-32k": "qwen4-35b-a3b-swarm-32k",
     "qwen4-35b-a3b-micro": "qwen4-35b-a3b-micro",
     "mistral5-nano": "mistral5-nano",
+    "mistral5-nano-1m": "mistral5-nano-1m",
     "mistral5-nano-vision": "mistral5-nano-vision",
+    "muse-glimmer-1.5": "muse-glimmer-1.5",
+    "muse-glimmer-1.5-1m": "muse-glimmer-1.5-1m",
+    "muse-glimmer-1.5-swarm": "muse-glimmer-1.5-swarm",
     "deepseek-v4.1-flash": "deepseek-v4.1-flash",
 }
 
@@ -393,9 +397,21 @@ def _normalize_3080_model(node: dict[str, Any]) -> str | None:
     raw = node.get("active_model") or node.get("loaded_model") or node.get("model")
     if isinstance(raw, str) and raw.strip() and raw.strip().lower() not in ("none", "null", "unloaded"):
         s = raw.strip()
-        if s in ("qwen4-3080", "qwen4-3080-256k", "qwen4-3080-swarm", "qwen4-3080-micro", "gemma-3080"):
+        if s in (
+            "qwen4-3080",
+            "qwen4-3080-256k",
+            "qwen4-3080-swarm",
+            "qwen4-3080-micro",
+            "mistral5-3080",
+            "gemma-3080",
+        ):
             return s
+        low = s.lower()
+        if "nemochonk" in low or "mistral5" in low or "mistral-5" in low:
+            return "mistral5-3080"
     prof = str(node.get("profile") or "").strip().lower()
+    if prof == "mistral5":
+        return "mistral5-3080"
     if prof == "256k":
         return "qwen4-3080-256k"
     if prof == "micro":
@@ -798,9 +814,11 @@ def _apply_model_sampling_defaults(
     presence_penalty: float | None = None,
     repetition_penalty: float | None = None,
 ) -> None:
-    """Apply model-appropriate sampling defaults (DeepSeek V4.1 Flash needs temp=1.0/top_p=0.95)."""
+    """Apply model-appropriate sampling defaults (DeepSeek V4.1 Flash needs temp=1.0/top_p=0.95; Strata NemoChonk refuses penalties)."""
     eff_temp = float(temperature)
-    is_deepseek_v4 = (model or "").strip().lower().startswith("deepseek-v4")
+    mlow = (model or "").strip().lower()
+    is_deepseek_v4 = mlow.startswith("deepseek-v4")
+    is_nemochonk_strata = mlow == "mistral5-3080" or "nemochonk" in mlow
     if is_deepseek_v4:
         # DeepSeek-V4.1-Flash (especially 1.5-bit UD-IQ1_M at long ctx) locks into `<` loops at greedy temp=0.2.
         if 0.0 < eff_temp <= 0.35:
@@ -812,10 +830,11 @@ def _apply_model_sampling_defaults(
     body["temperature"] = eff_temp
     if top_p is not None:
         body["top_p"] = float(top_p)
-    if presence_penalty is not None:
-        body["presence_penalty"] = float(presence_penalty)
-    if repetition_penalty is not None:
-        body["repetition_penalty"] = float(repetition_penalty)
+    if not is_nemochonk_strata:
+        if presence_penalty is not None:
+            body["presence_penalty"] = float(presence_penalty)
+        if repetition_penalty is not None:
+            body["repetition_penalty"] = float(repetition_penalty)
 
 
 def gateway_chat(

@@ -87,7 +87,7 @@ function Find-RunningGame($roots) {
 
 function Get-StrataPids {
     $pids = @{}
-    Get-Process -Name 'strata', 'strata-vision' -ErrorAction SilentlyContinue | ForEach-Object { $pids[$_.Id] = $true }
+    Get-Process -Name 'strata', 'strata-vision', 'strata-nemochonk' -ErrorAction SilentlyContinue | ForEach-Object { $pids[$_.Id] = $true }
     $pids
 }
 
@@ -164,7 +164,7 @@ function Stop-HomeStrataTask {
     Write-Log "Stopping $TaskName task to protect gaming session"
     & schtasks /End /TN $TaskName 2>&1 | Out-Null
     Start-Sleep -Seconds 1
-    Get-Process -Name 'strata', 'strata-vision' -ErrorAction SilentlyContinue | ForEach-Object {
+    Get-Process -Name 'strata', 'strata-vision', 'strata-nemochonk' -ErrorAction SilentlyContinue | ForEach-Object {
         try { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue } catch {}
     }
     Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |

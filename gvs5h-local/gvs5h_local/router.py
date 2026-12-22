@@ -17,7 +17,7 @@ BOARD_MODES = ("off", "peer_board", "file_shelf_only")
 WATCHDOG_ACTIONS = ("continue", "nudge_synthesize", "force_wrap")
 WATCHDOG_REASONS = ("making_progress", "repeating_tools", "over_exploring", "stuck_errors", "ready_to_answer")
 
-_TIER_RANK = {"home": 1, "swarm": 2, "apex": 3}
+_TIER_RANK = {"home": 1, "swarm": 2, "glimmer": 3, "apex": 4}
 
 _FORCE_APEX_RE = re.compile(
     r"\b(?:use\s+(?:95b|nano|mistral|apex|frontier|125b)|95b|125b|mistral\s*5|mistral5[- ]nano|nano[- ]solo|gvs5h[- ]nano)\b",
@@ -28,7 +28,7 @@ _FORCE_AUDIT_RE = re.compile(
     re.IGNORECASE,
 )
 _FORCE_BATCH_RE = re.compile(
-    r"\b(?:cascade[- ]?(?:fast[- ]?22|32|28[- ]?32k|8)|(?:22|27|31)[- ]?slot|bulk\s+batch|batch\s+of\s+\d+|gvs5h[_-]batch)\b",
+    r"\b(?:cascade[- ]?(?:fast[- ]?22|32|28[- ]?32k|8|glimmer[- ]?(?:8|22))|(?:22|27|31)[- ]?slot|bulk\s+batch|batch\s+of\s+\d+|gvs5h[_-]batch)\b",
     re.IGNORECASE,
 )
 _SWARM_EXPLORE_RE = re.compile(r"\bswarm[_ ]explore\b", re.IGNORECASE)
@@ -49,13 +49,23 @@ _SHARED_DISCOVERY_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Apex = Mistral 5 Nano 95B-A7B Uncensored MXFP4 (mistral5-nano, 1M xhigh/max, 1-slot on 4090):
+# Apex = Mistral 5 Nano 95B-A7B Uncensored MXFP4 (mistral5-nano, 512K fast / auto-1M, xhigh/max, 1-slot on 4090):
 # verified 76/76 (100%) solo on Suite 4 Hardcore and 80/80 (100%) with 5-peer 32K test swarm on Suite 6 Frontier Extreme.
+# Glimmer = Meta Muse Glimmer 1.5 30B Heretic NVFP4 (muse-glimmer-1.5, 8x 512K / auto-1M, DFlash-2 spec=16, vision+video):
+# mid-tier dense 30B solver between 35B Qwen4 and 95B Mistral 5 Nano (3.1x fewer thinking tokens than Qwen4, 384 t/s struct).
 APEX_MODEL = "mistral5-nano"
 NANO_MODEL = "mistral5-nano"
+NANO_1M_MODEL = "mistral5-nano-1m"
 NANO_VISION_MODEL = "mistral5-nano-vision"
+GLIMMER_MODEL = "muse-glimmer-1.5"
+GLIMMER_1M_MODEL = "muse-glimmer-1.5-1m"
+GLIMMER_SWARM_MODEL = "muse-glimmer-1.5-swarm"
 DEEPSEEK_MODEL = "deepseek-v4.1-flash"
 _FORCE_NANO_RE = re.compile(r"\b(?:use\s+(?:95b|nano|mistral|apex|frontier)|95b|mistral\s*5|mistral5[- ]nano|nano[- ]solo|gvs5h[- ]nano)\b", re.IGNORECASE)
+_FORCE_GLIMMER_RE = re.compile(
+    r"\b(?:use\s+(?:muse|glimmer)|muse[- ]?glimmer|glimmer[- ]?1\.5|glimmer[- ]?solo|gvs5h[- ]glimmer|cascade[- ]glimmer)\b",
+    re.IGNORECASE,
+)
 
 # Per-slot input char thresholds leaving comfortable headroom for thinking + output tokens:
 # - 16K micro tier (GVS5H_WORKER_TOOLS=0): <= 20K chars (22x 4090 + 1x M5 + 8x 3080 micro; Basalt max-running=22)
@@ -150,14 +160,25 @@ def is_4090_model(model: str | None) -> bool:
         "qwen4-35b-a3b-swarm-32k",
         "qwen4-35b-a3b-micro",
         "mistral5-nano",
+        "mistral5-nano-1m",
         "mistral5-nano-vision",
+        "muse-glimmer-1.5",
+        "muse-glimmer-1.5-1m",
+        "muse-glimmer-1.5-swarm",
         "deepseek-v4.1-flash",
     )
 
 
 def is_3080_model(model: str | None) -> bool:
     m = (model or "").strip()
-    return m in ("qwen4-3080", "qwen4-3080-256k", "qwen4-3080-swarm", "qwen4-3080-micro", "gemma-3080")
+    return m in (
+        "qwen4-3080",
+        "qwen4-3080-256k",
+        "qwen4-3080-swarm",
+        "qwen4-3080-micro",
+        "mistral5-3080",
+        "gemma-3080",
+    )
 
 
 def is_m5_model(model: str | None) -> bool:
@@ -174,8 +195,10 @@ def tier_for_4090_model(model: str | None) -> str | None:
     m = (model or "").strip()
     if m == "deepseek-v4.1-flash":
         return "deepseek"
-    if m in ("mistral5-nano", "mistral5-nano-vision"):
+    if m in ("mistral5-nano", "mistral5-nano-1m", "mistral5-nano-vision"):
         return "apex"
+    if m in ("muse-glimmer-1.5", "muse-glimmer-1.5-1m", "muse-glimmer-1.5-swarm"):
+        return "glimmer"
     if m in (
         "qwen4-35b-a3b-swarm",
         "qwen4-35b-a3b-swarm-uncensored",
@@ -193,6 +216,8 @@ def model_for_4090_tier(tier: str | None) -> str:
         return DEEPSEEK_MODEL
     if tier == "apex":
         return APEX_MODEL
+    if tier == "glimmer":
+        return GLIMMER_MODEL
     if tier == "swarm":
         return "qwen4-35b-a3b-swarm"
     return "qwen4-35b-a3b"
@@ -534,6 +559,7 @@ def classify_work_ps5(
         "board_mode": board_mode,
         "board_explicit": board_explicit,
         "wants_nano": bool(_FORCE_NANO_RE.search(clean) or _FORCE_AUDIT_RE.search(clean)),
+        "wants_glimmer": bool(_FORCE_GLIMMER_RE.search(clean)),
         "wants_audit": bool(_FORCE_AUDIT_RE.search(clean)),
         "elapsed_s": meta.get("elapsed_s"),
         "source": source,
@@ -568,6 +594,7 @@ def resolve_board_policy(
     req_bm = str(classification.get("board_mode") or "off").strip().lower()
     explicit = classification.get("board_explicit")
     wants_nano = bool(classification.get("wants_nano"))
+    wants_glimmer = bool(classification.get("wants_glimmer"))
 
     has_4090 = bool((cluster.get("rtx4090") or {}).get("available", True))
     has_3080 = bool((cluster.get("rtx3080") or {}).get("available", True))
@@ -605,6 +632,8 @@ def resolve_board_policy(
             return None
         if chosen_tier == "apex" or wants_nano:
             return "gvs5h-nano-swarm32k" if (prompt_chars <= 120000 and has_3080) else "gvs5h-nano-board"
+        if chosen_tier == "glimmer" or wants_glimmer:
+            return "gvs5h-glimmer-board"
         if prompt_chars <= MICRO_16K_PROMPT_CHARS and tools_off:
             return "micro-board-16k"
         if prompt_chars <= SWARM_32K_PROMPT_CHARS:
@@ -718,6 +747,9 @@ def resolve_board_policy(
         else:
             preset_name = "gvs5h-nano-board"
             reason = "nano_95b_gvs5h_256k_board"
+    elif chosen_tier == "glimmer" or wants_glimmer:
+        preset_name = "gvs5h-glimmer-board"
+        reason = "muse_glimmer_30b_cross_family_board"
     elif chosen_tier == "swarm" and prompt_chars <= SWARM_32K_PROMPT_CHARS:
         preset_name = "swarm-board-32k"
         reason = "swarm_32k_context_split_board"
@@ -767,6 +799,16 @@ def _offload_route(
     has_3080 = bool((cluster.get("rtx3080") or {}).get("available", True))
     has_m5 = bool((cluster.get("m5_pro") or {}).get("available", True))
     wt = classification.get("work_type", "single_code")
+    needs_apex = bool(classification.get("needs_apex") or classification.get("needs_125b"))
+    wants_nano = bool(classification.get("wants_nano"))
+    use_3080_frontier = (
+        mode == "auto"
+        and has_3080
+        and not needs_vision
+        and wt != "bulk_batch"
+        and prompt_chars <= 480000
+        and (wants_nano or wt == "hard_reasoning" or needs_apex)
+    )
 
     board_policy = resolve_board_policy(
         mode,
@@ -779,14 +821,16 @@ def _offload_route(
         tools_off=worker_tools_off,
     )
 
-    if has_m5 and (needs_vision or prompt_chars > 240000):
+    if has_m5 and (needs_vision or prompt_chars > 480000):
         orch = "qwen4-m5-pro-1m"
         solve_preset = "mbp-1m"
         batch_preset = "mbp-1m"
         pool_desc = "1x M5 Pro full-ctx"
     elif has_m5 and has_3080:
         orch = "qwen4-m5-pro"
-        if board_policy["board_enabled"] and board_policy["board_preset"]:
+        if use_3080_frontier:
+            solve_preset = "nano-3080-solo" if (has_verify_cmd and not classification.get("needs_manager")) else "gvs5h-offload-nano"
+        elif board_policy["board_enabled"] and board_policy["board_preset"]:
             solve_preset = board_policy["board_preset"]
         elif has_verify_cmd and not classification.get("needs_manager") and prompt_chars <= 115000:
             solve_preset = "daily-race"
@@ -798,6 +842,9 @@ def _offload_route(
         elif mode == "auto" and wt == "bulk_batch" and prompt_chars <= SWARM_32K_PROMPT_CHARS:
             batch_preset = "offload-batch-32k"
             pool_desc = "1x M5 Pro + 4x 3080 32K"
+        elif use_3080_frontier:
+            batch_preset = "daily"
+            pool_desc = "3080 Mistral 5 Nano 95B + 1x M5 Pro 1M"
         else:
             batch_preset = "daily"
             pool_desc = "1x M5 Pro + 3080 offload"
@@ -807,7 +854,12 @@ def _offload_route(
         batch_preset = "mbp-1m"
         pool_desc = "1x M5 Pro 1M"
     elif has_3080:
-        if board_policy["board_enabled"] and board_policy["board_preset"]:
+        if use_3080_frontier:
+            orch = "mistral5-3080"
+            solve_preset = "nano-3080-solo"
+            batch_preset = "3080-only"
+            pool_desc = "3080 Mistral 5 Nano 95B (256K)"
+        elif board_policy["board_enabled"] and board_policy["board_preset"]:
             orch = "qwen4-3080-micro" if board_policy["board_preset"] == "micro-board-16k" else "qwen4-3080"
             solve_preset = board_policy["board_preset"]
             batch_preset = "3080-micro" if worker_tools_off and prompt_chars <= MICRO_16K_PROMPT_CHARS else "3080-only"
@@ -912,6 +964,7 @@ def resolve_session_route(
 
     wt = str(classification.get("work_type") or "single_code")
     needs_apex = bool(classification.get("needs_apex") or classification.get("needs_125b"))
+    wants_glimmer = bool(classification.get("wants_glimmer"))
     needs_manager = bool(classification.get("needs_manager"))
     warm_4090_model = r4.get("active_model")
     warm_4090_tier = tier_for_4090_model(warm_4090_model)
@@ -978,9 +1031,11 @@ def resolve_session_route(
     chosen_tier: str
     if wt == "hard_reasoning" or needs_apex:
         chosen_tier = "apex"
+    elif wants_glimmer:
+        chosen_tier = "apex" if sticky_4090_tier == "apex" else "glimmer"
     elif task_count >= 3:
-        # Escalate 4090 to swarm only for actual multi-item batches (unless already sticky on apex)
-        chosen_tier = "apex" if sticky_4090_tier == "apex" else "swarm"
+        # Escalate 4090 to swarm only for actual multi-item batches (unless already sticky on glimmer/apex)
+        chosen_tier = sticky_4090_tier if sticky_4090_tier in ("glimmer", "apex") else "swarm"
     elif wt in ("single_code", "bulk_batch"):
         if warm_4090_tier in _TIER_RANK and _TIER_RANK[warm_4090_tier] >= _TIER_RANK.get(sticky_4090_tier or "", 0):
             chosen_tier = warm_4090_tier
@@ -1036,6 +1091,12 @@ def resolve_session_route(
         else:
             solve_preset = "gvs5h-nano-board"
         orch = pick_3080_orchestrator_model(cluster, solve_preset, prompt_chars=prompt_chars, needs_vision=needs_vision)
+    elif chosen_tier == "glimmer":
+        if has_verify_cmd and not needs_manager and prompt_chars <= 700000:
+            solve_preset = "glimmer-solo"
+        else:
+            solve_preset = "gvs5h-glimmer-board"
+        orch = GLIMMER_MODEL
     elif chosen_tier == "swarm" and prompt_chars <= SWARM_32K_PROMPT_CHARS:
         solve_preset = "swarm-board-32k"
         orch = "qwen4-35b-a3b-swarm-32k"
@@ -1048,7 +1109,12 @@ def resolve_session_route(
             solve_preset = "gvs5h-qwen4-256k-board"
 
     ab = auto_batch_table()
-    if tools_off and prompt_chars <= ab["compact_chars"]:
+    if wants_glimmer or chosen_tier == "glimmer":
+        if tools_off and prompt_chars <= SWARM_32K_PROMPT_CHARS and task_count >= 12:
+            batch_preset = "cascade-glimmer-22"
+        else:
+            batch_preset = "cascade-glimmer-8"
+    elif tools_off and prompt_chars <= ab["compact_chars"]:
         batch_preset = ab["compact_verified"] if has_verify_cmd else ab["compact"]
     elif prompt_chars <= ab["mid_chars"]:
         batch_preset = ab["mid"]
@@ -1056,10 +1122,12 @@ def resolve_session_route(
         batch_preset = ab["large"]
 
     pool_note = {
-        "nano-solo": "4090 Mistral 5 Nano 95B 1M xhigh/max solo (auto-escalates -> swarm32k)",
-        "gvs5h-nano-swarm32k": "4090 Mistral 5 Nano 95B 1M GVS5H + PS5 5-peer 32K test swarm",
-        "gvs5h-nano-board": "4090 Mistral 5 Nano 95B 1M GVS5H + >=256K test board",
-        "gvs5h-nano-audit": "4090 Mistral 5 Nano 95B 1M Coder + 5-peer 32K fuzzers + sequential Nano white-box auditor",
+        "nano-solo": "4090 Mistral 5 Nano 95B 512K/auto-1M xhigh/max solo (auto-escalates -> swarm32k)",
+        "gvs5h-nano-swarm32k": "4090 Mistral 5 Nano 95B 512K/auto-1M GVS5H + PS5 5-peer 32K test swarm",
+        "gvs5h-nano-board": "4090 Mistral 5 Nano 95B 512K/auto-1M GVS5H + >=256K test board",
+        "gvs5h-nano-audit": "4090 Mistral 5 Nano 95B 512K/auto-1M Coder + 5-peer 32K fuzzers + sequential Nano white-box auditor",
+        "glimmer-solo": "4090 Muse Glimmer 1.5 30B 8x512K/auto-1M DFlash-2 solo (auto-escalates -> glimmer-board)",
+        "gvs5h-glimmer-board": "4090 Muse Glimmer 1.5 30B 512K/auto-1M GVS5H + cross-family 3-peer test board",
         "apex-multi": "4090 Qwen4 1M fast GVS5H",
         "gvs5h-qwen4-256k-board": "4090 Qwen4 1M GVS5H + >=256K 3-peer test board",
         "swarm-board-32k": "2x 4090 32K + 3080 32K board",

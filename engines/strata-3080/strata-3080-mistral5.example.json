@@ -1,0 +1,29 @@
+{
+  "exe": "C:\\HomeLLM\\strata-v0237\\engines\\nemochonk\\strata-nemochonk.exe",
+  "cwd": "C:\\HomeLLM\\strata-v0237\\engines\\nemochonk",
+  "log": "C:\\HomeLLM\\logs\\strata-3080-engine.log",
+  "arch": "nemochonk",
+  "backend": "cuda",
+  "model_name": "mistral5-3080",
+  "tokenizer": "C:\\strata-models\\mistral5-nano\\tokenizer",
+  "nemochonk_vision": "C:\\strata-models\\mistral5-nano\\NemoChonk-Nano-95B-A7B-Vision.strata",
+  "nemochonk_vision_device": "cpu",
+  "allowed_hosts": [
+    "*"
+  ],
+  "open_browser": false,
+  "args": [
+    "--model",
+    "C:\\strata-models\\mistral5-nano\\Concise-NemoChonk-Nano-95B-A7B-Heretic-Uncensored-Ultra.strata",
+    "--ctx",
+    "262144"
+  ],
+  "env": {
+    "CUDA_DEVICE_ORDER": "PCI_BUS_ID"
+  },
+  "host": "0.0.0.0",
+  "port": 8080,
+  "idle_unload_s": 600,
+  "min_free_vram_mib": 8500,
+  "engine_ready_s": 1800
+}

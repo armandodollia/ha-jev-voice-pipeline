@@ -1,9 +1,9 @@
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('64k', 'swarm', 'micro', '256k')]
+    [ValidateSet('64k', 'swarm', 'micro', '256k', 'mistral5')]
     [string]$Profile,
 
-    [int]$TimeoutSeconds = 90
+    [int]$TimeoutSeconds = 150
 )
 
 $ErrorActionPreference = 'Stop'
@@ -25,7 +25,7 @@ if (Test-Path $GameWatchState) {
     }
 }
 
-$BaseDir    = 'C:\strata-models\thinkingcap-iq3xxs'
+$BaseDir    = 'C:\strata-models\codeagent-v3'
 $ActiveCfg  = Join-Path $BaseDir 'strata-3080.json'
 $SourceCfg  = Join-Path $BaseDir "strata-3080-$Profile.json"
 $StatusUrl  = 'http://127.0.0.1:8080/v1/status'
@@ -35,18 +35,27 @@ switch ($Profile) {
     '256k' {
         $TargetSlots = 1
         $TargetCtx   = 262144
+        $TargetModel = 'qwen4-3080'
     }
     '64k' {
         $TargetSlots = 2
         $TargetCtx   = 65536
+        $TargetModel = 'qwen4-3080'
     }
     'swarm' {
         $TargetSlots = 4
         $TargetCtx   = 32768
+        $TargetModel = 'qwen4-3080'
     }
     'micro' {
         $TargetSlots = 8
         $TargetCtx   = 16384
+        $TargetModel = 'qwen4-3080'
+    }
+    'mistral5' {
+        $TargetSlots = 1
+        $TargetCtx   = 262144
+        $TargetModel = 'mistral5-3080'
     }
     default {
         throw "Unsupported profile: $Profile"
@@ -72,14 +81,16 @@ function Get-StrataStatus {
 function Test-ProfileActive($st) {
     if ($null -eq $st) { return $false }
     $loaded = [bool]$st.loaded
-    $slots  = if ($null -ne $st.concurrency -and $null -ne $st.concurrency.serving) { [int]$st.concurrency.serving } else { 0 }
+    $slots  = if ($null -ne $st.concurrency -and $null -ne $st.concurrency.serving) { [int]$st.concurrency.serving } else { 1 }
     $nctx   = if ($null -ne $st.context -and $null -ne $st.context.native) { [int]$st.context.native } elseif ($null -ne $st.cache_max_tokens) { [int]$st.cache_max_tokens } else { 0 }
-    return ($loaded -and $slots -eq $TargetSlots -and $nctx -eq $TargetCtx)
+    $model  = if ($null -ne $st.model) { [string]$st.model } else { '' }
+    $modelOk = ($model -eq $TargetModel) -or ($TargetModel -eq 'qwen4-3080' -and $model -eq '')
+    return ($loaded -and $modelOk -and $slots -eq $TargetSlots -and $nctx -eq $TargetCtx)
 }
 
 function Get-StrataProcesses {
     $procs = @()
-    $procs += Get-Process -Name 'strata', 'strata-vision' -ErrorAction SilentlyContinue
+    $procs += Get-Process -Name 'strata', 'strata-vision', 'strata-nemochonk' -ErrorAction SilentlyContinue
     $pyProcs = Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
         Where-Object { $_.CommandLine -like '*serve.server*' -and $_.CommandLine -like '*strata-3080.json*' }
     foreach ($p in $pyProcs) {

@@ -1,10 +1,15 @@
 """Home model gateway (2026-11-18): one OpenAI-compatible endpoint for every home model and mode, so T3 Code
 (through OpenCode), Hermes and other machines on the tailnet can pick them by name.
 
-  qwen4-35b-a3b / home                Qwen4 35B-A3B (Basalt, 4090), the default.
-  mistral5-nano                       Mistral 5 Nano Uncensored MXFP4 (Basalt, 4090, 1M, text, 1-slot).
+  qwen4-35b-a3b / home                Qwen4 35B-A3B (Basalt, 4090, 22x 1M elastic), the default.
+  mistral5-nano                       Mistral 5 Nano Uncensored MXFP4 (Basalt, 4090, 512K fast / auto-1M, text, 1-slot).
+  mistral5-nano-1m                    Mistral 5 Nano Uncensored MXFP4 1M (Basalt, 4090, 1M, text, 1-slot).
   mistral5-nano-vision                Mistral 5 Nano Vision (Basalt, 4090, 256K, on-demand Pixtral when image attached).
-  deepseek-v4.1-flash                 DeepSeek V4.1 Flash 1214 Uncensored UD-IQ1_M (Basalt, 4090, 1M, text, 1-slot, overnight).
+  muse-glimmer-1.5                    Muse Glimmer 1.5 30B Heretic NVFP4 (Basalt, 4090, 8x 512K / auto-1M, DFlash-2, vision+video).
+  muse-glimmer-1.5-1m                 Muse Glimmer 1.5 30B Heretic NVFP4 1M (Basalt, 4090, 1x 1M, DFlash-2, vision+video).
+  muse-glimmer-1.5-swarm              Muse Glimmer 1.5 30B Heretic NVFP4 Swarm (Basalt, 4090, 22x 64K, fp8, text).
+  deepseek-v4.1-flash                 DeepSeek V4.1 Flash 1214 Uncensored UD-IQ1_M (Basalt, 4090, 1M, DSpark spec=3, overnight).
+  mistral5-3080                       Concise NemoChonk Nano 95B Heretic Ultra + CPU vision (Strata v0.2.37, 3080 64GB, 1x 256K).
 
 Basalt down (2026-11-19: a game or stream runs, or the supervisor is between tiers): a request that fits the 3080
 (prompt + tools within STRATA_3080_PROMPT_BUDGET, ~60K est. tokens) goes to qwen4-3080 (Strata) there; any other
@@ -101,6 +106,7 @@ QWEN4_3080_MODEL = "qwen4-3080"
 QWEN4_3080_SWARM_MODEL = "qwen4-3080-swarm"
 QWEN4_3080_MICRO_MODEL = "qwen4-3080-micro"
 QWEN4_3080_256K_MODEL = "qwen4-3080-256k"
+MISTRAL5_3080_MODEL = "mistral5-3080"
 QWEN4_M5_MODEL = "qwen4-m5-pro"
 QWEN4_M5_1M_MODEL = "qwen4-m5-pro-1m"
 QWEN4_M5_512K_MODEL = "qwen4-m5-pro-512k"
@@ -109,22 +115,43 @@ QWEN4_M5_MICRO_MODEL = "qwen4-m5-pro-micro"
 GVS5H_AUTO_MODEL = "gvs5h-auto"
 GVS5H_DAILY_MODEL = "gvs5h-daily"
 STRATA_3080_MODEL_DISPLAY = "CodeAgent-v3-Qwen4-35B-A3B-IQ3_XXS"
+STRATA_3080_DISPLAY_BY_ID = {
+    "": STRATA_3080_MODEL_DISPLAY,
+    QWEN4_3080_MODEL: STRATA_3080_MODEL_DISPLAY,
+    MISTRAL5_3080_MODEL: "Concise-NemoChonk-Nano-95B-A7B-Heretic-Uncensored-Ultra",
+}
 STRATA_3080_PROMPT_BUDGET = int(_CONF.get("strata_3080_prompt_budget", 60000))
 STRATA_3080_SSH_HOST = os.environ.get("GATEWAY_STRATA_3080_SSH_HOST") or _CONF.get("strata_3080_ssh_host", "user@192.168.1.20")
 STRATA_3080_SSH_KEY = str(ROOT / "secrets" / "strata-3080-ssh.key")
 STRATA_3080_SSH_KNOWN_HOSTS = str(ROOT.parent / "ssh" / "known_hosts_3080")
 STRATA_3080_SWITCH_SCRIPT = r"C:\HomeLLM\scripts\switch-strata-3080.ps1"
-STRATA_3080_SWAP_TIMEOUT_SEC = 110
+STRATA_3080_SWAP_TIMEOUT_SEC = 180
 STRATA_3080_PROFILES = {
-    "256k": {"slots_total": 1, "n_ctx": 262144},
-    "64k": {"slots_total": 2, "n_ctx": 65536},
-    "swarm": {"slots_total": 4, "n_ctx": 32768},
-    "micro": {"slots_total": 8, "n_ctx": 16384},
+    "256k": {"slots_total": 1, "n_ctx": 262144, "model_id": QWEN4_3080_256K_MODEL, "backend_model": QWEN4_3080_MODEL},
+    "64k": {"slots_total": 2, "n_ctx": 65536, "model_id": QWEN4_3080_MODEL, "backend_model": QWEN4_3080_MODEL},
+    "swarm": {"slots_total": 4, "n_ctx": 32768, "model_id": QWEN4_3080_SWARM_MODEL, "backend_model": QWEN4_3080_MODEL},
+    "micro": {"slots_total": 8, "n_ctx": 16384, "model_id": QWEN4_3080_MICRO_MODEL, "backend_model": QWEN4_3080_MODEL},
+    "mistral5": {"slots_total": 1, "n_ctx": 262144, "model_id": MISTRAL5_3080_MODEL, "backend_model": MISTRAL5_3080_MODEL},
 }
 MISTRAL5_NANO_MODEL = "mistral5-nano"
+MISTRAL5_NANO_1M_MODEL = "mistral5-nano-1m"
 MISTRAL5_NANO_VISION_MODEL = "mistral5-nano-vision"
+MISTRAL5_NANO_1M_PROMOTE_TOKENS = 420000
 DEEPSEEK_V41_MODEL = "deepseek-v4.1-flash"
-HEAVY_BASALT_MODELS = frozenset({DEEPSEEK_V41_MODEL, MISTRAL5_NANO_MODEL, MISTRAL5_NANO_VISION_MODEL})
+MUSE_GLIMMER_MODEL = "muse-glimmer-1.5"
+MUSE_GLIMMER_1M_MODEL = "muse-glimmer-1.5-1m"
+MUSE_GLIMMER_SWARM_MODEL = "muse-glimmer-1.5-swarm"
+MUSE_GLIMMER_1M_PROMOTE_TOKENS = 420000
+MUSE_GLIMMER_MODELS = frozenset({MUSE_GLIMMER_MODEL, MUSE_GLIMMER_1M_MODEL, MUSE_GLIMMER_SWARM_MODEL})
+HEAVY_BASALT_MODELS = frozenset({
+    DEEPSEEK_V41_MODEL,
+    MISTRAL5_NANO_MODEL,
+    MISTRAL5_NANO_1M_MODEL,
+    MISTRAL5_NANO_VISION_MODEL,
+    MUSE_GLIMMER_MODEL,
+    MUSE_GLIMMER_1M_MODEL,
+    MUSE_GLIMMER_SWARM_MODEL,
+})
 BASALT_SESSION_HEADERS = (
     "x-llm-flow-id",
     "x-claude-code-session-id",
@@ -192,11 +219,19 @@ MODELS = {
     "qwen4-cleanup": {"kind": "strata", "effort": "low", "minMaxTokens": 512, "ctx": 1048576,
                       "name": "CodeAgent-v3 Qwen4 35B-A3B Cleanup (Basalt, 4090, low)"},
     MISTRAL5_NANO_MODEL: {"kind": "strata", "basalt_model": MISTRAL5_NANO_MODEL, "effort": None, "ctx": 1048576,
-                          "name": "Mistral 5 Nano Uncensored MXFP4 (Basalt, 4090, 1M, text)"},
+                          "name": "Mistral 5 Nano Uncensored MXFP4 (Basalt, 4090, 512K fast / auto-1M, text)"},
+    MISTRAL5_NANO_1M_MODEL: {"kind": "strata", "basalt_model": MISTRAL5_NANO_1M_MODEL, "effort": None, "ctx": 1048576,
+                             "name": "Mistral 5 Nano Uncensored MXFP4 1M (Basalt, 4090, 1M, text)"},
     MISTRAL5_NANO_VISION_MODEL: {"kind": "strata", "basalt_model": MISTRAL5_NANO_VISION_MODEL, "effort": None, "ctx": 262144,
                                  "name": "Mistral 5 Nano Uncensored MXFP4 Vision (Basalt, 4090, 256K, on-demand Pixtral)"},
     DEEPSEEK_V41_MODEL: {"kind": "strata", "basalt_model": DEEPSEEK_V41_MODEL, "effort": None, "ctx": 1048576,
-                         "name": "DeepSeek V4.1 Flash 1214 Uncensored UD-IQ1_M (Basalt, 4090, 1M, text)"},
+                         "name": "DeepSeek V4.1 Flash 1214 Uncensored UD-IQ1_M (Basalt, 4090, 1M, DSpark spec=3, text)"},
+    MUSE_GLIMMER_MODEL: {"kind": "strata", "basalt_model": MUSE_GLIMMER_MODEL, "effort": None, "ctx": 1048576,
+                         "name": "Muse Glimmer 1.5 30B Heretic NVFP4 (Basalt, 4090, 8x 512K / auto-1M, vision+video)"},
+    MUSE_GLIMMER_1M_MODEL: {"kind": "strata", "basalt_model": MUSE_GLIMMER_1M_MODEL, "effort": None, "ctx": 1048576,
+                            "name": "Muse Glimmer 1.5 30B Heretic NVFP4 1M (Basalt, 4090, 1x 1M, vision+video)"},
+    MUSE_GLIMMER_SWARM_MODEL: {"kind": "strata", "basalt_model": MUSE_GLIMMER_SWARM_MODEL, "effort": None, "ctx": 65536,
+                               "name": "Muse Glimmer 1.5 30B Heretic NVFP4 Swarm (Basalt, 4090, 22x 64K, fp8, text)"},
     QWEN4_3080_MODEL: {"kind": "strata3080", "backend_model": QWEN4_3080_MODEL, "ctx": 65536,
                        "strata_profile": "64k",
                        "name": "CodeAgent-v3 Qwen4 35B-A3B IQ3_XXS (Strata, 3080, 2x 64K)"},
@@ -209,6 +244,9 @@ MODELS = {
     QWEN4_3080_256K_MODEL: {"kind": "strata3080", "backend_model": QWEN4_3080_MODEL, "ctx": 262144,
                             "strata_profile": "256k",
                             "name": "CodeAgent-v3 Qwen4 35B-A3B IQ3_XXS Long (Strata, 3080, 1x 256K)"},
+    MISTRAL5_3080_MODEL: {"kind": "strata3080", "backend_model": MISTRAL5_3080_MODEL, "ctx": 262144,
+                          "strata_profile": "mistral5",
+                          "name": "Concise NemoChonk Nano 95B Heretic Ultra (Strata v0.2.37, 3080 64GB, 1x 256K + CPU vision)"},
     "gemma-3080": {"kind": "strata3080", "backend_model": QWEN4_3080_MODEL, "ctx": 65536,
                    "strata_profile": "64k",
                    "name": "Legacy alias -> qwen4-3080 (CodeAgent-v3 Qwen4 35B-A3B IQ3_XXS, Strata 3080, 2x 64K)"},
@@ -890,13 +928,13 @@ async def hold(request, body, m, t, est, wait_for_alt=False):
     return resp
 
 
-MISTRAL5_NANO_MODELS = {MISTRAL5_NANO_MODEL, MISTRAL5_NANO_VISION_MODEL}
+MISTRAL5_NANO_MODELS = {MISTRAL5_NANO_MODEL, MISTRAL5_NANO_1M_MODEL, MISTRAL5_NANO_VISION_MODEL, MISTRAL5_3080_MODEL}
 
 
 def clamp_reasoning_effort(body, mid, m):
-    """Explicit Qwen4 model names: clamp xhigh/max to high (everyday level). Mistral 5 Nano and DeepSeek V4.1 Flash keep what they asked for.
+    """Explicit Qwen4 model names: clamp xhigh/max to high (everyday level). Mistral 5 Nano, Muse Glimmer 1.5, and DeepSeek V4.1 Flash keep what they asked for.
     gvs5h-auto requests are re-set afterwards by apply_auto_effort (max/xhigh only for hard coding)."""
-    if mid in MISTRAL5_NANO_MODELS or mid == DEEPSEEK_V41_MODEL or m.get("kind") not in ("strata", "strata3080", "external"):
+    if mid in MISTRAL5_NANO_MODELS or mid in MUSE_GLIMMER_MODELS or mid == DEEPSEEK_V41_MODEL or m.get("kind") not in ("strata", "strata3080", "external"):
         return body
     changed = False
     eff = body.get("reasoning_effort")
@@ -1231,8 +1269,13 @@ class Strata3080UnavailableError(Exception):
     pass
 
 
-def _detect_strata_3080_profile(slots, n_ctx):
-    for pname, spec in STRATA_3080_PROFILES.items():
+def _detect_strata_3080_profile(slots, n_ctx, model_id="", arch=""):
+    mid = str(model_id or "").strip().lower()
+    arch_s = str(arch or "").strip().lower()
+    if arch_s == "nemochonk" or "nemochonk" in mid or "mistral5" in mid or "mistral-5" in mid:
+        return "mistral5"
+    for pname in ("256k", "64k", "swarm", "micro"):
+        spec = STRATA_3080_PROFILES[pname]
         if slots == spec["slots_total"] and n_ctx == spec["n_ctx"]:
             return pname
     if n_ctx >= 131072 or (slots == 1 and n_ctx > 65536):
@@ -1279,9 +1322,11 @@ async def strata_3080_probe_profile(app):
                 return True, None, None
             conc = st.get("concurrency") if isinstance(st.get("concurrency"), dict) else {}
             ctx = st.get("context") if isinstance(st.get("context"), dict) else {}
-            slots = int(conc.get("serving") or 0)
+            slots = int(conc.get("serving") or 1)
             n_ctx = int(ctx.get("native") or st.get("cache_max_tokens") or 0)
-            return True, _detect_strata_3080_profile(slots, n_ctx), None
+            raw_mid = st.get("model") or ""
+            raw_arch = st.get("arch") or ""
+            return True, _detect_strata_3080_profile(slots, n_ctx, model_id=raw_mid, arch=raw_arch), None
     except Exception:
         return False, None, None
 
@@ -1430,6 +1475,10 @@ async def strata3080(request, body, m):
     invalidate = False
     try:
         body["model"] = m.get("backend_model", QWEN4_3080_MODEL)
+        if target_profile == "mistral5":
+            # Strata nemochonk refuses repetition/frequency/presence penalties with HTTP 400.
+            for k in ("repetition_penalty", "frequency_penalty", "presence_penalty"):
+                body.pop(k, None)
         return await proxy(request, f"{STRATA_3080}/v1/chat/completions", body,
                            headers=basalt_session_headers(request) or None)
     except (ConnectionResetError, ClientConnectionResetError, ServerDisconnectedError, OSError):
@@ -1614,6 +1663,10 @@ _AUTO_NANO_RE = re.compile(
     r"\b(?:use\s+(?:95b|nano|mistral|apex|frontier|125b)|95b|125b|mistral\s*5|mistral5[- ]nano|nano[- ]solo|gvs5h[- ]nano)\b",
     re.IGNORECASE,
 )
+_AUTO_GLIMMER_RE = re.compile(
+    r"\b(?:use\s+(?:muse|glimmer)|muse[- ]?glimmer|glimmer[- ]?1\.5|glimmer[- ]?solo|gvs5h[- ]glimmer|cascade[- ]glimmer)\b",
+    re.IGNORECASE,
+)
 _AUTO_BASALT_TO_GATEWAY = {
     "home": QWEN4_MODEL,
     "home-uncensored": "qwen4-35b-a3b-uncensored",
@@ -1621,8 +1674,12 @@ _AUTO_BASALT_TO_GATEWAY = {
     "qwen4-swarm-32k": QWEN4_SWARM_32K_MODEL,
     "qwen4-micro": QWEN4_MICRO_MODEL,
     MISTRAL5_NANO_MODEL: MISTRAL5_NANO_MODEL,
+    MISTRAL5_NANO_1M_MODEL: MISTRAL5_NANO_1M_MODEL,
     MISTRAL5_NANO_VISION_MODEL: MISTRAL5_NANO_VISION_MODEL,
     DEEPSEEK_V41_MODEL: DEEPSEEK_V41_MODEL,
+    MUSE_GLIMMER_MODEL: MUSE_GLIMMER_MODEL,
+    MUSE_GLIMMER_1M_MODEL: MUSE_GLIMMER_1M_MODEL,
+    MUSE_GLIMMER_SWARM_MODEL: MUSE_GLIMMER_SWARM_MODEL,
 }
 
 
@@ -1802,12 +1859,7 @@ async def _probe_3080_live(app):
     if not avail:
         return {"available": False}
     prof_name = prof if prof in STRATA_3080_PROFILES else "64k"
-    model_id = {
-        "256k": QWEN4_3080_256K_MODEL,
-        "micro": QWEN4_3080_MICRO_MODEL,
-        "swarm": QWEN4_3080_SWARM_MODEL,
-        "64k": QWEN4_3080_MODEL,
-    }[prof_name]
+    model_id = STRATA_3080_PROFILES[prof_name]["model_id"]
     ctx = STRATA_3080_PROFILES[prof_name]["n_ctx"]
     return {"available": True, "profile": prof_name, "model": model_id, "ctx": ctx}
 
@@ -1872,6 +1924,10 @@ async def resolve_gvs5h_auto(app, body, *, allow_apex=True):
         w_ctx = b4090.get("n_ctx", 0)
         w_busy = w_tot > 0 and w_act >= w_tot
 
+        # Explicit Muse Glimmer 1.5 request in Auto mode -> route to muse-glimmer-1.5 (8x 512K / auto-1M, vision+video)
+        if allow_apex and _AUTO_GLIMMER_RE.search(user_text) and (not w_busy or warm in MUSE_GLIMMER_MODELS) and toks <= 900000:
+            return MUSE_GLIMMER_MODEL, f"ps5({src_tag}):{wt}/muse-glimmer(hard={int(hard)}) toks={toks}"
+
         # Escalate to Mistral 5 Nano 95B in Auto mode when PS5 flags needs_apex + hard_coding (or explicit keyword)
         want_apex = bool(_AUTO_NANO_RE.search(user_text)) or (needs_apex and (hard or wt == "hard_reasoning"))
         if allow_apex and want_apex and (not w_busy or warm in MISTRAL5_NANO_MODELS):
@@ -1911,7 +1967,10 @@ async def resolve_gvs5h_auto(app, body, *, allow_apex=True):
         # Default to 4090 home (CodeAgent-v3, 1M ctx, 22 slots, 32 GiB free RAM)
         return QWEN4_MODEL, f"ps5({src_tag}):{wt} default4090 toks={toks}"
 
-    # 2. RTX 4090 unavailable (gaming / off / small tier) -> auto-offload to M5 Pro or 3080
+    # 2. RTX 4090 unavailable (gaming / off / small tier) -> auto-offload to 3080 frontier (for apex) or M5 Pro / 3080
+    want_apex_offload = bool(_AUTO_NANO_RE.search(user_text)) or (needs_apex and (hard or wt == "hard_reasoning"))
+    if allow_apex and want_apex_offload and not has_image and s3080.get("available") and toks <= 230000:
+        return MISTRAL5_3080_MODEL, f"ps5({src_tag}):{wt} offload4090({b4090.get('reason')})->3080(mistral5,hard={int(hard)}) toks={toks}"
     if has_image and m5.get("available") and toks <= 900000:
         return QWEN4_M5_1M_MODEL, f"ps5({src_tag}):{wt} offload4090({b4090.get('reason')})->m5(1m,vision) toks={toks}"
     if m5.get("available") and toks <= int(m5["ctx"] * 0.78):
@@ -1958,6 +2017,16 @@ async def chat(request):
     if mid == MISTRAL5_NANO_MODEL and _request_has_image(body):
         log(f"[{request.get('client')}] {mid} -> {MISTRAL5_NANO_VISION_MODEL} (image attached, on-demand vision)")
         mid = MISTRAL5_NANO_VISION_MODEL
+        body = dict(body, model=mid)
+        m = MODELS[mid]
+    elif mid == MISTRAL5_NANO_MODEL and est_request_tokens(body) > MISTRAL5_NANO_1M_PROMOTE_TOKENS:
+        log(f"[{request.get('client')}] {mid} -> {MISTRAL5_NANO_1M_MODEL} (prompt >{MISTRAL5_NANO_1M_PROMOTE_TOKENS} tokens, auto-expanding context to 1M)")
+        mid = MISTRAL5_NANO_1M_MODEL
+        body = dict(body, model=mid)
+        m = MODELS[mid]
+    elif mid == MUSE_GLIMMER_MODEL and est_request_tokens(body) > MUSE_GLIMMER_1M_PROMOTE_TOKENS:
+        log(f"[{request.get('client')}] {mid} -> {MUSE_GLIMMER_1M_MODEL} (prompt >{MUSE_GLIMMER_1M_PROMOTE_TOKENS} tokens, auto-expanding context to 1M)")
+        mid = MUSE_GLIMMER_1M_MODEL
         body = dict(body, model=mid)
         m = MODELS[mid]
     body = clamp_reasoning_effort(body, mid, m)
@@ -2345,7 +2414,8 @@ def _build_rtx3080_node(s_status, s_metrics, s_slots, s_models, game_watch=None)
     md0 = md_list[0] if md_list and isinstance(md_list[0], dict) else {}
     md0_meta = md0.get("meta") if isinstance(md0.get("meta"), dict) else {}
     raw_model_id = st.get("model") or eng.get("model") or md0.get("id") or ""
-    model_name = (STRATA_3080_MODEL_DISPLAY if raw_model_id in ("", QWEN4_3080_MODEL) else raw_model_id) if ok else ""
+    raw_arch = st.get("arch") or eng.get("arch") or ""
+    model_name = STRATA_3080_DISPLAY_BY_ID.get(raw_model_id, raw_model_id) if ok else ""
 
     n_ctx = int(ctx.get("native") or st.get("cache_max_tokens") or eng.get("context")
                 or eng.get("max_context") or md0_meta.get("n_ctx") or 0)
@@ -2416,13 +2486,11 @@ def _build_rtx3080_node(s_status, s_metrics, s_slots, s_models, game_watch=None)
     free_mib = (float(gw["vram_free_mib"]) if gw.get("vram_free_mib") is not None
                 else (max(0.0, total_mib - used_mib) if total_mib > 0 else None))
     is_loaded = bool(st.get("loaded", False))
-    profile_str = _detect_strata_3080_profile(slots_total, n_ctx) or "" if ok else ""
-    active_model = ({
-        "256k": QWEN4_3080_256K_MODEL,
-        "micro": QWEN4_3080_MICRO_MODEL,
-        "swarm": QWEN4_3080_SWARM_MODEL,
-        "64k": QWEN4_3080_MODEL,
-    }.get(profile_str, QWEN4_3080_MODEL) if is_loaded else None)
+    profile_str = _detect_strata_3080_profile(slots_total, n_ctx, model_id=raw_model_id, arch=raw_arch) or "" if ok else ""
+    active_model = (
+        STRATA_3080_PROFILES.get(profile_str, {}).get("model_id", QWEN4_3080_MODEL)
+        if is_loaded else None
+    )
 
     if gw_gaming:
         node_state = "gaming"

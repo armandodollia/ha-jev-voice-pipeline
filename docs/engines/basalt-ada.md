@@ -2,19 +2,20 @@
 
 [README](../../README.md) · [Benchmarks](../BENCHMARKS.md#qwen4-and-swift-on-basalt) · [Splash (Apple Silicon)](splash.md) · [Basalt (Blackwell)](basalt.md) · [Strata](strata.md) · [Strata-HotRod](hotrod.md)
 
-[Basalt](https://github.com/jesdga95/basalt) is Blackwell-only upstream. [KurrynDev13/Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) (`v0.10.0-ada.1`) and [Ex3c4Def/basalt_ada](https://github.com/Ex3c4Def/basalt_ada) (`fork_4090`) port it to Ada (RTX 4090, `sm_89`). [armandodollia/basalt_ada](https://github.com/armandodollia/basalt_ada) (`main` / `ada-home-0.10.0`) carries this kit's production **v0.10.0** build (`basalt-0100-ada2`, built with `-DBASALT_MODELS="qwen4exp;mistral5;deepseek41"`) on top of `v0.10.0-ada.1` + `host_pin_one_card()` + 4 Python server patches (`BASALT_ANY_MODEL_NAME=1`, Qwen4 JSON tool-call repair, repeated-phrase thinking-loop guard, per-entry `experimental-speed-projection`). It serves **CodeAgent-v3** (`home`, 22 slots, daily default), **Mistral 5 Nano 95B-A7B Uncensored MXFP4** (`mistral5-nano` 1M text + `mistral5-nano-vision` 256K on-demand Pixtral), and on-demand overnight **DeepSeek-V4.1-Flash-1214 Uncensored UD-IQ1_M** (`deepseek-v4.1-flash`, 1M text, `spec: 0` on `sm_89`).
+[Basalt](https://github.com/jesdga95/basalt) is Blackwell-only upstream. [KurrynDev13/Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) (`v0.10.0-ada.1`) and [Ex3c4Def/basalt_ada](https://github.com/Ex3c4Def/basalt_ada) (`fork_4090`) port it to Ada (RTX 4090, `sm_89`). [armandodollia/basalt_ada](https://github.com/armandodollia/basalt_ada) (`main` / `ada-home-0.10.0`) carries this kit's production **v0.10.0** build (built on CachyOS Linux with CUDA 13.5, `io_uring` + `O_DIRECT`, and `-DBASALT_MODELS="qwen4exp;mistral5;deepseek41;museglimmer"`, plus `+700 MHz` real VRAM OC via `nvidia-vram-oc.service`). It serves **CodeAgent-v3** (`home`, 22 slots, daily default), **Muse Glimmer 1.5 30B Heretic NVFP4** (`muse-glimmer-1.5` `8x 512K` / auto-1M via `muse-glimmer-1.5-1m` + `muse-glimmer-1.5-swarm` `22x 64K`), **Mistral 5 Nano 95B-A7B Uncensored MXFP4** (`mistral5-nano` `512K` fast default / auto-1M via `mistral5-nano-1m` + `mistral5-nano-vision` `256K` on-demand Pixtral), and on-demand overnight **DeepSeek-V4.1-Flash-1214 Uncensored UD-IQ1_M** (`deepseek-v4.1-flash`, 1M text, DSpark `spec: 3`, `draft-experts: 32`, `route-prior: 0.1`, `route-tail-skip: 3`).
 
 | Setting | Value |
 |---|---|
-| GPU | RTX 40 (sm_89). Tested on an RTX 4090 24 GB |
-| OS | Windows (tested here). Linux builds are untested by us |
-| RAM | 64 GB tested |
-| Disk | ~60 GB for `CodeAgent-v3-BF16-MTP.basalt`, **55.1 GiB** for `Mistral-5-Nano-Uncensored-MXFP4.basalt`, **241.2 GiB** for `DeepSeek-V4.1-Flash-1214-Uncensored-UD-IQ1_M.basalt`, plus 50 GB NVMe conversation caches on a cool NVMe drive (see [Pack placement](#pack-placement-ssd-temperature)) |
-| Toolchain | Visual Studio 2022 C++ tools, CUDA 13 toolkit (no-admin redistributable tree works), CMake 3.24+, Ninja, Python 3.10+ with Basalt's `requirements.txt` |
-| Measured CodeAgent-v3 (0.10.0) | **152 to 172 tok/s** (1 to 2 streams), **820 tok/s decode / 643 E2E at 22 slots**, **32.2 GiB** free OS RAM. All experts on the GPU, loads in ~19 s from a cool NVMe |
-| Measured Mistral 5 Nano MXFP4 (0.10.0) | **136.7 tok/s** warm (**159.8 tok/s** answer, `kv: fp8`, `696` experts on SSD = `2.2 GiB`, 25/29 layers pinned via `host_pin_one_card()`), **126.4 tok/s** end-to-end on Suite 4 `sql_3vl`, **1M** context, `max-running: 1`. Loads in ~20 to 33 s from a cool NVMe |
-| Measured DeepSeek-V4.1-Flash-1214 UD-IQ1_M (0.10.0) | **7.72 to 9.49 tok/s** decode (cold 8.21, warm 9.49, uncensored 7.72), **11.3 to 13.9 s** TTFT, **28.7 s** cold load from cool NVMe, **7.72 GiB** free OS RAM (`cuda0=10.2 GiB`, `ram=39.8 GiB`, `79.5 GiB` experts on SSD, `kv: fp8`, `1M` context, `max-running: 1`, `spec: 0` on `sm_89`). Beats Magnitude 0.3.46 (228 s load, 7.14 to 8.08 tok/s, 0.27 GiB free RAM) |
-| API | OpenAI and Anthropic, `bin\basalt.exe serve --python <release>\.venv\Scripts\python.exe --config <json>`, host/port from the config's `server` block |
+| GPU | RTX 40 (sm_89). Tested on an RTX 4090 24 GB (`+700 MHz` real VRAM OC: `11201 MHz` P0 / `10951 MHz` CUDA P2) |
+| OS | **CachyOS Linux** (`znver4`, `nvidia-open 620.85.02`, `O_DIRECT` + `io_uring`, Linux `idle-sleep` freeing VRAM while keeping weights pinned in RAM for ~2s wake). Windows also tested earlier |
+| RAM | 64 GB DDR5 tested |
+| Disk | ~55.9 GiB for `CodeAgent-v3-BF16-MTP.basalt`, **17.98 GiB** for `Muse-Glimmer-1.5-30B-Heretic-NVFP4.basalt`, **55.2 GiB** for `Mistral-5-Nano-Uncensored-MXFP4.basalt`, **241.2 GiB** for `DeepSeek-V4.1-Flash-1214-Uncensored-UD-IQ1_M.basalt`, plus 50 GB NVMe conversation caches on a cool Gen4 NVMe (`ext4`/`XFS`, see [Pack placement](#pack-placement-ssd-temperature)) |
+| Toolchain | Linux: GCC 13+, CMake 3.30+, Ninja, CUDA 13.5 toolkit, `uv`, FFmpeg 9 runtime libs (for video input). Windows: VS 2022 C++, CUDA 13, CMake, Ninja |
+| Measured CodeAgent-v3 (0.10.0, CachyOS) | **247.0 tok/s** decode (peak 259.4 / short 288.1, up from ~152-172 on Windows), **820+ tok/s** at 22 slots, loads in **8.2 s**, `idle-sleep: 300s` |
+| Measured Muse Glimmer 1.5 30B Heretic NVFP4 (0.10.0, CachyOS) | Fits **100% in 24 GB VRAM** (3.0s cold load). 1-slot warm (`--kv nvfp4 --spec 16`): **104.6 t/s conv / 383.6 t/s struct** (98.3% accept) / **73.0 t/s prose** / **1,927 t/s** pp16k. Live HTTP: **219.0 t/s** agg at 8x 512K (`muse-glimmer-1.5`), **291.9 t/s** agg at 22x 64K `fp8` `--spec 0` (`muse-glimmer-1.5-swarm`). Vision + FFmpeg 9 video |
+| Measured Mistral 5 Nano MXFP4 (0.10.0, CachyOS + OC) | **`512K` default (`mistral5-nano`):** **151 t/s conv / 301 t/s struct** (run 2: 307.8) / **150 t/s prose**, 9.1s cold load; auto-promoted >420K tokens to **`1M` (`mistral5-nano-1m`):** **131 t/s conv / 262 t/s struct**. `max-running: 1`, `idle-sleep: 180s` |
+| Measured DeepSeek-V4.1-Flash-1214 UD-IQ1_M (0.10.0, CachyOS + DSpark) | **`spec: 3`, `draft-experts: 32`, `route-prior: 0.1`, `route-tail-skip: 3`, `ram-reserve-mib: 1024`:** **40.1 t/s conv / 123.0 t/s struct** warm (98.5% draft accept; 3-4x faster than old 11.8-13.5 t/s Windows baseline), `kv: fp8`, `1M` context, `max-running: 1`, `script-filter: "auto"`, `idle-sleep: 180s` |
+| API | OpenAI and Anthropic, `bin/basalt serve --config /home/<you>/llm/basalt_home.json` (`systemd` `basalt.service` with `BASALT_ANY_MODEL_NAME=1`) |
 
 ## Production build: 0.10.0 (`main` / `ada-home-0.10.0`)
 
@@ -57,7 +58,7 @@ The production branch is `ada-home` (0.7.3 plus this kit's ports). Build it into
 
 Copy [`basalt/build_ada_local.bat`](../../basalt/build_ada_local.bat) into the checkout, set its `CUDA`, `VENV`, and `VCVARS` paths, and run it. It configures CMake with `-DCMAKE_CUDA_ARCHITECTURES=89` into `build-ada` and ends with `BUILD OK` in `build_local.log`. Executables land in `bin\`.
 
-When building for Qwen4, Mistral 5 Nano, and DeepSeek V4.1 Flash together, pass `-DBASALT_MODELS="qwen4exp;mistral5;deepseek41"` (or omit `-DBASALT_MODELS` to build all supported architectures).
+When building for Qwen4, Mistral 5 Nano, DeepSeek V4.1 Flash, and Muse Glimmer 1.5 together, pass `-DBASALT_MODELS="qwen4exp;mistral5;deepseek41;museglimmer"` (or omit `-DBASALT_MODELS` to build all supported architectures).
 
 ## 3. Models
 
@@ -79,7 +80,7 @@ IQ3_S has about 40% less error than IQ3_XXS (KLD 0.145 vs 0.240, from the model 
 
 ## 4. Basalt Config
 
-Start from [`basalt/basalt_home.example.json`](../../basalt/basalt_home.example.json), the production `v0.10.0` profile: one CodeAgent-v3 `home` entry (`max-running: 22`, up to 1M per slot, `idle-unload: 1200`), `mistral5-nano` (`1x 1M` text, `fp8` KV, vision off, `idle-unload: 600`), `mistral5-nano-vision` (`1x 256K`, `vision: "dynamic"`, own `conversation-cache-dir`), and `deepseek-v4.1-flash` (`1x 1M` text, `fp8` KV, `spec: 0`, `idle-unload: 600`, own `conversation-cache-dir`).
+Start from [`basalt/basalt_home.example.json`](../../basalt/basalt_home.example.json), the production CachyOS `v0.10.0` profile with 8 aliases and Linux `idle-sleep` (frees VRAM while keeping weights pinned in RAM): `home` (`CodeAgent-v3`, `max-running: 22`, up to 1M elastic KV, `idle-sleep: 300`), `mistral5-nano` (`1x 512K` fast default, `fp8` KV, auto-promoted >420K tokens to `mistral5-nano-1m` `1x 1M`), `mistral5-nano-vision` (`1x 256K`, `vision: "dynamic"`), `deepseek-v4.1-flash` (`1x 1M`, `fp8` KV, DSpark `spec: 3`, `draft-experts: 32`, `route-prior: 0.1`, `route-tail-skip: 3`, `script-filter: "auto"`), `muse-glimmer-1.5` (`8x 512K`, `nvfp4` KV, DFlash-2 `spec: 16`, `vision: "dynamic"`, auto-promoted >420K tokens to `muse-glimmer-1.5-1m` `1x 1M`), and `muse-glimmer-1.5-swarm` (`22x 64K`, `fp8` KV, `spec: 0`, text-only).
 
 Replace the `<you>` paths and keep `server.port` matched to `cluster.localPorts.llm` (`8081`). The learned expert profile (`expert-profile-save`) improves which Swift experts stay in VRAM over the first few sessions. Vision image reads take 1.1 s for the first image and 0.11 s after.
 

@@ -823,6 +823,114 @@ class TestAutoDailyRouter(unittest.TestCase):
         )
         self.assertEqual(cls_tiny["tool_mode"], "standard")
 
+    def test_3080_64gb_frontier_offload_and_sampling(self) -> None:
+        # 4090 offline + hard reasoning in auto mode -> uses 3080 Mistral 5 Nano 95B + M5 Pro test peer
+        c_off = _cluster(r4_state="offline", r3_state="available", m5_ok=True)
+        r_hard = router.resolve_session_route(
+            "auto",
+            {"work_type": "hard_reasoning", "needs_apex": True, "needs_manager": True},
+            c_off,
+        )
+        self.assertEqual(r_hard["orchestrator_model"], "qwen4-m5-pro")
+        self.assertEqual(r_hard["solve_preset"], "gvs5h-offload-nano")
+
+        # Standalone 3080 (4090 offline + M5 unavailable) + hard_reasoning -> nano-3080-solo
+        c_3080 = _cluster(r4_state="offline", r3_state="available", m5_ok=False, m5_free=8)
+        r_solo = router.resolve_session_route(
+            "auto",
+            {"work_type": "hard_reasoning", "needs_apex": True, "needs_manager": False},
+            c_3080,
+        )
+        self.assertEqual(r_solo["orchestrator_model"], "mistral5-3080")
+        self.assertEqual(r_solo["solve_preset"], "nano-3080-solo")
+
+        # Daily mode keeps fast Qwen4 offload (zero heavy 95B swap)
+        r_daily = router.resolve_session_route(
+            "daily",
+            {"work_type": "hard_reasoning", "needs_apex": True, "needs_manager": True},
+            c_off,
+        )
+        self.assertEqual(r_daily["solve_preset"], "gvs5h-offload")
+
+        # _normalize_3080_model recognizes mistral5-3080
+        self.assertEqual(gateway._normalize_3080_model({"profile": "mistral5", "loaded": True}), "mistral5-3080")
+        self.assertTrue(router.is_3080_model("mistral5-3080"))
+
+        # Strata nemochonk refuses repetition/presence penalties: verify they are stripped for mistral5-3080
+        body: dict = {}
+        gateway._apply_model_sampling_defaults(
+            body, "mistral5-3080", temperature=0.2, presence_penalty=0.1, repetition_penalty=1.05
+        )
+        self.assertNotIn("presence_penalty", body)
+        self.assertNotIn("repetition_penalty", body)
+
+    def test_muse_glimmer_15_and_mistral5_nano_1m_routing(self) -> None:
+        # Basalt normalization and 4090 tier mapping
+        for m in ("muse-glimmer-1.5", "muse-glimmer-1.5-1m", "muse-glimmer-1.5-swarm"):
+            self.assertTrue(router.is_4090_model(m))
+            self.assertEqual(router.tier_for_4090_model(m), "glimmer")
+            self.assertEqual(gateway._normalize_4090_model(m), m)
+        self.assertEqual(router.model_for_4090_tier("glimmer"), "muse-glimmer-1.5")
+        self.assertTrue(router.is_4090_model("mistral5-nano-1m"))
+        self.assertEqual(router.tier_for_4090_model("mistral5-nano-1m"), "apex")
+        self.assertEqual(gateway._normalize_4090_model("mistral5-nano-1m"), "mistral5-nano-1m")
+
+        # Explicit muse-glimmer prompt -> wants_glimmer=True -> glimmer-solo (verified) or gvs5h-glimmer-board
+        cls_g = router.classify_work_ps5(
+            "Use muse-glimmer-1.5 to refactor parser.py",
+            has_verify_cmd=True,
+            decision_fn=lambda *a, **kw: {
+                "work_type": "single_code",
+                "needs_apex": False,
+                "needs_manager": False,
+                "direct_solve": False,
+                "tooling_domain": "none",
+                "tool_mode": "python",
+                "board_mode": "off",
+            },
+        )
+        self.assertTrue(cls_g["wants_glimmer"])
+        c = _cluster(r4_model="qwen4-35b-a3b")
+        r_solo = router.resolve_session_route("auto", cls_g, c, has_verify_cmd=True, prompt_chars=2000)
+        self.assertEqual(r_solo["orchestrator_model"], "muse-glimmer-1.5")
+        self.assertEqual(r_solo["solve_preset"], "glimmer-solo")
+        self.assertEqual(r_solo["batch_preset"], "cascade-glimmer-8")
+        self.assertEqual(r_solo["sticky_4090_tier"], "glimmer")
+
+        # Manager / board task on Glimmer -> gvs5h-glimmer-board
+        cls_gb = dict(cls_g, needs_manager=True)
+        r_board = router.resolve_session_route("auto", cls_gb, c, has_verify_cmd=False, prompt_chars=5000)
+        self.assertEqual(r_board["solve_preset"], "gvs5h-glimmer-board")
+
+        # Large compact tools-off Glimmer batch -> cascade-glimmer-22
+        r_b22 = router.resolve_session_route(
+            "auto",
+            dict(cls_g, work_type="bulk_batch"),
+            c,
+            has_verify_cmd=True,
+            prompt_chars=12000,
+            task_count=20,
+            worker_tools_off=True,
+        )
+        self.assertEqual(r_b22["batch_preset"], "cascade-glimmer-22")
+
+        # Sticky upward-only: glimmer upgrades to apex on hard_reasoning, never downgrades to home
+        r_up = router.resolve_session_route(
+            "auto",
+            {"work_type": "hard_reasoning", "needs_apex": True, "needs_manager": True},
+            c,
+            sticky_4090_tier="glimmer",
+        )
+        self.assertEqual(r_up["sticky_4090_tier"], "apex")
+        r_stay = router.resolve_session_route(
+            "auto",
+            {"work_type": "quick_chat", "needs_apex": False, "needs_manager": False},
+            c,
+            sticky_4090_tier="glimmer",
+        )
+        self.assertEqual(r_stay["sticky_4090_tier"], "glimmer")
+        self.assertEqual(r_stay["orchestrator_model"], "muse-glimmer-1.5")
+
 
 if __name__ == "__main__":
     unittest.main()

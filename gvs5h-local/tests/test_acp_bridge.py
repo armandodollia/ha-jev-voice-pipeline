@@ -1784,6 +1784,49 @@ class TestGvs5hOvernightPreset(unittest.TestCase):
             finally:
                 acp_bridge._SESSIONS.pop(sid, None)
 
+    def test_cluster_status_separates_4090_muse_glimmer_and_3080_mistral5(self) -> None:
+        fake_gw = {
+            "healthy": True,
+            "gateway_base": "https://example.ts.net/v1",
+            "health": {"tier_4090": "strata"},
+            "models": [
+                "qwen4-35b-a3b",
+                "mistral5-nano",
+                "mistral5-nano-1m",
+                "mistral5-nano-vision",
+                "muse-glimmer-1.5",
+                "muse-glimmer-1.5-1m",
+                "muse-glimmer-1.5-swarm",
+                "deepseek-v4.1-flash",
+                "qwen4-m5-pro",
+                "qwen4-3080",
+                "mistral5-3080",
+                "jev-decision",
+            ],
+        }
+        fake_cluster = {
+            "rtx4090": {"available": True, "state": "available", "active_model": "muse-glimmer-1.5"},
+            "rtx3080": {"available": True, "state": "available", "active_model": "mistral5-3080"},
+            "m5_pro": {"available": True, "state": "available", "free_pct": 55},
+            "ps5": {"available": True, "state": "available"},
+        }
+        s = {"id": "cs-test", "cwd": "/tmp", "preset": "auto", "effort": "medium", "sticky_4090_tier": "glimmer"}
+        with mock.patch.object(acp_bridge, "check_gateway_health", return_value=fake_gw), \
+             mock.patch.object(acp_bridge, "_poll_cluster_availability", return_value=fake_cluster):
+            out = acp_bridge._tool_cluster_status(s)
+        m4090 = out["machines"]["rtx_4090_basalt"]["models"]
+        m3080 = out["machines"]["rtx_3080_strata"]["models"]
+        self.assertIn("muse-glimmer-1.5", m4090)
+        self.assertIn("muse-glimmer-1.5-1m", m4090)
+        self.assertIn("muse-glimmer-1.5-swarm", m4090)
+        self.assertIn("mistral5-nano-1m", m4090)
+        self.assertNotIn("mistral5-3080", m4090)
+        self.assertIn("mistral5-3080", m3080)
+        self.assertEqual(acp_bridge.orchestrator_model_for_preset("glimmer-solo"), "muse-glimmer-1.5")
+        self.assertEqual(acp_bridge.orchestrator_model_for_preset("gvs5h-glimmer-board"), "muse-glimmer-1.5")
+        self.assertEqual(acp_bridge.orchestrator_model_for_preset("cascade-glimmer-8"), "muse-glimmer-1.5")
+        self.assertEqual(acp_bridge.orchestrator_model_for_preset("cascade-glimmer-22"), "muse-glimmer-1.5-swarm")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -202,7 +202,7 @@
           }
         },
         "mistral5-nano": {
-          "name": "Mistral 5 Nano 95B-A7B Uncensored MXFP4 (Basalt, 4090, 1M)",
+          "name": "Mistral 5 Nano 95B-A7B Uncensored MXFP4 (Basalt, 4090, 512K fast / auto-1M)",
           "tool_call": true,
           "reasoning": true,
           "attachment": true,
@@ -215,8 +215,81 @@
             "max":    { "reasoningEffort": "max" }
           }
         },
+        "mistral5-nano-1m": {
+          "name": "Mistral 5 Nano 95B-A7B Uncensored MXFP4 1M (Basalt, 4090, 1x 1M)",
+          "tool_call": true,
+          "reasoning": true,
+          "attachment": false,
+          "limit": { "context": 1048576, "output": 40960 },
+          "options": { "reasoningEffort": "high" },
+          "variants": {
+            "none":   { "reasoningEffort": "none" },
+            "low":    { "reasoningEffort": "low" },
+            "high":   { "reasoningEffort": "high" },
+            "max":    { "reasoningEffort": "max" }
+          }
+        },
+        "muse-glimmer-1.5": {
+          "name": "Muse Glimmer 1.5 30B Heretic NVFP4 (Basalt, 4090, 8x 512K / auto-1M, vision+video)",
+          "tool_call": true,
+          "reasoning": true,
+          "attachment": true,
+          "limit": { "context": 1048576, "output": 32768 },
+          "options": { "reasoningEffort": "high" },
+          "variants": {
+            "none":   { "reasoningEffort": "none" },
+            "low":    { "reasoningEffort": "low" },
+            "medium": { "reasoningEffort": "medium" },
+            "high":   { "reasoningEffort": "high" },
+            "xhigh":  { "reasoningEffort": "xhigh" }
+          }
+        },
+        "muse-glimmer-1.5-1m": {
+          "name": "Muse Glimmer 1.5 30B Heretic NVFP4 1M (Basalt, 4090, 1x 1M, vision+video)",
+          "tool_call": true,
+          "reasoning": true,
+          "attachment": true,
+          "limit": { "context": 1048576, "output": 40960 },
+          "options": { "reasoningEffort": "high" },
+          "variants": {
+            "none":   { "reasoningEffort": "none" },
+            "low":    { "reasoningEffort": "low" },
+            "medium": { "reasoningEffort": "medium" },
+            "high":   { "reasoningEffort": "high" },
+            "xhigh":  { "reasoningEffort": "xhigh" }
+          }
+        },
+        "muse-glimmer-1.5-swarm": {
+          "name": "Muse Glimmer 1.5 30B Heretic NVFP4 Swarm (Basalt, 4090, 22x 64K, fp8)",
+          "tool_call": true,
+          "reasoning": true,
+          "attachment": false,
+          "limit": { "context": 65536, "output": 24576 },
+          "options": { "reasoningEffort": "medium" },
+          "variants": {
+            "none":   { "reasoningEffort": "none" },
+            "low":    { "reasoningEffort": "low" },
+            "medium": { "reasoningEffort": "medium" },
+            "high":   { "reasoningEffort": "high" },
+            "xhigh":  { "reasoningEffort": "xhigh" }
+          }
+        },
+        "mistral5-3080": {
+          "name": "Concise NemoChonk Nano 95B Heretic Ultra (Strata v0.2.37, 3080 64GB, 1x 256K + CPU vision)",
+          "tool_call": true,
+          "reasoning": true,
+          "attachment": true,
+          "limit": { "context": 262144, "output": 32768 },
+          "options": { "reasoningEffort": "high" },
+          "variants": {
+            "none":   { "reasoningEffort": "none" },
+            "low":    { "reasoningEffort": "low" },
+            "high":   { "reasoningEffort": "high" },
+            "max":    { "reasoningEffort": "max" }
+          }
+        },
         "deepseek-v4.1-flash": {
-          "name": "DeepSeek V4.1 Flash 1214 Uncensored UD-IQ1_M (Basalt, 4090, 1M, overnight)",
+          "name": "DeepSeek V4.1 Flash 1214 Uncensored UD-IQ1_M (Basalt, 4090, 1M, DSpark spec=3, overnight)",
           "tool_call": true,
           "reasoning": true,
           "attachment": false,

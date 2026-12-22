@@ -344,7 +344,14 @@ MAX_TASKS = 12
 MAX_PLAN_CHARS = 4000
 MAX_NOTES_CHARS = 12000
 LIVE_SOLVER_MAX_TOKENS = int(os.environ.get("GVS5H_LIVE_SOLVER_MAX_TOKENS", "750000"))
-LIVE_SOLVER_MODELS = frozenset({"mistral5-nano", "mistral5-nano-vision", "deepseek-v4.1-flash"})
+LIVE_SOLVER_MODELS = frozenset({
+    "mistral5-nano",
+    "mistral5-nano-1m",
+    "mistral5-nano-vision",
+    "muse-glimmer-1.5",
+    "muse-glimmer-1.5-1m",
+    "deepseek-v4.1-flash",
+})
 
 
 def _build_live_solver_system_prompt(ws: LedgerWorkspace, *, tool_mode: str) -> str:
@@ -1449,9 +1456,9 @@ def _filter_pool_for_prompt(
             continue
         if cluster is not None and not _is_model_available(m, cluster):
             continue
-        if m == "qwen4-3080-256k" and skip_256k:
+        if m in ("qwen4-3080-256k", "mistral5-3080") and skip_256k:
             continue
-        if m in ("qwen4-3080", "qwen4-m5-pro-swarm") and skip_64k:
+        if m in ("qwen4-3080", "qwen4-m5-pro-swarm", "muse-glimmer-1.5-swarm") and skip_64k:
             continue
         if m in ("qwen4-3080-swarm", "qwen4-35b-a3b-swarm-32k", "qwen4-m5-pro-micro") and skip_32k:
             continue
@@ -3811,7 +3818,14 @@ def solve_task(
         and eff_tool_mode == "standard"
         and (
             len(norm_outputs) >= 2
-            or pcfg.get("slot_4090") in ("mistral5-nano", "mistral5-nano-vision", "deepseek-v4.1-flash")
+            or pcfg.get("slot_4090") in (
+                "mistral5-nano",
+                "mistral5-nano-1m",
+                "mistral5-nano-vision",
+                "muse-glimmer-1.5",
+                "muse-glimmer-1.5-1m",
+                "deepseek-v4.1-flash",
+            )
         )
     ):
         eff_tool_mode = "python"

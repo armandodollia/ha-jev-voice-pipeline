@@ -27,11 +27,12 @@ mcp = MCPServer(
 @mcp.tool(
     name="gvs5h_presets",
     description=(
-        "List available local GVS5H modes (auto, daily) and active presets (nano-solo, gvs5h-nano-swarm32k, "
-        "gvs5h-nano-board, gvs5h-nano-audit, home-race, apex-multi, gvs5h-qwen4-256k-board, swarm-board-32k, "
-        "cascade-fast-22, cascade-32, cascade-28-32k, cascade-8, daily, daily-race, gvs5h-daily, gvs5h-daily-256k, "
-        "daily-board, gvs5h-offload, offload-batch-16k, offload-batch-32k, 3080-micro, 3080-swarm, 3080-only, "
-        "micro-board-16k, mbp-1m) along with live home gateway health and Mac M5 Pro memory status."
+        "List available local GVS5H modes (auto, daily, gvs5h-overnight) and active presets (nano-solo, gvs5h-nano-swarm32k, "
+        "gvs5h-nano-board, gvs5h-nano-audit, gvs5h-overnight, glimmer-solo, gvs5h-glimmer-board, cascade-glimmer-8, "
+        "cascade-glimmer-22, home-race, apex-multi, gvs5h-qwen4-256k-board, swarm-board-32k, cascade-fast-22, "
+        "cascade-32, cascade-28-32k, cascade-8, daily, daily-race, gvs5h-daily, gvs5h-daily-256k, daily-board, "
+        "gvs5h-offload, gvs5h-offload-nano, nano-3080-solo, offload-batch-16k, offload-batch-32k, 3080-micro, "
+        "3080-swarm, 3080-only, micro-board-16k, mbp-1m) along with live home gateway health and Mac M5 Pro memory status."
     ),
 )
 def tool_gvs5h_presets(check_health: bool = True) -> dict[str, Any]:
@@ -65,10 +66,13 @@ def tool_gvs5h_presets(check_health: bool = True) -> dict[str, Any]:
         "Solve one self-contained coding, assembly, or verification task using the local GVS5H "
         "fresh-context loop across your 4090 + M5 Pro + 3080 GPUs. Provide output_files and "
         "verify_cmd whenever possible so the loop retries with real compiler/test feedback until "
-        "exit code 0. Primary modes: auto (default: PS5 smart cluster + auto-offload), daily (Hermes-safe zero-swap). "
-        "All explicit preset IDs work — Mistral 5 Nano 95B runs at full 1M ctx and is the strongest model at all context lengths "
-        "(gvs5h-nano-board for strongest long-context 1M board, nano-solo for 1M solo, gvs5h-nano-swarm32k for <=120K 5-peer swarm, "
-        "gvs5h-nano-audit for white-box audit; 35B zero-swap options: gvs5h-qwen4-256k-board, gvs5h-daily, etc.)."
+        "exit code 0. Primary modes: auto (default: PS5 smart cluster + auto-offload), daily (Hermes-safe zero-swap), "
+        "gvs5h-overnight (DeepSeek V4.1 Flash 1M). "
+        "All explicit preset IDs work — Mistral 5 Nano 95B runs at 512K fast / auto-1M ctx and is the strongest model at all context lengths "
+        "(gvs5h-nano-board for strongest long-context 1M board, nano-solo for solo, gvs5h-nano-swarm32k for <=120K 5-peer swarm, "
+        "gvs5h-nano-audit for white-box audit); Muse Glimmer 1.5 30B (glimmer-solo, gvs5h-glimmer-board, cascade-glimmer-8, cascade-glimmer-22) "
+        "is the fast mid-tier dense solver; 3080 64GB frontier offload uses gvs5h-offload-nano / nano-3080-solo; "
+        "35B zero-swap options: gvs5h-qwen4-256k-board, gvs5h-daily, etc."
     ),
 )
 def tool_gvs5h_solve(

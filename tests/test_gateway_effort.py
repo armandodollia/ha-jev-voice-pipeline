@@ -62,12 +62,18 @@ class Clamp(unittest.TestCase):
         self.assertEqual(body["reasoning_effort"], "xhigh")  # the caller's dict is not changed
 
     def test_nano_keeps_xhigh_and_max(self):
-        out = gateway.clamp_reasoning_effort({"reasoning_effort": "xhigh"}, gateway.MISTRAL5_NANO_MODEL,
-                                             gateway.MODELS[gateway.MISTRAL5_NANO_MODEL])
-        self.assertEqual(out["reasoning_effort"], "xhigh")
-        out2 = gateway.clamp_reasoning_effort({"reasoning_effort": "max"}, gateway.MISTRAL5_NANO_VISION_MODEL,
-                                              gateway.MODELS[gateway.MISTRAL5_NANO_VISION_MODEL])
-        self.assertEqual(out2["reasoning_effort"], "max")
+        for mid in (gateway.MISTRAL5_NANO_MODEL, gateway.MISTRAL5_NANO_1M_MODEL, gateway.MISTRAL5_NANO_VISION_MODEL):
+            out = gateway.clamp_reasoning_effort({"reasoning_effort": "xhigh"}, mid, gateway.MODELS[mid])
+            self.assertEqual(out["reasoning_effort"], "xhigh")
+            out2 = gateway.clamp_reasoning_effort({"reasoning_effort": "max"}, mid, gateway.MODELS[mid])
+            self.assertEqual(out2["reasoning_effort"], "max")
+
+    def test_muse_glimmer_keeps_xhigh_and_max(self):
+        for mid in (gateway.MUSE_GLIMMER_MODEL, gateway.MUSE_GLIMMER_1M_MODEL, gateway.MUSE_GLIMMER_SWARM_MODEL):
+            out = gateway.clamp_reasoning_effort({"reasoning_effort": "xhigh"}, mid, gateway.MODELS[mid])
+            self.assertEqual(out["reasoning_effort"], "xhigh")
+            out2 = gateway.clamp_reasoning_effort({"reasoning_effort": "max"}, mid, gateway.MODELS[mid])
+            self.assertEqual(out2["reasoning_effort"], "max")
 
     def test_deepseek_v41_keeps_xhigh_and_max(self):
         out = gateway.clamp_reasoning_effort({"reasoning_effort": "xhigh"}, gateway.DEEPSEEK_V41_MODEL,

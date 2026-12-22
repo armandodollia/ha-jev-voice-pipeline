@@ -155,12 +155,18 @@ def orchestrator_model_for_preset(preset_name: str) -> str:
         return "qwen4-3080-swarm"
     if name == "nano-solo":
         return "qwen4-3080"
+    if name in ("glimmer-solo", "gvs5h-glimmer-board", "cascade-glimmer-8"):
+        return "muse-glimmer-1.5"
+    if name == "cascade-glimmer-22":
+        return "muse-glimmer-1.5-swarm"
     if name in ("swarm-board-32k", "cascade-fast-22", "cascade-32", "cascade-28-32k"):
         return "qwen4-35b-a3b-swarm-32k"
     if name == "cascade-8":
         return "qwen4-35b-a3b-swarm"
-    if name in ("gvs5h-offload", "offload-batch-16k", "offload-batch-32k"):
+    if name in ("gvs5h-offload", "gvs5h-offload-nano", "offload-batch-16k", "offload-batch-32k"):
         return "qwen4-m5-pro"
+    if name == "nano-3080-solo":
+        return "mistral5-3080"
     if name == "mbp-1m":
         return "qwen4-m5-pro-1m"
     if name in ("micro-board-16k", "3080-micro"):
@@ -270,7 +276,7 @@ def _load_or_create_session(sid: str, cwd: str | None = None) -> dict[str, Any]:
             effort = None
 
         sticky_tier = saved.get("sticky_4090_tier")
-        if sticky_tier not in ("home", "swarm", "apex"):
+        if sticky_tier not in ("home", "swarm", "glimmer", "apex"):
             sticky_tier = None
 
         effective_cwd = _normalize_cwd(cwd) or _normalize_cwd(saved.get("cwd")) or os.getcwd()
@@ -536,12 +542,14 @@ TOOL_SPECS: list[dict[str, Any]] = [
                 "Dispatch a focused code edit, bug fix, or implementation through the local GVS5H fresh-context "
                 "solver with automatic verify_cmd retries. Uses the session's active mode (auto or daily) by default — "
                 "omit preset in auto mode so PS5 selects the best preset automatically. "
-                "Mistral 5 Nano (mistral5-nano, 95B) runs at full 1M context and is the strongest model at ALL context "
+                "Mistral 5 Nano (mistral5-nano, 95B) runs at 512K fast / auto-1M context and is the strongest model at ALL context "
                 "lengths: gvs5h-nano-board (strongest long-context 1M Mistral 5 Nano + M5 Pro 1M + 3080 256K peer board), "
-                "nano-solo (1M Mistral 5 Nano solo), gvs5h-nano-swarm32k (<=120K chars 5-peer swarm), gvs5h-nano-audit "
-                "(sequential white-box audit). Do NOT downgrade to 35B presets (gvs5h-qwen4-256k-board, apex-multi) when "
+                "nano-solo (Mistral 5 Nano solo), gvs5h-nano-swarm32k (<=120K chars 5-peer swarm), gvs5h-nano-audit "
+                "(sequential white-box audit). Muse Glimmer 1.5 30B (muse-glimmer-1.5, 8x 512K / auto-1M, vision+video, DFlash-2) "
+                "is the fast mid-tier dense solver (glimmer-solo, gvs5h-glimmer-board, cascade-glimmer-8, cascade-glimmer-22). "
+                "Do NOT downgrade to 35B presets (gvs5h-qwen4-256k-board, apex-multi) when "
                 "you want the strongest or long-context solver; 35B presets are only for zero-swap daily/fallback use "
-                "(gvs5h-daily, gvs5h-offload, mbp-1m, 3080-only)."
+                "(gvs5h-daily, gvs5h-offload, gvs5h-offload-nano, nano-3080-solo, mbp-1m, 3080-only)."
             ),
             "parameters": {
                 "type": "object",
@@ -1012,7 +1020,11 @@ def _tool_cluster_status(s: dict[str, Any]) -> dict[str, Any]:
 
     machines = {
         "rtx_4090_basalt": {
-            "models": [m for m in models if any(m.startswith(p) for p in ("deepseek-", "mistral5-", "qwen4-35b", "qwen4-cleanup"))],
+            "models": [
+                m for m in models
+                if "3080" not in m
+                and any(m.startswith(p) for p in ("deepseek-", "mistral5-", "muse-glimmer", "qwen4-35b", "qwen4-cleanup"))
+            ],
             "tier_4090": (gw.get("health") or {}).get("tier_4090") if isinstance(gw.get("health"), dict) else None,
             **cluster["rtx4090"],
         },
@@ -1350,7 +1362,7 @@ def _tool_gvs5h_solve(sid: str, s: dict[str, Any], tcid: str, args: dict[str, An
     # and hand the outer orchestrator to a 3080 arm so Basalt 4090 stays warm for the live 750K Mistral solver.
     if s.get("preset") == "auto":
         used_4090 = tier_for_4090_model(res.get("slot_4090"))
-        rank = {"home": 1, "swarm": 2, "apex": 3}
+        rank = {"home": 1, "swarm": 2, "glimmer": 3, "apex": 4}
         cur_tier = s.get("sticky_4090_tier")
         if used_4090 and rank.get(used_4090, 0) > rank.get(cur_tier or "", 0):
             s["sticky_4090_tier"] = used_4090
@@ -1877,7 +1889,7 @@ def _system_prompt(s: dict[str, Any], *, orch_model: str | None = None, turn_rou
         )
     return (
         "You are the local GVS5H Apex/Swarm orchestrator agent running natively on the local 4-machine cluster "
-        "(RTX 4090 Basalt + Apple M5 Pro Splash + RTX 3080 Strata qwen4-3080 + PS5 PS5LM jev-decision) with ZERO cloud models.\n\n"
+        "(RTX 4090 Basalt + Apple M5 Pro Splash + RTX 3080 Strata qwen4-3080/mistral5-3080 + PS5 PS5LM jev-decision) with ZERO cloud models.\n\n"
         f"Active workspace (cwd): {s['cwd']}\n"
         f"Active GVS5H mode: {preset}\n"
         f"Outer orchestrator model: {eff_orch}\n\n"
@@ -1891,8 +1903,9 @@ def _system_prompt(s: dict[str, Any], *, orch_model: str | None = None, turn_rou
         "3. Writing or fixing ANY non-trivial script, decrypter, tool, or code file (in workspace OR `/tmp`): NEVER hack large inline scripts inside `run_command`. "
         "Instead, identify a real `verify_cmd` (test vector, pytest, unittest, build, or check command) and call `gvs5h_solve` "
         "(in `auto` or `daily`, leave `preset` unset so PS5 routes automatically and handles gaming-GPU offload; "
-        "`mistral5-nano` 95B runs at full 1M context and is the strongest model at ALL context lengths — use `gvs5h-nano-board` "
+        "`mistral5-nano` 95B runs at 512K fast / auto-1M context and is the strongest model at ALL context lengths — use `gvs5h-nano-board` "
         "for the strongest long-context board, `nano-solo` for fast verified 1M solves, `gvs5h-nano-swarm32k` for <=120K 5-peer swarm, "
+        "`glimmer-solo` / `gvs5h-glimmer-board` / `cascade-glimmer-8` for Muse Glimmer 1.5 30B mid-tier dense solves, "
         "and NEVER downgrade to 35B `gvs5h-qwen4-256k-board` when strongest/long-context quality is wanted) "
         "or `gvs5h_batch` (fan out independent tasks across all available GPU slots). "
         "Do NOT hoard 6+ full files in the orchestrator before calling `gvs5h_solve` — solver workers have full `read_file`/`run_python` sandbox tools "
@@ -1947,8 +1960,8 @@ _PREMATURE_NARRATION_RE = re.compile(
     re.IGNORECASE,
 )
 _PROMISED_SOLVE_RE = re.compile(
-    r"\b(?:dispatch(?:ing)?\b.{0,80}\b(?:gvs5h|nano[- ]board|nano[- ]solo|swarm32k|solver|implementation|coding|code\s+change)|"
-    r"start(?:ing)?\s+the\s+solver|launch(?:ing)?\s+(?:gvs5h[_-]solve|gvs5h[- ]nano)|"
+    r"\b(?:dispatch(?:ing)?\b.{0,80}\b(?:gvs5h|nano[- ]board|nano[- ]solo|glimmer[- ]?(?:solo|board)|swarm32k|solver|implementation|coding|code\s+change)|"
+    r"start(?:ing)?\s+the\s+solver|launch(?:ing)?\s+(?:gvs5h[_-]solve|gvs5h[- ]nano|gvs5h[- ]glimmer)|"
     r"call(?:ing)?\s+gvs5h[_-]solve)\b",
     re.IGNORECASE,
 )

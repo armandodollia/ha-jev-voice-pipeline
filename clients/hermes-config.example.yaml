@@ -42,10 +42,20 @@ providers:
         context_length: 16384
       qwen4-3080-256k:
         context_length: 262144
+      mistral5-3080:
+        context_length: 262144
       mistral5-nano:
+        context_length: 1048576
+      mistral5-nano-1m:
         context_length: 1048576
       mistral5-nano-vision:
         context_length: 262144
+      muse-glimmer-1.5:
+        context_length: 1048576
+      muse-glimmer-1.5-1m:
+        context_length: 1048576
+      muse-glimmer-1.5-swarm:
+        context_length: 65536
       deepseek-v4.1-flash:
         context_length: 1048576
       qwen3.8-flash-next:

@@ -1,10 +1,10 @@
 # HomeStrata launcher for RTX 3080 (<worker-3080-ip>)
-# Serves ThinkingCap-Qwen4-35B-A3B-IQ3_XXS via alesha-pro/Strata on 0.0.0.0:8080 (model_name: qwen4-3080)
+# Serves CodeAgent-v3 Qwen4-35B-A3B and on-demand Mistral 5 Nano 95B via Niko1221/Strata v0.2.37 on 0.0.0.0:8080
 $ErrorActionPreference = 'Stop'
 
-$StrataRoot = 'C:\HomeLLM\strata\terminal'
-$PythonExe  = 'C:\HomeLLM\strata\terminal\.venv\Scripts\python.exe'
-$ConfigPath = 'C:\strata-models\thinkingcap-iq3xxs\strata-3080.json'
+$StrataRoot = 'C:\HomeLLM\strata-v0237\terminal'
+$PythonExe  = 'C:\HomeLLM\strata-v0237\terminal\.venv\Scripts\python.exe'
+$ConfigPath = 'C:\strata-models\codeagent-v3\strata-3080.json'
 $LogDir     = 'C:\HomeLLM\logs'
 $ServerLog  = Join-Path $LogDir 'strata-3080-server.log'
 

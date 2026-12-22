@@ -81,11 +81,19 @@ class Heavy4090Preservation(unittest.TestCase):
         self.assertEqual(model2, gateway.QWEN4_3080_MODEL)
         self.assertIn("preserve4090(deepseek-v4.1-flash)->3080", reason2)
 
-        # Same when 4090 holds Mistral 5 Nano and request is non-apex quick_chat
-        b_nano = dict(b4090, warm_model=gateway.MISTRAL5_NANO_MODEL)
-        model3, reason3 = asyncio.run(_run(m5, s3080, b_state=b_nano))
-        self.assertEqual(model3, gateway.QWEN4_M5_MODEL)
-        self.assertIn("preserve4090(mistral5-nano)->m5", reason3)
+        # Same when 4090 holds Mistral 5 Nano (512K or 1M) or Muse Glimmer 1.5 and request is non-apex quick_chat
+        for heavy_m in (
+            gateway.MISTRAL5_NANO_MODEL,
+            gateway.MISTRAL5_NANO_1M_MODEL,
+            gateway.MUSE_GLIMMER_MODEL,
+            gateway.MUSE_GLIMMER_1M_MODEL,
+            gateway.MUSE_GLIMMER_SWARM_MODEL,
+        ):
+            self.assertEqual(gateway._AUTO_BASALT_TO_GATEWAY.get(heavy_m), heavy_m)
+            b_heavy = dict(b4090, warm_model=heavy_m)
+            model_h, reason_h = asyncio.run(_run(m5, s3080, b_state=b_heavy))
+            self.assertEqual(model_h, gateway.QWEN4_M5_MODEL)
+            self.assertIn(f"preserve4090({heavy_m})->m5", reason_h)
 
     def test_strata_routes_home_to_m5_or_3080_when_heavy_model_loaded_on_4090(self):
         class _FakeReq(dict):
@@ -117,6 +125,72 @@ class Heavy4090Preservation(unittest.TestCase):
         self.assertEqual(res2, "3080_OK")
         self.assertEqual(tel2["target"], gateway.QWEN4_3080_MODEL)
         self.assertFalse(b2)
+
+
+@unittest.skipIf(gateway is None, SKIP)
+class Strata3080FrontierProfiles(unittest.TestCase):
+    def test_detect_3080_profiles_distinguishes_mistral5_and_qwen4_256k(self):
+        self.assertEqual(gateway._detect_strata_3080_profile(1, 262144, model_id="mistral5-3080", arch="nemochonk"), "mistral5")
+        self.assertEqual(gateway._detect_strata_3080_profile(1, 262144, model_id="qwen4-3080"), "256k")
+        self.assertEqual(gateway._detect_strata_3080_profile(2, 65536, model_id="qwen4-3080"), "64k")
+        self.assertEqual(gateway._detect_strata_3080_profile(4, 32768, model_id="qwen4-3080"), "swarm")
+        self.assertEqual(gateway._detect_strata_3080_profile(8, 16384, model_id="qwen4-3080"), "micro")
+
+    def test_auto_offloads_hard_apex_to_mistral5_3080_when_4090_offline(self):
+        b4090 = {"available": False, "reason": "tier=none"}
+        m5 = {"available": True, "model": gateway.QWEN4_M5_MODEL, "ctx": 1048576, "profile": "1m"}
+        s3080 = {"available": True, "model": gateway.QWEN4_3080_MODEL, "ctx": 65536, "profile": "64k"}
+        cls = {"work_type": "hard_reasoning", "needs_apex": True, "source": "ps5"}
+        body = {"messages": [{"role": "user", "content": "Prove this distributed consensus invariant"}]}
+
+        async def _run(allow_apex):
+            with mock.patch.object(gateway, "_ps5_classify_auto", new=mock.AsyncMock(return_value=cls)), \
+                 mock.patch.object(gateway, "_ps5_hard_coding", new=mock.AsyncMock(return_value=True)), \
+                 mock.patch.object(gateway, "_probe_basalt_live", new=mock.AsyncMock(return_value=b4090)), \
+                 mock.patch.object(gateway, "_probe_m5_live", new=mock.AsyncMock(return_value=m5)), \
+                 mock.patch.object(gateway, "_probe_3080_live", new=mock.AsyncMock(return_value=s3080)):
+                return await gateway.resolve_gvs5h_auto({}, body, allow_apex=allow_apex)
+
+        model_auto, reason_auto = asyncio.run(_run(True))
+        self.assertEqual(model_auto, gateway.MISTRAL5_3080_MODEL)
+        self.assertIn("3080(mistral5", reason_auto)
+
+        model_daily, _ = asyncio.run(_run(False))
+        self.assertEqual(model_daily, gateway.QWEN4_M5_MODEL)
+
+    def test_mistral5_3080_preserves_max_effort_and_auto_uses_max_when_hard(self):
+        m = gateway.MODELS[gateway.MISTRAL5_3080_MODEL]
+        kept = gateway.clamp_reasoning_effort({"reasoning_effort": "max"}, gateway.MISTRAL5_3080_MODEL, m)
+        self.assertEqual(kept["reasoning_effort"], "max")
+        auto_hard = gateway.apply_auto_effort({}, gateway.MISTRAL5_3080_MODEL, m, hard=True)
+        self.assertEqual(auto_hard["reasoning_effort"], "max")
+        auto_norm = gateway.apply_auto_effort({}, gateway.MISTRAL5_3080_MODEL, m, hard=False)
+        self.assertEqual(auto_norm["reasoning_effort"], "high")
+
+    def test_auto_routes_explicit_muse_glimmer_request_to_muse_glimmer_15(self):
+        b4090 = {
+            "available": True,
+            "warm_model": gateway.QWEN4_MODEL,
+            "slots_total": 22,
+            "slots_active": 0,
+            "n_ctx": 1048576,
+        }
+        m5 = {"available": True, "model": gateway.QWEN4_M5_MODEL, "ctx": 1048576, "profile": "1m"}
+        s3080 = {"available": True, "model": gateway.QWEN4_3080_MODEL, "ctx": 65536, "profile": "64k"}
+        cls = {"work_type": "single_code", "needs_apex": False, "source": "ps5"}
+        body = {"messages": [{"role": "user", "content": "Use muse-glimmer-1.5 to refactor this parser"}]}
+
+        async def _run():
+            with mock.patch.object(gateway, "_ps5_classify_auto", new=mock.AsyncMock(return_value=cls)), \
+                 mock.patch.object(gateway, "_ps5_hard_coding", new=mock.AsyncMock(return_value=False)), \
+                 mock.patch.object(gateway, "_probe_basalt_live", new=mock.AsyncMock(return_value=b4090)), \
+                 mock.patch.object(gateway, "_probe_m5_live", new=mock.AsyncMock(return_value=m5)), \
+                 mock.patch.object(gateway, "_probe_3080_live", new=mock.AsyncMock(return_value=s3080)):
+                return await gateway.resolve_gvs5h_auto({}, body, allow_apex=True)
+
+        model, reason = asyncio.run(_run())
+        self.assertEqual(model, gateway.MUSE_GLIMMER_MODEL)
+        self.assertIn("muse-glimmer", reason)
 
 
 if __name__ == "__main__":
