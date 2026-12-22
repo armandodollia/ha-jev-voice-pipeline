@@ -116,3 +116,11 @@ def scannable(all_peers: list[Peer], never: list[str]) -> list[Peer]:
     """Online computers of the same Tailscale user. Phones, servers with tags and other people's machines are out."""
     return [p for p in all_peers
             if p.online and p.same_user and not p.tagged and p.os in DESKTOP_OS and not is_blocked(p, never)]
+
+
+def foreign(nodes: dict[str, Any]) -> list[str]:
+    """Names of machines that are set up as the user's own, but that Tailscale says belong to somebody else."""
+    own = {n: e for n, e in nodes.items() if isinstance(e, dict) and e.get("owner", "own") == "own"}
+    known = peers(status()) if own else []
+    found = {n: find_peer(known, str(e.get("host") or "")) for n, e in own.items()}
+    return [n for n, p in found.items() if p and not p.same_user and not p.tagged]

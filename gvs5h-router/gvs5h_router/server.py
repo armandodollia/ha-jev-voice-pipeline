@@ -44,7 +44,8 @@ SERVICE = web.AppKey("service", str)
 SESSIONS = web.AppKey("sessions", Sessions)
 TRANSCRIPTS = web.AppKey("transcripts", Transcripts)
 FRIENDS_BUSY = web.AppKey("friends_busy", set)
-CLIENT = "client"
+CLIENT = "gvs5h_client"               # not "client": the gateway in scripts/ keeps a label under that name
+TAP = "gvs5h_tap"                     # optional callable that sees the reply as it is sent, for statistics
 PAIRING = "pairing"
 STREAMING = "streaming"
 
@@ -102,22 +103,34 @@ def _make_app(service: str, key: str, auth: Any) -> web.Application:
     return app
 
 
-def _keep_fresh(app: web.Application, cfg: dict[str, Any], interval: float) -> None:
+def keep_fresh(app: web.Application, cfg: dict[str, Any], interval: float, *,
+               load: Callable[[], dict[str, Any]] | None = None, skip: frozenset[tuple[str, int]] = frozenset()) -> None:
+    """Poll the machines while the app runs. With `load` the settings are read again before each poll, and the app
+    starts without waiting for the first one."""
     async def run(app: web.Application) -> Any:
         async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=0)) as session, friend_session() as to_friends:
-            registry = app[REGISTRY] = Registry(cfg, app[KEY], session, to_friends)
-            await registry.refresh()
-            _log_changes(set(), registry)
+            registry = app[REGISTRY] = Registry(cfg, app[KEY], session, to_friends, skip)
+            if load is None:
+                await registry.refresh()
+                _log_changes(set(), registry)
 
             async def loop() -> None:
-                while True:
+                if load is None:
                     await asyncio.sleep(interval)
+                while True:
                     before = _model_ids(registry)
+                    try:
+                        if load is not None:
+                            registry.key = config.load_key()
+                            registry.configure(await asyncio.to_thread(load))
+                    except ConfigError as e:
+                        log.error("the settings were not read again: %s", e)
                     try:
                         await registry.refresh()
                     except Exception:
                         log.exception("refresh failed")
                     _log_changes(before, registry)
+                    await asyncio.sleep(interval)
 
             task = asyncio.create_task(loop())
             yield
@@ -140,6 +153,12 @@ def _log_changes(before: set[str], registry: Registry) -> None:
         log.info("model gone: %s", ep_id)
 
 
+def _tap(request: web.Request, data: bytes) -> None:
+    tap = request.get(TAP)
+    if tap:
+        tap(data)
+
+
 async def _relay(request: web.Request, up: aiohttp.ClientResponse, headers: dict[str, str]) -> web.StreamResponse:
     """Pass a backend reply through, streaming it as it arrives."""
     kind = up.headers.get("Content-Type", "application/json")
@@ -150,6 +169,7 @@ async def _relay(request: web.Request, up: aiohttp.ClientResponse, headers: dict
     try:
         async for chunk in up.content.iter_any():
             await out.write(chunk)
+            _tap(request, chunk)
     except (aiohttp.ClientError, asyncio.TimeoutError) as e:
         # Part of the answer is already out, so another machine cannot take over.
         log.warning("backend stopped mid-reply: %r", e)
@@ -190,7 +210,9 @@ async def _relay_rebuilt(request: web.Request, up: aiohttp.ClientResponse, kind:
 
         async def send(chunk: dict[str, Any]) -> None:
             text.extend(c["delta"].get("content", "") for c in chunk["choices"])
-            await out.write(f"data: {json.dumps(chunk)}\n\n".encode())
+            event = f"data: {json.dumps(chunk)}\n\n".encode()
+            await out.write(event)
+            _tap(request, event)
 
         try:
             await send(first)
@@ -442,8 +464,8 @@ async def catalog(request: web.Request) -> web.Response:
     return web.json_response(build_catalog(request.app[REGISTRY]))
 
 
-def router_app(cfg: dict[str, Any], key: str, interval: float = REFRESH_S) -> web.Application:
-    app = _make_app(engines.ROUTER_SERVICE, key, router_auth)
+def open_memory(app: web.Application) -> None:
+    """What decides later whether a chat may go to a friend: its private turns, and what each friend already has."""
     sessions = app[SESSIONS] = Sessions(config.config_dir() / "sessions.db")
     app[TRANSCRIPTS] = Transcripts()
 
@@ -451,7 +473,12 @@ def router_app(cfg: dict[str, Any], key: str, interval: float = REFRESH_S) -> we
         sessions.close()
 
     app.on_cleanup.append(close)
-    _keep_fresh(app, cfg, interval)
+
+
+def router_app(cfg: dict[str, Any], key: str, interval: float = REFRESH_S) -> web.Application:
+    app = _make_app(engines.ROUTER_SERVICE, key, router_auth)
+    open_memory(app)
+    keep_fresh(app, cfg, interval)
     app.router.add_get("/v1/models", list_models)
     app.router.add_get("/v1/gvs5h/nodes", nodes)
     app.router.add_get("/v1/gvs5h/presets", presets)
@@ -594,7 +621,7 @@ async def _run_for_friend(request: web.Request, ep: Endpoint, path: str, name: s
 def agent_app(cfg: dict[str, Any], key: str, interval: float = REFRESH_S) -> web.Application:
     app = _make_app(engines.AGENT_SERVICE, key, agent_auth)
     app[FRIENDS_BUSY] = set()
-    _keep_fresh(app, {**cfg, "nodes": {}, "scan_local": True}, interval)
+    keep_fresh(app, {**cfg, "nodes": {}, "scan_local": True}, interval)
     app.router.add_get("/agent/v1/inventory", inventory)
     app.router.add_post("/engine/{engine}/{path:.+}", agent_infer)
     app.router.add_post("/friend/v1/pair", friend_pair)

@@ -8,6 +8,7 @@ import re
 import time
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlsplit
 
 import aiohttp
 
@@ -95,13 +96,22 @@ class Registry:
     so code that does not know about sharing never sees them."""
 
     def __init__(self, cfg: dict[str, Any], key: str, session: aiohttp.ClientSession,
-                 to_friends: aiohttp.ClientSession) -> None:
-        self.cfg, self.key, self.session, self.to_friends = cfg, key, session, to_friends
+                 to_friends: aiohttp.ClientSession, skip: frozenset[tuple[str, int]] = frozenset()) -> None:
+        self.key, self.session, self.to_friends = key, session, to_friends
+        self.skip = skip                          # (host, port) of model servers that something else takes care of
+        self.cfg: dict[str, Any] = {}
         self.nodes: dict[str, Node] = {}
         self.endpoints: dict[str, Endpoint] = {}
         self.friends: dict[str, Endpoint] = {}     # by lower-case full id
         self._names: dict[str, list[Endpoint]] = {}
         self._memory = discovery.PortMemory()
+        self.configure(cfg)
+
+    def configure(self, cfg: dict[str, Any]) -> None:
+        """Use these settings from here on. Machines that did not change keep what is known about them."""
+        if cfg == self.cfg:
+            return
+        old, self.cfg, self.nodes = self.nodes, cfg, {}
         if cfg.get("scan_local", True):
             name = slug(str(cfg.get("name") or local_node_name()))
             self.nodes[name] = Node(name, "127.0.0.1", dict(cfg.get("local") or {}), local=True)
@@ -114,6 +124,11 @@ class Registry:
                 log.warning("two machines are called %s, only the first is used", node.name)
                 continue
             self.nodes[node.name] = node
+        for name, node in self.nodes.items():
+            before = old.get(name)
+            if before and (before.host, before.config, before.local) == (node.host, node.config, node.local):
+                self.nodes[name] = before
+        self._rebuild()
 
     async def refresh(self) -> None:
         await asyncio.gather(*(self._refresh_node(n) for n in self.nodes.values()))
@@ -151,12 +166,16 @@ class Registry:
         except discovery.AgentError as e:
             node.error = str(e)
         if found or node.local or facts:
-            node.online, node.misses, node.engines = True, 0, found
+            node.online, node.misses = True, 0
+            node.engines = [e for e in found if not self._skipped(e)]
             node.facts = {**facts, **({"memory_gb": cfg["memory_gb"]} if cfg.get("memory_gb") else {})}
         else:
             node.misses += 1
             if node.misses >= MISSES_BEFORE_OFFLINE or not node.engines or node.error:
                 node.online, node.engines = False, []
+
+    def _skipped(self, eng: EngineInfo) -> bool:
+        return (urlsplit(eng.url).hostname, int(self._engine_label(eng))) in self.skip
 
     async def _refresh_friend(self, node: Node) -> None:
         """Ask a friend's agent what it shares. Nothing else on that machine is contacted, and only their own key is used."""

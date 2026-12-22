@@ -156,17 +156,11 @@ PAIR_INSTEAD = ("It was not contacted. For a friend's machine, ask them to run `
 
 def _own_only(cfg: dict[str, Any]) -> dict[str, Any]:
     """Leave out machines listed as own that Tailscale says belong to somebody else: they would get the cluster key."""
-    known = tailscale.peers(tailscale.status()) if cfg["nodes"] else []
-    kept = {}
-    for name, entry in cfg["nodes"].items():
-        own = isinstance(entry, dict) and entry.get("owner", "own") == "own"
-        peer = tailscale.find_peer(known, str(entry.get("host") or "")) if own else None
-        if peer and not peer.same_user and not peer.tagged:
-            print(f"{name} belongs to somebody else, so it is not used. Remove it and pair with it instead:\n"
-                  f"  gvs5h-router nodes remove {name}", file=sys.stderr)
-            continue
-        kept[name] = entry
-    return {**cfg, "nodes": kept}
+    foreign = tailscale.foreign(cfg["nodes"])
+    for name in foreign:
+        print(f"{name} belongs to somebody else, so it is not used. Remove it and pair with it instead:\n"
+              f"  gvs5h-router nodes remove {name}", file=sys.stderr)
+    return {**cfg, "nodes": {n: e for n, e in cfg["nodes"].items() if n not in foreign}}
 
 
 def _confirm(question: str) -> bool:
@@ -275,7 +269,7 @@ def _add_own(args: argparse.Namespace, cfg: dict[str, Any], target: str) -> int:
     cfg["nodes"][name] = entry
     config.save(cfg)
     print(f"Added {name}: {_describe(facts, found)}\nNew models on it will show up by themselves. "
-          "Restart the router if it is running.")
+          "Restart `gvs5h-router serve` if it is running.")
     return 0
 
 
@@ -359,7 +353,7 @@ def _add_friend(args: argparse.Namespace, cfg: dict[str, Any], text: str) -> int
         entry["agent_port"] = code.port
     cfg["nodes"][name] = entry
     config.save(cfg)
-    print(f"Added {name}. Restart the router if it is running.")
+    print(f"Added {name}. Restart `gvs5h-router serve` if it is running.")
     return 0
 
 

@@ -82,6 +82,15 @@ The `X-GVS5H-Served-Model` header tells you which model answered.
 
 Give an app its own key with `gvs5h-router clients add <name>`, so it doesn't need the cluster key. `clients remove <name>` stops it at once.
 
+### Inside a gateway you already have
+
+If `scripts/gateway.py` from this repo already serves your models, don't run `gvs5h-router serve` next to it. Put the `gvs5h_router` folder beside `gateway.py` and add machines there with `python -m gvs5h_router nodes add ...`. The gateway picks them up within about 30 seconds, without a restart, and its own models, keys and routing stay as they are.
+
+- Added models are listed as `model@machine`, your own and friends'. You ask for them by name. The gateway's `auto` models don't pick them.
+- A chat the gateway answered with one of its own models counts as private, so it can't move to a friend's machine later.
+- Everyone with a key to the gateway can use the added models, also the friends' ones.
+- Model servers the gateway already handles are not listed twice, as long as you add the machine under the same address.
+
 ### With the GVS5H solver
 
 [`gvs5h-local`](../gvs5h-local/README.md) works with whatever the router finds:
