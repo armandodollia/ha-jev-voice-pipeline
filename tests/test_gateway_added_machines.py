@@ -282,6 +282,7 @@ class AddedMachines(GatewayCase):
         self.save(attic={"host": "127.0.0.1", "ports": [engine.port], "agent_port": 9})
         c = await self.gateway(1)
         self.assertEqual((await c.post("/v1/embeddings", json={"model": "embed:1b@attic", "input": "x"})).status, 200)
+        self.assertNotIn("stream", engine.seen[-1])
         self.assertEqual((await c.post("/v1/embeddings", json={"model": gateway.QWEN4_MODEL, "input": "x"})).status, 404)
 
     async def test_offline_friend_is_named_in_the_error(self):

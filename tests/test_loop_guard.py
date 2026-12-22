@@ -52,7 +52,7 @@ class RepeatingTail(unittest.TestCase):
         ff = "    " + "0xFF, " * 16 + "\n"
         ones = "[" + "1, " * 27 + "1],\n"
         csv = "".join(f"{i},east,{'the upstream service returned an unexpected status code 503 here'}\n" for i in range(400))
-        for text in (ff * 64, ones * 27, "| - | - |\n" * 500, "null, " * 1000, "-" * 5000, csv):
+        for text in (ff * 64, ones * 27, "| - | - |\n" * 500, "null, " * 1000, "-" * 5000, csv, prose(3000) * 6):
             self.assertFalse(self.tripped(text, loop_guard.ANSWER))
 
     def test_rows_that_differ_are_never_a_loop(self):
@@ -169,8 +169,25 @@ class Guard(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([b.get("temperature") for b in self.engine.bodies], [None, 0.9])
             self.assertEqual(len(self.loops), 1)
 
+    async def test_an_engine_with_one_slot_is_free_again_for_the_second_try(self):
+        class OneSlot(Engine):
+            slot = asyncio.Lock()
+
+            async def chat(self, request):
+                await asyncio.wait_for(self.slot.acquire(), 1)
+                try:
+                    return await super().chat(request)
+                finally:
+                    self.slot.release()
+        with mock.patch(f"{__name__}.Engine", OneSlot):
+            forever = think(PARAGRAPH * 40000)
+            _, _, data = await self.ask(forever, GOOD)
+            self.assertEqual(json.loads(data)["choices"][0]["message"]["content"], "the answer")
+            text = await self.ask(forever, GOOD, stream=True)
+            self.assertEqual(self.joined(text, "content"), "the answer")
+
     async def test_plain_loop_twice_is_reported_as_cut_off(self):
-        for second in (think(LOOP), web.json_response({"error": "busy"}, status=503)):
+        for second in (think(LOOP), web.json_response({"error": "busy"}, status=503), [b'data: {"error": {"message": "out of memory"}}\n\n']):
             status, _, data = await self.ask(think(LOOP), second)
             choice = json.loads(data)["choices"][0]
             self.assertEqual((status, choice["finish_reason"], choice["message"]["content"]), (200, "length", ""))

@@ -29,7 +29,7 @@ async def _idle(_app):
 class LoopGuardInGateway(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.seen, self.loops, self.left, self.reply = [], 0, 0, {"content": "fine", "reasoning_content": "hm"}
-        self.hang = False
+        self.hang = self.fails = False
         engine = web.Application()
         engine.router.add_get("/v1/models", lambda _: web.json_response({"data": []}))
         engine.router.add_post("/{path:.*}", self.engine)
@@ -62,6 +62,8 @@ class LoopGuardInGateway(unittest.IsolatedAsyncioTestCase):
         body = await request.json()
         self.seen.append(body)
         looping = len(self.seen) <= self.loops
+        if self.fails and body.get("stream"):
+            return web.Response(body=b'data: {"error": {"message": "out of memory", "code": 500}}\n\n', content_type="text/event-stream")
         head = {"id": "x", "created": 5, "model": body["model"]}
         tail = {"usage": {"prompt_tokens": 3, "completion_tokens": 7, "total_tokens": 10}, "timings": {"predicted_per_second": 50.0}}
         finish = "tool_calls" if self.reply.get("tool_calls") else "stop"
@@ -152,6 +154,12 @@ class LoopGuardInGateway(unittest.IsolatedAsyncioTestCase):
                 self.seen.clear()
                 text = await (await self.ask(gateway.QWEN4_MODEL, headers, stream=stream, **body)).text()
                 self.assertEqual((len(self.seen), bool(self.seen[0].get("stream")), text.count(THOUGHT)), (1, stream, 90))
+
+    async def test_an_engine_that_fails_after_its_reply_started_counts_as_failed(self):
+        self.fails = True
+        r = await self.ask(gateway.QWEN4_3080_MODEL)
+        self.assertEqual((r.status, (await r.json())["error"]["message"]), (500, "out of memory"))
+        self.assertEqual(len(self.app["gw_breaker"][gateway.QWEN4_3080_MODEL]), 1)
 
     async def test_a_request_that_waited_for_the_4090_is_guarded_too(self):
         for stream in (False, True):
