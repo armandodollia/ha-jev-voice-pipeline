@@ -17,6 +17,7 @@ import aiohttp
 AGENT_SERVICE = "gvs5h-agent"
 ROUTER_SERVICE = "gvs5h-router"
 PROTOCOL = 1
+MAX_METADATA = 8 * 1024 * 1024
 
 _PARAMS_RE = re.compile(r"(?<![a-z0-9.])(\d+(?:\.\d+)?)\s?([bm])(?![a-z0-9])", re.I)
 _EMBED_RE = re.compile(r"embed|(?:^|[/_-])(?:bge|e5|gte)-|rerank", re.I)
@@ -94,7 +95,11 @@ class Probe:
         try:
             async with self.session.request(method, self.url + path, json=body, headers=headers,
                                             timeout=self.timeout, allow_redirects=False) as r:
-                raw = await r.content.read(8 * 1024 * 1024)
+                raw = b""
+                async for chunk in r.content.iter_chunked(65536):     # read() returns after the first piece
+                    raw += chunk
+                    if len(raw) > MAX_METADATA:
+                        break
                 try:
                     data = json.loads(raw)
                 except ValueError:

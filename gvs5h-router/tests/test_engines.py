@@ -95,6 +95,11 @@ class EngineTest(unittest.IsolatedAsyncioTestCase):
                         {"/v1/models": {"data": "nope"}}):
             await self.identify(fakes.Fake(replies))
 
+    async def test_long_lists_are_read_to_the_end(self):
+        rows = [{"id": f"m{i}", "object": "model", "note": "x" * 1000} for i in range(1000)]
+        found = await self.identify(fakes.Fake({"/v1/models": {"object": "list", "data": rows}}))
+        self.assertEqual(len(found.models), 1000)
+
     async def test_nothing_listening(self):
         self.assertIsNone(await engines.identify(self.session, "http://127.0.0.1:9", timeout=1))
 
