@@ -28,6 +28,17 @@ jobs:
       - run: python -m unittest discover -s tests -t . -b
       - run: gvs5h-router service agent
 
+  gateway:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install aiohttp==3.14.5
+      # One process per file, because each test file changes the settings of the gateway module.
+      - run: for t in tests/test_*.py; do echo "$t"; python -m unittest -b "$t" || failed=1; done; exit ${failed:-0}
+
   private-data:
     runs-on: ubuntu-latest
     steps:

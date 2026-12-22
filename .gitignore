@@ -17,6 +17,11 @@ eval/results_*.json
 gateway-key.txt
 gateway-keys/
 *.key
+secrets/
+
+# Written by the gateway next to gateway.py
+gateway.log
+friend-loaded.json
 
 # Keys of remote backends (gateway backendKeyFile)
 backend-keys/
