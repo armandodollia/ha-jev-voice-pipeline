@@ -3,7 +3,7 @@ name: gvs5h-swarm
 description: Use the local gvs5h_local MCP server for verified multi-GPU coding solves and parallel batches while keeping routine chat single-agent on gvs5h-auto.
 version: 1
 author: hermes
-license: MIT
+license: Apache-2.0
 metadata:
   hermes:
     tags: [local-llm, swarm, mcp, parallel, coding]

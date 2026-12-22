@@ -740,3 +740,7 @@ homeassistant/                    custom_components/homellm_assist/ and homellm.
 - Inspired by Codacus' video [*Can You Run Any LLM in Jev Mode Using llama.cpp?*](https://www.youtube.com/watch?v=bcGO7xre46o) and [thecodacus/llama.cpp `parallel-decision`](https://github.com/thecodacus/llama.cpp/tree/parallel-decision).
 - Big-model engines: [armandodollia/basalt_ada](https://github.com/armandodollia/basalt_ada), [Ex3c4Def/basalt_ada](https://github.com/Ex3c4Def/basalt_ada), [jesdga95/basalt](https://github.com/jesdga95/basalt), [incoai/splash](https://github.com/incoai/splash), [Niko1221/Strata](https://github.com/Niko1221/Strata), and [sangharshadhyeta/Strata-HotRod](https://github.com/sangharshadhyeta/Strata-HotRod).
 - Model license note: Swift 1.5 models use the Swift Open License v1.0 (free for personal use and organizations under US$1M revenue). Check each model card before commercial use.
+
+### License
+
+[Apache License 2.0](LICENSE). The engines and models it works with have their own licenses, and `basalt/patches/` contains a few lines of Basalt (MIT).
