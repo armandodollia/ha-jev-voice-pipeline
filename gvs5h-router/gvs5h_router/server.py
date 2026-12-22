@@ -45,7 +45,7 @@ FRIENDS_BUSY = web.AppKey("friends_busy", set)
 # What the gateway can set on a request before it calls `infer`:
 TAP = "gvs5h_tap"                     # callable that sees the reply as it is sent, for statistics
 ENTER = "gvs5h_enter"                 # async callable(endpoint): None, or the reply when its machine cannot be used now
-GUARD = "gvs5h_guard"                 # callable(body, send): reads a streamed reply in place of `up.content.iter_any()`
+GUARD = "gvs5h_guard"                 # callable(body, send): reads the replies to chat requests, see scripts/loop_guard.py
 PAIRING = "pairing"
 STREAMING = "streaming"
 
@@ -141,6 +141,9 @@ def _tap(request: web.Request, data: bytes) -> None:
 
 async def _relay(request: web.Request, up: aiohttp.ClientResponse, headers: dict[str, str], guard: Any = None) -> web.StreamResponse:
     """Pass a backend reply through, streaming it as it arrives."""
+    if guard and not guard.streams:
+        status, kind, data = await guard.read(up)
+        return web.Response(body=data, status=status, headers={**headers, "Content-Type": kind})
     kind = up.headers.get("Content-Type", "application/json")
     if "text/event-stream" not in kind:
         return web.Response(body=await up.read(), status=up.status, headers={**headers, "Content-Type": kind})
@@ -360,8 +363,10 @@ async def infer(request: web.Request) -> web.StreamResponse:
                 log.info("%s -> %s %.1fs", request.method, ep.id, time.monotonic() - started)
                 return result
             send, outgoing_body = _sender(registry, ep, request.path), _backend_body(body, ep, prompt_tokens)
-            guard = request[GUARD](outgoing_body, send) if GUARD in request and body.get("stream") else None
-            async with send(outgoing_body) as up:
+            # Engines differ in how they stream tool calls, so a plain request with tools is sent as it came.
+            watched = GUARD in request and friend_kind == "chat" and (body.get("stream") or not body.get("tools"))
+            guard = request[GUARD](outgoing_body, send) if watched else None
+            async with send(guard.body if guard else outgoing_body) as up:
                 last = i == len(choices) - 1
                 if up.status in RETRY_STATUS and (not last or up.status in (401, 403)):
                     problem = f"{ep.id} answered {up.status}"
@@ -380,7 +385,7 @@ async def infer(request: web.Request) -> web.StreamResponse:
             problem = f"{ep.id} {e}"
             ep.cool_until = time.monotonic() + COOL_DOWN_S
             log.warning("%s", problem)
-        except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+        except (aiohttp.ClientError, ConnectionResetError, asyncio.TimeoutError) as e:
             if request.transport is None or request.transport.is_closing():
                 raise                     # our client left, the backend is fine
             problem = f"{ep.id} is not reachable ({type(e).__name__})"

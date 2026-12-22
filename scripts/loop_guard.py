@@ -156,7 +156,8 @@ class LoopGuard:
     def __init__(self, body, send, retry, on_loop):
         self.send, self.retry, self.on_loop = send, retry, on_loop
         self.body = body
-        if retry and not body.get("stream"):
+        self.streams = bool(body.get("stream"))       # whether the client wants a stream
+        if retry and not self.streams:
             self.body = {**body, "stream": True, "stream_options": {"include_usage": True}}
 
     def _readable(self, up):

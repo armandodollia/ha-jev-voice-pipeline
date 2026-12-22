@@ -40,6 +40,7 @@ class GatewayCase(unittest.IsolatedAsyncioTestCase):
                   mock.patch.object(gateway, "desktop_status_loop", _idle),
                   mock.patch.object(gateway, "ha_payload_loop", _idle),
                   mock.patch.object(gateway, "log"),
+                  mock.patch.object(gateway.FRIENDS, "last_used", {}),
                   mock.patch.object(gateway, "strata", self.own_model)):
             p.start()
             self.addCleanup(p.stop)
@@ -223,6 +224,44 @@ class AddedMachines(GatewayCase):
         seen.clear()
         await (await self.ask(c, "gemma:27b@attic", {"X-GVS5H-Run-Id": "r"}, stream=True)).text()
         self.assertEqual(len(seen), 1)
+
+    async def test_a_looping_plain_reply_is_asked_again(self):
+        engine = await self.start(fakes.ollama({"gemma:27b": {}}))
+        self.save(attic={"host": "127.0.0.1", "ports": [engine.port], "agent_port": 9})
+        c = await self.gateway(1)
+        seen = []
+
+        async def loops_once(request):
+            seen.append(body := await request.json())
+            if not body.get("stream"):
+                return web.json_response({"choices": [{"message": {"content": "plain"}, "finish_reason": "stop"}]})
+            if len(seen) > 1:
+                return await fakes.stream(request, {"choices": [{"delta": {"content": "fine"}, "finish_reason": "stop"}]}, "[DONE]")
+            return await fakes.stream(request, *({"choices": [{"delta": {"reasoning_content": "over and over again " * 5}}]} for _ in range(60)))
+        engine.infer = loops_once
+        r = await self.ask(c, "gemma:27b@attic")
+        choice = (await r.json())["choices"][0]
+        self.assertEqual((r.status, r.content_type, choice["message"]["content"], choice["finish_reason"], len(seen)),
+                         (200, "application/json", "fine", "stop", 2))
+        for extra in ({"tools": [{"type": "function", "function": {"name": "f"}}]}, {"n": 2}):
+            with self.subTest("left alone", **extra):
+                r = await self.ask(c, "gemma:27b@attic", **extra)
+                self.assertEqual((await r.json())["choices"][0]["message"]["content"], "plain")
+
+    async def test_a_plain_reply_that_breaks_off_is_taken_over_by_another_machine(self):
+        a, b = [await self.start(fakes.ollama({"gemma:27b": {}})) for _ in range(2)]
+        self.save(attic={"host": "127.0.0.1", "ports": [a.port], "agent_port": 9}, barn={"host": "127.0.0.1", "ports": [b.port], "agent_port": 9})
+        c = await self.gateway(2)
+        broken = []
+
+        async def breaks_off(request):
+            broken.append(1)
+            return await fakes.stream(request, {"choices": [{"delta": {"content": "half an ans"}}]})
+        a.infer = breaks_off
+        for _ in range(2):
+            r = await self.ask(c, "gemma:27b")
+            self.assertEqual((r.status, (await r.json())["choices"][0]["message"]["content"]), (200, f"hello from {b.port}"))
+        self.assertTrue(broken, "the first machine was never asked")
 
     async def test_every_copy_of_a_model_is_checked_before_it_is_used(self):
         a, b = [await self.start(fakes.ollama({"gemma:27b": {}})) for _ in range(2)]
