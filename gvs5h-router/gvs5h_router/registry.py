@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 import aiohttp
 
 from . import discovery, engines, pairing, untrusted
-from .config import AGENT_PORT, DEFAULT_PORTS, GATEWAY_PORT, engine_key, local_node_name, slug
+from .config import AGENT_PORT, DEFAULT_PORTS, engine_key, local_node_name, slug
 from .engines import EngineInfo, ModelInfo
 
 log = logging.getLogger("gvs5h_router")
@@ -141,7 +141,7 @@ class Registry:
         cfg = node.config
         ports = [int(p) for p in cfg.get("ports") or [*DEFAULT_PORTS, *(self.cfg.get("ports") or [])]]
         if node.local:
-            ports = [p for p in ports if p not in (GATEWAY_PORT, AGENT_PORT)]
+            ports = [p for p in ports if p != AGENT_PORT]
         found: list[EngineInfo] = []
         facts: dict[str, Any] = {}
         node.error = ""

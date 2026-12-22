@@ -8,6 +8,33 @@ from typing import Any
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
+from gvs5h_router import in_gateway
+from gvs5h_router.server import KEY, KINDS, REFRESH_S, keep_fresh, open_memory
+
+
+def router_app(cfg: dict[str, Any], key: str, interval: float = REFRESH_S) -> web.Application:
+    """The smallest gateway that uses the package, with settings from the test and no models of its own."""
+    app = web.Application(client_max_size=128 * 1024 * 1024)
+    app[KEY] = key
+    open_memory(app)
+    keep_fresh(app, cfg, interval)
+
+    async def models(request: web.Request) -> web.Response:
+        return web.json_response({"object": "list", "data": in_gateway.rows(request.app)})
+
+    async def presets(request: web.Request) -> web.Response:
+        return web.json_response(in_gateway.presets(request.app))
+
+    async def catalog(request: web.Request) -> web.Response:
+        return web.json_response(in_gateway.catalog(request.app))
+
+    app.router.add_get("/v1/models", models)
+    app.router.add_get("/v1/gvs5h/presets", presets)
+    app.router.add_get("/v1/gvs5h/catalog", catalog)
+    for path in KINDS:
+        app.router.add_post(path, in_gateway.serve)
+    return app
+
 
 class Fake:
     """`replies` maps a path to a JSON value, or to (status, value)."""

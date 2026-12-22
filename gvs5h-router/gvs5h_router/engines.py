@@ -15,7 +15,6 @@ from typing import Any
 import aiohttp
 
 AGENT_SERVICE = "gvs5h-agent"
-ROUTER_SERVICE = "gvs5h-router"
 PROTOCOL = 1
 MAX_METADATA = 8 * 1024 * 1024
 
@@ -362,7 +361,7 @@ async def identify(session: aiohttp.ClientSession, url: str, api_key: str = "", 
     """What is running at `url`? None when it is not a model server (or is one of our own services)."""
     p = Probe(session, url, api_key, timeout)
     health = await p.get("/health")
-    if health.obj().get("service") in (AGENT_SERVICE, ROUTER_SERVICE):
+    if health.obj().get("service") == AGENT_SERVICE:
         return None
     for detect in DETECTORS:
         found = await detect(p)

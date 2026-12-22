@@ -7,10 +7,11 @@ from unittest import mock
 
 from aiohttp import web
 
-from gvs5h_router import config, pairing, server, trust
-from gvs5h_router.server import REGISTRY, SESSIONS, router_app
+from gvs5h_router import pairing, server, trust
+from gvs5h_router.server import REGISTRY, SESSIONS
 
 from . import fakes
+from .fakes import router_app
 from .test_server import KEY, Base
 
 SECRET = "PRIVATE-TEXT"
@@ -171,28 +172,21 @@ class PrivateStaysHomeTest(TrustBase):
 
 
 class SharingTest(TrustBase):
-    async def test_three_ways_to_share(self):
+    async def test_two_ways_to_share(self):
         f = await self.friend()
         c = await self.setup_router(f)
-        config.save_clients({"app": {"key_sha256": config.digest("app-key"), "share_with_friends": True},
-                             "odd": {"key_sha256": config.digest("odd-key"), "share_with_friends": "yes"}})
         self.assertEqual((await self.say(c, "one", model=FULL)).status, 200)
         self.assertEqual((await self.say(c, "two", headers=SHARE)).status, 200)
-        self.assertEqual((await self.say(c, "three", headers={"Authorization": "Bearer app-key"})).status, 200)
-        self.assertEqual((await self.say(c, headers={"Authorization": "Bearer odd-key"})).status, 403)
-        self.assertEqual([b["messages"][0]["content"] for b in f.bodies], ["one", "two", "three"])
-        config.save_clients({})
-        self.assertEqual((await self.say(c, headers={"Authorization": "Bearer app-key"})).status, 401)
+        self.assertEqual((await self.say(c)).status, 403)
+        self.assertEqual([b["messages"][0]["content"] for b in f.bodies], ["one", "two"])
 
     async def test_unreadable_label_is_private(self):
         f = await self.friend()
         c = await self.setup_router(f)
-        config.save_clients({"app": {"key_sha256": config.digest("app-key"), "share_with_friends": True}})
         for value in ("", "no", "friend", "true", "friends;", "é"):
-            for extra in ({}, {"Authorization": "Bearer app-key"}):
-                for model in ("auto", FULL):
-                    r = await self.say(c, model=model, headers={"X-GVS5H-Share": value, **extra})
-                    self.assertEqual(r.status, 403, (value, model))
+            for model in ("auto", FULL):
+                r = await self.say(c, model=model, headers={"X-GVS5H-Share": value})
+                self.assertEqual(r.status, 403, (value, model))
         r = await c.post("/v1/chat/completions", json={"messages": [user(SECRET)]},
                          headers=[("X-GVS5H-Share", "friends"), ("X-GVS5H-Share", "no")])
         self.assertEqual(r.status, 403)
@@ -315,14 +309,6 @@ class SessionTest(TrustBase):
         self.assertEqual((await self.say(self.c, headers={"X-Session-Id": "a"})).headers["X-GVS5H-Served-Node"], "me")
         for headers in ({"X-Session-Id": "a"}, {}):
             self.assertEqual((await self.say(self.c, model=FULL, headers=headers)).status, 403)
-        self.assertEqual(self.f.bodies, [])
-
-    async def test_dry_run_does_not_mark_the_session(self):
-        s = {"X-Session-Id": "a"}
-        body = {"model": "auto", "messages": [user("x")]}
-        self.assertEqual((await (await self.c.post("/v1/gvs5h/route", json=body, headers=s)).json())["node"], "me")
-        body["model"] = FULL
-        self.assertEqual((await (await self.c.post("/v1/gvs5h/route", json=body, headers=s)).json())["node"], "dave")
         self.assertEqual(self.f.bodies, [])
 
 

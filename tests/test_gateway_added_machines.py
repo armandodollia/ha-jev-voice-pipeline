@@ -31,8 +31,7 @@ async def _idle(_app):
     await asyncio.Event().wait()
 
 
-@unittest.skipIf(gateway is None, SKIP)
-class AddedMachines(unittest.IsolatedAsyncioTestCase):
+class GatewayCase(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         home = tempfile.TemporaryDirectory()
         self.addCleanup(home.cleanup)
@@ -85,6 +84,9 @@ class AddedMachines(unittest.IsolatedAsyncioTestCase):
     async def ids(c):
         return [m["id"] for m in (await (await c.get("/v1/models")).json())["data"]]
 
+
+@unittest.skipIf(gateway is None, SKIP)
+class AddedMachines(GatewayCase):
     async def test_nothing_changes_without_added_machines(self):
         c = await self.gateway()
         with_package = await self.ids(c)
@@ -169,7 +171,7 @@ class AddedMachines(unittest.IsolatedAsyncioTestCase):
 
     async def test_machines_are_added_and_removed_while_running(self):
         f = await self.start(fakes.FriendAgent())
-        with mock.patch.object(gateway.added_machines.attach, "__defaults__", ((), 0.05)):
+        with mock.patch.object(gateway.added_machines.attach, "__defaults__", ((), 0.05, False)):
             c = await self.gateway()
         self.assertNotIn("big-70b@dave", await self.ids(c))
 
@@ -203,6 +205,46 @@ class AddedMachines(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await self.ask(c, "big-70b@dave", erin)).status, 403)
         self.assertEqual(f.bodies, [])
 
+    async def test_a_looping_stream_is_asked_again(self):
+        engine = await self.start(fakes.ollama({"gemma:27b": {}}))
+        self.save(attic={"host": "127.0.0.1", "ports": [engine.port], "agent_port": 9})
+        c = await self.gateway(1)
+        seen = []
+
+        async def loops_once(request):
+            body = await request.json()
+            seen.append(body)
+            if len(seen) > 1:
+                return await fakes.stream(request, {"choices": [{"delta": {"content": "fine"}, "finish_reason": "stop"}]}, "[DONE]")
+            return await fakes.stream(request, *({"choices": [{"delta": {"reasoning_content": "over and over again " * 5}}]} for _ in range(60)))
+        engine.infer = loops_once
+        text = await (await self.ask(c, "gemma:27b@attic", stream=True)).text()
+        self.assertEqual((len(seen), text.count('"fine"'), text.count("[DONE]"), seen[1]["temperature"]), (2, 1, 1, 0.9))
+        seen.clear()
+        await (await self.ask(c, "gemma:27b@attic", {"X-GVS5H-Run-Id": "r"}, stream=True)).text()
+        self.assertEqual(len(seen), 1)
+
+    async def test_every_copy_of_a_model_is_checked_before_it_is_used(self):
+        a, b = [await self.start(fakes.ollama({"gemma:27b": {}})) for _ in range(2)]
+        self.save(attic={"host": "127.0.0.1", "ports": [a.port], "agent_port": 9}, barn={"host": "127.0.0.1", "ports": [b.port], "agent_port": 9})
+        with mock.patch.object(gateway.FRIENDS, "label", return_value="friend-erin"), \
+             mock.patch.object(gateway.FRIENDS, "started", -9999.0):
+            c = await self.gateway(2)
+            erin = {"Authorization": "Bearer erins"}
+            self.assertEqual((await self.ask(c, "gemma:27b@attic")).status, 200)
+            r = await self.ask(c, "gemma:27b", erin)
+            self.assertEqual((r.status, r.headers.get("X-GVS5H-Served-Node")), (200, "barn"), "the owner just used the attic")
+            self.assertEqual((await self.ask(c, "gemma:27b@barn")).status, 200)
+            self.assertEqual((await self.ask(c, "gemma:27b", erin)).status, 503)
+            self.assertEqual({m: n for m, n in gateway.FRIENDS.owner.items() if n}, {})
+
+    async def test_embeddings_go_to_added_machines_only(self):
+        engine = await self.start(fakes.ollama({"embed:1b": {"caps": ["embedding"]}}))
+        self.save(attic={"host": "127.0.0.1", "ports": [engine.port], "agent_port": 9})
+        c = await self.gateway(1)
+        self.assertEqual((await c.post("/v1/embeddings", json={"model": "embed:1b@attic", "input": "x"})).status, 200)
+        self.assertEqual((await c.post("/v1/embeddings", json={"model": gateway.QWEN4_MODEL, "input": "x"})).status, 404)
+
     async def test_offline_friend_is_named_in_the_error(self):
         f = await self.start(fakes.FriendAgent())
         self.save(dave=self.friend_node(f))
@@ -212,6 +254,58 @@ class AddedMachines(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r.status, 503)
         self.assertIn("dave", (await r.json())["error"]["message"])
         self.assertFalse(self.app["recent"][0]["ok"])
+
+
+@unittest.skipIf(gateway is None, SKIP)
+class OnlyAddedMachines(GatewayCase):
+    """`only_added_machines`: the gateway on somebody else's hardware, with no models of its own."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        empty = gateway.ModelCatalog({"models": {}})
+        for name, value in {"ONLY_ADDED": True, "_BASE_CATALOG": empty, "MODELS": {}}.items():
+            p = mock.patch.object(gateway, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def save(self, **nodes):
+        config.save({**config.load(), "name": "me", "local": {"ports": self.local or [9]}, "nodes": nodes})
+
+    local = ()
+
+    async def test_auto_and_presets_use_the_machines_found(self):
+        small = await self.start(fakes.ollama({"small:4b": {"params": "4B"}}, {"small:4b": 8192}))
+        big = await self.start(fakes.ollama({"big:27b": {"params": "27B", "caps": ["completion", "tools"]}}, {"big:27b": 8192}))
+        self.local = [small.port]
+        self.save(attic={"host": "127.0.0.1", "ports": [big.port], "agent_port": 9})
+        c = await self.gateway(2)
+        self.assertEqual(sorted(await self.ids(c)), ["auto", "auto-fast", "big:27b@attic", "small:4b@me"])
+        for model, node in (("auto", "attic"), ("auto-fast", "me"), ("", "attic"), ("small:4b", "me")):
+            r = await self.ask(c, model)
+            self.assertEqual((r.status, r.headers.get("X-GVS5H-Served-Node")), (200, node), model)
+            self.assertEqual(self.app["recent"][0]["machine"], node)
+        presets = await (await c.get("/v1/gvs5h/presets")).json()
+        self.assertEqual((presets["auto_presets"]["task"], presets["presets"]["solo"]["model"]), ("solo", "big:27b@attic"))
+        self.assertEqual(sorted((await (await c.get("/v1/gvs5h/catalog")).json())["models"]), ["big:27b@attic", "small:4b@me"])
+        self.assertEqual(presets["catalog"]["models"].keys(), {"big:27b@attic", "small:4b@me"})
+
+    async def test_nothing_else_is_contacted(self):
+        c = await self.gateway()
+        with mock.patch.object(self.app["session"], "get", side_effect=AssertionError("contacted a default address")):
+            state = await (await c.get("/monitor/state")).json()
+        self.assertEqual(state["nodes"], {})
+        self.assertFalse([k for k in ("desktop_status_task", "payload_task", "friends_task") if k in self.app])
+        self.assertEqual(await self.ids(c), ["auto", "auto-fast"])
+        self.assertEqual((await self.ask(c, "auto")).status, 404)
+
+    async def test_a_friends_key_with_auto_stays_off_other_friends_machines(self):
+        f = await self.start(fakes.FriendAgent())
+        self.save(dave=self.friend_node(f))
+        with mock.patch.object(gateway.FRIENDS, "label", return_value="friend-erin"), \
+             mock.patch.object(gateway.FRIENDS, "started", -9999.0):
+            c = await self.gateway(1)
+            r = await self.ask(c, "auto", {"Authorization": "Bearer erins", **SHARE})
+        self.assertEqual((r.status, f.bodies), (403, []))
 
 
 if __name__ == "__main__":

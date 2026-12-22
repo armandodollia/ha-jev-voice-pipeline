@@ -6,7 +6,6 @@ Everything here lives in the user's config directory, never in the repo.
 from __future__ import annotations
 
 import hashlib
-import hmac
 import json
 import os
 import re
@@ -16,7 +15,6 @@ import sys
 from pathlib import Path
 from typing import Any
 
-GATEWAY_PORT = 8790
 AGENT_PORT = 8791
 
 # Default ports of the engines we know. The port only says where to look: engines are recognised by
@@ -125,24 +123,3 @@ def read_object(path: Path) -> dict[str, Any] | None:
     except (OSError, ValueError):
         return None
     return data if isinstance(data, dict) else None
-
-
-# --- client keys: let an app use the router without holding the cluster key -----------------------
-
-
-def clients_path() -> Path:
-    return config_dir() / "clients.json"
-
-
-def load_clients() -> dict[str, dict[str, Any]]:
-    return {n: c for n, c in (read_object(clients_path()) or {}).items() if isinstance(c, dict) and c.get("key_sha256")}
-
-
-def save_clients(clients: dict[str, dict[str, Any]]) -> None:
-    write_private(clients_path(), json.dumps(clients, indent=2) + "\n")
-
-
-def find_client(key: str) -> dict[str, Any] | None:
-    """The client this key belongs to. Read from disk each time, so a removed key stops working at once."""
-    given = digest(key)
-    return next((c for c in load_clients().values() if hmac.compare_digest(given, str(c["key_sha256"]))), None)

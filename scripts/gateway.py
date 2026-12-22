@@ -108,6 +108,8 @@ try:
     _CONF = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
 except Exception:
     _CONF = {}
+# For other people's hardware: no models of its own, only the machines added with `gvs5h-router nodes add` and this one.
+ONLY_ADDED = bool(_CONF.get("only_added_machines", False))
 HOLD_MAX_HOURS = float(_CONF.get("hold_max_hours", 4))        # a held request gives up after this long
 HOLD_KEEPALIVE_SEC = float(_CONF.get("hold_keepalive_sec", 15))
 HOLD_POLL_SEC = 5
@@ -148,7 +150,7 @@ def _find_catalog_path() -> Path:
 
 
 _CATALOG_PATH = _find_catalog_path()
-_BASE_CATALOG: ModelCatalog = ModelCatalog.from_file(_CATALOG_PATH)
+_BASE_CATALOG: ModelCatalog = ModelCatalog({"models": {}}) if ONLY_ADDED else ModelCatalog.from_file(_CATALOG_PATH)
 
 
 def _get_live_catalog(app=None) -> ModelCatalog:
@@ -671,6 +673,8 @@ GVS5H_PRESETS_SERVE = os.path.expanduser(
 
 async def gvs5h_presets(request):
     """Shared gvs5h-local presets + live merged catalog in one RTT for every client machine."""
+    if ONLY_ADDED:
+        return web.json_response(added_machines.presets(request.app), headers={"Cache-Control": "no-store"})
     try:
         with open(GVS5H_PRESETS_SERVE, encoding="utf-8") as f:
             cfg = json.load(f)
@@ -687,6 +691,8 @@ async def gvs5h_presets(request):
 
 async def gvs5h_catalog(request):
     """Live merged cluster capability catalog (base catalog + live Basalt/Strata/Splash overlays)."""
+    if ONLY_ADDED:
+        return web.json_response(added_machines.catalog(request.app), headers={"Cache-Control": "no-store"})
     cat = _get_live_catalog(request.app)
     return web.json_response(cat.to_dict(), headers={"Cache-Control": "no-store"})
 
@@ -906,6 +912,9 @@ async def list_models(request):
     added = added_machines.rows(request.app) if added_machines and request is not None else []
     if is_friend(request):                # what other friends share with the owner is not theirs to use
         added = [row for row in added if row["owned_by"] != "friend"]
+    if ONLY_ADDED:
+        added = [{"id": mid, "object": "model", "created": now, "owned_by": "home", "name": name} for mid, name in (
+            ("auto", "The strongest model that fits"), ("auto-fast", "The smallest model that fits"))] + added
     return web.json_response({"object": "list", "data": [
         {"id": mid, "object": "model", "created": now, "owned_by": "home", "name": m["name"],
          "context_length": m["ctx"]} for mid, m in models_map.items()]
@@ -3049,16 +3058,41 @@ def apply_catalog_sampling_defaults(body, mid, cat):
     return out
 
 
+def added_model(request, model):
+    """What a name means on the added machines: a model there, a friend's machine, or "auto" when we may pick. Or None."""
+    if not added_machines:
+        return None
+    return added_machines.find(request.app, model) or ("auto" if added_machines.picks(request.app, model) else None)
+
+
+async def added_only(request):
+    """Kinds of requests that the gateway's own models do not take."""
+    try:
+        body = await request.json()
+        found = added_model(request, body.get("model"))
+    except Exception:
+        return err(400, "body must be a JSON object", "invalid_request_error")
+    return await added_machine_chat(request, body, found) if found else err(404, "unknown model", "invalid_request_error")
+
+
 async def added_machine_chat(request, body, found):
     """A model on an added machine. The package picks the engine, keeps private chats away from friends and relays."""
-    model, machine = str(body.get("model")), added_machines.machine(found)
-    if is_friend(request) and found.friend:
-        return err(403, "that machine belongs to somebody else, so it is not shared", "owner_first")
-    if busy := await FRIENDS.enter(request, machine):
-        return busy
+    model, machine = str(body.get("model") or "auto"), found if found == "auto" else added_machines.machine(found)
+    not_theirs = "that machine belongs to somebody else, so it is not shared"
+    if is_friend(request) and found != "auto" and found.friend:
+        return err(403, not_theirs, "owner_first")
     tel = start_telemetry(request, model, model, machine, bool(body.get("stream")), prompt_preview_chat(body))
     tap = StreamTelemetry()
+
+    async def enter(endpoint):
+        if is_friend(request) and endpoint.friend:
+            return err(403, not_theirs, "owner_first")
+        tel["machine"] = endpoint.node
+        return await FRIENDS.enter(request, endpoint.node)
+
+    request[added_machines.ENTER] = enter
     request[added_machines.TAP] = lambda chunk: tap.feed(chunk, tel)
+    request[added_machines.GUARD] = lambda sent, send: loop_guard_for(request, sent, send, model)
     log(f"[{request.get('client')}] {model} on {machine} stream={bool(body.get('stream'))}")
     try:
         resp = await added_machines.serve(request)
@@ -3102,8 +3136,7 @@ async def chat(request):
         mid = "gemma-3080"
     m = models_map.get(mid)
     if not m:
-        found = added_machines.find(request.app, body.get("model")) if added_machines else None
-        if found:
+        if found := added_model(request, body.get("model")):
             return await added_machine_chat(request, body, found)
         return err(404, f"unknown model {mid!r}; choose one of: {', '.join(models_map)}", "invalid_request_error")
     if added_machines:
@@ -3908,8 +3941,8 @@ async def build_monitor_state(app, session=None):
     router_data = _read_json_file(ROUTER_FILE)
 
     cache = app.setdefault("monitor_cache", {"ts": 0.0, "nodes": None, "ha_recent": []})
-    nodes = cache.get("nodes")
-    if nodes is None or (mono - float(cache.get("ts") or 0.0)) >= MONITOR_CACHE_TTL_SEC:
+    nodes = {} if ONLY_ADDED else cache.get("nodes")
+    if not ONLY_ADDED and (nodes is None or (mono - float(cache.get("ts") or 0.0)) >= MONITOR_CACHE_TTL_SEC):
         # Gemini A5: Coalesce concurrent refreshes behind one in-flight task (14 probes, never 42!)
         inflight_task = app.get("_monitor_refresh_task") if hasattr(app, "get") else None
         if inflight_task is None or inflight_task.done():
@@ -4088,19 +4121,23 @@ async def on_startup(app):
     app["live_catalog"] = _BASE_CATALOG
     app["strata3080_coord"] = Strata3080Coordinator()
     app["splash_m5_coord"] = SplashM5Coordinator()
+    if ONLY_ADDED:
+        return
     app["desktop_status_task"] = asyncio.create_task(desktop_status_loop(app))
     app["payload_task"] = asyncio.create_task(ha_payload_loop(app))
     app["friends_task"] = asyncio.create_task(FRIENDS.watch(app, "m5", _read_m5_use))
 
 
 async def on_cleanup(app):
-    app["desktop_status_task"].cancel()
-    app["payload_task"].cancel()
-    app["friends_task"].cancel()
+    for name in ("desktop_status_task", "payload_task", "friends_task"):
+        if name in app:
+            app[name].cancel()
     await app["session"].close()
 
 
 def main():
+    if ONLY_ADDED and not added_machines:
+        sys.exit("only_added_machines needs the gvs5h_router package: pip install ./gvs5h-router")
     app = web.Application(middlewares=[auth, FRIENDS.middleware], client_max_size=64 * 1024 * 1024)
     app.router.add_get("/health", health)
     app.router.add_get("/v1/models", list_models)
@@ -4117,9 +4154,13 @@ def main():
     app.on_startup.append(on_startup)
     app.on_cleanup.append(on_cleanup)
     if added_machines:
-        added_machines.attach(app, served=(STRATA, STRATA_3080, PS5, DECISION, STT_HTTP, M5_SPLASH))
-    log("gateway started on 0.0.0.0:8090")
-    web.run_app(app, host="0.0.0.0", port=8090, print=None, access_log=None, handler_cancellation=True)
+        for path in ("/v1/embeddings", "/v1/completions"):
+            app.router.add_post(path, added_only)
+        own = () if ONLY_ADDED else (STRATA, STRATA_3080, PS5, DECISION, STT_HTTP, M5_SPLASH)
+        added_machines.attach(app, served=own, scan_local=ONLY_ADDED)
+    host, port = str(_CONF.get("host", "0.0.0.0")), int(_CONF.get("port", 8090))
+    log(f"gateway started on {host}:{port}")
+    web.run_app(app, host=host, port=port, print=None, access_log=None, handler_cancellation=True)
 
 
 if __name__ == "__main__":

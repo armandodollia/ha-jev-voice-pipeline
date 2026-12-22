@@ -135,13 +135,13 @@ def session_ids(headers: Mapping[str, str]) -> list[str]:
     return list(dict.fromkeys(v for v in found if v))
 
 
-def _marked(headers: Mapping[str, str], client_shares: bool, names_friend: bool) -> Label:
+def _marked(headers: Mapping[str, str], names_friend: bool) -> Label:
     values = headers.getall(SHARE_HEADER, [])  # type: ignore[attr-defined]
     if values:
         # A header we cannot read is a private request, even with a client key that shares by default.
         clear = all(v.strip().lower() == SHARE_VALUE for v in values)
         return Label(True, "") if clear else Label(False, f"its {SHARE_HEADER} header is not '{SHARE_VALUE}'")
-    return Label(True, "") if client_shares or names_friend else PRIVATE
+    return Label(True, "") if names_friend else PRIVATE
 
 
 def _may_hold_replies(body: dict[str, Any], kind: str) -> bool:
@@ -153,12 +153,12 @@ def _may_hold_replies(body: dict[str, Any], kind: str) -> bool:
         not isinstance(m, dict) or m.get("role") not in ("system", "developer", "user") for m in messages)
 
 
-def label_for(headers: Mapping[str, str], body: dict[str, Any], kind: str, *, client_shares: bool, names_friend: bool,
+def label_for(headers: Mapping[str, str], body: dict[str, Any], kind: str, *, names_friend: bool,
               outgoing: dict[str, Any] | None, sessions: Sessions, transcripts: Transcripts,
-              pairings: Iterable[str], record: bool = True) -> Label:
+              pairings: Iterable[str]) -> Label:
     """The one label of a request. `outgoing` is what a friend would receive, or None when nothing may be sent."""
     ids = session_ids(headers)
-    label = _marked(headers, client_shares, names_friend)
+    label = _marked(headers, names_friend)
     try:
         if sessions.failed:
             return Label(False, "the router cannot use its session memory")
@@ -170,7 +170,7 @@ def label_for(headers: Mapping[str, str], body: dict[str, Any], kind: str, *, cl
             label = Label(True, "", holders) if holders else Label(
                 False, "it holds earlier replies, and the router cannot tell that all of them were shareable. "
                        "Start a new chat, or use a client that sends a session id")
-        if ids and record:
+        if ids:
             sessions.record(ids, not label.shareable)
     except (sqlite3.Error, OSError) as e:
         sessions.failed = True

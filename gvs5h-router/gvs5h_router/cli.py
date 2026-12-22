@@ -1,4 +1,4 @@
-"""Command line: set up, find machines, and run the router or an agent."""
+"""Command line: set up, find machines, share this one, and run an agent."""
 
 from __future__ import annotations
 
@@ -6,7 +6,6 @@ import argparse
 import asyncio
 import logging
 import re
-import secrets
 import shutil
 import sys
 import time
@@ -16,10 +15,10 @@ from typing import Any
 import aiohttp
 
 from . import __version__, config, discovery, engines, pairing, tailscale, untrusted
-from .config import AGENT_PORT, GATEWAY_PORT, ConfigError
+from .config import AGENT_PORT, ConfigError
 from .pairing import JoinCode
 from .registry import Endpoint, Registry, fetch_friend, friend_session, friend_url
-from .server import agent_app, router_app, serve
+from .server import agent_app, serve
 
 
 def _table(rows: list[tuple[str, ...]]) -> None:
@@ -65,7 +64,7 @@ def cmd_init(args: argparse.Namespace) -> int:
     config.save(cfg)
     print(f"Settings: {config.config_path()}\nCluster key: {config.key_path()}")
     _print_models(asyncio.run(_registry(cfg)))
-    print(f"\nNext: gvs5h-router serve\nThen point clients at http://127.0.0.1:{GATEWAY_PORT}/v1 with the cluster key.")
+    print("\nNext: start the gateway if this is its machine, or `gvs5h-router agent` if it is another one.")
     return 0
 
 
@@ -269,7 +268,7 @@ def _add_own(args: argparse.Namespace, cfg: dict[str, Any], target: str) -> int:
     cfg["nodes"][name] = entry
     config.save(cfg)
     print(f"Added {name}: {_describe(facts, found)}\nNew models on it will show up by themselves. "
-          "Restart `gvs5h-router serve` if it is running.")
+          "A running gateway picks it up within about 30 seconds.")
     return 0
 
 
@@ -292,7 +291,7 @@ def _friend_host(cfg: dict[str, Any], code: JoinCode, outside_tailscale: bool) -
     if data is None:
         print("Tailscale is not running on this machine.", file=sys.stderr)
     elif tailscale.is_tagged(data):
-        print("This machine is tagged in Tailscale, and tagged machines cannot reach shared ones. Run the router on a "
+        print("This machine is tagged in Tailscale, and tagged machines cannot reach shared ones. Run the gateway on a "
               "machine you are signed in to as yourself.", file=sys.stderr)
     else:
         print(f"Tailscale does not list {code.host} here. Accept your friend's share link first, then try again. "
@@ -353,7 +352,7 @@ def _add_friend(args: argparse.Namespace, cfg: dict[str, Any], text: str) -> int
         entry["agent_port"] = code.port
     cfg["nodes"][name] = entry
     config.save(cfg)
-    print(f"Added {name}. Restart `gvs5h-router serve` if it is running.")
+    print(f"Added {name}. A running gateway picks it up within about 30 seconds.")
     return 0
 
 
@@ -377,7 +376,7 @@ def cmd_nodes(args: argparse.Namespace) -> int:
     return _add_friend(args, cfg, target) if target.startswith(pairing.CODE_PREFIX) else _add_own(args, cfg, target)
 
 
-# --- sharing this machine with a friend, and keys for apps ----------------------------------------
+# --- sharing this machine with a friend ----------------------------------------------------------
 
 
 def _pick_models(wanted: str | None) -> list[dict[str, str]]:
@@ -476,35 +475,6 @@ def cmd_share(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_clients(args: argparse.Namespace) -> int:
-    clients = config.load_clients()
-    name = config.slug(args.name) if args.name else ""
-    if args.action == "list":
-        _table([("NAME", "MAY USE FRIENDS' MACHINES"),
-                *((n, "yes, for everything it sends" if c.get("share_with_friends") is True else "no") for n, c in clients.items())])
-        return 0
-    if not name:
-        print("Give the app a name.", file=sys.stderr)
-        return 2
-    if args.action == "remove":
-        if clients.pop(name, None) is None:
-            print(f"No key called {name}.", file=sys.stderr)
-            return 1
-        config.save_clients(clients)
-        print(f"Removed {name}. Its key no longer works.")
-        return 0
-    if name in clients:
-        print(f"There is already a key called {name}. Remove it first.", file=sys.stderr)
-        return 1
-    key = secrets.token_urlsafe(32)
-    clients[name] = {"key_sha256": config.digest(key), "share_with_friends": bool(args.share_with_friends)}
-    config.save_clients(clients)
-    print(f"Key for {name}, shown only now:\n\n{key}\n")
-    if args.share_with_friends:
-        print("Everything sent with this key may go to a friend's machine.")
-    return 0
-
-
 def _wait_for_tailscale(seconds: float = 60.0) -> str | None:
     """This machine's Tailscale address. At login the agent can start before Tailscale is connected."""
     deadline = time.monotonic() + seconds
@@ -515,27 +485,24 @@ def _wait_for_tailscale(seconds: float = 60.0) -> str | None:
     return ip
 
 
-def _bind(value: str | None, *, agent: bool) -> list[str]:
+def _bind(value: str | None) -> list[str]:
     """Addresses to listen on. Never every interface unless the user asks for it by address."""
     if value and value != "tailscale":
         return [value]
-    ip = _wait_for_tailscale() if (agent or value == "tailscale") else None
-    if ip:
+    if ip := _wait_for_tailscale():
         return ["127.0.0.1", ip]
     if value == "tailscale":
         raise ConfigError("Tailscale is not running on this machine")
     return ["127.0.0.1"]
 
 
-def cmd_serve(args: argparse.Namespace) -> int:
-    agent = args.command == "agent"
-    if agent:
-        config.ensure_key(Path(args.key_file).expanduser().read_text(encoding="utf-8") if args.key_file else None)
-    make, port = (agent_app, args.port or AGENT_PORT) if agent else (router_app, args.port or GATEWAY_PORT)
-    app = make(config.load() if agent else _own_only(config.load()), config.load_key())
-    hosts = _bind(args.host, agent=agent)
-    print(f"{'Agent' if agent else 'Router'} on " + ", ".join(discovery.base_url(h, port) for h in hosts), flush=True)
-    if agent and hosts == ["127.0.0.1"]:
+def cmd_agent(args: argparse.Namespace) -> int:
+    config.ensure_key(Path(args.key_file).expanduser().read_text(encoding="utf-8") if args.key_file else None)
+    port = args.port or AGENT_PORT
+    app = agent_app(config.load(), config.load_key())
+    hosts = _bind(args.host)
+    print("Agent on " + ", ".join(discovery.base_url(h, port) for h in hosts), flush=True)
+    if hosts == ["127.0.0.1"]:
         print("Only this machine can reach it. Start Tailscale, or pass --host <this machine's address>.", flush=True)
     try:
         asyncio.run(serve(app, hosts, port))
@@ -548,7 +515,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
 
 def service_text(role: str, exe: str, platform: str) -> str:
-    """Definition that starts the router or agent at login, plus how to turn it on. No admin rights needed."""
+    """Definition that starts the agent at login, plus how to turn it on. No admin rights needed."""
     if platform == "darwin":
         label = f"local.gvs5h-router.{role}"
         path = f"~/Library/LaunchAgents/{label}.plist"
@@ -600,7 +567,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="join code: accept an address that is not on Tailscale. Traffic to it is not encrypted")
     s.add_argument("--force", action="store_true", help="add it even if nothing answers")
     s.set_defaults(run=cmd_nodes)
-    s = sub.add_parser("share", help="let a friend's router use models on this machine")
+    s = sub.add_parser("share", help="let a friend's gateway use models on this machine")
     s.add_argument("action", choices=["new", "list", "models", "limit", "pause", "resume", "remove"])
     s.add_argument("target", nargs="?", help="id or name of a pairing, or the number for `limit`")
     s.add_argument("--name", help="who the join code is for")
@@ -608,20 +575,13 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--host", help="address your friend reaches this machine at, if not its Tailscale name")
     s.add_argument("--port", type=int, help="port of the agent")
     s.set_defaults(run=cmd_share)
-    s = sub.add_parser("clients", help="keys for apps that use the router")
-    s.add_argument("action", choices=["list", "add", "remove"])
-    s.add_argument("name", nargs="?")
-    s.add_argument("--share-with-friends", action="store_true", help="everything sent with this key may go to a friend's machine")
-    s.set_defaults(run=cmd_clients)
-    for name, text in (("serve", "run the router"), ("agent", "share this machine's model servers with your router")):
-        s = sub.add_parser(name, help=text)
-        s.add_argument("--host", help="address to listen on, or 'tailscale'")
-        s.add_argument("--port", type=int)
-        s.set_defaults(run=cmd_serve, key_file=None)
-        if name == "agent":
-            s.add_argument("--key-file", help="cluster key copied from the router's machine")
-    s = sub.add_parser("service", help="show how to start the router or agent at login")
-    s.add_argument("role", choices=["serve", "agent"])
+    s = sub.add_parser("agent", help="let your gateway use this machine's model servers")
+    s.add_argument("--host", help="address to listen on, or 'tailscale'")
+    s.add_argument("--port", type=int)
+    s.add_argument("--key-file", help="cluster key copied from the gateway's machine")
+    s.set_defaults(run=cmd_agent)
+    s = sub.add_parser("service", help="show how to start the agent at login")
+    s.add_argument("role", choices=["agent"], nargs="?", default="agent")
     s.set_defaults(run=cmd_service)
     return p
 

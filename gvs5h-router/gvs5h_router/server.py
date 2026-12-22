@@ -1,4 +1,4 @@
-"""HTTP side: the router (one endpoint for all machines) and the agent (one machine's engines)."""
+"""HTTP side: what a gateway needs to use other machines, and the agent that serves one machine's engines."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import json
 import logging
 import time
 from collections.abc import Callable
-from contextlib import aclosing, suppress
+from contextlib import aclosing, nullcontext, suppress
 from typing import Any
 
 import aiohttp
@@ -16,7 +16,6 @@ from aiohttp import web
 
 from . import __version__, config, discovery, engines, pairing, untrusted
 from .config import ConfigError
-from .presets import build_catalog, build_presets
 from .registry import Endpoint, Registry, friend_session
 from .selection import AUTO, AUTO_FAST, MARGIN, Need, NoModel, need_of, rank, spread
 from .toolcalls import Calls, names as tool_names
@@ -40,12 +39,13 @@ PAIRING_CHECK_S = 1.0
 
 REGISTRY = web.AppKey("registry", Registry)
 KEY = web.AppKey("key", str)
-SERVICE = web.AppKey("service", str)
 SESSIONS = web.AppKey("sessions", Sessions)
 TRANSCRIPTS = web.AppKey("transcripts", Transcripts)
 FRIENDS_BUSY = web.AppKey("friends_busy", set)
-CLIENT = "gvs5h_client"               # not "client": the gateway in scripts/ keeps a label under that name
-TAP = "gvs5h_tap"                     # optional callable that sees the reply as it is sent, for statistics
+# What the gateway can set on a request before it calls `infer`:
+TAP = "gvs5h_tap"                     # callable that sees the reply as it is sent, for statistics
+ENTER = "gvs5h_enter"                 # async callable(endpoint): None, or the reply when its machine cannot be used now
+GUARD = "gvs5h_guard"                 # callable(body, send): reads a streamed reply in place of `up.content.iter_any()`
 PAIRING = "pairing"
 STREAMING = "streaming"
 
@@ -60,17 +60,6 @@ def _given_key(request: web.Request) -> str:
 
 def _is_cluster_key(request: web.Request) -> bool:
     return hmac.compare_digest(_given_key(request).encode("utf-8", "surrogateescape"), request.app[KEY].encode())
-
-
-@web.middleware
-async def router_auth(request: web.Request, handler: Any) -> web.StreamResponse:
-    if request.path == "/health" or _is_cluster_key(request):
-        return await handler(request)
-    client = config.find_client(_given_key(request))
-    if client is None:
-        return error(401, "missing or wrong API key", "authentication_error")
-    request[CLIENT] = client
-    return await handler(request)
 
 
 @web.middleware
@@ -89,18 +78,9 @@ async def agent_auth(request: web.Request, handler: Any) -> web.StreamResponse:
     return await handler(request)
 
 
-async def health(request: web.Request) -> web.Response:
+async def health(_: web.Request) -> web.Response:
     # Open to anyone who can reach the port, so it says nothing about models or machines.
-    return web.json_response({"status": "ok", "service": request.app[SERVICE], "protocol": engines.PROTOCOL})
-
-
-def _make_app(service: str, key: str, auth: Any) -> web.Application:
-    if not key:
-        raise ConfigError("no cluster key yet: run `gvs5h-router init` first")
-    app = web.Application(middlewares=[auth], client_max_size=MAX_BODY)
-    app[SERVICE], app[KEY] = service, key
-    app.router.add_get("/health", health)
-    return app
+    return web.json_response({"status": "ok", "service": engines.AGENT_SERVICE, "protocol": engines.PROTOCOL})
 
 
 def keep_fresh(app: web.Application, cfg: dict[str, Any], interval: float, *,
@@ -159,7 +139,7 @@ def _tap(request: web.Request, data: bytes) -> None:
         tap(data)
 
 
-async def _relay(request: web.Request, up: aiohttp.ClientResponse, headers: dict[str, str]) -> web.StreamResponse:
+async def _relay(request: web.Request, up: aiohttp.ClientResponse, headers: dict[str, str], guard: Any = None) -> web.StreamResponse:
     """Pass a backend reply through, streaming it as it arrives."""
     kind = up.headers.get("Content-Type", "application/json")
     if "text/event-stream" not in kind:
@@ -167,9 +147,10 @@ async def _relay(request: web.Request, up: aiohttp.ClientResponse, headers: dict
     out = web.StreamResponse(status=up.status, headers={**headers, "Content-Type": kind, "Cache-Control": "no-cache"})
     await out.prepare(request)
     try:
-        async for chunk in up.content.iter_any():
-            await out.write(chunk)
-            _tap(request, chunk)
+        async with (aclosing(guard.chunks(up)) if guard else nullcontext(up.content.iter_any())) as chunks:
+            async for chunk in chunks:
+                await out.write(chunk)
+                _tap(request, chunk)
     except (aiohttp.ClientError, asyncio.TimeoutError) as e:
         # Part of the answer is already out, so another machine cannot take over.
         log.warning("backend stopped mid-reply: %r", e)
@@ -227,7 +208,7 @@ async def _relay_rebuilt(request: web.Request, up: aiohttp.ClientResponse, kind:
     return out
 
 
-# --- router ---------------------------------------------------------------------------------------
+# --- for the gateway ------------------------------------------------------------------------------
 
 
 def _choose(registry: Registry, body: dict[str, Any], kind: str, label: Label,
@@ -295,8 +276,7 @@ async def _json_body(request: web.Request) -> dict[str, Any] | None:
     return body if isinstance(body, dict) else None
 
 
-def _label(request: web.Request, body: dict[str, Any], kind: str, *,
-           record: bool = True) -> tuple[Label, dict[str, Any] | None, str]:
+def _label(request: web.Request, body: dict[str, Any], kind: str) -> tuple[Label, dict[str, Any] | None, str]:
     """The label, what a friend would be sent, and why nothing can be sent when that is None."""
     registry = request.app[REGISTRY]
     outgoing, problem = None, ""
@@ -305,8 +285,7 @@ def _label(request: web.Request, body: dict[str, Any], kind: str, *,
     except NotSendable as e:
         problem = str(e)
     label = label_for(
-        request.headers, body, kind, outgoing=outgoing, record=record,
-        client_shares=request.get(CLIENT, {}).get("share_with_friends") is True,
+        request.headers, body, kind, outgoing=outgoing,
         names_friend=isinstance(body.get("model"), str) and registry.friend_named(body["model"]) is not None,
         sessions=request.app[SESSIONS], transcripts=request.app[TRANSCRIPTS],
         pairings=[n.pairing for n in registry.nodes.values() if n.friend])
@@ -361,8 +340,10 @@ async def infer(request: web.Request) -> web.StreamResponse:
     except NoModel as e:
         return error(404 if "unknown model" in str(e) else 503, str(e), "model_unavailable")
     prompt_tokens = need_of(body, kind).prompt_tokens
-    problem = ""
+    problem, refused = "", None
     for i, ep in enumerate(choices):
+        if ENTER in request and (refused := await request[ENTER](ep)) is not None:
+            continue
         headers = {"X-GVS5H-Served-Model": ep.id, "X-GVS5H-Served-Node": ep.node}
         if ep.friend:
             headers["X-GVS5H-Served-Owner"] = "friend"
@@ -378,16 +359,16 @@ async def infer(request: web.Request) -> web.StreamResponse:
                 ep.cool_until = 0.0
                 log.info("%s -> %s %.1fs", request.method, ep.id, time.monotonic() - started)
                 return result
-            auth_header = {"Authorization": f"Bearer {ep.api_key}"} if ep.api_key else {}
-            async with registry.session.post(ep.url + request.path, json=_backend_body(body, ep, prompt_tokens),
-                                             headers=auth_header, timeout=UPSTREAM_TIMEOUT, allow_redirects=False) as up:
+            send, outgoing_body = _sender(registry, ep, request.path), _backend_body(body, ep, prompt_tokens)
+            guard = request[GUARD](outgoing_body, send) if GUARD in request and body.get("stream") else None
+            async with send(outgoing_body) as up:
                 last = i == len(choices) - 1
                 if up.status in RETRY_STATUS and (not last or up.status in (401, 403)):
                     problem = f"{ep.id} answered {up.status}"
                     ep.cool_until = time.monotonic() + COOL_DOWN_S
                     log.warning("%s, trying the next one", problem)
                     continue
-                result = await _relay(request, up, headers)
+                result = await _relay(request, up, headers, guard)
                 if up.status < 400:
                     ep.cool_until = 0.0
                 log.info("%s %s -> %s %d %.1fs", request.method, body.get("model"), ep.id, up.status,
@@ -409,59 +390,16 @@ async def infer(request: web.Request) -> web.StreamResponse:
             # A refresh may have replaced the endpoint object while this request ran.
             for current in {id(x): x for x in (ep, registry.current(ep)) if x}.values():
                 current.inflight = max(0, current.inflight - 1)
+    if refused is not None and not problem:
+        return refused
     return error(502, problem or "no model server could take the request", "upstream_error")
 
 
-async def list_models(request: web.Request) -> web.Response:
-    registry = request.app[REGISTRY]
-    now = int(time.time())
-    rows = [{"id": m, "object": "model", "created": now, "owned_by": "gvs5h-router"} for m in (AUTO, AUTO_FAST)]
-    shown = {AUTO, AUTO_FAST}
-    for ep in sorted(registry.endpoints.values(), key=lambda e: e.id):
-        row = {"object": "model", "created": now, "owned_by": ep.engine, "context_length": ep.context,
-               "architecture": {"input_modalities": ep.model.modalities}, "loaded": ep.model.loaded, "kind": ep.model.kind}
-        rows.append({"id": ep.id, **row})
-        shown.add(ep.id)
-    for ep in sorted(registry.friends.values(), key=lambda e: e.id):
-        rows.append({"id": ep.id, "object": "model", "created": now, "owned_by": "friend", "context_length": ep.context,
-                     "architecture": {"input_modalities": ep.model.modalities}, "loaded": ep.model.loaded,
-                     "kind": ep.model.kind, "machine": ep.node})
-    for name in sorted({n for ep in registry.endpoints.values() for n in (ep.name, *ep.aliases)} - shown):
-        copies = registry.resolve(name)
-        rows.append({"id": name, "object": "model", "created": now, "owned_by": "gvs5h-router",
-                     "context_length": min(e.context for e in copies), "machines": [e.node for e in copies]})
-    return web.json_response({"object": "list", "data": rows})
-
-
-async def nodes(request: web.Request) -> web.Response:
-    return web.json_response({"nodes": [
-        {"name": n.name, "owner": "friend" if n.friend else "own", "online": n.online, "error": n.error, **n.facts,
-         "engines": [{"engine": e.engine, "version": e.version, "state": e.state, "note": e.note,
-                      "models": len(e.models)} for e in n.engines]}
-        for n in request.app[REGISTRY].nodes.values()]})
-
-
-async def explain(request: web.Request) -> web.Response:
-    """Which model a request would get, without running it."""
-    body = await _json_body(request)
-    if body is None:
-        return error(400, "the body must be a JSON object", "invalid_request_error")
-    label, outgoing, unsendable = _label(request, body, "chat", record=False)
-    try:
-        choices, warning = _choose(request.app[REGISTRY], body, "chat", label, outgoing)
-    except (NoModel, PrivateRequest) as e:
-        return web.json_response({"model": None, "unavailable": True, "reason": unsendable if unsendable and label.shareable else str(e)})
-    return web.json_response({"model": choices[0].id, "node": choices[0].node, "unavailable": False,
-                              "fallbacks": [e.id for e in choices[1:]], "warnings": [warning] if warning else []})
-
-
-async def presets(request: web.Request) -> web.Response:
-    registry = request.app[REGISTRY]
-    return web.json_response({**build_presets(registry), "catalog": build_catalog(registry)})
-
-
-async def catalog(request: web.Request) -> web.Response:
-    return web.json_response(build_catalog(request.app[REGISTRY]))
+def _sender(registry: Registry, ep: Endpoint, path: str) -> Callable[[dict[str, Any]], Any]:
+    auth_header = {"Authorization": f"Bearer {ep.api_key}"} if ep.api_key else {}
+    return lambda body: registry.session.post(
+        ep.url + path, json={k: v for k, v in body.items() if k not in ep.drop_params}, headers=auth_header,
+        timeout=UPSTREAM_TIMEOUT, allow_redirects=False)
 
 
 def open_memory(app: web.Application) -> None:
@@ -473,20 +411,6 @@ def open_memory(app: web.Application) -> None:
         sessions.close()
 
     app.on_cleanup.append(close)
-
-
-def router_app(cfg: dict[str, Any], key: str, interval: float = REFRESH_S) -> web.Application:
-    app = _make_app(engines.ROUTER_SERVICE, key, router_auth)
-    open_memory(app)
-    keep_fresh(app, cfg, interval)
-    app.router.add_get("/v1/models", list_models)
-    app.router.add_get("/v1/gvs5h/nodes", nodes)
-    app.router.add_get("/v1/gvs5h/presets", presets)
-    app.router.add_get("/v1/gvs5h/catalog", catalog)
-    app.router.add_post("/v1/gvs5h/route", explain)
-    for path in KINDS:
-        app.router.add_post(path, infer)
-    return app
 
 
 # --- agent ----------------------------------------------------------------------------------------
@@ -619,8 +543,11 @@ async def _run_for_friend(request: web.Request, ep: Endpoint, path: str, name: s
 
 
 def agent_app(cfg: dict[str, Any], key: str, interval: float = REFRESH_S) -> web.Application:
-    app = _make_app(engines.AGENT_SERVICE, key, agent_auth)
-    app[FRIENDS_BUSY] = set()
+    if not key:
+        raise ConfigError("no cluster key yet: run `gvs5h-router init` first")
+    app = web.Application(middlewares=[agent_auth], client_max_size=MAX_BODY)
+    app[KEY], app[FRIENDS_BUSY] = key, set()
+    app.router.add_get("/health", health)
     keep_fresh(app, {**cfg, "nodes": {}, "scan_local": True}, interval)
     app.router.add_get("/agent/v1/inventory", inventory)
     app.router.add_post("/engine/{engine}/{path:.+}", agent_infer)

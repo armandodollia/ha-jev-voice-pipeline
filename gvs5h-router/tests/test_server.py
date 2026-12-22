@@ -10,9 +10,10 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from gvs5h_router import cli, config
 from gvs5h_router.config import ConfigError
-from gvs5h_router.server import REGISTRY, agent_app, router_app
+from gvs5h_router.server import REGISTRY, agent_app
 
 from . import fakes
+from .fakes import router_app
 
 KEY = "cluster-key"
 
@@ -58,7 +59,7 @@ class RouterTest(Base):
         a, b = await self.fake(fakes.llamacpp()), await self.fake(fakes.ollama({"gemma:27b": {"params": "27B"}}, {"gemma:27b": 8192}))
         c = await self.router(a, b)
         ids = {m["id"] for m in (await (await c.get("/v1/models")).json())["data"]}
-        self.assertLessEqual({"auto", "auto-fast", "Tiny-1.7B-Q4_0@me", "Tiny-1.7B-Q4_0", "gemma:27b@me"}, ids)
+        self.assertLessEqual({"Tiny-1.7B-Q4_0@me", "gemma:27b@me"}, ids)
         self.assertNotIn("/home/", json.dumps(sorted(ids)))
         for asked, port, sent in (("auto", b.port, "gemma:27b"), ("auto-fast", a.port, "/home/someone/models/Tiny-1.7B-Q4_0.gguf"),
                                   ("tiny-1.7b-q4_0@me", a.port, "/home/someone/models/Tiny-1.7B-Q4_0.gguf"),
@@ -67,13 +68,12 @@ class RouterTest(Base):
             self.assertEqual((await r.json())["choices"][0]["message"]["content"], f"hello from {port}", asked)
             self.assertEqual((a if port == a.port else b).seen[-1]["model"], sent)
 
-    async def test_key_is_required_and_health_reveals_nothing(self):
-        c = await self.client(router_app({"local": {"ports": [9]}}, KEY, 3600), key="")
-        self.assertEqual((await c.get("/v1/models")).status, 401)
-        self.assertEqual((await self.chat(c)).status, 401)
+    async def test_agent_needs_a_key_and_its_health_reveals_nothing(self):
+        c = await self.client(agent_app({"local": {"ports": [9]}}, KEY, 3600), key="")
+        self.assertEqual((await c.get("/agent/v1/inventory")).status, 401)
         self.assertEqual(set(await (await c.get("/health")).json()), {"status", "service", "protocol"})
         with self.assertRaises(ConfigError):
-            router_app({}, "")
+            agent_app({}, "")
 
     async def test_streaming(self):
         c = await self.router(await self.fake(fakes.llamacpp()))
@@ -300,11 +300,10 @@ class CliTest(Home, unittest.TestCase):
         with mock.patch.object(cli.tailscale, "find_cli", return_value="tailscale"), mock.patch.object(cli.time, "sleep"):
             self.status.side_effect = [None, {"BackendState": "Starting"},
                                        {"BackendState": "Running", "Self": {"TailscaleIPs": ["100.64.0.1"]}}]
-            self.assertEqual(cli._bind(None, agent=True), ["127.0.0.1", "100.64.0.1"])
+            self.assertEqual(cli._bind(None), ["127.0.0.1", "100.64.0.1"])
 
-    def test_listens_only_on_this_machine_by_default(self):
+    def test_listens_only_on_this_machine_without_tailscale(self):
         with mock.patch.object(cli.tailscale, "find_cli", return_value=None):
-            self.assertEqual(cli._bind(None, agent=False), ["127.0.0.1"])
-            self.assertEqual(cli._bind(None, agent=True), ["127.0.0.1"])
+            self.assertEqual(cli._bind(None), ["127.0.0.1"])
             with self.assertRaises(ConfigError):
-                cli._bind("tailscale", agent=False)
+                cli._bind("tailscale")

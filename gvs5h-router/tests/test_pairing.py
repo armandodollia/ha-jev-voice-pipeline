@@ -14,9 +14,10 @@ from aiohttp import web
 from gvs5h_router import cli, config, pairing, server
 from gvs5h_router.config import ConfigError
 from gvs5h_router.pairing import JoinCode
-from gvs5h_router.server import FRIENDS_BUSY, REGISTRY, agent_app, router_app
+from gvs5h_router.server import FRIENDS_BUSY, REGISTRY, agent_app
 
 from . import fakes
+from .fakes import router_app
 from .test_server import KEY, Base, Home
 from .test_tailscale import STATUS, peer
 
@@ -226,7 +227,6 @@ class FriendKeyTest(PairingBase):
             self.assertIn((await self.ask(key, path)).status, (401, 404), path)
         self.assertEqual((await self.ask("friends-own-key")).status, 401)
         self.assertEqual((await self.ask("")).status, 401)
-        self.assertEqual((await self.chat(await self.client(router_app({"local": {"ports": [9]}}, KEY, 3600), key=key))).status, 401)
 
     async def test_each_friend_has_their_own_list(self):
         first = await self.paired()
@@ -423,13 +423,3 @@ class CliRulesTest(Home, unittest.TestCase):
     def test_machines_of_others_listed_as_own_are_left_out(self):
         config.save({"nodes": {"x": {"host": "friend-pc.example.ts.net"}, "y": {"host": "work-laptop.example.ts.net"}}})
         self.assertEqual(list(cli._own_only(config.load())["nodes"]), ["y"])
-
-    def test_client_keys(self):
-        self.assertEqual(cli.main(["clients", "add", "Chat App", "--share-with-friends"]), 0)
-        key = next(o for o in self.out if "Key for" in o).split("\n")[2]
-        self.assertEqual(config.find_client(key)["share_with_friends"], True)
-        self.assertNotIn(key, config.clients_path().read_text())
-        self.assertEqual(cli.main(["clients", "add", "chat-app"]), 1)
-        self.assertEqual(cli.main(["clients", "remove", "chat-app"]), 0)
-        self.assertIsNone(config.find_client(key))
-        self.assertIsNone(config.find_client(""))
