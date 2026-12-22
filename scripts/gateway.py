@@ -43,7 +43,7 @@ from contextlib import aclosing
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from aiohttp import ClientConnectionResetError, ClientSession, ClientTimeout, ServerDisconnectedError, TCPConnector, web
+from aiohttp import ClientConnectionResetError, ClientError, ClientSession, ClientTimeout, ServerDisconnectedError, TCPConnector, web
 
 ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
@@ -71,7 +71,7 @@ except ImportError:
     added_machines = None
 
 from friend_access import NODES as FRIEND_NODES, FriendAccess, is_friend  # noqa: E402
-from loop_guard import LoopGuard  # noqa: E402
+from loop_guard import LoopGuard, is_stuck, question  # noqa: E402
 
 # One key per machine (2026-11-18): secrets\gateway-key.txt is "desktop" (PC, MacBook); every
 # secrets\keys\<label>.txt adds a key named <label>. Delete a file to cut that machine off (read at each request).
@@ -114,6 +114,8 @@ HOLD_MAX_HOURS = float(_CONF.get("hold_max_hours", 4))        # a held request g
 HOLD_KEEPALIVE_SEC = float(_CONF.get("hold_keepalive_sec", 15))
 HOLD_POLL_SEC = 5
 LOOP_GUARD = bool(_CONF.get("loop_guard", True))              # false: never stop a model that repeats itself
+# Whether the decision model may say that a model's thinking goes in circles. Off when there is no such model.
+LOOP_JUDGE = bool(_CONF.get("loop_judge", os.environ.get("GATEWAY_DECISION_URL") or _CONF.get("decision_url")))
 HERMES_CLIENTS = set(_CONF.get("hermes_clients", ["hermes-pc"]))
 BASALT_ALT_COOLDOWN_SEC = float(_CONF.get("basalt_alt_cooldown_sec", 180))  # idle window before Hermes reclaims Basalt
 M5_SPLASH_PROMPT_BUDGET = int(_CONF.get("m5_splash_prompt_budget", 900000))
@@ -935,6 +937,18 @@ def second_try(body, model, cat):
     return out
 
 
+async def thinks_in_circles(app, text):
+    """Asks the decision model. No answer within 3 s, or an error, counts as a no."""
+    try:
+        async with app["session"].post(f"{DECISION}/v1/decision", json=question(text), headers={"X-Gateway-Forwarded": "1"},
+                                       timeout=ClientTimeout(total=3)) as r:
+            return r.status == 200 and is_stuck(await r.json(content_type=None))
+    except (ClientError, OSError, TimeoutError, ValueError):
+        return False
+    finally:
+        schedule_rewarm(app)
+
+
 def loop_guard_for(request, body, send, model):
     """Watches the reply to `body` for a model that repeats itself. The solver watches its own runs, so those are left
     alone, and so are replies with several choices or token probabilities, which cannot be put together again."""
@@ -942,7 +956,9 @@ def loop_guard_for(request, body, send, model):
     watch = LOOP_GUARD and not (headers.get("X-GVS5H-Run-Id", "").strip() or (body.get("n") or 1) != 1 or body.get("logprobs"))
     cat = _get_live_catalog(request.app)
     return LoopGuard(body, send, (lambda b: second_try(b, model, cat)) if watch else None,
-                     lambda what: log(f"[{request.get('client')}] {model}: stopped a loop ({what})"))
+                     lambda what: log(f"[{request.get('client')}] {model}: stopped a loop ({what})"),
+                     # A friend's request must not take the decision model away from the owner's voice commands.
+                     (lambda text: thinks_in_circles(request.app, text)) if LOOP_JUDGE and not is_friend(request) else None)
 
 
 async def proxy(request, url, body, headers=None, response_headers=None):

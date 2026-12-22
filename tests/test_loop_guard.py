@@ -30,6 +30,17 @@ def prose(n, seed=1):
     return text
 
 
+def prose_of_numbers(n):
+    """Text without repeats, which does not compress well."""
+    r = random.Random(7)
+    return "".join(f"{r.choice(WORDS)} {r.getrandbits(64):x} " for _ in range(n // 15))[:n].ljust(n, ".")
+
+
+# The same few thoughts in a new order each time: never an exact loop, but nothing new either.
+CIRCLES = "".join(random.Random(i).choice(("Wait, maybe the rule says silent. ", "But the task says to answer. ", "Hmm, so which one wins? ",
+                                           "Let me reconsider the rule. ")) for i in range(1200))
+
+
 @unittest.skipIf(loop_guard is None, SKIP)
 class RepeatingTail(unittest.TestCase):
     def tripped(self, text, limit):
@@ -107,7 +118,7 @@ GOOD = [{"role": "assistant", "content": ""}, *think("short thought"), *say("the
 
 @unittest.skipIf(loop_guard is None, SKIP)
 class Guard(unittest.IsolatedAsyncioTestCase):
-    async def ask(self, *replies, retry=lambda b: {**b, "temperature": 0.9}, **body):
+    async def ask(self, *replies, retry=lambda b: {**b, "temperature": 0.9}, judge=None, **body):
         self.engine = Engine(*replies)
         app = web.Application()
         app.router.add_post("/", self.engine.chat)
@@ -118,7 +129,7 @@ class Guard(unittest.IsolatedAsyncioTestCase):
         self.loops = []
         async with ClientSession() as session:
             send = lambda b: session.post(server.make_url("/"), json=b)
-            guard = loop_guard.LoopGuard(self.body, send, retry, self.loops.append)
+            guard = loop_guard.LoopGuard(self.body, send, retry, self.loops.append, judge)
             async with send(guard.body) as up:
                 if body.get("stream"):
                     return b"".join([c async for c in guard.chunks(up)]).decode()
@@ -269,6 +280,66 @@ class Guard(unittest.IsolatedAsyncioTestCase):
         for second in (think(LOOP), web.json_response({}, status=503)):
             text = await self.ask(think(LOOP), second, stream=True)
             self.assertEqual((self.finish(text), len(self.engine.bodies)), (["length"], 2))
+
+    # --- the judge, for thinking that goes in circles in other words ---
+
+    def judge(self, *verdicts, wait=0.0):
+        """Gives these verdicts in turn, then only no. An exception is raised."""
+        verdicts, self.asked = list(verdicts), []
+
+        async def judge(text):
+            self.asked.append(text)
+            await asyncio.sleep(wait)
+            verdict = verdicts.pop(0) if verdicts else False
+            if isinstance(verdict, Exception):
+                raise verdict
+            return verdict
+        return judge
+
+    async def test_circling_thoughts_are_stopped_after_two_yeses_in_a_row(self):
+        for stream in (False, True):
+            r = await self.ask([*think(CIRCLES), *say("late answer")], GOOD, judge=self.judge(True, True), stream=stream)
+            self.assertEqual((len(self.engine.bodies), len(self.asked), len(self.loops)), (2, 2, 1))
+            self.assertTrue(all(len(t) == loop_guard.WINDOW for t in self.asked))
+            self.assertEqual(self.joined(r, "content") if stream else json.loads(r[2])["choices"][0]["message"]["content"], "the answer")
+
+    async def test_one_yes_or_a_judge_that_fails_changes_nothing(self):
+        for verdicts in ((True, False, True, False), (TimeoutError(), OSError()), (True, TimeoutError(), True), ()):
+            text = await self.ask([*think(CIRCLES), *say("late answer")], judge=self.judge(*verdicts), stream=True)
+            self.assertEqual((self.joined(text, "content"), self.joined(text, "reasoning_content"), self.loops), ("late answer", CIRCLES, []))
+            self.assertTrue(self.asked)
+
+    async def test_the_judge_is_not_asked_about_ordinary_replies(self):
+        varied = prose_of_numbers(40000)
+        for deltas in ([*think(varied), *say("x")], [*think("hm"), *say(CIRCLES)], GOOD):
+            await self.ask(deltas, judge=self.judge(True, True), stream=True)
+            self.assertEqual((self.asked, self.loops), ([], []))
+
+    async def test_long_thinking_is_checked_now_and_then(self):
+        n = 120000
+        await self.ask(think(prose_of_numbers(n), 400), judge=self.judge(), stream=True)
+        self.assertEqual(len(self.asked), 1 + (n - loop_guard.LONG) // loop_guard.EVERY)
+
+    async def test_the_second_try_is_never_judged(self):
+        text = await self.ask(think(LOOP), [*think(CIRCLES), *say("late answer")], judge=self.judge(True, True, True, True), stream=True)
+        self.assertEqual(self.joined(text, "content"), "late answer")
+        self.assertEqual(self.asked, [])
+
+    async def test_the_reply_does_not_wait_for_the_judge(self):
+        async with asyncio.timeout(10):
+            text = await self.ask([*think(CIRCLES), *say("late answer")], judge=self.judge(True, True, wait=60), stream=True)
+        self.assertEqual((self.joined(text, "content"), len(self.asked)), ("late answer", 1))
+        await asyncio.sleep(0)
+        self.assertEqual([t for t in asyncio.all_tasks() if "<locals>.judge" in repr(t.get_coro())], [])
+
+    def test_what_counts_as_a_yes(self):
+        def answer(new, p_new, state, p_state):
+            return {"results": [{"fields": {"new_info": {"value": new, "probability": p_new}, "state": {"value": state, "probability": p_state}}}]}
+        circles = "going in circles"
+        self.assertTrue(loop_guard.is_stuck(answer(False, 0.97, circles, 0.9)))
+        for no in (answer(False, 0.97, circles, 0.8), answer(False, 0.8, circles, 0.9), answer(True, 0.97, circles, 0.9),
+                   answer(False, 0.99, "repeating the same text", 0.99), {}, {"results": []}, {"error": "x"}, [], None):
+            self.assertFalse(loop_guard.is_stuck(no), no)
 
     # --- left alone ---
 
