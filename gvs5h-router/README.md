@@ -106,6 +106,8 @@ Sometimes a model gets stuck and writes the same text until it runs out of room.
 
 It takes 2,000 characters of exact repetition while thinking, or 16,000 in an answer, so tables and padding are left alone. Solver runs have their own check, and replies from a friend's machine aren't watched. `"loop_guard": false` in the gateway's `config.json` turns this off.
 
+If you have a server with `/v1/decision`, set `decision_url` in `config.json`. The gateway then also asks it about long or very repetitive thinking, which catches a model that goes in circles in other words. Without one, only exact repetition is caught.
+
 ### With the GVS5H solver
 
 [`gvs5h-local`](../gvs5h-local/README.md) works with whatever the gateway finds:

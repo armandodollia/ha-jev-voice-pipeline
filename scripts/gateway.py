@@ -43,7 +43,7 @@ from contextlib import aclosing
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from aiohttp import ClientConnectionResetError, ClientError, ClientSession, ClientTimeout, ServerDisconnectedError, TCPConnector, web
+from aiohttp import ClientConnectionResetError, ClientSession, ClientTimeout, ServerDisconnectedError, TCPConnector, web
 
 ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
@@ -938,13 +938,11 @@ def second_try(body, model, cat):
 
 
 async def thinks_in_circles(app, text):
-    """Asks the decision model. No answer within 3 s, or an error, counts as a no."""
+    """Asks the decision model. The guard takes an error, or no answer within 3 s, for a no."""
     try:
         async with app["session"].post(f"{DECISION}/v1/decision", json=question(text), headers={"X-Gateway-Forwarded": "1"},
                                        timeout=ClientTimeout(total=3)) as r:
             return r.status == 200 and is_stuck(await r.json(content_type=None))
-    except (ClientError, OSError, TimeoutError, ValueError):
-        return False
     finally:
         schedule_rewarm(app)
 

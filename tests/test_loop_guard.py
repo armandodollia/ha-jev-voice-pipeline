@@ -321,9 +321,23 @@ class Guard(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.asked), 1 + (n - loop_guard.LONG) // loop_guard.EVERY)
 
     async def test_the_second_try_is_never_judged(self):
-        text = await self.ask(think(LOOP), [*think(CIRCLES), *say("late answer")], judge=self.judge(True, True, True, True), stream=True)
-        self.assertEqual(self.joined(text, "content"), "late answer")
-        self.assertEqual(self.asked, [])
+        for stream in (False, True):
+            r = await self.ask(think(LOOP), [*think(CIRCLES), *say("late answer")], judge=self.judge(True, True, True, True), stream=stream)
+            self.assertEqual(self.joined(r, "content") if stream else json.loads(r[2])["choices"][0]["message"]["content"], "late answer")
+            self.assertEqual(self.asked, [])
+
+    async def test_a_second_yes_that_comes_too_late_is_ignored(self):
+        def event(finish=None, **delta):
+            return b"data: " + json.dumps({"choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}).encode() + b"\n\n"
+        for last in (event("stop"), event(content="the answer")):
+            async def pieces():
+                for piece in (event(reasoning_content=CIRCLES[:7000]), event(reasoning_content="a"), event(reasoning_content=CIRCLES[7000:11000]), last):
+                    yield piece
+                    await asyncio.sleep(0.001)
+            up = SimpleNamespace(status=200, content_type="text/event-stream", content=SimpleNamespace(iter_any=pieces), close=lambda: None)
+            guard = loop_guard.LoopGuard({"stream": True}, None, dict, self.fail, self.judge(True, True))
+            self.assertTrue(b"".join([c async for c in guard.chunks(up)]).endswith(last))
+            self.assertEqual(len(self.asked), 2)
 
     async def test_the_reply_does_not_wait_for_the_judge(self):
         async with asyncio.timeout(10):

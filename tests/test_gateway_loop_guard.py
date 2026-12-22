@@ -231,7 +231,7 @@ class LoopGuardInGateway(unittest.IsolatedAsyncioTestCase):
     async def test_circling_thoughts_are_shown_to_the_decision_model(self):
         fields = {"new_info": {"value": False, "probability": 0.97}, "state": {"value": "going in circles", "probability": 0.95}}
         for case, on, client, status, answer, tries in (
-                ("yes", True, "desktop", 200, {"results": [{"fields": fields}]}, 2), ("fails", True, "desktop", 500, {}, 1),
+                ("yes", True, "desktop", 200, {"results": [{"fields": fields}]}, 2), ("fails", True, "desktop", 500, {"results": [{"fields": fields}]}, 1),
                 ("not json", True, "desktop", 200, None, 1), ("off", False, "desktop", 200, {"results": [{"fields": fields}]}, 1),
                 ("friend", True, "friend-erin", 200, {"results": [{"fields": fields}]}, 1)):
             for stream in (False, True):

@@ -100,8 +100,8 @@ class _Watch:
         return self.yeses == 2
 
     def close(self):
-        if self.task:
-            self.task.cancel()
+        if self.task and not self.task.cancel():
+            self.task.exception()                     # it is over, and nobody needs to know how
 
 
 def _strings(value):
@@ -220,7 +220,7 @@ class LoopGuard:
 
     `send(body)` posts to the engine. `retry(body)` gives the body of the second try, or is None to leave this request
     alone. `on_loop(what)` is told about every loop. `judge(text)` says whether thinking goes in circles, when there is
-    a model to ask.
+    a model to ask. An error counts as a no.
     """
 
     def __init__(self, body, send, retry, on_loop, judge=None):
