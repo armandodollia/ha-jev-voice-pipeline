@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import shutil
+import socket
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,6 +14,8 @@ from typing import Any
 
 from .config import slug
 
+# Every Tailscale address is in one of these.
+TAILNET_RANGES = (ipaddress.ip_network("100.64.0.0/10"), ipaddress.ip_network("fd7a:115c:a1e0::/48"))
 DESKTOP_OS = {"macos", "linux", "windows"}
 
 
@@ -53,6 +57,16 @@ def own_ip(data: dict[str, Any] | None) -> str | None:
     return next((ip for ip in ips if "." in ip), None)
 
 
+def own_name(data: dict[str, Any] | None) -> str:
+    """This machine's full Tailscale name, or its address when MagicDNS is off."""
+    name = str(((data or {}).get("Self") or {}).get("DNSName") or "").rstrip(".").lower()
+    return name or own_ip(data) or ""
+
+
+def is_tagged(data: dict[str, Any] | None) -> bool:
+    return bool(((data or {}).get("Self") or {}).get("Tags"))
+
+
 def peers(data: dict[str, Any] | None) -> list[Peer]:
     data = data or {}
     me = (data.get("Self") or {}).get("UserID")
@@ -72,6 +86,20 @@ def peers(data: dict[str, Any] | None) -> list[Peer]:
 def find_peer(all_peers: list[Peer], target: str) -> Peer | None:
     t = target.strip().rstrip(".").lower()
     return next((p for p in all_peers if t in (p.name, p.host.lower(), *p.ips)), None)
+
+
+def addresses(host: str) -> list[str]:
+    """IP addresses of a name. Looks the name up without contacting the machine."""
+    try:
+        return list(dict.fromkeys(str(info[4][0]) for info in socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)))
+    except (OSError, UnicodeError):
+        return []
+
+
+def on_tailnet(host: str, ips: list[str]) -> bool:
+    if host.strip().rstrip(".").lower().endswith(".ts.net"):
+        return True
+    return any(ipaddress.ip_address(ip.split("%")[0]) in net for ip in ips for net in TAILNET_RANGES)
 
 
 def is_blocked(peer_or_host: Peer | str, never: list[str]) -> bool:

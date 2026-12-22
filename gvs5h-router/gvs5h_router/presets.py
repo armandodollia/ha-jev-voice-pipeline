@@ -27,6 +27,7 @@ def _one_per_engine(endpoints: list[Endpoint]) -> list[Endpoint]:
 
 
 def build_presets(registry: Registry) -> dict[str, Any]:
+    """Own machines only. `registry.endpoints` never holds a friend's model, so none can join a solver run."""
     ranked = _ordered(registry, AUTO)
     lead_first = _ordered(registry, AUTO, tools=True) or ranked
     chat = [e for e in registry.endpoints.values() if e.model.kind == "chat"]
@@ -81,7 +82,7 @@ def build_catalog(registry: Registry) -> dict[str, Any]:
     return {
         "catalog_version": 2,
         "nodes": {n.name: {"label": n.name, "online": n.online, "os": n.facts.get("os"),
-                           "ram_gib": n.facts.get("memory_gb")} for n in registry.nodes.values()},
+                           "ram_gib": n.facts.get("memory_gb")} for n in registry.nodes.values() if not n.friend},
         "tier_ranks": {f"tier{i}": i for i in range(1, 6)},
         "models": models,
     }

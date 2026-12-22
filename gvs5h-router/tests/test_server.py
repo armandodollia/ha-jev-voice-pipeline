@@ -17,7 +17,19 @@ from . import fakes
 KEY = "cluster-key"
 
 
-class Base(unittest.IsolatedAsyncioTestCase):
+class Home:
+    """Gives a test its own settings folder, so it never reads or writes the real one."""
+
+    def setUp(self):
+        d = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(d.cleanup)
+        env = mock.patch.dict(os.environ, {"GVS5H_ROUTER_HOME": d.name})
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("GVS5H_ROUTER_KEY", None)
+
+
+class Base(Home, unittest.IsolatedAsyncioTestCase):
     async def fake(self, f):
         await f.start()
         self.addAsyncCleanup(f.server.close)
@@ -229,14 +241,9 @@ class SolverFeedTest(Base):
         self.assertEqual(data["presets"], {})
 
 
-class CliTest(unittest.TestCase):
+class CliTest(Home, unittest.TestCase):
     def setUp(self):
-        d = tempfile.TemporaryDirectory()
-        self.addCleanup(d.cleanup)
-        env = mock.patch.dict(os.environ, {"GVS5H_ROUTER_HOME": d.name})
-        env.start()
-        self.addCleanup(env.stop)
-        os.environ.pop("GVS5H_ROUTER_KEY", None)
+        super().setUp()
         quiet = mock.patch("builtins.print")
         self.print = quiet.start()
         self.addCleanup(quiet.stop)
@@ -265,7 +272,7 @@ class CliTest(unittest.TestCase):
             self.assertEqual(cli.main(["scan"]), 0)
         self.assertIn("gaming-pc", self.printed())
 
-    def test_never_list_blocks_adding_and_other_users_need_a_flag(self):
+    def test_never_list_and_other_peoples_machines_are_not_contacted(self):
         from .test_tailscale import STATUS
         self.status.return_value = STATUS
         with mock.patch.object(cli, "_look", side_effect=AssertionError("contacted a machine")):

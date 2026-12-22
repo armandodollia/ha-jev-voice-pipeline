@@ -5,6 +5,8 @@ Everything here lives in the user's config directory, never in the repo.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -69,7 +71,7 @@ def load() -> dict[str, Any]:
     return cfg
 
 
-def _write_private(path: Path, text: str) -> None:
+def write_private(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -79,7 +81,7 @@ def _write_private(path: Path, text: str) -> None:
 
 
 def save(cfg: dict[str, Any]) -> None:
-    _write_private(config_path(), json.dumps(cfg, indent=2) + "\n")
+    write_private(config_path(), json.dumps(cfg, indent=2) + "\n")
 
 
 def load_key() -> str:
@@ -96,7 +98,7 @@ def ensure_key(value: str | None = None) -> str:
     """Store `value` as the cluster key, or keep the current one, or make a new one."""
     key = (value or "").strip() or load_key() or secrets.token_urlsafe(32)
     if key != load_key():
-        _write_private(key_path(), key + "\n")
+        write_private(key_path(), key + "\n")
     return key
 
 
@@ -109,3 +111,38 @@ def engine_key(entry: dict[str, Any]) -> str:
         return Path(path).expanduser().read_text(encoding="utf-8").strip()
     except OSError:
         return ""
+
+
+def digest(secret: str) -> str:
+    """How secrets of others are stored. They are long and random, so a plain hash is enough."""
+    return hashlib.sha256(secret.encode("utf-8", "surrogateescape")).hexdigest()
+
+
+def read_object(path: Path) -> dict[str, Any] | None:
+    """A JSON object from a private file, or None when it is missing or damaged."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+# --- client keys: let an app use the router without holding the cluster key -----------------------
+
+
+def clients_path() -> Path:
+    return config_dir() / "clients.json"
+
+
+def load_clients() -> dict[str, dict[str, Any]]:
+    return {n: c for n, c in (read_object(clients_path()) or {}).items() if isinstance(c, dict) and c.get("key_sha256")}
+
+
+def save_clients(clients: dict[str, dict[str, Any]]) -> None:
+    write_private(clients_path(), json.dumps(clients, indent=2) + "\n")
+
+
+def find_client(key: str) -> dict[str, Any] | None:
+    """The client this key belongs to. Read from disk each time, so a removed key stops working at once."""
+    given = digest(key)
+    return next((c for c in load_clients().values() if hmac.compare_digest(given, str(c["key_sha256"]))), None)
