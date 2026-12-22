@@ -59,6 +59,18 @@ from gvs5h_routing import (  # noqa: E402
     resolve_context_promotion,
     select_route,
 )
+
+# Optional: models on machines added with `gvs5h-router nodes add`, your own or friends'. The package sits next to
+# this file on the control plane and in gvs5h-router/ in the repo. Without it the gateway serves only its own models.
+if (ROOT.parent / "gvs5h-router" / "gvs5h_router").is_dir():
+    sys.path.append(str(ROOT.parent / "gvs5h-router"))
+try:
+    from gvs5h_router import in_gateway as added_machines
+except ImportError:
+    added_machines = None
+
+from friend_access import NODES as FRIEND_NODES, FriendAccess, is_friend  # noqa: E402
+
 # One key per machine (2026-11-18): secrets\gateway-key.txt is "desktop" (PC, MacBook); every
 # secrets\keys\<label>.txt adds a key named <label>. Delete a file to cut that machine off (read at each request).
 KEY_DIR = ROOT / "secrets" / "keys"
@@ -100,6 +112,13 @@ HOLD_POLL_SEC = 5
 HERMES_CLIENTS = set(_CONF.get("hermes_clients", ["hermes-pc"]))
 BASALT_ALT_COOLDOWN_SEC = float(_CONF.get("basalt_alt_cooldown_sec", 180))  # idle window before Hermes reclaims Basalt
 M5_SPLASH_PROMPT_BUDGET = int(_CONF.get("m5_splash_prompt_budget", 900000))
+FRIENDS = FriendAccess(
+    ROOT / "secrets" / "friends",
+    lambda app: _prune_leases(app),
+    ROOT / "friend-loaded.json",
+    idle_minutes=float(_CONF.get("friend_idle_minutes", 10)),
+    closed=_CONF.get("not_for_friends", []),
+)
 LOG = ROOT / "gateway.log"
 DESKTOP_STATUS_URL = os.environ.get("GATEWAY_DESKTOP_STATUS_URL") or _CONF.get("desktop_status_url", "http://192.168.1.10:8089/status")
 STT_HTTP = os.environ.get("GATEWAY_STT_HTTP_URL") or _CONF.get("stt_http_url", "http://127.0.0.1:10310")
@@ -410,7 +429,7 @@ def start_telemetry(request, model, target, machine, stream, prompt_preview):
         "started_at": now,
         "_t0": time.monotonic(),
         "session_id": extract_session_id(request),
-        "prompt_preview": prompt_preview,
+        "prompt_preview": "" if is_friend(request) else prompt_preview,
         "response_preview": "",
         "status_code": None,
         "error": None,
@@ -614,7 +633,7 @@ def finish_telemetry(app, tel):
             "tok_s": tok_s,
             "session_id": tel["session_id"],
             "prompt_preview": tel["prompt_preview"],
-            "response_preview": tel.get("response_preview") or "",
+            "response_preview": "" if tel["client"].startswith("friend-") else tel.get("response_preview") or "",
         }
         recent = app.get("recent")
         if recent is None:
@@ -630,7 +649,8 @@ async def auth(request, handler):
     if request.path in ("/health", "/") or request.path.startswith("/v1/audio/"):
         return await handler(request)
     auth_header = request.headers.get("Authorization", "")
-    label = load_keys().get(auth_header[7:].strip()) if auth_header.startswith("Bearer ") else None
+    key = auth_header[7:].strip() if auth_header.startswith("Bearer ") else ""
+    label = (load_keys().get(key) or FRIENDS.label(key)) if key else None
     if not label:
         return err(401, "missing or wrong API key", "auth")
     request["client"] = label
@@ -812,6 +832,12 @@ async def gvs5h_lease_acquire(request):
     ttl_s = max(15.0, min(14400.0, float(body.get("ttl_s") or 300.0)))
     if not node or not profile:
         return err(400, "node and profile are required", "invalid_request_error")
+    machine = next((m for m, n in FRIEND_NODES.items() if n == node), node)
+    if is_friend(request):                # friends never hold a machine: each of their requests is checked on its own
+        if not FRIENDS.open_to_friends(request.app, machine):
+            return web.json_response({"ok": False, "error": "lease_conflict", "conflict": {"node": node}}, status=409)
+        return web.json_response({"ok": True, "lease_id": "", "node": node, "profile": profile, "ttl_s": ttl_s})
+    await FRIENDS.enter(request, machine)
     leases = _prune_leases(request.app)
     conflict = _conflicting_lease(
         request.app, node, profile, run_id=run_id, exclusive_check=True, include_reservations=True
@@ -841,7 +867,7 @@ async def gvs5h_lease_acquire(request):
 
 async def gvs5h_lease_release(request):
     lid = request.match_info.get("lease_id", "")
-    leases = _prune_leases(request.app)
+    leases = {} if is_friend(request) else _prune_leases(request.app)
     removed = leases.pop(lid, None)
     return web.json_response({"ok": True, "released": bool(removed), "lease_id": lid})
 
@@ -874,9 +900,13 @@ async def list_models(request):
     now = int(time.time())
     cat = _get_live_catalog(request.app if request is not None else None)
     models_map = _build_gateway_models(cat)
+    added = added_machines.rows(request.app) if added_machines and request is not None else []
+    if is_friend(request):                # what other friends share with the owner is not theirs to use
+        added = [row for row in added if row["owned_by"] != "friend"]
     return web.json_response({"object": "list", "data": [
         {"id": mid, "object": "model", "created": now, "owned_by": "home", "name": m["name"],
-         "context_length": m["ctx"]} for mid, m in models_map.items()]})
+         "context_length": m["ctx"]} for mid, m in models_map.items()]
+        + added})
 
 
 async def proxy(request, url, body, headers=None, response_headers=None):
@@ -1047,6 +1077,8 @@ async def heavy_basalt_loaded(app):
                     rec = cat.get(cid)
                     if rec is None or rec.get("unknown_live"):
                         return mid
+                    if FRIENDS.loaded_by_friend("4090", cat.profile_of(cid)):
+                        continue
                     if rec.get("preserve_warm") or rec.get("overnight_only"):
                         return cid
     except Exception:
@@ -1136,6 +1168,8 @@ async def _pick_offload_3080_model(app, body, cat, *, prefer_frontier: bool = Fa
 
 
 async def strata(request, body, m):
+    if busy := await FRIENDS.enter(request, "4090"):
+        return busy
     app = request.app
     client = request.get("client")
     tel = request.get("telemetry")
@@ -1226,6 +1260,7 @@ async def strata(request, body, m):
                         f"RTX 4090 lease conflict with {lc_post['profile']} during probe; cannot dispatch {bm}",
                         "lease_conflict",
                     )
+                FRIENDS.sending(request, "4090", bm, already_loaded=heavy_prof == bm)
                 return await to_basalt(request, body, m)
             _release_reservation(app, res_id)
             res_id = None
@@ -1300,6 +1335,7 @@ async def strata(request, body, m):
                     f"RTX 4090 lease conflict with {lc_post['profile']} during probe; cannot dispatch {bm}",
                     "lease_conflict",
                 )
+            FRIENDS.sending(request, "4090", bm)
             return await to_basalt(request, body, m)
     finally:
         _release_reservation(app, res_home)
@@ -1321,6 +1357,8 @@ async def hold(request, body, m, t, est, wait_for_alt=False):
     """Keep the client's connection open until Basalt is back (or HOLD_MAX_HOURS pass), then answer from it."""
     client, stream = request.get("client"), bool(body.get("stream"))
     tel = request.get("telemetry")
+    if is_friend(request):
+        return err(503, "the 4090 is not available right now. Try again later")
     if tel is not None:
         tel["state"] = "holding"
     why = "Basalt busy with another model" if wait_for_alt else f"Basalt down (tier {t})"
@@ -1367,6 +1405,7 @@ async def hold(request, body, m, t, est, wait_for_alt=False):
     if tel is not None:
         tel["state"] = "running"
     prepare_basalt(body, m)
+    FRIENDS.sending(request, "4090", bm)
     res_hold = _reserve_node(request.app, "rtx4090", bm, req_run_id)
     try:
         async with request.app["session"].post(f"{STRATA}/v1/chat/completions", json=body,
@@ -1496,6 +1535,8 @@ async def _proxy_external(request, body, m):
 
 async def external(request, body, m):
     """Route to an external OpenAI-compatible backend (e.g., Splash on M5 Pro), independent of 4090 tier."""
+    if busy := await FRIENDS.enter(request, "m5"):
+        return busy
     if m.get("splash_profile"):
         return await splash_m5(request, body, m)
     return await _proxy_external(request, body, m)
@@ -2225,6 +2266,8 @@ class Strata3080Coordinator:
 
 
 async def strata3080(request, body, m):
+    if busy := await FRIENDS.enter(request, "3080"):
+        return busy
     """Route to Strata on the RTX 3080 using catalog refused_params and truthful served-model headers."""
     app = request.app
     coord: Strata3080Coordinator = app["strata3080_coord"]
@@ -2301,6 +2344,8 @@ def parse_jev(text):
 
 
 async def jev(request, body, _m):
+    if busy := await FRIENDS.enter(request, decision_machine()):
+        return busy
     tel = request.get("telemetry")
     users = [x for x in body.get("messages", []) if x.get("role") == "user"]
     if not users:
@@ -2403,6 +2448,8 @@ async def decision(request):
         body = await request.json()
     except Exception:
         return err(400, "body must be JSON", "invalid_request_error")
+    if busy := await FRIENDS.enter(request, decision_machine()):
+        return busy
     body.setdefault("model", "home")
     tel = start_telemetry(request, "decision", "decision", decision_machine(), False, prompt_preview_decision(body))
     try:
@@ -2886,6 +2933,7 @@ async def resolve_gvs5h_auto_detailed(app, body, *, allow_apex=True, request=Non
         "ui_vis": ui_vis,
     }
     cluster = _cluster_from_probes(b4090, m5, s3080, cat)
+    cluster = FRIENDS.hide_busy(request, cluster, lambda mid: cat.profile_of(mid) or mid)
     leases = _prune_leases(app) if hasattr(app, "get") else {}
 
     rreq = RouteRequest(
@@ -2968,6 +3016,40 @@ def apply_catalog_sampling_defaults(body, mid, cat):
     return out
 
 
+async def added_machine_chat(request, body, found):
+    """A model on an added machine. The package picks the engine, keeps private chats away from friends and relays."""
+    model, machine = str(body.get("model")), added_machines.machine(found)
+    if is_friend(request) and found.friend:
+        return err(403, "that machine belongs to somebody else, so it is not shared", "owner_first")
+    if busy := await FRIENDS.enter(request, machine):
+        return busy
+    tel = start_telemetry(request, model, model, machine, bool(body.get("stream")), prompt_preview_chat(body))
+    tap = StreamTelemetry()
+    request[added_machines.TAP] = lambda chunk: tap.feed(chunk, tel)
+    log(f"[{request.get('client')}] {model} on {machine} stream={bool(body.get('stream'))}")
+    try:
+        resp = await added_machines.serve(request)
+        tel["status_code"] = resp.status
+        data = getattr(resp, "body", None)
+        if isinstance(data, bytes):
+            apply_nonstream_telemetry(tel, data, resp.status)
+        if resp.status >= 400 and not tel["error"]:
+            tel["error"] = f"HTTP {resp.status}"
+        return resp
+    except asyncio.CancelledError:
+        tel["status_code"] = 499
+        tel["error"] = "client disconnected"
+        raise
+    except Exception as e:
+        tel["status_code"] = 502
+        tel["error"] = type(e).__name__
+        log(f"{model} error: {e!r}")
+        return err(502, "connection lost")
+    finally:
+        tap.finalize(tel)
+        finish_telemetry(request.app, tel)
+
+
 async def chat(request):
     try:
         body = await request.json()
@@ -2987,7 +3069,12 @@ async def chat(request):
         mid = "gemma-3080"
     m = models_map.get(mid)
     if not m:
+        found = added_machines.find(request.app, body.get("model")) if added_machines else None
+        if found:
+            return await added_machine_chat(request, body, found)
         return err(404, f"unknown model {mid!r}; choose one of: {', '.join(models_map)}", "invalid_request_error")
+    if added_machines:
+        added_machines.note_own_turn(request, body)
     routed_from = None
     allow_apex_scope = None
     hard = False
@@ -3881,8 +3968,20 @@ async def build_monitor_state(app, session=None):
 
 
 async def monitor_state(request):
-    return web.json_response(await build_monitor_state(request.app))
+    state = await build_monitor_state(request.app)
+    if is_friend(request):
+        return web.json_response(FRIENDS.monitor_view(request.app, state))
+    cat = _get_live_catalog(request.app)
+    return web.json_response(FRIENDS.owner_view(
+        state, lambda mid: cat.profile_of(cat.normalize_backend_model("rtx4090", mid, exact_only=True) or mid) or mid))
 
+
+
+async def _read_m5_use(app):
+    async with app["session"].get(f"{M5_SPLASH_CONTROL}/profile", headers={"Authorization": f"Bearer {_read_m5_key()}"},
+                                  timeout=ClientTimeout(total=8)) as r:
+        r.raise_for_status()
+        return await r.json(content_type=None)
 
 
 async def desktop_status_loop(app):
@@ -3958,16 +4057,18 @@ async def on_startup(app):
     app["splash_m5_coord"] = SplashM5Coordinator()
     app["desktop_status_task"] = asyncio.create_task(desktop_status_loop(app))
     app["payload_task"] = asyncio.create_task(ha_payload_loop(app))
+    app["friends_task"] = asyncio.create_task(FRIENDS.watch(app, "m5", _read_m5_use))
 
 
 async def on_cleanup(app):
     app["desktop_status_task"].cancel()
     app["payload_task"].cancel()
+    app["friends_task"].cancel()
     await app["session"].close()
 
 
 def main():
-    app = web.Application(middlewares=[auth], client_max_size=64 * 1024 * 1024)
+    app = web.Application(middlewares=[auth, FRIENDS.middleware], client_max_size=64 * 1024 * 1024)
     app.router.add_get("/health", health)
     app.router.add_get("/v1/models", list_models)
     app.router.add_get("/v1/gvs5h/presets", gvs5h_presets)
@@ -3979,8 +4080,11 @@ def main():
     app.router.add_post("/v1/chat/completions", chat)
     app.router.add_post("/v1/decision", decision)
     app.router.add_route("*", "/v1/audio/{tail:.*}", proxy_audio)
+    app.on_response_prepare.append(FRIENDS.note_reply_started)
     app.on_startup.append(on_startup)
     app.on_cleanup.append(on_cleanup)
+    if added_machines:
+        added_machines.attach(app, served=(STRATA, STRATA_3080, PS5, DECISION, STT_HTTP, M5_SPLASH))
     log("gateway started on 0.0.0.0:8090")
     web.run_app(app, host="0.0.0.0", port=8090, print=None, access_log=None, handler_cancellation=True)
 

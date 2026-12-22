@@ -6,6 +6,7 @@ import hmac
 import http.server
 import json
 import os
+import re
 import subprocess
 import threading
 import time
@@ -75,6 +76,16 @@ def _probe_splash() -> dict:
     }
 
 
+def _user_idle_s() -> float | None:
+    """Seconds since the keyboard, mouse or trackpad was last touched. The gateway lets friends in only when idle."""
+    try:
+        out = subprocess.run(["/usr/sbin/ioreg", "-c", "IOHIDSystem", "-d", "4"], capture_output=True, text=True, timeout=3).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    found = re.search(r'"HIDIdleTime" = (\d+)', out)
+    return round(int(found.group(1)) / 1e9, 1) if found else None
+
+
 class ControlHandler(http.server.BaseHTTPRequestHandler):
     def _send(self, code: int, payload: dict) -> None:
         raw = json.dumps(payload).encode("utf-8")
@@ -93,7 +104,7 @@ class ControlHandler(http.server.BaseHTTPRequestHandler):
             return
         if self.path == "/profile":
             try:
-                self._send(200, _probe_splash())
+                self._send(200, {**_probe_splash(), "user_idle_s": _user_idle_s()})
             except Exception as exc:
                 self._send(503, {"ok": False, "error": str(exc)})
             return
