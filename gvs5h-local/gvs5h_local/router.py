@@ -1185,6 +1185,9 @@ def resolve_task_preset(
     norm = (preset or "auto").strip()
     if norm not in ("auto", "daily"):
         return norm, None
+    served = _served_auto_preset("task")
+    if served:
+        return served, None
     eff_cluster = cluster if cluster is not None else fetch_cluster_availability()
     cls = classify_work_ps5(
         task_text,
@@ -1202,6 +1205,16 @@ def resolve_task_preset(
         task_count=1,
     )
     return route["solve_preset"], route
+
+
+def _served_auto_preset(kind: str) -> str | None:
+    """The preset the gateway picked for auto/daily, or None to use the hardware routing below.
+
+    Gateways that discover their models (gvs5h-router) serve "auto_presets": {"task": ..., "batch": ...}.
+    """
+    cfg = load_config()
+    name = (cfg.get("auto_presets") or {}).get(kind)
+    return name if name in (cfg.get("presets") or {}) else None
 
 
 def _estimate_item_prompt_chars(item: dict[str, Any], default_workdir: str | None = None) -> int:
@@ -1234,6 +1247,9 @@ def resolve_batch_preset(
     norm = (preset or "auto").strip()
     if norm not in ("auto", "daily"):
         return norm, None
+    served = _served_auto_preset("batch")
+    if served:
+        return served, None
     eff_cluster = cluster if cluster is not None else fetch_cluster_availability()
     items = list(tasks or [])
     item_chars: list[int] = []

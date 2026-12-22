@@ -1,0 +1,376 @@
+"""Engine adapters: recognise a local model server by its replies and list what it serves.
+
+Each `_detect_*` function returns an EngineInfo, or None when the server is something else. Values the
+engine does not report stay None. They are never filled with a guess here.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+from dataclasses import asdict, dataclass, field
+from typing import Any
+
+import aiohttp
+
+AGENT_SERVICE = "gvs5h-agent"
+ROUTER_SERVICE = "gvs5h-router"
+PROTOCOL = 1
+
+_PARAMS_RE = re.compile(r"(?<![a-z0-9.])(\d+(?:\.\d+)?)\s?([bm])(?![a-z0-9])", re.I)
+_EMBED_RE = re.compile(r"embed|(?:^|[/_-])(?:bge|e5|gte)-|rerank", re.I)
+
+
+@dataclass
+class ModelInfo:
+    backend_id: str
+    kind: str = "chat"                    # chat | embedding | decision
+    loaded: bool | None = None
+    context: int | None = None            # what one request can use right now
+    context_max: int | None = None        # what the model was trained for
+    slots: int | None = None
+    busy: int = 0
+    modalities: list[str] = field(default_factory=lambda: ["text"])
+    tools: bool | None = None
+    params_b: float | None = None
+    size_bytes: int | None = None
+    quant: str = ""
+    family: str = ""
+
+
+@dataclass
+class EngineInfo:
+    engine: str
+    url: str
+    version: str = ""
+    state: str = "ready"                  # ready | loading | needs_key
+    models: list[ModelInfo] = field(default_factory=list)
+    note: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any], url: str) -> "EngineInfo":
+        known = ModelInfo.__dataclass_fields__
+        models = [
+            ModelInfo(**{k: v for k, v in m.items() if k in known})
+            for m in data.get("models") or []
+            if isinstance(m, dict) and m.get("backend_id")
+        ]
+        return cls(str(data.get("engine") or "openai"), url, str(data.get("version") or ""),
+                   str(data.get("state") or "ready"), models, str(data.get("note") or ""))
+
+
+@dataclass
+class Reply:
+    status: int = 0                       # 0 = no answer
+    data: Any = None
+    server: str = ""
+
+    def obj(self) -> dict[str, Any]:
+        return self.data if self.status == 200 and isinstance(self.data, dict) else {}
+
+
+class Probe:
+    """Reads metadata endpoints of one server. Each path is fetched at most once per probe."""
+
+    def __init__(self, session: aiohttp.ClientSession, url: str, api_key: str = "", timeout: float = 5.0) -> None:
+        self.session, self.url, self.api_key = session, url.rstrip("/"), api_key
+        self.timeout = aiohttp.ClientTimeout(total=timeout)
+        self._cache: dict[str, asyncio.Task[Reply]] = {}
+
+    async def get(self, path: str) -> Reply:
+        if path not in self._cache:
+            self._cache[path] = asyncio.create_task(self._request("GET", path))
+        return await self._cache[path]
+
+    async def post(self, path: str, body: dict[str, Any]) -> Reply:
+        return await self._request("POST", path, body)
+
+    async def _request(self, method: str, path: str, body: dict[str, Any] | None = None) -> Reply:
+        headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
+        try:
+            async with self.session.request(method, self.url + path, json=body, headers=headers,
+                                            timeout=self.timeout, allow_redirects=False) as r:
+                raw = await r.content.read(8 * 1024 * 1024)
+                try:
+                    data = json.loads(raw)
+                except ValueError:
+                    data = None
+                return Reply(r.status, data, r.headers.get("Server", ""))
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
+            return Reply()
+
+
+def as_int(value: Any) -> int | None:
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        return None
+    return n if n > 0 else None
+
+
+def params_from(text: str) -> float | None:
+    """Billions of parameters from '8.0B', '137M' or a model name such as 'Qwen4-35B-A3B'."""
+    m = _PARAMS_RE.search(text.replace("_", "-"))
+    if not m:
+        return None
+    n = float(m.group(1))
+    return n / 1000 if m.group(2).lower() == "m" else n
+
+
+def _kind(name: str, output_modalities: list[Any] | None = None) -> str:
+    out = output_modalities or []
+    if "decisions" in out and "text" not in out:
+        return "decision"
+    return "embedding" if _EMBED_RE.search(name) else "chat"
+
+
+def _openai_items(reply: Reply) -> list[dict[str, Any]]:
+    data = reply.obj().get("data")
+    return [m for m in data if isinstance(m, dict) and m.get("id")] if isinstance(data, list) else []
+
+
+def _owned_by(items: list[dict[str, Any]], owner: str) -> bool:
+    return any(str(m.get("owned_by") or "").lower() == owner for m in items)
+
+
+def _input_modalities(item: dict[str, Any]) -> list[str]:
+    arch = item.get("architecture") if isinstance(item.get("architecture"), dict) else {}
+    mods = [str(m) for m in arch.get("input_modalities") or [] if m]
+    return list(dict.fromkeys(["text", *mods]))
+
+
+async def _detect_ollama(p: Probe) -> EngineInfo | None:
+    version, tags = await asyncio.gather(p.get("/api/version"), p.get("/api/tags"))
+    listed = tags.obj().get("models")
+    if not version.obj().get("version") or not isinstance(listed, list):
+        return None
+    running = {m.get("name"): m for m in (await p.get("/api/ps")).obj().get("models") or [] if isinstance(m, dict)}
+    # Models with a remote_host run in Ollama's cloud: a prompt sent to them would leave the machine.
+    local = [m for m in listed if isinstance(m, dict) and m.get("name") and not m.get("remote_host")]
+    shown = await asyncio.gather(*(p.post("/api/show", {"model": m["name"]}) for m in local))
+    models = []
+    for m, show in zip(local, shown):
+        name = str(m["name"])
+        info, details = show.obj(), m.get("details") or {}
+        caps = info.get("capabilities")
+        meta = info.get("model_info") or {}
+        num_ctx = re.search(r"^num_ctx\s+(\d+)", str(info.get("parameters") or ""), re.M)
+        live = running.get(name)
+        chat = not isinstance(caps, list) or "completion" in caps
+        models.append(ModelInfo(
+            backend_id=name,
+            kind=_kind(name) if not isinstance(caps, list) else ("chat" if chat else "embedding"),
+            loaded=live is not None,
+            context=as_int((live or {}).get("context_length")) or (as_int(num_ctx.group(1)) if num_ctx else None),
+            context_max=next((as_int(v) for k, v in meta.items() if k.endswith(".context_length")), None),
+            modalities=["text", "image"] if isinstance(caps, list) and "vision" in caps else ["text"],
+            tools=("tools" in caps) if isinstance(caps, list) else None,
+            params_b=params_from(str(details.get("parameter_size") or "")) or params_from(name),
+            size_bytes=as_int(m.get("size")),
+            quant=str(details.get("quantization_level") or ""),
+            family=str(details.get("family") or ""),
+        ))
+    hidden = len(listed) - len(local)
+    return EngineInfo("ollama", p.url, str(version.obj()["version"]), models=models,
+                      note=f"{hidden} cloud model(s) hidden" if hidden else "")
+
+
+async def _detect_lmstudio(p: Probe) -> EngineInfo | None:
+    # LM Studio answers unknown paths with 200 and an error body, so the shape has to match.
+    listed = (await p.get("/api/v1/models")).obj().get("models")
+    if isinstance(listed, list) and all(isinstance(m, dict) and m.get("key") for m in listed):
+        models = []
+        for m in listed:
+            running = [i.get("config") or {} for i in m.get("loaded_instances") or [] if isinstance(i, dict)]
+            caps = m.get("capabilities") if isinstance(m.get("capabilities"), dict) else {}
+            kind = {"embedding": "embedding", "decision": "decision"}.get(str(m.get("type")), "chat")
+            models.append(ModelInfo(
+                backend_id=str(m["key"]), kind=kind, loaded=bool(running),
+                context=as_int(running[0].get("context_length")) if running else None,
+                context_max=as_int(m.get("max_context_length")),
+                slots=as_int(running[0].get("parallel")) if running else None,
+                modalities=["text", "image"] if caps.get("vision") else ["text"],
+                tools=caps.get("trained_for_tool_use") if isinstance(caps.get("trained_for_tool_use"), bool) else None,
+                params_b=params_from(str(m.get("params_string") or "")) or params_from(str(m["key"])),
+                size_bytes=as_int(m.get("size_bytes")),
+                quant=str((m.get("quantization") or {}).get("name") or ""),
+                family=str(m.get("architecture") or ""),
+            ))
+        return EngineInfo("lmstudio", p.url, models=models)
+    old = _openai_items(await p.get("/api/v0/models"))          # releases before the v1 REST API
+    if not old:
+        return None
+    return EngineInfo("lmstudio", p.url, models=[ModelInfo(
+        backend_id=str(m["id"]),
+        kind="embedding" if m.get("type") == "embeddings" else "chat",
+        loaded=m.get("state") == "loaded",
+        context=as_int(m.get("loaded_context_length")),
+        context_max=as_int(m.get("max_context_length")),
+        modalities=["text", "image"] if m.get("type") == "vlm" else ["text"],
+        tools=True if "tool_use" in (m.get("capabilities") or []) else None,
+        params_b=params_from(str(m["id"])), quant=str(m.get("quantization") or ""), family=str(m.get("arch") or ""),
+    ) for m in old])
+
+
+def _busy(slots: Reply) -> int:
+    rows = slots.data if slots.status == 200 and isinstance(slots.data, list) else []
+    return sum(1 for s in rows if isinstance(s, dict) and s.get("is_processing"))
+
+
+async def _detect_basalt(p: Probe) -> EngineInfo | None:
+    health, listing = await asyncio.gather(p.get("/health"), p.get("/v1/models"))
+    items = _openai_items(listing)
+    if health.obj().get("service") != "basalt" and not _owned_by(items, "basalt"):
+        return None
+    current, is_loaded = health.obj().get("model"), bool(health.obj().get("loaded"))
+    metrics, slots = await asyncio.gather(p.get("/metrics"), p.get("/slots"))
+    models = []
+    for m in items:
+        own = m.get("basalt") if isinstance(m.get("basalt"), dict) else {}
+        loaded = (m.get("status") or {}).get("value") == "loaded" or (is_loaded and m["id"] == current)
+        models.append(ModelInfo(
+            backend_id=str(m["id"]), kind=_kind(str(m["id"])), loaded=loaded,
+            context=as_int(m.get("context_length")) or as_int((m.get("meta") or {}).get("n_ctx")),
+            slots=as_int(own.get("slots")), busy=_busy(slots) if loaded else 0,
+            modalities=_input_modalities(m), params_b=params_from(str(m["id"])),
+        ))
+    version = str((metrics.obj().get("engine") or {}).get("version") or "")
+    return EngineInfo("basalt", p.url, version, models=models)
+
+
+async def _detect_strata(p: Probe) -> EngineInfo | None:
+    st = (await p.get("/v1/status")).obj()
+    if st.get("service") != "strata":
+        return None
+    conc, ctx = st.get("concurrency") or {}, st.get("context") or {}
+    vision = st.get("vision")
+    sees = vision.get("available") if isinstance(vision, dict) else vision
+    names = [str(st["model"])] if st.get("model") else [str(m["id"]) for m in _openai_items(await p.get("/v1/models"))]
+    return EngineInfo("strata", p.url, str(st.get("engine") or ""), models=[ModelInfo(
+        backend_id=n, kind=_kind(n), loaded=bool(st.get("loaded")),
+        context=as_int(ctx.get("native")) or as_int(st.get("cache_max_tokens")),
+        slots=as_int(conc.get("serving")), modalities=["text", "image"] if sees else ["text"],
+        params_b=params_from(n), family=str(st.get("arch") or ""),
+    ) for n in names])
+
+
+async def _detect_splash(p: Probe) -> EngineInfo | None:
+    st = (await p.get("/status")).obj()
+    if not isinstance(st.get("scheduler"), dict) or not ("memory_plan" in st or "memory_governor" in st):
+        return None
+    budget = (st.get("memory_plan") or {}).get("budget") or {}
+    sched = st["scheduler"]
+    names = [str(m["id"]) for m in _openai_items(await p.get("/v1/models"))] or [
+        str((st.get("instance") or {}).get("model") or "splash")]
+    return EngineInfo("splash", p.url, str(st.get("version") or ""), models=[ModelInfo(
+        backend_id=n, kind=_kind(n), loaded=bool(st.get("ready")),
+        context=as_int(st.get("maximum_context_tokens")) or as_int((st.get("capabilities") or {}).get("max_context_tokens")),
+        slots=as_int(budget.get("concurrent_requests")) or as_int(budget.get("maximum_batch_width")),
+        busy=int(sched.get("prefilling") or 0) + int(sched.get("decoding") or 0),
+        modalities=["text", "image"] if st.get("vision") is True else ["text"], params_b=params_from(n),
+    ) for n in names])
+
+
+async def _detect_llamacpp(p: Probe) -> EngineInfo | None:
+    props, listing = await asyncio.gather(p.get("/props"), p.get("/v1/models"))
+    cfg, items = props.obj(), _openai_items(listing)
+    is_llama = "default_generation_settings" in cfg and "build_info" in cfg
+    if not is_llama and not _owned_by(items, "llamacpp"):
+        health = await p.get("/health")
+        if health.status == 503 and "loading" in str(health.data).lower():
+            return EngineInfo("llama.cpp", p.url, state="loading")
+        return None
+    version = str(cfg.get("build_info") or "")
+    if cfg.get("role") == "router" or any("status" in m for m in items):
+        return EngineInfo("llama.cpp", p.url, version, models=[_llama_router_model(m) for m in items])
+    slots = await p.get("/slots")
+    template = cfg.get("chat_template_caps") if isinstance(cfg.get("chat_template_caps"), dict) else {}
+    inputs = [name for flag, name in (("vision", "image"), ("video", "video"), ("audio", "audio"))
+              if (cfg.get("modalities") or {}).get(flag)]
+    models = []
+    for m in items:
+        meta = m.get("meta") if isinstance(m.get("meta"), dict) else {}
+        weights = as_int(meta.get("n_params"))
+        models.append(ModelInfo(
+            backend_id=str(m["id"]),
+            kind=_kind(str(m["id"]), (m.get("architecture") or {}).get("output_modalities")),
+            loaded=not cfg.get("is_sleeping", False),
+            # n_ctx in /props is already the share of one slot, not the whole --ctx-size.
+            context=as_int((cfg.get("default_generation_settings") or {}).get("n_ctx")) or as_int(meta.get("n_ctx")),
+            context_max=as_int(meta.get("n_ctx_train")),
+            slots=as_int(cfg.get("total_slots")), busy=_busy(slots),
+            modalities=["text", *inputs],
+            tools=template.get("supports_tools") if isinstance(template.get("supports_tools"), bool) else None,
+            params_b=round(weights / 1e9, 2) if weights else params_from(str(m["id"])),
+            size_bytes=as_int(meta.get("size")), quant=str(meta.get("ftype") or ""),
+        ))
+    return EngineInfo("llama.cpp", p.url, version, models=models)
+
+
+def _llama_router_model(m: dict[str, Any]) -> ModelInfo:
+    meta = m.get("meta") if isinstance(m.get("meta"), dict) else {}
+    weights = as_int(meta.get("n_params"))
+    return ModelInfo(
+        backend_id=str(m["id"]),
+        kind=_kind(str(m["id"]), (m.get("architecture") or {}).get("output_modalities")),
+        loaded=(m.get("status") or {}).get("value") in ("loaded", "sleeping"),
+        context=as_int(m.get("context_length")) or as_int(meta.get("n_ctx")),
+        context_max=as_int(meta.get("n_ctx_train")),
+        modalities=_input_modalities(m),
+        params_b=round(weights / 1e9, 2) if weights else params_from(str(m["id"])),
+        size_bytes=as_int(meta.get("size")), quant=str(meta.get("ftype") or ""),
+    )
+
+
+async def _detect_openai(p: Probe) -> EngineInfo | None:
+    """vLLM, SGLang, mlx_lm.server and any other server with a /v1/models list."""
+    reply = await p.get("/v1/models")
+    items = _openai_items(reply)
+    if not items and not isinstance(reply.obj().get("data"), list):
+        return None
+    engine, version = "openai", ""
+    if _owned_by(items, "vllm"):
+        engine, version = "vllm", str((await p.get("/version")).obj().get("version") or "")
+    elif _owned_by(items, "sglang"):
+        engine = "sglang"
+    elif "BaseHTTP" in reply.server and all(set(m) <= {"id", "object", "created"} for m in items):
+        engine = "mlx"
+    return EngineInfo(engine, p.url, version, models=[ModelInfo(
+        backend_id=str(m["id"]), kind=_kind(str(m["id"])),
+        # vLLM and SGLang load at start-up. mlx_lm.server lists its whole download cache instead.
+        loaded=True if engine in ("vllm", "sglang") else None,
+        context=as_int(m.get("max_model_len")) or as_int(m.get("context_length")) or as_int(m.get("context_window")),
+        modalities=_input_modalities(m), params_b=params_from(str(m["id"])),
+    ) for m in items], note="lists downloaded models, not only the running one" if engine == "mlx" else "")
+
+
+# Most specific first. The generic check matches nearly everything, so it has to stay last.
+DETECTORS = (_detect_basalt, _detect_ollama, _detect_strata, _detect_splash, _detect_llamacpp,
+             _detect_lmstudio, _detect_openai)
+
+
+async def identify(session: aiohttp.ClientSession, url: str, api_key: str = "", timeout: float = 5.0) -> EngineInfo | None:
+    """What is running at `url`? None when it is not a model server (or is one of our own services)."""
+    p = Probe(session, url, api_key, timeout)
+    health = await p.get("/health")
+    if health.obj().get("service") in (AGENT_SERVICE, ROUTER_SERVICE):
+        return None
+    for detect in DETECTORS:
+        found = await detect(p)
+        if found is not None:
+            return found
+    models = await p.get("/v1/models")
+    looks_like_openai = isinstance(models.data, dict) and "error" in models.data
+    if models.status in (401, 403) and looks_like_openai:
+        return EngineInfo("unknown", p.url, state="needs_key", note="needs an API key")
+    return None
+
+
+async def agent_health(session: aiohttp.ClientSession, url: str, timeout: float = 5.0) -> dict[str, Any] | None:
+    """The agent's public greeting, or None. No key is sent."""
+    data = (await Probe(session, url, timeout=timeout).get("/health")).obj()
+    return data if data.get("service") == AGENT_SERVICE else None

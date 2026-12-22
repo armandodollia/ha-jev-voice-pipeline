@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gvs5h-router"
+version = "0.1.0"
+description = "One OpenAI-compatible endpoint for every local model on your own Mac, Linux and Windows machines, found automatically"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["aiohttp>=3.9"]
+
+[project.scripts]
+gvs5h-router = "gvs5h_router.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["gvs5h_router*"]

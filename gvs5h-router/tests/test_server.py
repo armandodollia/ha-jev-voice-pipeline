@@ -1,0 +1,303 @@
+import asyncio
+import json
+import os
+import tempfile
+import unittest
+from unittest import mock
+
+import aiohttp
+from aiohttp.test_utils import TestClient, TestServer
+
+from gvs5h_router import cli, config
+from gvs5h_router.config import ConfigError
+from gvs5h_router.server import REGISTRY, agent_app, router_app
+
+from . import fakes
+
+KEY = "cluster-key"
+
+
+class Base(unittest.IsolatedAsyncioTestCase):
+    async def fake(self, f):
+        await f.start()
+        self.addAsyncCleanup(f.server.close)
+        return f
+
+    async def client(self, app, key=KEY):
+        c = TestClient(TestServer(app, handler_cancellation=True), headers={"Authorization": f"Bearer {key}"} if key else {})
+        await c.start_server()
+        self.addAsyncCleanup(c.close)
+        return c
+
+    async def router(self, *local, nodes=None, models=None):
+        cfg = {"name": "me", "local": {"ports": [f.port for f in local] or [9]}, "nodes": nodes or {}, "models": models or {}}
+        return await self.client(router_app(cfg, KEY, interval=3600))
+
+    async def agent(self, *fs, key=KEY):
+        return await self.client(agent_app({"local": {"ports": [f.port for f in fs] or [9]}}, key, interval=3600))
+
+    @staticmethod
+    async def chat(c, model="auto", **kw):
+        return await c.post("/v1/chat/completions", json={"model": model, "messages": [{"role": "user", "content": "hi"}], **kw})
+
+
+class RouterTest(Base):
+    async def test_finds_models_and_routes_by_name(self):
+        a, b = await self.fake(fakes.llamacpp()), await self.fake(fakes.ollama({"gemma:27b": {"params": "27B"}}, {"gemma:27b": 8192}))
+        c = await self.router(a, b)
+        ids = {m["id"] for m in (await (await c.get("/v1/models")).json())["data"]}
+        self.assertLessEqual({"auto", "auto-fast", "Tiny-1.7B-Q4_0@me", "Tiny-1.7B-Q4_0", "gemma:27b@me"}, ids)
+        self.assertNotIn("/home/", json.dumps(sorted(ids)))
+        for asked, port, sent in (("auto", b.port, "gemma:27b"), ("auto-fast", a.port, "/home/someone/models/Tiny-1.7B-Q4_0.gguf"),
+                                  ("tiny-1.7b-q4_0@me", a.port, "/home/someone/models/Tiny-1.7B-Q4_0.gguf"),
+                                  ("home/gemma:27b", b.port, "gemma:27b")):
+            r = await self.chat(c, asked)
+            self.assertEqual((await r.json())["choices"][0]["message"]["content"], f"hello from {port}", asked)
+            self.assertEqual((a if port == a.port else b).seen[-1]["model"], sent)
+
+    async def test_key_is_required_and_health_reveals_nothing(self):
+        c = await self.client(router_app({"local": {"ports": [9]}}, KEY, 3600), key="")
+        self.assertEqual((await c.get("/v1/models")).status, 401)
+        self.assertEqual((await self.chat(c)).status, 401)
+        self.assertEqual(set(await (await c.get("/health")).json()), {"status", "service", "protocol"})
+        with self.assertRaises(ConfigError):
+            router_app({}, "")
+
+    async def test_streaming(self):
+        c = await self.router(await self.fake(fakes.llamacpp()))
+        r = await self.chat(c, stream=True)
+        self.assertIn("text/event-stream", r.headers["Content-Type"])
+        self.assertTrue((await r.text()).endswith("data: [DONE]\n\n"))
+
+    async def test_failover_before_the_reply_starts_but_not_for_a_full_id(self):
+        bad, good = await self.fake(fakes.llamacpp("Big-70B.gguf", params=70 * 10**9)), await self.fake(fakes.llamacpp())
+        bad.chat_status = 503
+        c = await self.router(bad, good)
+        r = await self.chat(c)
+        self.assertEqual((r.status, r.headers["X-GVS5H-Served-Model"]), (200, "Tiny-1.7B-Q4_0@me"))
+        self.assertEqual((await self.chat(c, "Big-70B@me")).status, 503)
+        await bad.server.close()
+        r = await self.chat(c, "Big-70B@me")
+        self.assertEqual(r.status, 502)
+        self.assertIn("not reachable", (await r.json())["error"]["message"])
+
+    async def test_dying_mid_stream_ends_with_an_error_event(self):
+        f = await self.fake(fakes.llamacpp())
+        f.die_mid_stream = True
+        r = await self.chat(await self.router(f), stream=True)
+        self.assertIn("stopped mid-reply", await r.text())
+
+    async def test_same_model_on_two_machines_shares_the_load(self):
+        a, b = await self.fake(fakes.llamacpp()), await self.fake(fakes.llamacpp())
+        agent = await self.agent(b)
+        c = await self.router(a, nodes={"pc": {"host": "127.0.0.1", "agent_port": agent.port, "ports": [9]}})
+        reg = c.server.app[REGISTRY]
+        reg.endpoints["Tiny-1.7B-Q4_0@me"].inflight = 1
+        self.assertEqual((await self.chat(c, "Tiny-1.7B-Q4_0")).headers["X-GVS5H-Served-Node"], "pc")
+
+    async def test_max_tokens_is_cut_to_the_room_left(self):
+        f = await self.fake(fakes.llamacpp(n_ctx=4096))
+        await self.chat(await self.router(f), max_tokens=32768)
+        self.assertLess(f.seen[0]["max_tokens"], 4096)
+
+    async def test_bad_requests(self):
+        c = await self.router(await self.fake(fakes.llamacpp()))
+        self.assertEqual((await self.chat(c, "nope")).status, 404)
+        self.assertEqual((await c.post("/v1/chat/completions", data="{")).status, 400)
+        self.assertEqual((await c.post("/v1/chat/completions", json=[1])).status, 400)
+        self.assertEqual((await self.chat(await self.router())).status, 503)
+
+    async def test_embeddings_use_an_embedding_model(self):
+        f = await self.fake(fakes.ollama({"nomic:latest": {"caps": ["embedding"]}, "a:8b": {}}))
+        c = await self.router(f)
+        self.assertEqual((await c.post("/v1/embeddings", json={"model": "auto", "input": "x"})).status, 200)
+        self.assertEqual(f.seen[0]["model"], "nomic:latest")
+
+    async def test_overrides(self):
+        a = await self.fake(fakes.ollama({"a:8b": {}, "b:8b": {}}))
+        c = await self.router(a, models={"a:8b": {"tier": 5, "context": 65536, "alias": "coder"}, "b:8b@me": {"hidden": True}})
+        reg = c.server.app[REGISTRY]
+        self.assertEqual(list(reg.endpoints), ["a:8b@me"])
+        self.assertEqual((reg.endpoints["a:8b@me"].context, reg.resolve("coder")[0].tier), (65536, 5))
+
+    async def test_engine_with_its_own_key(self):
+        f = await self.fake(fakes.splash(key="engine-secret"))
+        with tempfile.NamedTemporaryFile("w", suffix=".key", delete=False) as t:
+            t.write("engine-secret\n")
+        self.addCleanup(os.unlink, t.name)
+        cfg = {"name": "me", "local": {"ports": [9], "engines": [{"url": f.url, "api_key_file": t.name}]}}
+        c = await self.client(router_app(cfg, KEY, 3600))
+        self.assertEqual((await self.chat(c)).status, 200)
+
+    async def test_client_hanging_up_frees_the_slot(self):
+        f = await self.fake(fakes.llamacpp())
+        started = asyncio.Event()
+
+        async def slow(request):
+            await request.json()
+            started.set()
+            await asyncio.sleep(30)
+        f.infer = slow
+        c = await self.router(f)
+        task = asyncio.create_task(self.chat(c))
+        await asyncio.wait_for(started.wait(), 5)
+        ep = next(iter(c.server.app[REGISTRY].endpoints.values()))
+        self.assertEqual(ep.inflight, 1)
+        task.cancel()
+        for _ in range(50):
+            if ep.inflight == 0:
+                break
+            await asyncio.sleep(0.05)
+        self.assertEqual((ep.inflight, ep.cooling), (0, False))
+
+
+class AgentTest(Base):
+    async def test_models_of_another_machine_appear_and_answer(self):
+        engine = await self.fake(fakes.lmstudio())
+        agent = await self.agent(engine)
+        c = await self.router(nodes={"Gaming PC": {"host": "127.0.0.1", "agent_port": agent.port, "ports": [engine.port]}})
+        reg = c.server.app[REGISTRY]
+        self.assertEqual(sorted(reg.endpoints), ["coder-14b@gaming-pc", "text-embedding-small@gaming-pc"])
+        self.assertEqual(reg.endpoints["coder-14b@gaming-pc"].slots, 4)
+        self.assertIsNotNone(reg.endpoints["coder-14b@gaming-pc"].memory_gb)
+        r = await self.chat(c, stream=True)
+        self.assertEqual(r.headers["X-GVS5H-Served-Node"], "gaming-pc")
+        self.assertIn("[DONE]", await r.text())
+        self.assertEqual(engine.seen[0]["model"], "acme/coder-14b")
+
+    async def test_new_and_removed_models_are_picked_up(self):
+        engine = await self.fake(fakes.ollama({"a:8b": {}}))
+        agent = await self.agent(engine)
+        c = await self.router(nodes={"pc": {"host": "127.0.0.1", "agent_port": agent.port, "ports": [9]}})
+        reg, agent_reg = c.server.app[REGISTRY], agent.server.app[REGISTRY]
+        more = fakes.ollama({"b:8b": {}, "c:8b": {}})
+        engine.replies = more.replies
+        await agent_reg.refresh()
+        await reg.refresh()
+        self.assertEqual(sorted(reg.endpoints), ["b:8b@pc", "c:8b@pc"])
+
+    async def test_one_lost_poll_keeps_the_machine_two_drop_it(self):
+        agent = await self.agent(await self.fake(fakes.ollama({"a:8b": {}})))
+        c = await self.router(nodes={"pc": {"host": "127.0.0.1", "agent_port": agent.port, "ports": [9]}})
+        reg = c.server.app[REGISTRY]
+        await agent.close()
+        await reg.refresh()
+        self.assertEqual(list(reg.endpoints), ["a:8b@pc"])
+        await reg.refresh()
+        self.assertEqual(list(reg.endpoints), [])
+
+    async def test_wrong_key(self):
+        agent = await self.agent(await self.fake(fakes.ollama({"a:8b": {}})), key="other")
+        c = await self.router(nodes={"pc": {"host": "127.0.0.1", "agent_port": agent.port, "ports": [9]}})
+        node = c.server.app[REGISTRY].nodes["pc"]
+        self.assertIn("different cluster key", node.error)
+        self.assertFalse(node.online)
+
+    async def test_agent_is_not_an_open_proxy(self):
+        engine = await self.fake(fakes.ollama({"a:8b": {}}))
+        agent = await self.agent(engine)
+        for path in (f"/engine/{engine.port}/api/delete", "/engine/22/v1/chat/completions",
+                     f"/engine/{engine.port}/v1/chat/completions/../../../api/delete"):
+            self.assertIn((await agent.post(path, json={"model": "a:8b"})).status, (404, 405), path)
+        async with aiohttp.ClientSession() as s, s.get(agent.make_url("/agent/v1/inventory")) as r:
+            self.assertEqual(r.status, 401)
+
+    async def test_ports_that_are_not_engines_are_not_probed_again(self):
+        other = await self.fake(fakes.Fake({"/": {"hi": 1}}))
+        reg = (await self.router(other)).server.app[REGISTRY]
+        seen = len(other.paths)
+        self.assertGreater(seen, 0)
+        await reg.refresh()
+        self.assertEqual(len(other.paths), seen)
+
+
+class SolverFeedTest(Base):
+    async def test_presets_and_catalog_come_from_live_models(self):
+        a = await self.fake(fakes.llamacpp("Coder-32B.gguf", n_ctx=65536, slots=3, params=32 * 10**9))
+        b = await self.fake(fakes.ollama({"small:4b": {"params": "4B", "caps": ["completion", "tools"]}, "off:4b": {}}, {"small:4b": 16384}))
+        data = await (await (await self.router(a, b)).get("/v1/gvs5h/presets")).json()
+        presets = data["presets"]
+        self.assertEqual(presets["solo"]["model"], "Coder-32B@me")
+        self.assertEqual(presets["batch"]["pool_models"], ["Coder-32B@me"] * 3 + ["small:4b@me"])
+        self.assertEqual(presets["team"]["test_board_pool"], ["small:4b@me"])
+        self.assertEqual(data["model_ctx"]["Coder-32B@me"], 65536)
+        self.assertEqual(data["catalog"]["models"]["Coder-32B@me"]["node"], "me")
+        self.assertIn(data["auto_presets"]["task"], presets)
+
+    async def test_no_models_gives_no_presets(self):
+        data = await (await (await self.router()).get("/v1/gvs5h/presets")).json()
+        self.assertEqual(data["presets"], {})
+
+
+class CliTest(unittest.TestCase):
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        env = mock.patch.dict(os.environ, {"GVS5H_ROUTER_HOME": d.name})
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("GVS5H_ROUTER_KEY", None)
+        quiet = mock.patch("builtins.print")
+        self.print = quiet.start()
+        self.addCleanup(quiet.stop)
+        ts = mock.patch.object(cli.tailscale, "status", return_value=None)
+        self.status = ts.start()
+        self.addCleanup(ts.stop)
+
+    def printed(self):
+        return "\n".join(str(c.args[0]) if c.args else "" for c in self.print.call_args_list)
+
+    def test_init_creates_a_private_key_once(self):
+        config.save({**config.load(), "scan_local": False})
+        self.assertEqual(cli.main(["init"]), 0)
+        key = config.load_key()
+        self.assertGreater(len(key), 30)
+        if os.name == "posix":
+            self.assertEqual(config.key_path().stat().st_mode & 0o777, 0o600)
+        cli.main(["init"])
+        self.assertEqual(config.load_key(), key)
+        self.assertNotIn(key, self.printed())
+
+    def test_scan_does_not_contact_anything_by_default(self):
+        from .test_tailscale import STATUS
+        self.status.return_value = STATUS
+        with mock.patch.object(cli.discovery, "port_open", side_effect=AssertionError("contacted a machine")):
+            self.assertEqual(cli.main(["scan"]), 0)
+        self.assertIn("gaming-pc", self.printed())
+
+    def test_never_list_blocks_adding_and_other_users_need_a_flag(self):
+        from .test_tailscale import STATUS
+        self.status.return_value = STATUS
+        with mock.patch.object(cli, "_look", side_effect=AssertionError("contacted a machine")):
+            self.assertEqual(cli.main(["nodes", "never", "work-laptop"]), 0)
+            self.assertEqual(cli.main(["nodes", "add", "100.64.0.7"]), 1)
+            self.assertEqual(cli.main(["nodes", "add", "friend-pc"]), 1)
+
+    def test_add_and_remove_by_address(self):
+        self.assertEqual(cli.main(["nodes", "add", "127.0.0.1", "--name", "Box", "--agent-port", "9", "--force"]), 0)
+        self.assertEqual(config.load()["nodes"], {"box": {"host": "127.0.0.1", "agent_port": 9}})
+        self.assertEqual(cli.main(["nodes", "remove", "box"]), 0)
+        self.assertEqual(config.load()["nodes"], {})
+
+    def test_broken_config_is_explained(self):
+        config.save({})
+        config.config_path().write_text("{nope")
+        self.assertEqual(cli.main(["models"]), 1)
+        self.assertIn("not valid JSON", self.printed())
+
+    def test_service_text_for_each_system(self):
+        for platform, want in {"darwin": "LaunchAgents", "linux": "systemctl --user", "win32": "Register-ScheduledTask"}.items():
+            self.assertIn(want, cli.service_text("agent", "/x/gvs5h-router", platform))
+
+    def test_agent_waits_for_tailscale_to_connect(self):
+        with mock.patch.object(cli.tailscale, "find_cli", return_value="tailscale"), mock.patch.object(cli.time, "sleep"):
+            self.status.side_effect = [None, {"BackendState": "Starting"},
+                                       {"BackendState": "Running", "Self": {"TailscaleIPs": ["100.64.0.1"]}}]
+            self.assertEqual(cli._bind(None, agent=True), ["127.0.0.1", "100.64.0.1"])
+
+    def test_listens_only_on_this_machine_by_default(self):
+        with mock.patch.object(cli.tailscale, "find_cli", return_value=None):
+            self.assertEqual(cli._bind(None, agent=False), ["127.0.0.1"])
+            self.assertEqual(cli._bind(None, agent=True), ["127.0.0.1"])
+            with self.assertRaises(ConfigError):
+                cli._bind("tailscale", agent=False)

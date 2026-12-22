@@ -4,6 +4,8 @@
 
 Run a local AI, voice, and multi-agent batch stack across an always-on Linux/Steam Deck control plane, a thin RTX 4090 gaming PC, an RTX 3080 Strata worker, an Apple M5 Pro MacBook Pro, and a dedicated PlayStation 5 `PS5LM` decision node. Wire it into Home Assistant Assist, a Pebble watch (Wristotle + Rebble ASR), a live 4-node telemetry PWA (`monitor/`), and coding agents (OpenCode, T3 Code, Hermes, and `gvs5h-local`) over Tailscale. On both Windows gaming PCs, VRAM and game supervisors unload models automatically when a game or Apollo stream starts so GPUs stay responsive without driver resets.
 
+**Have different hardware?** [`gvs5h-router/`](gvs5h-router/README.md) is a separate, generic router. It finds the models on your own Mac, Linux and Windows machines by itself and serves them from one address. The rest of this repo is written around the machines below.
+
 ## Current 5-Node Stack (December 2026)
 
 ```mermaid
