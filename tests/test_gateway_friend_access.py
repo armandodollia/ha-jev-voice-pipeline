@@ -83,7 +83,8 @@ class FriendAccessTest(unittest.IsolatedAsyncioTestCase):
         self.on_4090 = body.get("model")          # like Basalt, it loads what it is asked for
         self.seen.append(body)
         try:
-            if body.get("stream"):
+            plain = "stream_options" in body          # the gateway streams these and gives the client one JSON reply
+            if body.get("stream") and not plain:
                 out = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
                 await out.prepare(request)
                 await out.write(b'data: {"choices": [{"delta": {"content": "first"}}]}\n\n')
@@ -92,6 +93,9 @@ class FriendAccessTest(unittest.IsolatedAsyncioTestCase):
                 return out
             if body.get("user") == "slow":
                 await self.slow.wait()
+            if plain:
+                return web.Response(content_type="text/event-stream", text='data: {"choices": [{"delta": {"content": "hi"},'
+                                                                          ' "finish_reason": "stop"}]}\n\ndata: [DONE]\n\n')
         except asyncio.CancelledError:
             self.gone += 1
             raise

@@ -1,0 +1,268 @@
+"""A model that repeats itself without end is stopped and asked again. Every other reply passes through unchanged."""
+import asyncio
+import json
+from pathlib import Path
+import random
+import sys
+from types import SimpleNamespace
+import unittest
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+try:
+    from aiohttp import ClientSession, web
+    from aiohttp.test_utils import TestServer
+except ImportError as e:  # needs aiohttp, which only the control plane venv has
+    loop_guard, SKIP = None, f"not importable: {e}"
+else:
+    import loop_guard
+    SKIP = ""
+
+PARAGRAPH = "Wait, the BYSETPOS rule applies after expansion, so I should filter the set first and then index into it. "
+WORDS = "alpha beta gamma delta epsilon zeta eta theta iota kappa".split()
+
+
+def prose(n, seed=1):
+    r = random.Random(seed)
+    text = ""
+    while len(text) < n:
+        text += r.choice(WORDS) + (".\n" if r.random() < 0.1 else " ")
+    return text
+
+
+@unittest.skipIf(loop_guard is None, SKIP)
+class RepeatingTail(unittest.TestCase):
+    def tripped(self, text, limit):
+        return loop_guard.repeats(text, limit)
+
+    def test_loops_of_every_length(self):
+        for unit in ("<", "ab", "\n\n<", "I should check. ", PARAGRAPH, prose(700), prose(1900)):
+            for limit in (loop_guard.THINKING, loop_guard.ANSWER):
+                with self.subTest(period=len(unit), limit=limit):
+                    loop = unit * (max(limit, 4 * len(unit)) // len(unit) + 2)
+                    self.assertTrue(self.tripped(prose(5000) + loop, limit))
+                    self.assertTrue(self.tripped(prose(5000) + loop + unit[: len(unit) // 2], limit))
+
+    def test_ordinary_text_and_short_repeats(self):
+        for text in (prose(40000), PARAGRAPH * 3, prose(3000) + PARAGRAPH * 10 + prose(300), "", "x"):
+            for limit in (loop_guard.THINKING, loop_guard.ANSWER):
+                self.assertFalse(self.tripped(text, limit))
+
+    def test_answers_may_hold_long_tables(self):
+        ff = "    " + "0xFF, " * 16 + "\n"
+        ones = "[" + "1, " * 27 + "1],\n"
+        csv = "".join(f"{i},east,{'the upstream service returned an unexpected status code 503 here'}\n" for i in range(400))
+        for text in (ff * 64, ones * 27, "| - | - |\n" * 500, "null, " * 1000, "-" * 5000, csv):
+            self.assertFalse(self.tripped(text, loop_guard.ANSWER))
+
+    def test_rows_that_differ_are_never_a_loop(self):
+        rows = "".join(f"{i:06d}: the same sixty four character suffix on every single row of the table\n" for i in range(2000))
+        self.assertFalse(self.tripped(rows, loop_guard.THINKING))
+
+
+class Engine:
+    """Plays back scripted replies. Each is a list of deltas, or a web.Response."""
+
+    def __init__(self, *replies):
+        self.replies, self.bodies, self.cut = list(replies), [], 0
+
+    async def chat(self, request):
+        self.bodies.append(await request.json())
+        reply = self.replies.pop(0)
+        if isinstance(reply, web.Response):
+            return reply
+        out = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        await out.prepare(request)
+        n = len(self.bodies)
+        head = {"id": f"c{n}", "object": "chat.completion.chunk", "created": n, "model": "m"}
+        finish = "stop"
+        try:
+            for d in reply:
+                await asyncio.sleep(0.0005)           # like a model, one piece at a time
+                if isinstance(d, bytes):
+                    await out.write(d)
+                    continue
+                if "tool_calls" in d:
+                    finish = "tool_calls"
+                await out.write(b"data: " + json.dumps({**head, "choices": [{"index": 0, "delta": d, "finish_reason": None}]}).encode() + b"\n\n")
+            await out.write(b"data: " + json.dumps({**head, "choices": [{"index": 0, "delta": {}, "finish_reason": finish}], "timings": {"predicted_per_second": 5}}).encode() + b"\n\n")
+            await out.write(b"data: " + json.dumps({**head, "choices": [], "usage": {"completion_tokens": 7}}).encode() + b"\n\ndata: [DONE]\n\n")
+        except ConnectionResetError:
+            self.cut += 1
+            raise
+        return out
+
+
+def think(text, size=40):
+    return [{"reasoning_content": text[i:i + size]} for i in range(0, len(text), size)]
+
+
+def say(text, size=40):
+    return [{"content": text[i:i + size]} for i in range(0, len(text), size)]
+
+
+LOOP = PARAGRAPH * 400
+GOOD = [{"role": "assistant", "content": ""}, *think("short thought"), *say("the answer")]
+
+
+@unittest.skipIf(loop_guard is None, SKIP)
+class Guard(unittest.IsolatedAsyncioTestCase):
+    async def ask(self, *replies, retry=lambda b: {**b, "temperature": 0.9}, **body):
+        self.engine = Engine(*replies)
+        app = web.Application()
+        app.router.add_post("/", self.engine.chat)
+        server = TestServer(app)
+        await server.start_server()
+        self.addAsyncCleanup(server.close)
+        self.body = {"model": "m", "messages": [], **body}
+        self.loops = []
+        async with ClientSession() as session:
+            send = lambda b: session.post(server.make_url("/"), json=b)
+            guard = loop_guard.LoopGuard(self.body, send, retry, self.loops.append)
+            async with send(guard.body) as up:
+                if body.get("stream"):
+                    return b"".join([c async for c in guard.chunks(up)]).decode()
+                return await guard.read(up)
+
+    @staticmethod
+    def events(text):
+        """What a strict client reads: every data line must hold valid JSON."""
+        out = [line[6:] for event in text.split("\n\n") for line in event.split("\n") if line.startswith("data: ")]
+        assert out[-1] == "[DONE]", out[-1]
+        return [json.loads(x) for x in out[:-1]]
+
+    def joined(self, text, key):
+        return "".join((e["choices"][0]["delta"].get(key) or "") for e in self.events(text) if e["choices"])
+
+    def finish(self, text):
+        return [e["choices"][0]["finish_reason"] for e in self.events(text) if e["choices"] and e["choices"][0]["finish_reason"]]
+
+    # --- plain replies ---
+
+    async def test_plain_reply_has_the_shape_the_engine_gives(self):
+        calls = [{"tool_calls": [{"index": 0, "id": "a", "type": "function", "function": {"name": "f"}}]},
+                 {"tool_calls": [{"index": 0, "function": {"arguments": '{"x"'}}]}, {"tool_calls": [{"index": 0, "function": {"arguments": ":1}"}}]},
+                 {"tool_calls": [{"index": 1, "id": "b", "type": "function", "function": {"name": "g", "arguments": "{}"}}]}]
+        status, kind, data = await self.ask([{"role": "assistant", "content": ""}, *think("hm"), *calls])
+        self.assertEqual((status, kind), (200, "application/json"))
+        self.assertEqual(json.loads(data), {
+            "id": "c1", "object": "chat.completion", "created": 1, "model": "m", "timings": {"predicted_per_second": 5}, "usage": {"completion_tokens": 7},
+            "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
+                "role": "assistant", "content": None, "reasoning_content": "hm", "tool_calls": [
+                    {"id": "a", "type": "function", "function": {"name": "f", "arguments": '{"x":1}'}},
+                    {"id": "b", "type": "function", "function": {"name": "g", "arguments": "{}"}}]}}]})
+        self.assertEqual((self.engine.bodies[0]["stream"], self.engine.bodies[0]["stream_options"]), (True, {"include_usage": True}))
+        self.assertNotIn("stream", self.body)
+
+    async def test_plain_text_reply_and_empty_reply(self):
+        for deltas, content in ((GOOD, "the answer"), ([{"role": "assistant"}], "")):
+            _, _, data = await self.ask(deltas)
+            self.assertEqual(json.loads(data)["choices"][0]["message"]["content"], content)
+
+    async def test_plain_loop_is_asked_again(self):
+        for first in (think(LOOP), say(LOOP), [{"tool_calls": [{"index": 0, "id": "a", "function": {"name": "f", "arguments": ""}}]}, *(
+                {"tool_calls": [{"index": 0, "function": {"arguments": PARAGRAPH}}]} for _ in range(400))]):
+            status, _, data = await self.ask(first, GOOD)
+            reply = json.loads(data)
+            self.assertEqual((status, reply["id"], reply["choices"][0]["message"]["content"]), (200, "c2", "the answer"))
+            self.assertNotIn("Wait", data.decode())
+            self.assertEqual([b.get("temperature") for b in self.engine.bodies], [None, 0.9])
+            self.assertEqual(len(self.loops), 1)
+
+    async def test_plain_loop_twice_is_reported_as_cut_off(self):
+        for second in (think(LOOP), web.json_response({"error": "busy"}, status=503)):
+            status, _, data = await self.ask(think(LOOP), second)
+            choice = json.loads(data)["choices"][0]
+            self.assertEqual((status, choice["finish_reason"], choice["message"]["content"]), (200, "length", ""))
+            self.assertEqual(len(self.engine.bodies), 2)
+
+    async def test_errors_come_back_as_they_are(self):
+        r = await self.ask(web.json_response({"error": {"message": "bad"}}, status=400))
+        self.assertEqual((r[0], r[1], json.loads(r[2])), (400, "application/json", {"error": {"message": "bad"}}))
+        r = await self.ask([*think("a"), b'data: {"error": {"message": "out of memory", "code": 500}}\n\n'])
+        self.assertEqual((r[0], json.loads(r[2])), (500, {"error": {"message": "out of memory", "code": 500}}))
+
+    async def test_engine_that_answers_without_streaming(self):
+        r = await self.ask(web.json_response({"choices": [{"message": {"content": "x"}}]}))
+        self.assertEqual((r[0], json.loads(r[2])), (200, {"choices": [{"message": {"content": "x"}}]}))
+
+    async def test_half_a_reply_is_never_passed_off_as_whole(self):
+        class Dies(Engine):
+            async def chat(self, request):
+                out = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+                await out.prepare(request)
+                await out.write(b'data: {"choices": [{"index": 0, "delta": {"content": "half"}}]}\n\n')
+                return out
+        with mock.patch(f"{__name__}.Engine", Dies), self.assertRaises(ConnectionResetError):
+            await self.ask([])
+
+    # --- streamed replies ---
+
+    async def test_stream_passes_byte_for_byte(self):
+        weird = [b": comment\n\n", b"data: not json\n\n", b'data: {"choices": [{"delta": {"content": "h\xc3', b'\xa9"}}]}\r\n\r\n', b"event: x\ndata: {}\n\n", b"data: 5"]
+        text = await self.ask(weird, stream=True)
+        self.assertTrue(text.encode().startswith(b"".join(weird)))
+        self.assertIn("[DONE]", text)
+        self.assertEqual((self.engine.bodies, self.loops), ([self.body], []))
+
+    async def test_stream_that_loops_while_thinking_is_asked_again(self):
+        text = await self.ask([{"role": "assistant", "content": ""}, *think(LOOP)], GOOD, stream=True)
+        self.assertEqual((self.joined(text, "content"), self.finish(text)), ("the answer", ["stop"]))
+        self.assertLess(len(self.joined(text, "reasoning_content")), 4000)
+        self.assertEqual([b.get("temperature") for b in self.engine.bodies], [None, 0.9])
+        self.assertIn("\n: ", text)
+
+    async def test_retry_starts_a_clean_event_when_the_last_one_was_cut(self):
+        chunk = b"data: " + json.dumps({"choices": [{"index": 0, "delta": {"reasoning_content": PARAGRAPH}}]}).encode() + b"\n\n"
+        stream = chunk * 40
+        for size in (7, 100, len(chunk) - 1, len(chunk) + 1, 5000):
+            pieces = [stream[i:i + size] for i in range(0, len(stream), size)]
+            text = await self.ask(pieces, GOOD, stream=True)
+            self.assertEqual(self.joined(text, "content"), "the answer", size)
+
+    async def test_stream_that_loops_in_its_answer_is_ended(self):
+        text = await self.ask([*think("ok"), *say("intro "), *say(LOOP)], stream=True)
+        self.assertEqual((self.finish(text), len(self.engine.bodies)), (["length"], 1))
+        self.assertLess(len(self.joined(text, "content")), 20000)
+        self.assertTrue(self.joined(text, "content").startswith("intro "))
+
+    async def test_streamed_answer_that_loops_before_any_of_it_was_sent_is_asked_again(self):
+        def up(deltas):
+            async def one_piece():
+                yield b"".join(b"data: " + json.dumps({"choices": [{"index": 0, "delta": d}]}).encode() + b"\n\n" for d in deltas)
+            return SimpleNamespace(status=200, content_type="text/event-stream", content=SimpleNamespace(iter_any=one_piece), close=lambda: None)
+
+        async def send(_body):
+            return up(GOOD)
+        guard = loop_guard.LoopGuard({"stream": True}, send, dict, lambda what: None)
+        text = b"".join([c async for c in guard.chunks(up(say("intro " + LOOP)))]).decode()
+        self.assertEqual(self.joined(text + "data: [DONE]\n\n", "content"), "the answer")
+
+    async def test_a_call_to_a_tool_is_never_taken_back(self):
+        call = {"tool_calls": [{"index": 0, "id": "a", "type": "function", "function": {"name": "f", "arguments": "{}"}}]}
+        text = await self.ask([call, *think(LOOP)], stream=True)
+        self.assertEqual((self.finish(text), len(self.engine.bodies)), (["length"], 1))
+
+    async def test_a_reply_that_ended_by_itself_is_left_alone(self):
+        whole = [b"data: " + json.dumps({"choices": [{"index": 0, "delta": {"reasoning_content": LOOP}, "finish_reason": "length"}]}).encode() + b"\n\n"]
+        text = await self.ask(whole, stream=True)
+        self.assertEqual((self.loops, self.finish(text)[0], self.joined(text, "reasoning_content")), ([], "length", LOOP))
+
+    async def test_stream_that_thinks_in_circles_twice_is_ended(self):
+        for second in (think(LOOP), web.json_response({}, status=503)):
+            text = await self.ask(think(LOOP), second, stream=True)
+            self.assertEqual((self.finish(text), len(self.engine.bodies)), (["length"], 2))
+
+    # --- left alone ---
+
+    async def test_no_retry_function_means_no_guard(self):
+        for body in ({"stream": True}, {}):
+            reply = [*think(LOOP)] if body else web.json_response({"plain": True})
+            out = await self.ask(reply, retry=None, **body)
+            self.assertEqual(self.engine.bodies, [self.body])
+            self.assertEqual(self.loops, [])
+            self.assertIn(LOOP[-40:] if body else b'{"plain": true}', out if body else out[2])
+
+
+if __name__ == "__main__":
+    unittest.main()

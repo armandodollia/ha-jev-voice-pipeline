@@ -1,0 +1,197 @@
+"""The loop guard inside the gateway: every route uses it, solver runs do not, and normal replies stay the same."""
+import asyncio
+import json
+from pathlib import Path
+import sys
+import unittest
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+try:
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+except ImportError as e:  # needs aiohttp, which only the control plane venv has
+    gateway, SKIP = None, f"not importable: {e}"
+else:
+    import gateway
+    SKIP = ""
+
+THOUGHT = "Wait, the rule applies after expansion, so I should filter the set first and then index into it. "
+TOOL_CALL = {"id": "a", "type": "function", "function": {"name": "f", "arguments": '{"x": 1}'}}
+MESSAGES = [{"role": "user", "content": "hi"}]
+
+
+async def _idle(_app):
+    await asyncio.Event().wait()
+
+
+@unittest.skipIf(gateway is None, SKIP)
+class LoopGuardInGateway(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.seen, self.loops, self.left, self.reply = [], 0, 0, {"content": "fine", "reasoning_content": "hm"}
+        self.hang = False
+        engine = web.Application()
+        engine.router.add_get("/v1/models", lambda _: web.json_response({"data": []}))
+        engine.router.add_post("/{path:.*}", self.engine)
+        server = TestServer(engine, handler_cancellation=True)
+        await server.start_server()
+        self.addAsyncCleanup(server.close)
+        url = str(server.make_url("")).rstrip("/")
+        self.coordinator = mock.Mock(acquire=mock.AsyncMock(return_value="r"), release=mock.AsyncMock())
+        self.up = mock.AsyncMock(return_value=True)
+        for name, value in {"load_keys": lambda: {"k": "desktop"}, "log": mock.Mock(), "desktop_status_loop": _idle, "ha_payload_loop": _idle,
+                            "added_machines": None, "STRATA": url, "STRATA_3080": url, "M5_SPLASH": url, "_read_m5_use": _idle,
+                            "SplashM5Coordinator": lambda: self.coordinator, "Strata3080Coordinator": lambda: self.coordinator,
+                            "_build_gateway_models": lambda cat, build=gateway._build_gateway_models: {
+                                k: {**m, "backend_key_file": None} for k, m in build(cat).items()},
+                            "basalt_up": self.up, "schedule_rewarm": mock.Mock(), "HOLD_POLL_SEC": 0.01,
+                            "alt_basalt_active": mock.AsyncMock(return_value=False), "m5_splash_up": mock.AsyncMock(return_value=False),
+                            "strata_3080_up": mock.AsyncMock(return_value=False)}.items():
+            p = mock.patch.object(gateway, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        with mock.patch.object(gateway.web, "run_app") as run:
+            gateway.main()
+        self.app = run.call_args.args[0]
+        self.c = TestClient(TestServer(self.app, handler_cancellation=True), headers={"Authorization": "Bearer k"})
+        await self.c.start_server()
+        self.addAsyncCleanup(self.c.close)
+
+    async def engine(self, request):
+        """Loops for the first `loops` requests, then gives `reply`, streamed or not, like the real engines do."""
+        body = await request.json()
+        self.seen.append(body)
+        looping = len(self.seen) <= self.loops
+        head = {"id": "x", "created": 5, "model": body["model"]}
+        tail = {"usage": {"prompt_tokens": 3, "completion_tokens": 7, "total_tokens": 10}, "timings": {"predicted_per_second": 50.0}}
+        finish = "tool_calls" if self.reply.get("tool_calls") else "stop"
+        if not body.get("stream"):
+            message = {"role": "assistant", "content": None, **self.reply} if not looping else {"role": "assistant", "content": "", "reasoning_content": THOUGHT * 90}
+            return web.json_response({**head, "object": "chat.completion", "choices": [{"index": 0, "message": message, "finish_reason": finish}], **tail})
+        out = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        await out.prepare(request)
+
+        async def event(delta, end=None, **more):
+            await out.write(b"data: " + json.dumps({**head, "object": "chat.completion.chunk", "choices": [
+                {"index": 0, "delta": delta, "finish_reason": end}], **more}).encode() + b"\n\n")
+        try:
+            await event({"role": "assistant", "content": ""})
+            if self.hang and not looping:
+                await asyncio.sleep(30)
+            if looping:
+                for _ in range(90):
+                    await event({"reasoning_content": THOUGHT})
+                    await asyncio.sleep(0.001)
+            else:
+                for key, value in self.reply.items():
+                    await event({key: [{"index": i, **v} for i, v in enumerate(value)] if key == "tool_calls" else value})
+            await event({}, finish, timings=tail["timings"])
+            if (body.get("stream_options") or {}).get("include_usage"):
+                await out.write(b"data: " + json.dumps({**head, "choices": [], "usage": tail["usage"]}).encode() + b"\n\n")
+            await out.write(b"data: [DONE]\n\n")
+        except (asyncio.CancelledError, ConnectionResetError):
+            self.left += 1
+            raise
+        return out
+
+    async def ask(self, model, headers=None, **body):
+        return await self.c.post("/v1/chat/completions", headers=headers or {}, json={"model": model, "messages": MESSAGES, **body})
+
+    MODELS = {"4090": gateway.QWEN4_MODEL, "4090 alt": gateway.DEEPSEEK_V41_MODEL, "3080": gateway.QWEN4_3080_MODEL, "m5": gateway.QWEN4_M5_MODEL} if gateway else {}
+
+    async def test_normal_replies_are_the_same_as_without_the_guard(self):
+        for reply in ({"content": "fine", "reasoning_content": "hm"}, {"content": "héllo ✓"}, {"reasoning_content": "hm", "tool_calls": [TOOL_CALL, TOOL_CALL]}):
+            for model in self.MODELS.values():
+                for body in ({}, {"stream": True}, {"stream": True, "stream_options": {"include_usage": True}}, {"tools": []}):
+                    self.reply = reply
+                    got = []
+                    for on in (True, False):
+                        with mock.patch.object(gateway, "LOOP_GUARD", on):
+                            r = await self.ask(model, **body)
+                            data = await r.read()
+                            headers = {k: v for k, v in r.headers.items() if k not in ("Date", "Content-Length")}
+                            recent = {k: v for k, v in self.app["recent"][0].items() if k not in ("id", "ts", "started_at", "finished_at", "duration_s", "ttft_s")}
+                            got.append((r.status, headers, data if body.get("stream") else json.loads(data), recent))
+                    with self.subTest(model=model, body=body, reply=reply):
+                        self.assertEqual(got[0], got[1])
+
+    async def test_streamed_requests_reach_the_engine_unchanged(self):
+        for on in (True, False):
+            with mock.patch.object(gateway, "LOOP_GUARD", on):
+                await (await self.ask(gateway.QWEN4_MODEL, stream=True, temperature=0.1)).read()
+        self.assertEqual(self.seen[0], self.seen[1])
+
+    async def test_every_route_recovers_from_a_loop(self):
+        for model in (*self.MODELS.values(), gateway.MISTRAL5_3080_MODEL):
+            for stream in (False, True):
+                with self.subTest(model=model, stream=stream):
+                    self.seen.clear()
+                    self.loops = 1
+                    self.coordinator.acquire.reset_mock()
+                    r = await self.ask(model, stream=stream)
+                    text = await r.text()
+                    self.assertEqual((r.status, len(self.seen)), (200, 2))
+                    if stream:
+                        self.assertIn('"fine"', text)
+                        self.assertEqual(text.count("[DONE]"), 1)
+                    else:
+                        self.assertEqual(json.loads(text)["choices"][0]["message"]["content"], "fine")
+                    self.assertLessEqual(self.coordinator.acquire.await_count, 1)
+                    first, second = self.seen
+                    self.assertGreaterEqual(second["temperature"], 0.9)
+                    penalties = gateway._BASE_CATALOG.supports_penalties(model)
+                    self.assertEqual(second.get("presence_penalty"), 0.5 if penalties else None)
+                    same = lambda b: {k: v for k, v in b.items() if k not in ("temperature", "presence_penalty")}
+                    self.assertEqual(same(first), same(second))
+        self.assertFalse(self.app.get("reservations"))
+
+    async def test_solver_runs_and_unusual_requests_are_left_alone(self):
+        self.loops = 99
+        for headers, body in (({"X-GVS5H-Run-Id": "r1"}, {}), ({}, {"n": 2}), ({}, {"logprobs": True})):
+            for stream in (False, True):
+                self.seen.clear()
+                text = await (await self.ask(gateway.QWEN4_MODEL, headers, stream=stream, **body)).text()
+                self.assertEqual((len(self.seen), bool(self.seen[0].get("stream")), text.count(THOUGHT)), (1, stream, 90))
+
+    async def test_a_request_that_waited_for_the_4090_is_guarded_too(self):
+        for stream in (False, True):
+            self.up.side_effect = [False, False, True, True]
+            self.seen.clear()
+            self.loops = 1
+            text = await (await self.ask(gateway.QWEN4_MODEL, stream=stream)).text()
+            self.assertEqual(len(self.seen), 2)
+            self.assertIn('"fine"', text)
+            if not stream:
+                self.assertEqual(json.loads(text)["choices"][0]["message"]["content"], "fine")
+
+    async def test_a_client_that_leaves_during_the_second_try_stops_the_engine(self):
+        self.loops, self.hang = 1, True
+        r = await self.ask(gateway.QWEN4_MODEL, stream=True)
+        async with asyncio.timeout(5):
+            while len(self.seen) < 2 and await r.content.readany():
+                pass
+        self.assertEqual(len(self.seen), 2)
+        before = self.left
+        r.close()
+        for _ in range(100):
+            if self.left > before:
+                break
+            await asyncio.sleep(0.02)
+        self.assertGreater(self.left, before)
+        for _ in range(100):
+            if not self.app["inflight"]:
+                break
+            await asyncio.sleep(0.02)
+        self.assertEqual(self.app["inflight"], {})
+
+    async def test_each_loop_is_logged(self):
+        self.loops = 2
+        r = await self.ask(gateway.QWEN4_MODEL)
+        self.assertEqual((await r.json())["choices"][0]["finish_reason"], "length")
+        lines = [c.args[0] for c in gateway.log.call_args_list if "loop" in c.args[0]]
+        self.assertEqual(len(lines), 2)
+        self.assertIn(gateway.QWEN4_MODEL, lines[0])
+
+
+if __name__ == "__main__":
+    unittest.main()

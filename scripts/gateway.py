@@ -39,6 +39,7 @@ import subprocess
 import sys
 import time
 import uuid
+from contextlib import aclosing
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -70,6 +71,7 @@ except ImportError:
     added_machines = None
 
 from friend_access import NODES as FRIEND_NODES, FriendAccess, is_friend  # noqa: E402
+from loop_guard import LoopGuard  # noqa: E402
 
 # One key per machine (2026-11-18): secrets\gateway-key.txt is "desktop" (PC, MacBook); every
 # secrets\keys\<label>.txt adds a key named <label>. Delete a file to cut that machine off (read at each request).
@@ -109,6 +111,7 @@ except Exception:
 HOLD_MAX_HOURS = float(_CONF.get("hold_max_hours", 4))        # a held request gives up after this long
 HOLD_KEEPALIVE_SEC = float(_CONF.get("hold_keepalive_sec", 15))
 HOLD_POLL_SEC = 5
+LOOP_GUARD = bool(_CONF.get("loop_guard", True))              # false: never stop a model that repeats itself
 HERMES_CLIENTS = set(_CONF.get("hermes_clients", ["hermes-pc"]))
 BASALT_ALT_COOLDOWN_SEC = float(_CONF.get("basalt_alt_cooldown_sec", 180))  # idle window before Hermes reclaims Basalt
 M5_SPLASH_PROMPT_BUDGET = int(_CONF.get("m5_splash_prompt_budget", 900000))
@@ -909,6 +912,30 @@ async def list_models(request):
         + added})
 
 
+def second_try(body, model, cat):
+    """The same request with settings that make repetition less likely, as far as the model takes them."""
+    def at_least(key, floor, default):
+        now = body.get(key)
+        return max(float(now if isinstance(now, (int, float)) else default), floor)
+
+    out = {**body, "temperature": at_least("temperature", 0.9, 0.6)}
+    if cat.supports_penalties(model):
+        out["presence_penalty"] = at_least("presence_penalty", 0.5, 0.0)
+    for refused in cat.refused_params_of(model):
+        out.pop(refused, None)
+    return out
+
+
+def loop_guard_for(request, body, send, model):
+    """Watches the reply to `body` for a model that repeats itself. The solver watches its own runs, so those are left
+    alone, and so are replies with several choices or token probabilities, which cannot be put together again."""
+    headers = getattr(request, "headers", {})
+    watch = LOOP_GUARD and not (headers.get("X-GVS5H-Run-Id", "").strip() or (body.get("n") or 1) != 1 or body.get("logprobs"))
+    cat = _get_live_catalog(request.app)
+    return LoopGuard(body, send, (lambda b: second_try(b, model, cat)) if watch else None,
+                     lambda what: log(f"[{request.get('client')}] {model}: stopped a loop ({what})"))
+
+
 async def proxy(request, url, body, headers=None, response_headers=None):
     """POST body to url and pass the reply through, streaming when the client asked for it.
 
@@ -924,10 +951,11 @@ async def proxy(request, url, body, headers=None, response_headers=None):
     tel = request.get("telemetry")
     extra_hdrs = {k: str(v) for k, v in (response_headers or {}).items() if v}
     served_mid_for_brk = extra_hdrs.get("X-GVS5H-Served-Model", "")
+    guard = loop_guard_for(request, body, lambda b: session.post(url, json=b, headers=headers), served_mid_for_brk)
     for attempt in (1, 2):
         upstream_replied = False
         try:
-            async with session.post(url, json=body, headers=headers) as up:
+            async with guard.send(guard.body) as up:
                 upstream_replied = True
                 if tel is not None:
                     tel["status_code"] = up.status
@@ -937,12 +965,15 @@ async def proxy(request, url, body, headers=None, response_headers=None):
                     _record_gw_upstream_success(request.app, served_mid_for_brk)
                 try:
                     if not body.get("stream"):
-                        data = await up.read()
+                        status, content_type, data = await guard.read(up)
+                        if status >= 500 > up.status:       # it failed after the reply had started
+                            _record_gw_upstream_error(request.app, served_mid_for_brk)
                         if tel is not None:
+                            tel["status_code"] = status
                             if not tel.get("ttft_s"):
                                 tel["ttft_s"] = round(max(0.0, time.monotonic() - tel["_t0"]), 3)
-                            apply_nonstream_telemetry(tel, data, up.status)
-                        return web.Response(body=data, status=up.status, content_type=up.content_type, headers=extra_hdrs or None)
+                            apply_nonstream_telemetry(tel, data, status)
+                        return web.Response(body=data, status=status, content_type=content_type, headers=extra_hdrs or None)
                     stream_hdrs = {
                         "Content-Type": up.headers.get("Content-Type", "text/event-stream"),
                         "Cache-Control": "no-cache",
@@ -952,10 +983,11 @@ async def proxy(request, url, body, headers=None, response_headers=None):
                     await resp.prepare(request)
                     tap = StreamTelemetry() if tel is not None else None
                     try:
-                        async for chunk in up.content.iter_any():
-                            await resp.write(chunk)
-                            if tap is not None:
-                                tap.feed(chunk, tel)
+                        async with aclosing(guard.chunks(up)) as chunks:
+                            async for chunk in chunks:
+                                await resp.write(chunk)
+                                if tap is not None:
+                                    tap.feed(chunk, tel)
                     finally:
                         if tap is not None:
                             tap.finalize(tel)
@@ -1407,35 +1439,36 @@ async def hold(request, body, m, t, est, wait_for_alt=False):
     prepare_basalt(body, m)
     FRIENDS.sending(request, "4090", bm)
     res_hold = _reserve_node(request.app, "rtx4090", bm, req_run_id)
+    guard = loop_guard_for(request, body, lambda b: request.app["session"].post(
+        f"{STRATA}/v1/chat/completions", json=b, headers=basalt_session_headers(request) or None), str(m.get("id") or served_m))
     try:
-        async with request.app["session"].post(f"{STRATA}/v1/chat/completions", json=body,
-                                               headers=basalt_session_headers(request) or None) as up:
+        async with guard.send(guard.body) as up:
             if tel is not None:
                 tel["status_code"] = up.status
             tap = StreamTelemetry() if (tel is not None and stream) else None
-            raw_parts = [] if (tel is not None and not stream) else None
-            raw_len = 0
             try:
                 if up.status != 200:
                     log(f"[{client}] after HOLD Basalt answered {up.status}")
-                async for chunk in up.content.iter_any():
-                    await resp.write(chunk)
-                    if tap is not None:
-                        tap.feed(chunk, tel)
-                    elif raw_parts is not None:
+                if stream:
+                    async with aclosing(guard.chunks(up)) as chunks:
+                        async for chunk in chunks:
+                            await resp.write(chunk)
+                            if tap is not None:
+                                tap.feed(chunk, tel)
+                else:
+                    status, _, data = await guard.read(up)
+                    if tel is not None:
+                        tel["status_code"] = status
                         if not tel.get("ttft_s"):
                             tel["ttft_s"] = round(max(0.0, time.monotonic() - tel["_t0"]), 3)
-                        if raw_len < 512 * 1024:
-                            raw_parts.append(chunk)
-                            raw_len += len(chunk)
+                        apply_nonstream_telemetry(tel, data, status)
+                    await resp.write(data)
             except BaseException:
                 up.close()
                 raise
             finally:
                 if tap is not None:
                     tap.finalize(tel)
-                elif raw_parts:
-                    apply_nonstream_telemetry(tel, b"".join(raw_parts), up.status)
     finally:
         _release_reservation(request.app, res_hold)
     await resp.write_eof()
