@@ -61,6 +61,8 @@ Restart the router after adding a machine. After that, models you add or remove 
 
 `scan` leaves out phones, tagged devices, and machines owned by someone else. `gvs5h-router nodes never work-laptop` makes sure a machine is never contacted, even by `scan --probe`.
 
+`nodes add` also refuses a machine when Tailscale can't confirm it is yours, because it would get your cluster key. That includes tagged machines. If a tagged machine is your own, add it with its normal network address or put it in the [settings](#settings) yourself.
+
 **Start at login:** `gvs5h-router service serve` or `gvs5h-router service agent` prints the launchd, systemd or Task Scheduler setup for the machine you run it on.
 
 ## Use it
@@ -78,6 +80,8 @@ Point any OpenAI-compatible client at `http://<router>:8790/v1` with the cluster
 
 The `X-GVS5H-Served-Model` header tells you which model answered.
 
+Give an app its own key with `gvs5h-router clients add <name>`, so it doesn't need the cluster key. `clients remove <name>` stops it at once.
+
 ### With the GVS5H solver
 
 [`gvs5h-local`](../gvs5h-local/README.md) works with whatever the router finds:
@@ -89,6 +93,59 @@ gvs5h-solve --preset auto ...
 ```
 
 The router builds three presets from your live models: `solo` (your best model), `batch` (every free slot) and `team` (your best model, with others checking its work).
+
+## Use a friend's machine
+
+A friend can let your router use models on their machine over Tailscale. It works in one direction: you use theirs, they don't get access to yours. They get their own key for this one pairing and never see your cluster key.
+
+**1. Your friend, on their machine**
+
+```bash
+gvs5h-router share new     # they pick the models and get a join code
+gvs5h-router agent         # keep this running
+```
+
+`share new` also explains how to share the machine with you in the Tailscale admin console. The code works once and expires after 24 hours. They should send it privately, like a password.
+
+**2. You, on the router machine**
+
+Accept the Tailscale share, then:
+
+```bash
+gvs5h-router nodes add gvs5h-join-...   # shows their models and asks before adding
+```
+
+Restart the router. Their models are listed as `model@machine`. The router has to run on a machine you are signed in to as yourself, because tagged machines can't reach shared ones.
+
+**What your friend controls**
+
+| `gvs5h-router ...` | What it does |
+|---|---|
+| `share list` | who is paired, and with which models |
+| `share models <name>` | change which models they can use |
+| `share limit 2` | how many requests can run at once. It starts at 1 |
+| `share pause`, `share resume` | refuse new requests for a while |
+| `share remove <name>` | end the pairing and stop its running requests |
+
+A request can make their model server load a model they shared, and that may push out the one they are using.
+
+You end a pairing with `gvs5h-router nodes remove <machine>`. Either way the key stops working at once.
+
+### What gets sent there
+
+Your friend can read everything you send to their machine, so requests are private unless you mark them. A private request only goes to your own machines. If only a friend could answer it, it fails and says so. There are three ways to mark a request as shareable:
+
+- Ask for the full id, such as `qwen3:8b@daves-pc`. A plain `qwen3:8b` always means your own copy.
+- Send the header `X-GVS5H-Share: friends`. `auto` can then pick a friend's machine too. Any other value makes the request private.
+- Use a key made with `gvs5h-router clients add <name> --share-with-friends`. Everything sent with that key is shareable.
+
+Marking a request covers all of it, including earlier messages in the chat.
+
+- After one private message, that chat stays private, also after a restart. Start a new one to share. The router recognises a chat by the session id header that many clients send, such as `X-Session-Id`.
+- Without a session id, you can continue a chat only with the friend who already has all of it. The router compares the earlier messages with what it sent there. If anything differs, or the router was restarted, start a new chat.
+- Tool definitions, user ids and metadata are never sent. Requests that hold tool calls or tool results are refused, and so are image links and `/v1/completions`.
+- Replies are cut down to plain text, reasoning text and token counts. Tool calls in them are dropped.
+- Friends' models are not in the solver's presets or catalog, so solver runs don't use them.
 
 ## Settings
 
@@ -119,7 +176,12 @@ The router builds three presets from your live models: `solo` (your best model),
 
 ## Limits
 
-- This version is for one person's machines. Every machine holds the same key and can read the prompts sent to it. Sharing with friends over Tailscale is planned as a follow-up and needs separate keys and limits on what gets sent.
+- Your own machines all hold the same key and can read the prompts sent to them. Never give that key to a friend. If you did, delete `cluster.key` everywhere and run `gvs5h-router init` for a new one.
+- The router can't tell whether a friend's machine really runs the model it lists, or what happens to a prompt once it is there. Treat its answers as text from a stranger. Text that looks like a command or a tool call is still passed on as text.
+- The router only knows the messages that went through it. If a chat with a session id also used another provider, those messages are sent along when you mark the next one as shareable.
+- The router's memory of a private chat is deleted 180 days after it was last used.
+- Sharing a machine in Tailscale can expose its other ports too. The agent only guards its own port, so your friend should limit access for shared users to port 8791 in their Tailscale access rules.
+- Sharing has no allowed hours, and doesn't pause by itself when a game starts.
 - Traffic is plain HTTP. Tailscale encrypts it between machines. On a normal network, others could read it.
 - It doesn't start or stop model servers, or free the GPU when a game starts. `scripts/gateway.py` in this repo does that for its own machines.
 - The solver runs the code its models write on your machine, without a container.
