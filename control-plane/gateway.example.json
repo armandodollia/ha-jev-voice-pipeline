@@ -15,5 +15,8 @@
   "hold_max_hours": 4,
   "hold_keepalive_sec": 15,
   "basalt_alt_cooldown_sec": 180,
-  "hermes_clients": ["hermes-pc"]
+  "hermes_clients": ["hermes-pc"],
+  "loop_guard": true,
+  "friend_idle_minutes": 10,
+  "not_for_friends": []
 }

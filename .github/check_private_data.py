@@ -5,7 +5,7 @@ import subprocess
 import sys
 
 PLACEHOLDER_TAILNETS = {"your-tailnet", "example-tailnet", "example"}
-PLACEHOLDER_USERS = {"user", "you", "someone", "me", "username", "yourname"}
+PLACEHOLDER_USERS = {"user", "you", "someone", "me", "username", "yourname", "sam"}
 CHECKS = [
     (re.compile(r"([a-z0-9-]+)\.ts\.net\b", re.I), PLACEHOLDER_TAILNETS),
     (re.compile(r"\b(100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+)\.\d+\b"), {"100.64.0"}),
