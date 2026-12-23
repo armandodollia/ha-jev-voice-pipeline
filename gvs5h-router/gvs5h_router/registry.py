@@ -233,7 +233,7 @@ class Registry:
                 ep_id, name, node.name, eng.engine, eng.url, _with_overrides(info, o),
                 api_key=self.key if "/engine/" in eng.url else keys.get(eng.url, ""),
                 tier=o.get("tier"), aliases=_as_list(o.get("alias")), drop_params=_as_list(o.get("drop_params")),
-                memory_gb=node.facts.get("memory_gb"), engine_busy=any(m.busy for m in eng.models),
+                memory_gb=node.facts.get("memory_gb"), engine_busy=eng.busy,
                 state=self._states.setdefault((eng.url, info.backend_id), State()))
 
     def still_has(self, ep: Endpoint) -> bool:

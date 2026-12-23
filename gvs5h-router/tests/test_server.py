@@ -357,7 +357,9 @@ class AgentTest(Base):
         for row in rested.replies["/v1/models"]["data"]:
             row.update(status={"value": "unloaded"}, context_length=None)
         rested.replies["/props"] = (403, {})
-        for old, new, limits in ((ollama, unloaded, {"a:8b@me": (16384, None), "b:8b@me": (None, None)}), (lmstudio, idle, {"coder-14b@me": (None, None)}),
+        unset = fakes.ollama({"a:8b": {"parameters": "num_ctx 0"}})
+        unset.replies["/health"] = (503, {})
+        for old, new, limits in ((fakes.ollama(two, {"a:8b": 2048}), unset, {"a:8b@me": (None, None)}), (ollama, unloaded, {"a:8b@me": (16384, None), "b:8b@me": (None, None)}), (lmstudio, idle, {"coder-14b@me": (None, None)}),
                                  (router, rested, {"Small-4B-GGUF:Q8@me": (None, None)})):
             self.addAsyncCleanup(new.server.close)
             engine = await self.fake(old)
@@ -378,6 +380,18 @@ class AgentTest(Base):
             other.seen.clear()
             r = await self.chat(c, tools=[{"type": "function", "function": {"name": "f"}}])
             self.assertEqual((r.status, len(other.seen)), (200, 1))
+
+        engine = fakes.basalt()
+        engine.replies["/v1/models"]["data"][0].pop("status")
+        await self.fake(engine)
+        agent = await self.agent(engine)
+        for status in (403, 503):
+            engine.replies["/health"] = (status, {})
+            for cfg in ({"nodes": {"pc": {"host": "127.0.0.1", "agent_port": agent.port, "ports": [9]}}}, {"local": [engine]}):
+                await agent.server.app[REGISTRY].refresh()
+                c = await self.router(*cfg.get("local", ()), nodes=cfg.get("nodes"), models={"home": {"hidden": True}})
+                r = await self.chat(c)
+                self.assertEqual((r.status, engine.seen), (503, []), (status, cfg))
 
     async def test_what_a_slow_engine_does_say_counts(self):
         engine = await self.fake(fakes.ollama({"a:8b": {}, "b:8b": {}}, running={"a:8b": 4096}))

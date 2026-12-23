@@ -392,7 +392,7 @@ class Guard(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_second_try_that_breaks_off_leaves_no_half_event(self):
         event = b'data: {"choices": [{"index": 0,\ndata: "delta": {"content": "the answer"}}]}'
-        for at in range(1, len(event) + 1, 3):
+        for at in (*range(1, len(event), 3), len(event)):
             text = await self.ask(think(LOOP), Raw([event[:at]]), stream=True)
             self.assertEqual((text.count("the answer"), text.count('"length"'), '"index": 0,\n' in text), (at == len(event), 1, at == len(event)))
 

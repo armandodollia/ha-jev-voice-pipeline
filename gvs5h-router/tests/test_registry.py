@@ -4,7 +4,7 @@ import itertools
 import time
 import unittest
 
-from gvs5h_router.engines import EngineInfo, ModelInfo
+from gvs5h_router.engines import EngineInfo, ModelInfo, settled
 from gvs5h_router.registry import Registry
 
 
@@ -17,7 +17,7 @@ def registry(*engines, node="pc", **cfg):
 
 def show(reg, *engines, node="pc"):
     reg.nodes[node].engines = [
-        EngineInfo("x", f"http://10.0.0.1:{port}", models=[m if isinstance(m, ModelInfo) else ModelInfo(m) for m in models])
+        settled(EngineInfo("x", f"http://10.0.0.1:{port}", models=[m if isinstance(m, ModelInfo) else ModelInfo(m) for m in models]), None)
         for port, models in engines]
     reg._rebuild()
 

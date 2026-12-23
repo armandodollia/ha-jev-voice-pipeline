@@ -65,6 +65,7 @@ class EngineInfo:
     models: list[ModelInfo] = field(default_factory=list)
     note: str = ""
     partial: bool = False                 # whether the server hid something
+    busy: bool = False                    # with any model, also when it doesn't say which one is loaded
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -73,7 +74,7 @@ class EngineInfo:
     def from_dict(cls, data: dict[str, Any], url: str) -> "EngineInfo":
         models = [ModelInfo.from_dict(m) for m in _dicts(data.get("models")) if m.get("backend_id") and isinstance(m["backend_id"], str)]
         return cls(str(data.get("engine") or "openai"), url, str(data.get("version") or ""),
-                   str(data.get("state") or "ready"), models, str(data.get("note") or ""))
+                   str(data.get("state") or "ready"), models, str(data.get("note") or ""), busy=data.get("busy") is True)
 
 
 @dataclass
@@ -218,7 +219,7 @@ async def _detect_ollama(p: Probe) -> EngineInfo | None:
         caps = info.get("capabilities")
         meta = _dict(info.get("model_info"))
         num_ctx = re.search(r"^num_ctx\s+(\d+)", str(info.get("parameters") or ""), re.M)
-        context_set = as_int(num_ctx.group(1)) if num_ctx else None if _hidden(show) else 0
+        context_set = None if _hidden(show) else as_int(num_ctx and num_ctx.group(1)) or 0
         live = running.get(name)
         models.append(ModelInfo(
             backend_id=name,
@@ -444,8 +445,8 @@ def settled(new: EngineInfo, old: EngineInfo | None) -> EngineInfo:
     """`new` with what the server hid taken from `old`, the look before. Where that doesn't know it either, from what is usual."""
     same = old if old and old.engine == new.engine and new.partial else new
     before = {m.backend_id: m for m in same.models}
-    return replace(new, version=new.version or same.version, models=[
-        _settled(m, before.get(m.backend_id, m), USUALLY_LOADED.get(new.engine)) for m in new.models])
+    models = [_settled(m, before.get(m.backend_id, m), USUALLY_LOADED.get(new.engine)) for m in new.models]
+    return replace(new, version=new.version or same.version, models=models, busy=new.busy or any(m.busy for m in (*new.models, *models)))
 
 
 def _settled(new: ModelInfo, old: ModelInfo, usually_loaded: bool | None) -> ModelInfo:
