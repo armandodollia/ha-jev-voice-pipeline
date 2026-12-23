@@ -78,6 +78,7 @@ def is_stuck(reply):
 
 
 LET_FINISH = 30        # seconds
+MOST_UNHEARD = 20      # they hold connections that others need
 _UNHEARD = set()
 
 
@@ -89,7 +90,9 @@ def _forget(task):
 
 def let_finish(task):
     """For a question to the decision model that nobody waits for any more. PS5LM can crash when a request to it is cut
-    off, so it gets time to end by itself."""
+    off, so it gets time to end by itself, unless many others already do. Then the machine hangs anyway."""
+    if len(_UNHEARD) >= MOST_UNHEARD:
+        task.cancel()
     _UNHEARD.add(task)                                # asyncio itself does not keep a task alive
     task.add_done_callback(_forget)
     task.get_loop().call_later(LET_FINISH, task.cancel)

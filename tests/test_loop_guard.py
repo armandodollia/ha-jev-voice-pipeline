@@ -570,6 +570,15 @@ class Guard(unittest.IsolatedAsyncioTestCase):
         gc.collect()
         self.assertEqual((set(ended), unheard), ({"by itself"}, []))
 
+    async def test_only_so_many_questions_are_left_open(self):
+        """They hold connections that others need."""
+        self.enterContext(mock.patch.multiple(loop_guard, MOST_UNHEARD=2, _UNHEARD=set()))
+        tasks = [asyncio.create_task(asyncio.sleep(0.05)) for _ in range(3)]
+        for task in tasks:
+            loop_guard.let_finish(task)
+        await asyncio.wait(tasks)
+        self.assertEqual([task.cancelled() for task in tasks], [False, False, True])
+
     def test_what_counts_as_a_yes(self):
         def answer(new, p_new, state, p_state):
             return {"results": [{"fields": {"new_info": {"value": new, "probability": p_new}, "state": {"value": state, "probability": p_state}}}]}
