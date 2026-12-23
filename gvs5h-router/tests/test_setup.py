@@ -266,6 +266,27 @@ class SetupTest(Checkout, Base):
             self.assertEqual(path.read_text(), text)
             self.assertFalse(self.key.exists() or config.key_path().exists())
 
+    async def test_what_changes_while_the_answer_is_printed_counts_too(self):
+        """A paused terminal holds the print for as long as it is paused."""
+        f = await self.fake(fakes.llamacpp())
+        edit = '{"never": ["phone"]}'
+        taken = socket.socket()
+        self.addCleanup(taken.close)
+        for change, why in ((lambda: config.config_path().write_text(edit), "Run this again"),
+                            (lambda: taken.bind(("127.0.0.1", self.port)), "cannot listen")):
+            config.save({"name": "me", "local": {"ports": [f.port]}})
+            answer = mock.MagicMock()
+            answer.__str__.side_effect = lambda change=change: (change(), "hello")[1]
+            with mock.patch.object(gateway_files, "ask", mock.AsyncMock(return_value=answer)):
+                try:
+                    code, out, _ = await self.run_setup(server=str(f.port))
+                except config.ConfigError as e:
+                    code, out = 1, str(e)
+            self.assertEqual(code, 1, out)
+            self.assertIn(why, out)
+            self.assertFalse(self.settings.exists() or self.key.exists() or config.key_path().exists())
+            self.assertNotIn("It works", out)
+
     async def test_an_address_the_gateway_cannot_listen_on(self):
         f = await self.fake(fakes.llamacpp())
         config.save({"name": "me", "local": {"ports": [f.port]}})

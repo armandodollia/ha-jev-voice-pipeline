@@ -132,13 +132,14 @@ async def run(scripts: Path, *, server: str | None = None, server_key_file: str 
     try:
         async with gateway_files.trial(plan, settings, cluster, models[0].id) as tried:
             answer = await gateway_files.ask(tried, models[0], PROMPT)
+        print(f"{models[0].id} answered after {time.monotonic() - began:.0f} s: {answer}\n")
+        # Nothing that can wait, such as a print to a paused terminal, comes between these checks and the writes.
         runs = await plan.is_running()
         if (plan.settings, config.load()) != (settings, before):
             raise GatewayError("the settings were edited in the meantime. Run this again to try the new ones")
     except GatewayError as e:
         print(f"Nothing was changed, because {e}")
         return 1
-    print(f"{models[0].id} answered after {time.monotonic() - began:.0f} s: {answer}\n")
     plan.write()
     config.ensure_key()
     if named:
