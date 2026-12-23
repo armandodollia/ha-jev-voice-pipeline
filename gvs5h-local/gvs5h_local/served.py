@@ -104,9 +104,10 @@ def route(
     needs_vision: bool = False,
     needs_video: bool = False,
 ) -> dict[str, Any]:
-    """The route for auto, daily or one preset, in the form of router.resolve_session_route."""
+    """The route for auto, daily or one preset, in the form of router.resolve_session_route. A chat can outlive its preset,
+    and then gets what the gateway picks."""
     lead, models = lead_model(cfg), catalog(cfg)
-    if mode in AUTO_NAMES:
+    if mode in AUTO_NAMES or mode not in cfg["presets"]:
         solve_preset, batch_preset = auto_preset(cfg, "task"), auto_preset(cfg, "batch")
     else:
         solve_preset = batch_preset = mode

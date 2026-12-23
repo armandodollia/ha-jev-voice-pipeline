@@ -6,6 +6,7 @@ import json
 import tempfile
 import unittest
 
+from gvs5h_local import served
 from tests.served import FAST, LEAD, ServedGateway, empty_config, renamed, run_against, served_config
 
 SOLVE = """
@@ -75,6 +76,10 @@ except ValueError as e:
     print(json.dumps(str(e)))
 """)
         self.assertIn("Unknown preset 'bogus'. Valid presets: ", message)
+
+    def test_a_chat_whose_preset_is_gone_uses_what_the_gateway_picks(self):
+        route = served.route(served_config(), "gone", {})
+        self.assertEqual((route["solve_preset"], route["batch_preset"], route["orchestrator_model"]), ("solo", "batch", LEAD))
 
     def test_dry_run_shows_the_served_route(self):
         gateway, res, elsewhere = self.run_solver("""

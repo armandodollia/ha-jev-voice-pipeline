@@ -413,8 +413,9 @@ class LoopGuard:
                         break
         except ClientPayloadError as e:
             raise ServerDisconnectedError() from e
-        reply.feed(b"\n")                             # the last event may come without a line end
-        reply.odd = reply.odd or not reply.loop and not reply.choice.get("finish_reason")
+        if not reply.loop:
+            reply.feed(b"\n")                         # the last event may come without a line end
+            reply.odd = reply.odd or not reply.choice.get("finish_reason")
         if reply.odd:
             up.close()                                # some engines only take one request at a time
         elif reply.loop:

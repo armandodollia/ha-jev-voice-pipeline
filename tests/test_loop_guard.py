@@ -281,6 +281,14 @@ class Guard(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((reply["id"], reply["choices"][0]["finish_reason"]), ("c2", "length"))
         self.assertTrue(reply["choices"][0]["message"]["content"].startswith("The answer is 42. "))
 
+    async def test_what_follows_a_loop_in_the_same_piece_does_not_count(self):
+        event = lambda text: b"data: " + json.dumps({"id": "c2", "choices": [{"index": 0, "delta": {"content": text}}]}).encode()
+        for rest in (event("late"), event("late")[:-9]):
+            second = web.Response(body=event("The answer is 42. " + LOOP) + b"\n\n" + rest, content_type="text/event-stream")
+            reply = json.loads((await self.ask(think(LOOP), second))[2])
+            self.assertEqual((reply["id"], reply["choices"][0]["finish_reason"]), ("c2", "length"))
+            self.assertNotIn("late", reply["choices"][0]["message"]["content"])
+
     async def test_an_error_counts_more_than_a_loop_in_the_same_piece(self):
         loop = b"data: " + json.dumps({"choices": [{"index": 0, "delta": {"content": LOOP}}]}).encode() + b"\n\n"
         both = web.Response(body=loop + b'data: {"error": {"message": "out of memory"}}\n\n', content_type="text/event-stream")
