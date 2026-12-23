@@ -148,6 +148,8 @@ class SetupTest(Checkout, Base):
         return code, out.getvalue(), len(answers) - len(left)
 
     async def test_first_answer_without_a_question(self):
+        trial = free_port()
+        self.enterContext(mock.patch.object(gateway_files, "_free_port", return_value=trial))
         f = await self.fake(fakes.llamacpp())
         config.save({"name": "me", "local": {"ports": [f.port]}})
         code, out, _ = await self.run_setup()
@@ -156,7 +158,7 @@ class SetupTest(Checkout, Base):
         self.assertIn("Tiny-1.7B-Q4_0@me", out)
         self.assertIn(f"http://127.0.0.1:{self.port}/v1", out)
         self.assertNotIn(self.key.read_text().strip(), out)
-        self.assertFalse(await discovery.port_open("127.0.0.1", self.port, 2))      # the trial gateway is gone
+        self.assertFalse(await discovery.port_open("127.0.0.1", trial, 2))      # the trial gateway is gone
 
     async def test_asks_until_it_finds_a_server(self):
         f = await self.fake(fakes.llamacpp())
@@ -247,17 +249,45 @@ class SetupTest(Checkout, Base):
             self.assertEqual((self.settings.read_text(), config.config_path().read_text()), (text, cluster))
             self.assertFalse(self.key.exists() or config.key_path().exists())
 
-    async def test_settings_changed_while_it_waits_for_the_answer_stay(self):
+    async def test_an_edit_while_it_waits_for_the_answer_stays_and_stops_it(self):
+        """The new settings were not tried, so it must not say that they work."""
+        f = await self.fake(fakes.llamacpp())
+        edited = {self.settings: '{"only_added_machines": true, "hold_max_hours": "oops"}', config.config_path(): '{"scan_local": false}'}
+        for path, text in edited.items():
+            config.save({"name": "me", "local": {"ports": [f.port]}})
+            self.settings.write_text('{"only_added_machines": true}')
+            async def ask(*_, path=path, text=text):
+                path.write_text(text)
+                return "hello"
+            with mock.patch.object(gateway_files, "ask", ask):
+                code, out, _ = await self.run_setup(server=str(f.port))
+            self.assertEqual(code, 1, out)
+            self.assertIn("Run this again", out)
+            self.assertEqual(path.read_text(), text)
+            self.assertFalse(self.key.exists() or config.key_path().exists())
+
+    async def test_an_address_the_gateway_cannot_listen_on(self):
         f = await self.fake(fakes.llamacpp())
         config.save({"name": "me", "local": {"ports": [f.port]}})
-        self.settings.write_text('{"only_added_machines": true, "loop_guard": true}')
+        taken = socket.socket()                              # bound, but nobody listens, so a connection to it fails
+        self.addCleanup(taken.close)
+        taken.bind(("127.0.0.1", 0))
+        for host, port in (("[::1]", self.port), ("no such host", self.port), ("a" * 80, self.port), ("127.0.0.1", taken.getsockname()[1])):
+            self.port, text = port, json.dumps({"only_added_machines": True, "host": host})
+            self.settings.write_text(text)
+            with self.assertRaisesRegex(config.ConfigError, "cannot listen", msg=host):
+                await self.run_setup()
+            self.assertEqual(self.settings.read_text(), text)
+
+    async def test_a_port_that_is_taken_during_the_answer(self):
+        f = await self.fake(fakes.llamacpp())
+        config.save({"name": "me", "local": {"ports": [f.port]}})
         async def ask(*_):
-            self.settings.write_text('{"only_added_machines": true, "loop_guard": false}')
+            await self.fake(fakes.Fake({}), port=self.port)
             return "hello"
-        with mock.patch.object(gateway_files, "ask", ask):
-            code, out, _ = await self.run_setup()
-        self.assertEqual(code, 0, out)
-        self.assertEqual(json.loads(self.settings.read_text()), {"only_added_machines": True, "loop_guard": False, "port": self.port})
+        with mock.patch.object(gateway_files, "ask", ask), self.assertRaisesRegex(config.ConfigError, "--port"):
+            await self.run_setup()
+        self.assertFalse(self.settings.exists() or self.key.exists())
 
     @staticmethod
     def gateway(models):
@@ -363,17 +393,21 @@ class SetupTest(Checkout, Base):
         f = await self.fake(fakes.llamacpp())
         f.hangs = ("/v1/chat/completions",)
         config.save({"name": "me", "local": {"ports": [f.port]}})
+        trial = free_port()
+        program = ("import sys; from gvs5h_router import cli, gateway_files; gateway_files._free_port = lambda: int(sys.argv[1]); "
+                   "sys.exit(cli.main(sys.argv[2:]))")
         running = await asyncio.create_subprocess_exec(
-            sys.executable, "-m", "gvs5h_router", "setup", "--gateway", str(self.scripts), "--port", str(self.port),
+            sys.executable, "-c", program, str(trial), "setup", "--gateway", str(self.scripts), "--port", str(self.port),
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
         while "/v1/chat/completions" not in f.paths:
             await asyncio.sleep(0.1)
+        self.assertTrue(await discovery.port_open("127.0.0.1", trial, 2))
         running.terminate()
         out, _ = await asyncio.wait_for(running.communicate(), 20)
         self.assertEqual(running.returncode, 1, out)
         self.assertIn(b"Stopped.", out)
         self.assertNotIn(b"Traceback", out)
-        self.assertFalse(await discovery.port_open("127.0.0.1", self.port, 2))
+        self.assertFalse(await discovery.port_open("127.0.0.1", trial, 2))
 
     async def test_settings_changed_during_the_question_stay(self):
         f = await self.fake(fakes.llamacpp())

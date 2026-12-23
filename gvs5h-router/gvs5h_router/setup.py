@@ -116,7 +116,7 @@ async def run(scripts: Path, *, server: str | None = None, server_key_file: str 
     cfg, plan = config.load(), gateway_files.Plan(scripts, port)
     if server_key_file:
         config.read_key(Path(server_key_file).expanduser())
-    await gateway_files.is_running(plan.gateway)            # before any question: raises when the gateway could not start
+    await plan.is_running()                             # before any question: raises when the gateway could not start
     if not cfg["scan_local"]:
         raise ConfigError(f'"scan_local" is false in {config.config_path()}, so the gateway does not look for models on this machine. '
                           "Set it to true and run this again")
@@ -126,10 +126,15 @@ async def run(scripts: Path, *, server: str | None = None, server_key_file: str 
         return 1
     print("Found " + ", ".join(sorted(m.id for m in models)))
     print("Asking for a first answer through the gateway. This can take a while if the model has to load.")
+    settings, before = plan.settings, config.load()     # read again, because the question may have been open for a while
+    cluster = named.added_to(before) if named else before
     began = time.monotonic()
     try:
-        async with gateway_files.trial(plan, named.added_to(cfg) if named else cfg, models[0].id) as tried:
+        async with gateway_files.trial(plan, settings, cluster, models[0].id) as tried:
             answer = await gateway_files.ask(tried, models[0], PROMPT)
+        runs = await plan.is_running()
+        if (plan.settings, config.load()) != (settings, before):
+            raise GatewayError("the settings were edited in the meantime. Run this again to try the new ones")
     except GatewayError as e:
         print(f"Nothing was changed, because {e}")
         return 1
@@ -137,10 +142,10 @@ async def run(scripts: Path, *, server: str | None = None, server_key_file: str 
     plan.write()
     config.ensure_key()
     if named:
-        config.save(named.added_to(config.load()))          # read again, because it can have changed since
+        config.save(cluster)
     gw = plan.gateway
     print("It works. " + ("The gateway is already running. It uses new settings for model servers within a minute."
-                          if await gateway_files.is_running(gw) else f"Start the gateway with:\n  {_command(sys.executable, gw.program)}"))
+                          if runs else f"Start the gateway with:\n  {_command(sys.executable, gw.program)}"))
     print(f"\nThen use this in your apps:\n  Address: {gw.url}/v1\n  Key:     the text in {gw.key_file}\n  Model:   auto")
     return 0
 

@@ -52,7 +52,7 @@ def base_url(host: str, port: int) -> str:
 async def port_open(host: str, port: int, timeout: float) -> bool:
     try:
         _, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout)
-    except (OSError, asyncio.TimeoutError):
+    except (OSError, asyncio.TimeoutError, UnicodeError):      # UnicodeError: a host that cannot be a name
         return False
     writer.close()
     return True

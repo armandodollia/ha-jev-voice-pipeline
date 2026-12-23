@@ -92,7 +92,7 @@ class Plan:
 
     @property
     def settings(self) -> dict[str, Any]:
-        """From the file as it is now, because it can change while we wait for an answer."""
+        """From the file as it is now."""
         found = _settings(self.scripts / "config.json") or {"only_added_machines": True, "host": "127.0.0.1"}
         for given in (found, {**found, **({} if self.port is None else {"port": self.port})}):
             check(given.get("host", DEFAULT_HOST), TEXT, "host")
@@ -106,6 +106,19 @@ class Plan:
         host = str(settings.get("host", DEFAULT_HOST))
         return Gateway(self.scripts, EVERY_ADDRESS.get(host, host), int(settings.get("port", DEFAULT_PORT)),
                        read_key(key_file) if key_file.is_file() and key_file.stat().st_size else "")
+
+    async def is_running(self) -> bool:
+        """Whether the gateway runs already. Raises when it does not and could not listen on its address either."""
+        if await is_running(self.gateway):
+            return True
+        host, port = self.settings.get("host", DEFAULT_HOST), self.gateway.port
+        try:
+            server = await asyncio.get_running_loop().create_server(asyncio.Protocol, host, port)
+        except (OSError, ValueError) as e:
+            raise ConfigError(f"the gateway cannot listen on {host!r}, port {port}: {e}") from e
+        server.close()
+        await server.wait_closed()
+        return False
 
     def write(self) -> None:
         settings, path, key_file = self.settings, self.scripts / "config.json", _key_file(self.scripts)
@@ -184,13 +197,13 @@ def _free_port() -> int:
 
 
 @asynccontextmanager
-async def trial(plan: Plan, cluster: dict[str, Any], model: str) -> AsyncIterator[Gateway]:
+async def trial(plan: Plan, settings: dict[str, Any], cluster: dict[str, Any], model: str) -> AsyncIterator[Gateway]:
     """The gateway with these settings once it lists `model`. It has a folder and a port of its own and only looks at this machine, so
     it changes nothing, contacts no other machine and leaves a gateway that already runs alone."""
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder, _ends_when_told():
         home = Path(folder)
         gw = Gateway(plan.scripts, "127.0.0.1", _free_port(), secrets.token_urlsafe(32))
-        write_private(home / "config.json", _text({**plan.settings, "host": gw.host, "port": gw.port}))
+        write_private(home / "config.json", _text({**settings, "host": gw.host, "port": gw.port}))
         write_private(_key_file(home), gw.key + "\n")
         write_private(home / "cluster.json", _text({**cluster, "nodes": {}}))
         with (home / "output.txt").open("w+b") as output:
