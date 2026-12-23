@@ -1300,6 +1300,7 @@ def select_route(
     hard_coding = diff in ("frontier", "extreme")
 
     # 3. Check session affinity (reuse session model ONLY if every routing & capacity invariant holds)
+    stay = None
     if (
         not explicit_id
         and req.session_model
@@ -1360,11 +1361,10 @@ def select_route(
                     and not s_swap_blocked
                     and not s_unknown_blocked
                     and not s_cb_open
-                    and not needs_upgrade
                     and not lease_conflict
                 ):
                     eff = _pick_effort(catalog, s_cid_p, hard_coding, req.requested_effort)
-                    return RouteDecision(
+                    stay = RouteDecision(
                         model=s_cid_p,
                         base_model=s_cid,
                         profile=catalog.profile_of(s_cid_p),
@@ -1375,6 +1375,8 @@ def select_route(
                         promotion_applied=prom_why,
                         warnings=warnings,
                     )
+                    if not needs_upgrade:
+                        return stay
 
     # 4. Evaluate every candidate model from the catalog (zero hardcoded model IDs!)
     candidates: list[dict[str, Any]] = []
@@ -1561,6 +1563,8 @@ def select_route(
         )
 
     if not candidates:
+        if stay:
+            return stay
         fallback_m = catalog.default_model_for_node("rtx4090") or "qwen4-35b-a3b"
         warnings.append("no_eligible_live_candidate")
         return RouteDecision(
@@ -1578,6 +1582,9 @@ def select_route(
 
     candidates.sort(key=lambda c: (-c["score"], c["exp_time_s"], c["model"]))
     best = candidates[0]
+    # A chat that moves loses its prompt cache, so it moves only to a stronger model
+    if stay and best["rank"] <= catalog.rank_of(stay.model):
+        return stay
     eff = _pick_effort(catalog, best["model"], hard_coding, req.requested_effort)
     reason_parts = [
         f"diff={diff}",
