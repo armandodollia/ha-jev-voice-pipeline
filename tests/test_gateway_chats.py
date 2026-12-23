@@ -119,8 +119,13 @@ class Chats(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("session_affinity", self.reason)
 
     async def test_messages_that_are_no_list_do_not_break_it(self):
-        for messages in ({"role": "user", "content": "hi"}, "hi", None):
-            await gateway.resolve_gvs5h_auto_detailed(self.app, {"messages": messages}, request=Request(self.app, "hermes", {}))
+        for messages in ({"role": "user", "content": "hi"}, "a" * 5_000_000, None, 5, True):
+            body = {"model": "gvs5h-auto", "messages": messages}
+            request = Request(self.app, "hermes", {})
+            request.json = mock.AsyncMock(side_effect=lambda body=body: dict(body))
+            self.assertEqual((await gateway.gvs5h_route_explain(request)).status, 200)
+            answer = await gateway.chat(request)
+            self.assertEqual((answer.status, "messages" in answer.text), (400, True))
 
     async def test_another_client_with_the_same_words_has_its_own_chat(self):
         await self.route(user(TASK))

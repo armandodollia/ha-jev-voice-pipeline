@@ -2955,6 +2955,8 @@ def _cluster_from_probes(b4090, m5, s3080, cat):
 
 async def resolve_gvs5h_auto_detailed(app, body, *, allow_apex=True, request=None, persist_affinity=False):
     """Unified catalog-driven cluster router (shared with gvs5h-local via gvs5h_routing.select_route)."""
+    if not isinstance(body.get("messages"), list):
+        body["messages"] = []
     cat = _get_live_catalog(app)
     fp = inspect_request_media_and_tokens(
         body.get("messages") or [],
@@ -2964,7 +2966,7 @@ async def resolve_gvs5h_auto_detailed(app, body, *, allow_apex=True, request=Non
     user_text = _last_user_text(body)
     explicit_m, explicit_kw = detect_explicit_model_request(user_text, cat) if allow_apex else (None, None)
 
-    msgs_list = body.get("messages") if isinstance(body.get("messages"), list) else []
+    msgs_list = body["messages"]
     job_text, job_start = chats.job(msgs_list)
     said, job = chats.fingerprint(user_text), chats.fingerprint(job_text)
     sid = next(iter(chat_ids(request, msgs_list)), "") if request is not None else ""
@@ -3219,6 +3221,8 @@ async def chat(request):
             mid, models_map = str(body.get("model") or "auto"), [row["id"] for row in added_machines.rows(request.app)]
         names = f"choose one of: {', '.join(models_map)}" if models_map else "no model was found yet"
         return err(404, f"unknown model {mid!r}; {names}", "invalid_request_error")
+    if not isinstance(body.get("messages"), list):
+        return err(400, "messages must be a list", "invalid_request_error")
     routed_from = None
     allow_apex_scope = None
     hard = False
