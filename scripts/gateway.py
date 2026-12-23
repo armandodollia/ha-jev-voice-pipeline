@@ -43,7 +43,7 @@ from contextlib import aclosing
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from aiohttp import ClientConnectionResetError, ClientError, ClientSession, ClientTimeout, ServerDisconnectedError, TCPConnector, web
+from aiohttp import ClientConnectionResetError, ClientSession, ClientTimeout, ServerDisconnectedError, TCPConnector, web
 
 ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
@@ -70,7 +70,7 @@ try:
 except ImportError:
     added_machines = None
 
-from loop_guard import LoopGuard, is_stuck, question  # noqa: E402
+from loop_guard import LoopGuard, is_stuck, let_finish, question  # noqa: E402
 
 # One key per machine (2026-11-18): secrets\gateway-key.txt is "desktop" (PC, MacBook); every
 # secrets\keys\<label>.txt adds a key named <label>. Delete a file to cut that machine off (read at each request).
@@ -939,6 +939,17 @@ def judges_loops(app):
     return bool(small and small.loops) if LOOP_JUDGE is None else bool(LOOP_JUDGE)
 
 
+async def _ask_decision_machine(app, payload, seconds):
+    timeout = ClientTimeout(total=seconds, sock_connect=5)
+    async with app["session"].post(f"{DECISION}/v1/decision", json=payload, headers={"X-Gateway-Forwarded": "1"}, timeout=timeout) as r:
+        status, reply = r.status, await r.read()
+    schedule_rewarm(app)
+    return status, reply
+
+
+SMALL_STEPS_IN = 2           # seconds. The machine takes 0.3, and the solver gives up after 5
+
+
 async def ask_decision_model(app, payload, seconds=1800):
     """(status, reply bytes) of a /v1/decision request, then an HA re-warm. The small models take the questions about
     loops, so those never keep the decision machine busy, and the ones they know when that machine doesn't answer."""
@@ -946,17 +957,15 @@ async def ask_decision_model(app, payload, seconds=1800):
     small = small if small and small.can_answer(payload) else None
     if small and (ONLY_ADDED or small.asks_about_loops(payload)):
         return 200, json.dumps(await small.answer(payload)).encode()
-    timeout = ClientTimeout(total=seconds, sock_connect=1 if small else 5)      # a machine that is off doesn't refuse, it stays silent
+    asked = asyncio.create_task(_ask_decision_machine(app, payload, seconds))
     try:
-        async with app["session"].post(f"{DECISION}/v1/decision", json=payload, headers={"X-Gateway-Forwarded": "1"}, timeout=timeout) as r:
-            status, reply = r.status, await r.read()
-        schedule_rewarm(app)
-        if status < 500 or not small:
-            return status, reply
-    except (ClientError, OSError, TimeoutError):
-        if not small:
-            raise
-    return 200, json.dumps(await small.answer(payload)).encode()
+        await asyncio.wait({asked}, timeout=SMALL_STEPS_IN if small else None)
+    finally:
+        if not asked.done():
+            let_finish(asked)
+    if small and (not asked.done() or asked.exception() or asked.result()[0] >= 500):
+        return 200, json.dumps(await small.answer(payload)).encode()
+    return asked.result()
 
 
 def second_try(body, model, cat):
@@ -1017,7 +1026,7 @@ async def proxy(request, url, body, headers=None, response_headers=None):
         try:
             async with guard.send(guard.body) as up:
                 # A plain reply that is read as a stream only counts once it is whole, as it would without the guard.
-                upstream_replied = not guard.rebuilds(up)
+                upstream_replied = not guard.rebuilds
                 if tel is not None:
                     tel["status_code"] = up.status
                 if up.status >= 500 and upstream_replied:
@@ -1027,7 +1036,7 @@ async def proxy(request, url, body, headers=None, response_headers=None):
                 try:
                     if not body.get("stream"):
                         status, content_type, data = await guard.read(up)
-                        if guard.rebuilds(up):
+                        if guard.rebuilds:
                             if status >= 500:
                                 _record_gw_upstream_error(request.app, served_mid_for_brk)
                             elif status < 400:

@@ -14,6 +14,7 @@ except ImportError as e:
     gateway, SKIP = None, f"not importable: {e}"
 else:
     import gateway
+    import loop_guard
     from loop_guard import question
     SKIP = ""
 
@@ -39,15 +40,21 @@ class Small:
 @unittest.skipIf(gateway is None, SKIP)
 class SmallModelsInGateway(unittest.IsolatedAsyncioTestCase):
     async def start(self, *, small, machine_status=200):
-        self.asked = []
+        self.asked, self.takes, self.answered, self.cut_off = [], 0, 0, 0
 
         async def decide(request):
             self.asked.append(await request.json())
+            try:
+                await asyncio.sleep(self.takes)
+            except asyncio.CancelledError:
+                self.cut_off += 1
+                raise
+            self.answered += 1
             return web.json_response({"model": "ps5"}, status=machine_status)
 
         machine = web.Application()
         machine.router.add_post("/v1/decision", decide)
-        server = TestServer(machine)
+        server = TestServer(machine, handler_cancellation=True)
         await server.start_server()
         self.addAsyncCleanup(server.close)
         self.rewarm = mock.Mock()
@@ -60,7 +67,7 @@ class SmallModelsInGateway(unittest.IsolatedAsyncioTestCase):
             self.addCleanup(p.stop)
         with mock.patch.object(gateway.web, "run_app") as run:
             gateway.main()
-        client = TestClient(TestServer(run.call_args.args[0]), headers={"Authorization": "Bearer k"})
+        client = TestClient(TestServer(run.call_args.args[0], handler_cancellation=True), headers={"Authorization": "Bearer k"})
         await client.start_server()
         self.addAsyncCleanup(client.close)
         return client
@@ -86,13 +93,34 @@ class SmallModelsInGateway(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await self.ask(client, OTHER))[0], status or 500)
                 self.assertEqual(self.rewarm.call_count, 2 if status else 0, "only a machine that was asked needs it")
 
-    async def test_nobody_waits_long_for_a_machine_that_is_off_when_the_small_model_can_answer(self):
-        """The solver gives a decision 5 seconds."""
+    async def test_nobody_waits_long_for_a_silent_machine_when_the_small_model_can_answer(self):
+        """The solver gives a decision 5 seconds. The machine still gets to finish."""
+        self.assertLessEqual(gateway.SMALL_STEPS_IN, 3)
+        self.enterContext(mock.patch.object(gateway, "SMALL_STEPS_IN", 0.05))
         client = await self.start(small=Small())
-        with mock.patch.object(client.server.app["session"], "post", side_effect=TimeoutError) as post:
-            self.assertEqual(await self.ask(client, TASK), (200, "small-models"))
-            await self.ask(client, OTHER)
-        self.assertEqual([call.kwargs["timeout"].sock_connect for call in post.call_args_list], [1, 5])
+        self.takes = 0.3
+        self.assertEqual(await self.ask(client, TASK), (200, "small-models"))
+        self.assertEqual((self.answered, self.rewarm.call_count), (0, 0))
+        self.assertEqual(await self.ask(client, OTHER), (200, "ps5"))
+        self.assertEqual((self.answered, self.rewarm.call_count), (2, 2))
+
+    async def test_a_question_whose_client_left_is_not_cut_off(self):
+        """PS5LM can crash on that. A solver that is done leaves its last question open."""
+        client = await self.start(small=None)
+        self.takes = 0.2
+        with self.assertRaises(TimeoutError):
+            await asyncio.wait_for(self.ask(client, OTHER), 0.1)
+        await asyncio.sleep(0.3)
+        self.assertEqual((len(self.asked), self.answered, self.rewarm.call_count), (1, 1, 1))
+
+    async def test_a_machine_that_never_answers_does_not_keep_questions_open_for_good(self):
+        self.enterContext(mock.patch.object(loop_guard, "LET_FINISH", 0.1))
+        client = await self.start(small=None)
+        self.takes = 60
+        with self.assertRaises(TimeoutError):
+            await asyncio.wait_for(self.ask(client, OTHER), 0.1)
+        await asyncio.sleep(0.3)
+        self.assertEqual(self.cut_off, 1)
 
     async def test_routing_uses_the_small_model_when_the_machine_is_away(self):
         for small, source, hard in ((Small(), "small-models", True), (None, "fallback", False)):

@@ -903,8 +903,8 @@ def judge_thinking_via_gateway(text: str, *, timeout: float = LOOP_JUDGE_TIMEOUT
     """Ask the gateway's /v1/decision whether `text` goes in circles. An error or a late answer counts as no.
 
     The question is never cut off, neither when the reply moves on nor when it takes too long, because PS5LM can crash on
-    that. One question at a time per process: a batch would otherwise queue dozens on the PS5, so while one is open the
-    others count as no.
+    that. When this process ends first, the gateway lets it finish. One question at a time per process: a batch would
+    otherwise queue dozens on the PS5, so while one is open the others count as no.
     """
     if not _LOOP_JUDGE_BUSY.acquire(blocking=False):
         return False

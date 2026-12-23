@@ -2,8 +2,9 @@
 
 What the client gets when a reply loops:
   - a plain reply: only the second try. The engine is asked to stream, so the loop is seen while it happens, and the
-    client still gets one JSON reply. That is only done for text. When the engine refuses, or anything else shows up in
-    the stream, such as an error, it gets the request as the client wrote it, and its own reply is passed on;
+    client still gets one JSON reply. That is only done for text that came to a proper end. When the engine refuses, or
+    anything else shows up in the stream, such as an error, it gets the request as the client wrote it, and its own reply
+    is passed on;
   - a streamed reply that has only sent thinking so far: a comment line, then the second try in the same stream;
   - a streamed reply whose answer has started: that cannot be taken back, so the stream ends there.
 A reply that ends early says finish_reason "length", like any reply that was cut off. Clients know that value. OpenCode
@@ -75,6 +76,7 @@ def is_stuck(reply):
         return False
 
 
+LET_FINISH = 30        # seconds
 _UNHEARD = set()
 
 
@@ -82,6 +84,14 @@ def _forget(task):
     _UNHEARD.discard(task)
     if not task.cancelled():
         task.exception()                              # else asyncio complains that nobody looked at it
+
+
+def let_finish(task):
+    """For a question to the decision model that nobody waits for any more. PS5LM can crash when a request to it is cut
+    off, so it gets time to end by itself."""
+    _UNHEARD.add(task)                                # asyncio itself does not keep a task alive
+    task.add_done_callback(_forget)
+    task.get_loop().call_later(LET_FINISH, task.cancel)
 
 
 class _Watch:
@@ -110,10 +120,8 @@ class _Watch:
         return self.yeses == 2
 
     def close(self):
-        """An open question is left to end by itself, because PS5LM can crash when requests to it are cut off."""
         if self.task:
-            _UNHEARD.add(self.task)                   # asyncio itself does not keep a task alive
-            self.task.add_done_callback(_forget)
+            let_finish(self.task)
 
 
 def _strings(value):
@@ -133,14 +141,34 @@ THOUGHTS = ("reasoning_content", "reasoning")
 KINDS = (None, "", "chat.completion.chunk", "chat.completion")      # what `object` says in an event with a piece of text
 CHOICE = {"index", "delta", "finish_reason", "native_finish_reason", "stop_reason", "matched_stop"}
 PROBLEM = ("error", "message", "detail", "code")
+TEXTS = ("role", "content", *THOUGHTS)
+ENDS = ("stop", "length", "content_filter")            # how a reply of nothing but text can come to its end
+
+
+def _is_done(line):
+    name, _, value = line.partition(b":")
+    return name == b"data" and value.strip() == b"[DONE]"
+
+
+def _without_done(lines):
+    return b"\n".join(line for line in lines.split(b"\n") if not _is_done(line))
 
 
 def _is_whole(line):
     """Whether a line without a line end lost nothing."""
     name, _, value = line.partition(b":")
     try:
-        return name == b"data" and (value.strip() == b"[DONE]" or json.loads(value) is not None)
+        return _is_done(line) or name == b"data" and json.loads(value) is not None
     except ValueError:
+        return False
+
+
+def _is_reply(data):
+    """Whether `data` is a plain reply. Some engines give one even when they are asked to stream."""
+    try:
+        reply = json.loads(data)
+        return "message" in reply["choices"][0] and not any(reply.get(key) for key in PROBLEM)
+    except (ValueError, KeyError, IndexError, TypeError):
         return False
 
 
@@ -201,7 +229,8 @@ class _Reply:
         choice = choices[0] if isinstance(choices[0], dict) else {"index": None}
         delta = choice.get("delta") or {}
         rest = {k: v for k, v in choice.items() if k != "delta"}
-        if len(choices) > 1 or choice.get("index", 0) != 0 or not isinstance(delta, dict) or any(v and k not in CHOICE for k, v in rest.items()):
+        if (len(choices) > 1 or choice.get("index", 0) != 0 or not isinstance(delta, dict) or any(v and k not in CHOICE for k, v in rest.items())
+                or rest.get("finish_reason") not in (None, "", *ENDS)):
             self.odd = True
         _keep(self.choice, rest)
         return self._delta(delta) if isinstance(delta, dict) else None
@@ -215,9 +244,8 @@ class _Reply:
         for key, value in delta.items():
             if value and key not in (*THOUGHTS, "role"):
                 self.answering = True
-            if not isinstance(value, str):
-                self.odd = self.odd or bool(value)
-            elif self.rebuild and key != "role":
+            self.odd = self.odd or bool(value) and not (key in TEXTS and isinstance(value, str))
+            if isinstance(value, str) and self.rebuild and key != "role":
                 self.texts.setdefault(key, []).append(value)
         limit = ANSWER if answer else THINKING
         if text := answer or thinking:
@@ -237,12 +265,12 @@ class _Reply:
         return {**self.top, "object": "chat.completion", "choices": [choice]}
 
     def ending(self):
-        """What is missing at the end of a stream that is cut off."""
-        if self.ended:
-            return b"" if self.done else b"\n\ndata: [DONE]\n\n"
+        """What is missing at the end of a stream that is cut off, or came without its [DONE]."""
+        if self.choice.get("finish_reason"):
+            return b"\n\ndata: [DONE]\n\n"
         event = {**{k: self.top[k] for k in ("id", "created", "model") if k in self.top}, "object": "chat.completion.chunk",
                  "choices": [{"index": 0, "delta": {}, "finish_reason": "length"}]}
-        return f"\ndata: {json.dumps(event)}\n\ndata: [DONE]\n\n".encode()
+        return f"\n\ndata: {json.dumps(event)}\n\ndata: [DONE]\n\n".encode()
 
 
 class LoopGuard:
@@ -263,10 +291,10 @@ class LoopGuard:
     def _readable(self, up):
         return self.retry is not None and up.status == 200 and up.content_type == STREAM
 
-    def rebuilds(self, up):
-        """Whether `read` gives something else than this reply, because the engine was asked to stream for a client that
-        did not want that."""
-        return self.body is not self.asked and (up.status != 200 or self._readable(up))
+    @property
+    def rebuilds(self):
+        """Whether the engine is asked to stream for a client that does not want that. Then only `read` knows the status."""
+        return self.body is not self.asked
 
     async def _ask_again(self):
         """The reply to the second try, or None when the engine does not take it."""
@@ -296,16 +324,15 @@ class LoopGuard:
                 reply = _Reply()
                 try:
                     async for lines in self._lines(again, reply):
-                        yield lines
+                        yield _without_done(lines)    # `ending` may have to say something before that
                 except (ClientError, OSError, TimeoutError):
                     pass                              # ended below
                 finally:
                     again.close()
                 if _is_whole(rest := reply.rest):
                     reply.feed(b"\n")
-                    yield rest + b"\n\n"
-            if ending := reply.ending():
-                yield ending
+                    yield _without_done(rest)
+            yield reply.ending()
         elif reply.loop:
             yield reply.ending()
 
@@ -342,9 +369,11 @@ class LoopGuard:
     async def read(self, up):
         """(status, content type, bytes) for a client that wants one JSON reply. An engine that stops halfway raises
         ServerDisconnectedError, as it would when it is not asked to stream."""
-        if not self.rebuilds(up):
+        if not self.rebuilds:
             return up.status, up.content_type, await up.read()
-        if up.status != 200:
+        if not self._readable(up):
+            if up.status == 200 and up.content_type == "application/json" and _is_reply(data := await up.read()):
+                return up.status, up.content_type, data
             up.close()
             return await self._as_written()
         reply = await self._collect(up, self.judge)
@@ -375,11 +404,9 @@ class LoopGuard:
         except ClientPayloadError as e:
             raise ServerDisconnectedError() from e
         reply.feed(b"\n")                             # the last event may come without a line end
-        reply.odd = reply.odd or reply.done and not reply.choice.get("finish_reason")
+        reply.odd = reply.odd or not reply.choice.get("finish_reason")
         if reply.loop:
             self._stop(up, reply)
         elif reply.odd:
             up.close()                                # some engines only take one request at a time
-        elif not reply.ended:
-            raise ServerDisconnectedError()
         return reply

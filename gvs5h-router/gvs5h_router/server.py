@@ -153,11 +153,17 @@ def _stopped_event() -> bytes:
 # --- for the gateway ------------------------------------------------------------------------------
 
 
-def choose(registry: Registry, body: dict[str, Any], kind: str) -> tuple[list[Endpoint], str]:
-    """Endpoints to try, best first. A full `model@machine` id is never replaced by something else."""
+def _requested(body: dict[str, Any]) -> tuple[str, str]:
+    """The model a request names, and "auto" or "auto-fast" when it leaves the choice to us."""
     requested = str(body.get("model") or AUTO).strip()
     mode = requested.lower().rsplit("/", 1)[-1]
-    if mode in (AUTO, AUTO_FAST):
+    return requested, mode if mode in (AUTO, AUTO_FAST) else ""
+
+
+def choose(registry: Registry, body: dict[str, Any], kind: str) -> tuple[list[Endpoint], str]:
+    """Endpoints to try, best first. A full `model@machine` id is never replaced by something else."""
+    requested, mode = _requested(body)
+    if mode:
         ranked, warning = rank(list(registry.endpoints.values()), need_of(body, kind), mode)
         return ranked[:MAX_ATTEMPTS], warning
     found = registry.resolve(requested)
@@ -197,6 +203,8 @@ async def infer(request: web.Request) -> web.StreamResponse:
         return error(404 if "unknown model" in str(e) else 503, str(e), "model_unavailable")
     prompt_tokens = need_of(body, kind).prompt_tokens
     problem, tried = "", []
+    requested, mode = _requested(body)
+    named = {e.key for e in registry.resolve(requested)}      # a name can come to mean another model meanwhile
 
     def others() -> tuple[list[Endpoint], str]:
         """What is left to try as things are now: machines go away, and get busy, while another one is asked."""
@@ -204,7 +212,7 @@ async def infer(request: web.Request) -> web.StreamResponse:
             found, note = choose(registry, body, kind) if len(tried) < MAX_ATTEMPTS else ([], "")
         except NoModel:
             return [], ""
-        return [e for e in found if e.key not in tried], note
+        return [e for e in found if e.key not in tried and (mode or e.key in named)], note
 
     def is_last() -> bool:
         ep.state.inflight -= 1                # its engine is not busy with this request any more
@@ -229,12 +237,11 @@ async def infer(request: web.Request) -> web.StreamResponse:
             send, outgoing_body = _sender(registry, ep, request.path), _backend_body(body, ep, prompt_tokens)
             guard = request[GUARD](outgoing_body, send) if GUARD in request and request.path == "/v1/chat/completions" else None
             async with send(guard.body if guard else outgoing_body) as up:
-                if should_move_on(up.status):
-                    result = up
-                else:
-                    result = await _relay(request, up, headers, guard)
-                # A plain reply that is read as a stream only shows its status at the end, and nothing was sent on yet.
-                if not (result is up or guard and not guard.streams and should_move_on(result.status)):
+                # A plain reply that is read as a stream only shows its status at the end, and nothing is sent on before.
+                result = await _relay(request, up, headers, guard) if guard and guard.rebuilds else up
+                if not should_move_on(result.status):
+                    if result is up:
+                        result = await _relay(request, up, headers, guard)
                     if result.status < 400:
                         ep.state.cool_until = 0.0
                     log.info("%s %s -> %s %d %.1fs", request.method, body.get("model"), ep.id, result.status,

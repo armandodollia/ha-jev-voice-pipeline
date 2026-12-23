@@ -213,6 +213,27 @@ class AddedMachines(GatewayCase):
         engine.infer = refuses
         self.assertEqual((await self.ask(c, "gemma:27b@attic")).status, 502)
 
+    async def test_a_named_model_is_never_replaced_by_one_that_takes_over_its_name(self):
+        engine = await self.start(fakes.llamacpp("/models/alice/coder.gguf"))
+        other = fakes.llamacpp("/models/bob/coder.gguf")
+        self.addAsyncCleanup(other.server.close)
+        self.save(attic={"host": "127.0.0.1", "ports": [engine.port], "agent_port": 9})
+        c = await self.gateway(1)
+        asked = []
+
+        async def swaps(request):
+            asked.append((await request.json())["model"])
+            engine.replies = other.replies
+            await self.app[REGISTRY].refresh()
+            return web.json_response({}, status=503)
+        engine.infer = swaps
+        for name in ("coder@attic", "home/coder@attic", "coder"):
+            engine.replies = {**fakes.llamacpp("/models/alice/coder.gguf").replies}
+            await self.app[REGISTRY].refresh()
+            asked.clear()
+            self.assertEqual((await self.ask(c, name)).status, 503, name)
+            self.assertEqual(set(asked), {"/models/alice/coder.gguf"}, name)
+
     async def test_a_plain_reply_that_breaks_off_is_taken_over_by_another_machine(self):
         a, b = [await self.start(fakes.ollama({"gemma:27b": {}})) for _ in range(2)]
         self.save(attic={"host": "127.0.0.1", "ports": [a.port], "agent_port": 9}, barn={"host": "127.0.0.1", "ports": [b.port], "agent_port": 9})
@@ -221,7 +242,8 @@ class AddedMachines(GatewayCase):
 
         async def breaks_off(request):
             broken.append(1)
-            return await fakes.stream(request, {"choices": [{"delta": {"content": "half an ans"}}]})
+            await fakes.stream(request, {"choices": [{"delta": {"content": "half an ans"}}]})
+            request.transport.abort()
         a.infer = breaks_off
         for _ in range(2):
             r = await self.ask(c, "gemma:27b")
@@ -283,6 +305,21 @@ class OnlyAddedMachines(GatewayCase):
         self.assertEqual((presets["auto_presets"]["task"], presets["presets"]["solo"]["model"]), ("solo", "big:27b@attic"))
         self.assertEqual(sorted((await (await c.get("/v1/gvs5h/catalog")).json())["models"]), ["big:27b@attic", "small:4b@me"])
         self.assertEqual(presets["catalog"]["models"].keys(), {"big:27b@attic", "small:4b@me"})
+
+    async def test_an_engine_that_cannot_stream_is_not_given_up_for_that(self):
+        engine = await self.start(fakes.ollama({"big:70b": {"params": "70B"}}, {"big:70b": 8192}))
+        small = await self.start(fakes.ollama({"small:1b": {"params": "1B"}}, {"small:1b": 8192}))
+        self.save(attic={"host": "127.0.0.1", "ports": [engine.port], "agent_port": 9}, barn={"host": "127.0.0.1", "ports": [small.port], "agent_port": 9})
+        c = await self.gateway(2)
+        for status in (400, 500, 503):
+            async def refuses(request):
+                if (await request.json()).get("stream"):
+                    return web.json_response({"error": "no streaming"}, status=status)
+                return web.json_response({"choices": [{"message": {"content": "big"}, "finish_reason": "stop"}]})
+            engine.infer = refuses
+            r = await self.ask(c, "auto")
+            self.assertEqual((r.status, r.headers["X-GVS5H-Served-Node"]), (200, "attic"), status)
+        self.assertEqual(self.app[REGISTRY].endpoints["big:70b@attic"].state.cool_until, 0)
 
     async def test_route_says_what_auto_would_pick(self):
         small = await self.start(fakes.ollama({"small:4b": {"params": "4B"}}, {"small:4b": 8192}))

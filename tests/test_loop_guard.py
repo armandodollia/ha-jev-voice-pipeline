@@ -173,16 +173,26 @@ class Guard(unittest.IsolatedAsyncioTestCase):
                     b'event: error\ndata: {"message": "too long"}\n\n', b'{"error": "no event at all"}\n',
                     b'data: {"object": "error", "type": "BadRequestError", "message": "too long", "code": 400}\n\n',
                     b'data: {"choices": [], "object": "error"}\n\n', b'data: {"detail": "too long"}\n\n',
-                    b'data: {"choices": [{"index": 0, "text": "hello"}]}\n\n'):
+                    b'data: {"choices": [{"index": 0, "text": "hello"}]}\n\n', {"error": "out of memory"},
+                    b'data: {"choices": [{"index": 0, "delta": {}, "finish_reason": "error"}]}\n\n'):
             for status in (200, 400, 503):
                 got = await self.ask([*think("a"), odd], web.json_response({"own": "reply"}, status=status))
                 self.assertEqual((got[0], got[1], json.loads(got[2])), (status, "application/json", {"own": "reply"}), odd)
                 self.assertEqual(self.engine.bodies[1], self.body)
 
     async def test_a_stream_that_never_says_how_it_ended_is_not_trusted(self):
-        end = web.Response(body=b"data: [DONE]\n\n", content_type="text/event-stream")
-        got = await self.ask(end, web.json_response({"own": "reply"}, status=400))
-        self.assertEqual((got[0], json.loads(got[2])), (400, {"own": "reply"}))
+        half = b'data: {"choices": [{"index": 0, "delta": {"content": "half"}}]}\n\n'
+        for body in (b"data: [DONE]\n\n", half, half + b"data: [DONE]\n\n", b""):
+            end = web.Response(body=body, content_type="text/event-stream")
+            got = await self.ask(end, web.json_response({"own": "reply"}, status=400))
+            self.assertEqual((got[0], json.loads(got[2])), (400, {"own": "reply"}), body)
+
+    async def test_what_is_neither_a_stream_nor_a_whole_reply_is_not_trusted(self):
+        whole = json.dumps({"choices": [{"index": 0, "delta": {"content": "hi"}, "finish_reason": "stop"}]})
+        for text, kind in ((f"data: {whole}\n\n", "text/plain"), (f"{whole}\n", "application/x-ndjson"), (whole, "application/json"),
+                           ('{"error": "unsupported stream_options"}', "application/json"), ("[]", "application/json"), ("", "application/json")):
+            got = await self.ask(web.Response(text=text, content_type=kind), web.json_response({"own": "reply"}))
+            self.assertEqual((got[1], json.loads(got[2]), self.engine.bodies[1]), ("application/json", {"own": "reply"}, self.body), kind)
 
     async def test_an_engine_that_cannot_stream_gets_the_request_as_it_was(self):
         for status in (400, 422, 500, 501):
@@ -278,6 +288,8 @@ class Guard(unittest.IsolatedAsyncioTestCase):
                 out = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
                 await out.prepare(request)
                 await out.write(b'data: {"choices": [{"index": 0, "delta": {"content": "half"}}]}\n\n')
+                await asyncio.sleep(0.05)
+                request.transport.abort()
                 return out
         with mock.patch(f"{__name__}.Engine", Dies), self.assertRaises(ServerDisconnectedError):
             await self.ask([])
@@ -370,7 +382,7 @@ class Guard(unittest.IsolatedAsyncioTestCase):
         """Whatever it broke off with: half an event, no line end, or no [DONE]."""
         half = b'data: {"choices": [{"index": 0, "delta": {"content": "half"}}]}\n\n'
         stop = b'data: {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}'
-        for tail, finish in ((b'data: {"choices":[', "length"), (b"data: [DO", "length"), (b"dat", "length"), (stop + b"\n\ndata: [DONE]", "stop"),
+        for tail, finish in ((b'data: {"choices":[', "length"), (b"data: [DO", "length"), (b"dat", "length"), (b"data: [DONE]\n\n", "length"), (b"data:[DONE]\r\n\r\n", "length"), (b"data: [DONE]", "length"), (stop + b"\n\ndata: [DONE]", "stop"),
                              (stop, "stop"), (stop + b"\n", "stop"), (stop + b"\n\n", "stop"), (stop + b"\n\ndata: [DONE]\n\n", "stop")):
             for cut in (False, True):
                 class Breaks(Engine):
