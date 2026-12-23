@@ -46,6 +46,10 @@ GATEWAY_INSECURE = os.environ.get("GATEWAY_INSECURE", "0") == "1"
 DEMO_MODE = os.environ.get("LLM_MONITOR_DEMO", "0") == "1"
 VAPID_SUBJECT = os.environ.get("VAPID_SUBJECT", "mailto:alerts@home-llm.local")
 
+# Samples and the text of prompts and replies are kept this long. The other request numbers stay.
+KEEP_S = 7 * 86400
+HAS_PREVIEW = "(prompt_preview <> '' OR response_preview <> '')"
+
 WINDOW_SECONDS = {
     "15m": 900,
     "1h": 3600,
@@ -278,9 +282,10 @@ class UsageStore:
     def _init_schema(self) -> None:
         with self._lock:
             self._conn.executescript(
-                """
+                f"""
                 PRAGMA journal_mode=WAL;
                 PRAGMA synchronous=NORMAL;
+                PRAGMA secure_delete=ON;
                 CREATE TABLE IF NOT EXISTS samples (
                     ts REAL PRIMARY KEY,
                     agg_tok_s REAL NOT NULL DEFAULT 0,
@@ -322,6 +327,7 @@ class UsageStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_requests_ts ON requests(ts DESC);
                 CREATE INDEX IF NOT EXISTS idx_requests_model_ts ON requests(model, ts DESC);
+                CREATE INDEX IF NOT EXISTS idx_requests_preview_ts ON requests(ts) WHERE {HAS_PREVIEW};
                 CREATE TABLE IF NOT EXISTS push_subscriptions (
                     endpoint TEXT PRIMARY KEY,
                     p256dh TEXT NOT NULL,
@@ -405,9 +411,15 @@ class UsageStore:
                     s3080_act,
                 ),
             )
-            cutoff = ts - 7 * 86400
-            self._conn.execute("DELETE FROM samples WHERE ts < ?", (cutoff,))
+            self._forget_before(ts - KEEP_S)
             self._conn.commit()
+
+    def _forget_before(self, cutoff: float) -> None:
+        self._conn.execute("DELETE FROM samples WHERE ts < ?", (cutoff,))
+        self._conn.execute(
+            f"UPDATE requests SET prompt_preview = '', response_preview = '' WHERE ts < ? AND {HAS_PREVIEW}",
+            (cutoff,),
+        )
 
     def record_requests(self, items: list[dict[str, Any]]) -> None:
         if not items:
