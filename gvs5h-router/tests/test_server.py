@@ -418,6 +418,18 @@ class AgentTest(Base):
             await c.server.app[REGISTRY].refresh()
             self.assertEqual((await self.chat(c)).status, want, change)
 
+        unlisted = {"/v1/models": (503, {})}
+        for first, then, want in ((nothing, idle, 200), (idle, {"/slots": nothing["/slots"]}, 503)):
+            for changes in (first, {**then, **unlisted}, no_answer[1]):
+                engine.replies = {**nothing, **changes}
+                await c.server.app[REGISTRY].refresh()
+            self.assertEqual((await self.chat(c)).status, want, "a count is news, also when the list of models is missing")
+
+        for changes in ({}, *[{path: (503, {}) for path in engine.replies}] * 3, no_answer[1]):
+            engine.replies = {**nothing, **changes}
+            await c.server.app[REGISTRY].refresh()
+        self.assertEqual((await self.chat(c)).status, 503, "also after a while in which the engine said nothing at all")
+
     async def test_a_configured_context_goes_when_it_is_unset(self):
         """Also while the engine hides what runs. A limit it was seen to run with stays."""
         for status, (running, want) in itertools.product((403, 503), (({}, None), ({"a:8b": 2048}, 2048))):

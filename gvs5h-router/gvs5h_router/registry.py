@@ -8,7 +8,7 @@ import re
 import time
 from collections import Counter
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -86,6 +86,7 @@ class Node:
     local: bool = False
     online: bool = False
     missed: set[str] = field(default_factory=set)      # urls of engines that are only listed because of the poll before
+    busy: dict[tuple[str, str], int] = field(default_factory=dict)      # by url and engine, the last count of requests it gave
     facts: dict[str, Any] = field(default_factory=dict)
     engines: list[EngineInfo] = field(default_factory=list)
     error: str = ""
@@ -172,7 +173,9 @@ class Registry:
         gone = before.keys() - {e.url for e in found if e.state != "unclear"} - node.missed
         kept = [] if node.error else [before[url] for url in before if url in gone and (url in self._memory.unsure or not awake)]
         node.missed = {e.url for e in kept}
-        node.engines = kept + [settled(e, before.get(e.url)) for e in found if e.url not in node.missed and not self._skipped(e)]
+        node.busy.update({(e.url, e.engine): e.busy for e in found if e.busy is not None})
+        now = kept + [settled(e, before.get(e.url)) for e in found if e.url not in node.missed and not self._skipped(e)]
+        node.engines = [replace(e, busy=node.busy.get((e.url, e.engine), 0)) for e in now]
         node.online = awake or bool(kept)
         if awake:
             node.facts = {**facts, **({"memory_gb": node.config["memory_gb"]} if node.config.get("memory_gb") else {})}

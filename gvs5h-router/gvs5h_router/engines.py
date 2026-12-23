@@ -64,7 +64,7 @@ class EngineInfo:
     models: list[ModelInfo] = field(default_factory=list)
     note: str = ""
     partial: bool = False                 # whether the server hid something
-    busy: int | None = 0                  # requests it is working on, with whichever model
+    busy: int | None = 0                  # requests it is working on, with whichever model. None when it doesn't say
     told: list[ModelInfo] = field(default_factory=list)      # what it last said about its models, nothing derived from it
 
     def to_dict(self) -> dict[str, Any]:
@@ -445,7 +445,7 @@ def settled(new: EngineInfo, old: EngineInfo | None) -> EngineInfo:
     same = old if old and old.engine == new.engine and new.partial else new
     before = {m.backend_id: m for m in same.told}
     told = [_remembered(m, before.get(m.backend_id, m)) for m in new.models]
-    return replace(new, version=new.version or same.version, busy=(same.busy if new.busy is None else new.busy) or 0, told=told,
+    return replace(new, version=new.version or same.version, told=told,
                    models=[_usable(m, USUALLY_LOADED.get(new.engine)) for m in told])
 
 
