@@ -401,6 +401,11 @@ class Guard(unittest.IsolatedAsyncioTestCase):
                     text = await self.ask(think(LOOP), stream=True)
                     self.assertEqual((self.joined(text, "content"), self.finish(text), text.count("[DONE]")), ("half", [finish], 1))
 
+    async def test_nothing_follows_a_second_try_that_loops_too(self):
+        half = json.dumps({"choices": [{"index": 0, "delta": {"reasoning_content": LOOP}}]}) + "\n\ndata: " + json.dumps({"choices": [{"delta": {"content": "late"}}]})
+        text = await self.ask(think(LOOP), [f"data: {half}".encode(), *think(prose(20000))], stream=True)
+        self.assertEqual((self.joined(text, "content"), self.finish(text), len(self.loops)), ("", ["length"], 2))
+
     async def test_a_loop_in_the_arguments_of_a_tool_is_ended(self):
         call = [{"tool_calls": [{"index": 0, "function": {"arguments": PARAGRAPH}}]} for _ in range(400)]
         text = await self.ask(call, stream=True)

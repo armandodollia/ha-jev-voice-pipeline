@@ -65,6 +65,17 @@ class TestServedOnly(unittest.TestCase):
         self.assertGreater(res["calls"], 0)
         self.assert_only_served(gateway, elsewhere)
 
+    def test_an_unknown_preset_is_named_with_the_ones_there_are(self):
+        _, message, _ = self.run_solver("""
+import json
+from gvs5h_local.router import explain_route
+try:
+    explain_route("fix it", mode="bogus")
+except ValueError as e:
+    print(json.dumps(str(e)))
+""")
+        self.assertIn("Unknown preset 'bogus'. Valid presets: ", message)
+
     def test_dry_run_shows_the_served_route(self):
         gateway, res, elsewhere = self.run_solver("""
 from gvs5h_local.router import explain_route

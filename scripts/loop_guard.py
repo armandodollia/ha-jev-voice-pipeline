@@ -329,7 +329,7 @@ class LoopGuard:
                     pass                              # ended below
                 finally:
                     again.close()
-                if _is_whole(rest := reply.rest):
+                if not reply.loop and _is_whole(rest := reply.rest):
                     reply.feed(b"\n")
                     yield _without_done(rest)
             yield reply.ending()
