@@ -46,9 +46,12 @@ GATEWAY_INSECURE = os.environ.get("GATEWAY_INSECURE", "0") == "1"
 DEMO_MODE = os.environ.get("LLM_MONITOR_DEMO", "0") == "1"
 VAPID_SUBJECT = os.environ.get("VAPID_SUBJECT", "mailto:alerts@home-llm.local")
 
-# Samples and the text of prompts and replies are kept this long. The other request numbers stay.
+# Samples, alerts and the text of requests are kept this long. The other request numbers stay.
 KEEP_S = 7 * 86400
-HAS_PREVIEW = "(prompt_preview <> '' OR response_preview <> '')"
+# An error message can quote the prompt, so it counts as text too.
+TEXT_COLUMNS = ("prompt_preview", "response_preview", "error")
+HAS_TEXT = "(" + " OR ".join(f"{column} <> ''" for column in TEXT_COLUMNS) + ")"
+CLEAR_TEXT = ", ".join(f"{column} = ''" for column in TEXT_COLUMNS)
 
 WINDOW_SECONDS = {
     "15m": 900,
@@ -270,6 +273,16 @@ def normalize_splash(raw: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def request_ts(item: dict[str, Any]) -> float:
+    return float(item.get("finished_at") or item.get("started_at") or time.time())
+
+
+def without_old_text(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The gateway sends its last requests again on every poll, however old they are."""
+    cutoff = time.time() - KEEP_S
+    return [item if request_ts(item) >= cutoff else {**item, **dict.fromkeys(TEXT_COLUMNS, "")} for item in items]
+
+
 class UsageStore:
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
@@ -277,7 +290,9 @@ class UsageStore:
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        self._old_text_in_files = False
         self._init_schema()
+        self._forget_before(time.time() - KEEP_S)
 
     def _init_schema(self) -> None:
         with self._lock:
@@ -327,7 +342,7 @@ class UsageStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_requests_ts ON requests(ts DESC);
                 CREATE INDEX IF NOT EXISTS idx_requests_model_ts ON requests(model, ts DESC);
-                CREATE INDEX IF NOT EXISTS idx_requests_preview_ts ON requests(ts) WHERE {HAS_PREVIEW};
+                CREATE INDEX IF NOT EXISTS idx_requests_text_ts ON requests(ts) WHERE {HAS_TEXT};
                 CREATE TABLE IF NOT EXISTS push_subscriptions (
                     endpoint TEXT PRIMARY KEY,
                     p256dh TEXT NOT NULL,
@@ -411,15 +426,20 @@ class UsageStore:
                     s3080_act,
                 ),
             )
-            self._forget_before(ts - KEEP_S)
             self._conn.commit()
+        self._forget_before(ts - KEEP_S)
 
     def _forget_before(self, cutoff: float) -> None:
-        self._conn.execute("DELETE FROM samples WHERE ts < ?", (cutoff,))
-        self._conn.execute(
-            f"UPDATE requests SET prompt_preview = '', response_preview = '' WHERE ts < ? AND {HAS_PREVIEW}",
-            (cutoff,),
-        )
+        with self._lock:
+            self._conn.execute("DELETE FROM samples WHERE ts < ?", (cutoff,))
+            alerts = self._conn.execute("DELETE FROM alert_events WHERE ts < ?", (cutoff,))
+            requests = self._conn.execute(f"UPDATE requests SET {CLEAR_TEXT} WHERE ts < ? AND {HAS_TEXT}", (cutoff,))
+            self._conn.commit()
+            self._old_text_in_files |= bool(alerts.rowcount or requests.rowcount)
+            if self._old_text_in_files:
+                # Until a checkpoint, the old text is still in the database file or its log.
+                busy = self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
+                self._old_text_in_files = bool(busy)
 
     def record_requests(self, items: list[dict[str, Any]]) -> None:
         if not items:
@@ -429,7 +449,8 @@ class UsageStore:
                 req_id = str(item.get("id") or "")
                 if not req_id:
                     continue
-                ts = float(item.get("finished_at") or item.get("started_at") or time.time())
+                ts = request_ts(item)
+                # Writing the same request on every poll would leave copies of its text in the file.
                 self._conn.execute(
                     """
                     INSERT OR REPLACE INTO requests (
@@ -437,7 +458,8 @@ class UsageStore:
                         stream, status_code, ok, error, duration_s, ttft_s,
                         prompt_tokens, completion_tokens, reasoning_tokens, tok_s,
                         session_id, prompt_preview, response_preview
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    WHERE NOT EXISTS (SELECT 1 FROM requests WHERE id = ? AND ts = ?)
                     """,
                     (
                         req_id,
@@ -461,6 +483,8 @@ class UsageStore:
                         str(item.get("session_id") or ""),
                         str(item.get("prompt_preview") or "")[:360],
                         str(item.get("response_preview") or "")[:360],
+                        req_id,
+                        ts,
                     ),
                 )
             self._conn.commit()
@@ -645,7 +669,6 @@ class UsageStore:
                 "INSERT INTO alert_events (ts, alert_key, severity, title, body) VALUES (?, ?, ?, ?, ?)",
                 (now, alert_key, severity, title[:160], body[:400]),
             )
-            self._conn.execute("DELETE FROM alert_events WHERE ts < ?", (now - 30 * 86400,))
             self._conn.commit()
 
     def get_recent_alerts(self, limit: int = 12) -> list[dict[str, Any]]:
@@ -1254,7 +1277,7 @@ class MonitorHub:
                 },
                 "nodes": mon.get("nodes") or {},
                 "inflight": mon.get("inflight") or [],
-                "recent": mon.get("recent") or [],
+                "recent": without_old_text(mon.get("recent") or []),
             }
             # Fallback direct Splash poll if gateway couldn't reach M5 Pro
             if not (snap["nodes"].get("m5pro") or {}).get("ok") and splash_key:
