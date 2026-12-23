@@ -428,8 +428,9 @@ class LoopGuard:
                 yield chunk
             return
         reply = _Reply()
-        async for lines in self._lines(up, reply, self.judge):
-            yield lines
+        async with aclosing(self._lines(up, reply, self.judge)) as pieces:
+            async for lines in pieces:
+                yield lines
         if (rest := reply.held + reply.rest) and not reply.loop:
             yield rest
         if reply.loop and reply.kept:

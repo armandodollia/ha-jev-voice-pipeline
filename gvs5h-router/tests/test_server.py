@@ -261,18 +261,6 @@ class AgentTest(Base):
             busy.hangs = ()
             await self.polls(settings, (lambda: setattr(busy, "hangs", fakes.ALL), ["a:8b@pc"]), (lambda: None, []), (lambda: None, []))
 
-    async def test_an_engine_whose_list_is_slow_is_taken_to_be_as_it_was(self):
-        for make in (fakes.llamacpp, fakes.llama_router, fakes.basalt, fakes.strata, fakes.splash):
-            busy = await self.fake(make())
-            c = await self.router(busy)
-            reg = c.server.app[REGISTRY]
-            before = sorted(reg.endpoints)
-            self.assertTrue(before)
-            busy.hangs = ("/v1/models",)
-            with mock.patch.object(engines.look, "__defaults__", ("", 0.2)):
-                await reg.refresh()
-            self.assertEqual(sorted(reg.endpoints), before, make.__name__)
-
     async def test_an_engine_that_is_slow_in_another_way_every_time_is_never_lost(self):
         engine = await self.fake(fakes.llamacpp(n_ctx=2048))
         for settings in ({"ports": [engine.port]}, {"ports": [9], "engines": [{"url": engine.url}]}):
@@ -287,7 +275,7 @@ class AgentTest(Base):
                     self.assertEqual({k: ep.model.context for k, ep in reg.endpoints.items()}, before, path)
 
     async def test_what_an_engine_leaves_out_is_as_it_was(self):
-        """Every part of every engine, slow or cut off, one at a time."""
+        """Every part of every engine, slow, cut off or with an error, one at a time."""
         ollama = fakes.ollama({"nomic:latest": {"caps": ["embedding"]}, "a:8b": {"caps": ["completion", "tools", "vision"], "parameters": "num_ctx 16384"},
                                "b:8b": {"parameters": "num_ctx 2048"}}, running={"a:8b": 4096})
         for fake in (ollama, fakes.lmstudio(), fakes.basalt(), fakes.strata(), fakes.splash(), fakes.llama_router(),
@@ -298,11 +286,15 @@ class AgentTest(Base):
             before = seen()
             self.assertTrue(before[0][2])
             with mock.patch.object(engines.look, "__defaults__", ("", 0.2)):
-                for path, how in itertools.product(sorted(set(engine.paths)), ("hangs", "breaks")):
-                    setattr(engine, how, (path,))
+                own = engine.replies
+                for path, how in itertools.product(sorted(set(engine.paths)), ("hangs", "breaks", 500, 503, 429)):
+                    if isinstance(how, int):
+                        engine.replies = {**own, path: (how, {})}
+                    else:
+                        setattr(engine, how, (path,))
                     await reg.refresh()
                     self.assertEqual(seen(), before, (path, how))
-                    setattr(engine, how, ())
+                    engine.replies, engine.hangs, engine.breaks = own, (), ()
                     await reg.refresh()
 
     async def test_what_an_engine_says_now_counts_more_than_what_it_said_before(self):
