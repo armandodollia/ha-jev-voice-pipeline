@@ -2885,6 +2885,7 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
                 round_temp = 1.0
                 stream_extra_kwargs["top_p"] = 0.95
                 stream_extra_kwargs["presence_penalty"] = 0.5
+                stream_extra_kwargs["loop_judge"] = False
                 req_messages = req_messages + [
                     {
                         "role": "user",

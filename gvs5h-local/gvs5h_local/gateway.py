@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import re
 import socket
 import subprocess
@@ -12,6 +13,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import zlib
 from typing import Any, Callable
 
 from .presets import get_catalog, load_config
@@ -876,6 +878,166 @@ def trim_repetition_tail(text: str, period: int) -> str:
     return text[:end].rstrip()
 
 
+# --- thinking that goes in circles in other words, judged by the decision model ---
+# The question and the limits are those of the gateway's scripts/loop_guard.py, which leaves solver runs to this check.
+LOOP_JUDGE_WINDOW = 6000
+LOOP_JUDGE_DENSE = 0.28
+LOOP_JUDGE_LONG = 50000
+LOOP_JUDGE_EVERY = 25000
+LOOP_JUDGE_AGAIN = 3000
+LOOP_JUDGE_SURE = 0.85
+LOOP_JUDGE_CIRCLES = "going in circles"
+LOOP_JUDGE_TIMEOUT_S = 3.0
+LOOP_JUDGE_INSTRUCTIONS = "The context is the last part of what a language model wrote while it works on a task."
+LOOP_JUDGE_SCHEMA: dict[str, Any] = {
+    "new_info": {
+        "type": "boolean",
+        "description": "Does the second half contain new facts, steps or results that the first half does not?",
+    },
+    "state": {
+        "type": "enum",
+        "description": "What is the model doing in this text?",
+        "choices": [
+            LOOP_JUDGE_CIRCLES,
+            "making progress",
+            "repeating the same text",
+            "writing code, data or edits",
+        ],
+    },
+}
+GATEWAY_TRIES_AGAIN = ": the model was repeating itself"  # the comment the gateway sends before its second try
+_LOOP_JUDGE_BUSY = threading.Lock()
+
+
+def loop_judge_question(text: str) -> dict[str, Any]:
+    """Build the POST /v1/decision payload asking whether thinking is going in circles."""
+    return {
+        "model": "jev-decision",
+        "instructions": LOOP_JUDGE_INSTRUCTIONS,
+        "schema": LOOP_JUDGE_SCHEMA,
+        "contexts": [text],
+    }
+
+
+def loop_judge_is_stuck(reply: Any) -> bool:
+    """Return True iff the decision reply reports new_info=false and state='going in circles' at >=0.85."""
+    try:
+        fields = reply["results"][0]["fields"]
+        new_f = fields["new_info"]
+        state_f = fields["state"]
+        if new_f["value"] is not False or state_f["value"] != LOOP_JUDGE_CIRCLES:
+            return False
+        p_new = new_f["probability"]
+        p_state = state_f["probability"]
+        if isinstance(p_new, bool) or isinstance(p_state, bool):
+            return False
+        return float(min(p_new, p_state)) >= LOOP_JUDGE_SURE
+    except (KeyError, IndexError, TypeError, ValueError):
+        return False
+
+
+def loop_judge_enabled() -> bool:
+    """Off unless `"loop_judge": true` in the presets (shared by every machine) or GVS5H_LOOP_JUDGE=1 turns it on.
+
+    One question keeps the PS5 busy for about 1.2 s, and voice commands wait for it.
+    """
+    env = os.environ.get("GVS5H_LOOP_JUDGE", "").strip().lower()
+    on = env in ("1", "true", "yes", "on") if env else load_config().get("loop_judge") is True
+    return on and not _use_direct_local_splash()
+
+
+def judge_thinking_via_gateway(text: str, *, timeout: float = LOOP_JUDGE_TIMEOUT_S) -> bool:
+    """Ask the gateway's /v1/decision whether `text` goes in circles. An error or no answer in time counts as no.
+
+    The question is never cut off when the reply moves on, because PS5LM can crash on that. One question at a time per
+    process: a batch would otherwise queue dozens on the PS5, so while one is open the others count as no.
+    """
+    if not _LOOP_JUDGE_BUSY.acquire(blocking=False):
+        return False
+    try:
+        req = urllib.request.Request(
+            f"{gateway_base_url()}/decision",
+            data=json.dumps(loop_judge_question(text)).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {gateway_api_key()}",
+                "User-Agent": "gvs5h-local/0.1",
+                "X-Gateway-Forwarded": "1",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status == 200 and loop_judge_is_stuck(json.loads(resp.read()))
+    except Exception:
+        return False
+    finally:
+        _LOOP_JUDGE_BUSY.release()
+
+
+class _ThinkingLoopWatch:
+    """Shows the thinking of one reply to the judge now and then, in a thread next to the stream.
+
+    The stream never waits for it. Two yeses in a row, LOOP_JUDGE_AGAIN characters apart, count as stuck. A yes that
+    arrives once the answer has started or the reply has ended is ignored.
+    """
+
+    def __init__(self, judge: Callable[[str], bool] | None) -> None:
+        self.judge = judge
+        self.yeses = 0
+        self.next_at = LOOP_JUDGE_WINDOW
+        self.thought_chars = 0
+        self._tail = ""
+        self._answers: queue.SimpleQueue[bool] = queue.SimpleQueue()
+        self._asked = False
+
+    def stop(self) -> None:
+        self.judge = None
+
+    def feed_reasoning(self, chunk: str) -> bool:
+        """Take in more thinking. Returns True once the model is stuck."""
+        if self.judge is None:
+            return False
+        self._tail = (self._tail + chunk)[-LOOP_JUDGE_WINDOW:]
+        self.thought_chars += len(chunk)
+        if self._asked:
+            try:
+                yes = self._answers.get_nowait()
+            except queue.Empty:
+                return False
+            self._asked = False
+            self.yeses = self.yeses + 1 if yes else 0
+            self.next_at = self.thought_chars + (LOOP_JUDGE_AGAIN if yes else LOOP_JUDGE_EVERY)
+        elif self.thought_chars >= self.next_at:
+            raw = self._tail.encode("utf-8", errors="replace")
+            dense = len(zlib.compress(raw)) < LOOP_JUDGE_DENSE * len(raw)
+            if self.yeses or self.thought_chars >= LOOP_JUDGE_LONG or dense:
+                self._asked = True
+                threading.Thread(target=self._ask, args=(self.judge, self._tail), daemon=True).start()
+            else:
+                self.next_at = self.thought_chars + LOOP_JUDGE_WINDOW // 3
+        return self.yeses >= 2
+
+    def _ask(self, judge: Callable[[str], bool], text: str) -> None:
+        try:
+            yes = bool(judge(text))
+        except Exception:
+            yes = False
+        self._answers.put(yes)
+
+
+def _make_thinking_watch(
+    loop_judge: Callable[[str], bool] | bool | None,
+    *,
+    is_direct: bool,
+    loop_retried: bool,
+) -> _ThinkingLoopWatch:
+    """The watch for one attempt. A second try is never judged, so a wrong yes costs one more try at most."""
+    if callable(loop_judge) and not loop_retried:
+        return _ThinkingLoopWatch(loop_judge)
+    if loop_judge is False or loop_retried or is_direct or not (loop_judge or loop_judge_enabled()):
+        return _ThinkingLoopWatch(None)
+    return _ThinkingLoopWatch(judge_thinking_via_gateway)
+
+
 def _apply_model_sampling_defaults(
     body: dict[str, Any],
     model: str,
@@ -928,6 +1090,7 @@ def gateway_chat(
     wall_timeout: int = 1800,
     attempts: int = 3,
     meta: dict[str, Any] | None = None,
+    loop_judge: Callable[[str], bool] | bool | None = None,
 ) -> str:
     """SSE streaming call to the home gateway with safe max_tokens and immediate socket close on abort."""
     if cancel_event is not None and cancel_event.is_set():
@@ -941,6 +1104,7 @@ def gateway_chat(
     attempts_limit = max(1, min(3, int(attempts)))
     use_response_format = response_format
     req_messages = list(messages)
+    loop_retried = False
 
     for attempt in range(attempts_limit):
         if cancel_event is not None and cancel_event.is_set():
@@ -1001,6 +1165,11 @@ def gateway_chat(
         usage: dict[str, Any] = {}
         resp = None
         cancel_done: threading.Event | None = None
+        watch = _make_thinking_watch(
+            loop_judge,
+            is_direct=is_direct,
+            loop_retried=loop_retried,
+        )
 
         served_model_hdr = ""
         served_profile_hdr = ""
@@ -1021,10 +1190,18 @@ def gateway_chat(
                         raise _RequestCancelled()
                     break
                 line = raw_line.decode("utf-8", errors="replace").strip()
-                if not line or line.startswith(":") or not line.startswith("data:"):
+                if not line:
+                    continue
+                if line.startswith(":"):
+                    if line.startswith(GATEWAY_TRIES_AGAIN):
+                        reasoning_tail = ""
+                        watch.stop()
+                    continue
+                if not line.startswith("data:"):
                     continue
                 payload = line[5:].strip()
                 if payload == "[DONE]":
+                    watch.stop()
                     break
                 try:
                     ev = json.loads(payload)
@@ -1037,11 +1214,14 @@ def gateway_chat(
                     ch = choices[0]
                     if ch.get("finish_reason") is not None:
                         finish_reason = ch.get("finish_reason")
+                        watch.stop()
                     delta = ch.get("delta") or {}
                     dc = delta.get("content")
                     dr = delta.get("reasoning_content")
                     if dr is None:
                         dr = delta.get("reasoning")
+                    if dc or delta.get("tool_calls"):
+                        watch.stop()
                     if dc:
                         if t_first is None:
                             t_first = time.monotonic()
@@ -1060,6 +1240,10 @@ def gateway_chat(
                         hit = detect_repetition_loop(reasoning_tail, long_period=True)
                         if hit is not None:
                             loop_hit = ("reasoning", hit[0], hit[1])
+                            finish_reason = "repetition_loop"
+                            break
+                        if watch.feed_reasoning(dr):
+                            loop_hit = ("reasoning_judge", 0, watch.thought_chars)
                             finish_reason = "repetition_loop"
                             break
                     if delta.get("tool_calls"):
@@ -1135,6 +1319,7 @@ def gateway_chat(
                     return ""
             continue
         finally:
+            watch.stop()
             if cancel_done is not None:
                 cancel_done.set()
             _force_close_response(resp)
@@ -1147,18 +1332,24 @@ def gateway_chat(
             lkind, lperiod, lchars = loop_hit
             if lkind == "content":
                 content = trim_repetition_tail(content, lperiod)
-            else:
+            elif lperiod > 0:
                 reasoning = trim_repetition_tail(reasoning, lperiod)
             if meta is not None:
                 meta["loop_detected"] = True
-                meta["loop_detail"] = f"{lkind} period={lperiod} run={lchars}c"
+                if lkind == "reasoning_judge":
+                    meta["loop_detail"] = f"reasoning_judge circles=2x thought={lchars}c"
+                    why_tag = "repetition_loop:reasoning_judge"
+                else:
+                    meta["loop_detail"] = f"{lkind} period={lperiod} run={lchars}c"
+                    why_tag = f"repetition_loop:{lkind}:p{lperiod}"
                 meta.setdefault("discarded", []).append({
                     "attempt": attempt + 1,
-                    "why": f"repetition_loop:{lkind}:p{lperiod}",
+                    "why": why_tag,
                 })
             if attempt + 1 < attempts_limit and not content.strip():
                 presence_penalty = max(float(presence_penalty or 0.0), 0.5)
                 temperature = max(float(temperature), 0.9)
+                loop_retried = True
                 continue
 
         # If a non-tool call (planner/manager/ideation/cutoff) hallucinated a tool_call with empty content,
@@ -1252,12 +1443,14 @@ def gateway_chat_stream(
     chunk_timeout: int = 300,
     wall_timeout: int = 1800,
     attempts: int = 2,
+    loop_judge: Callable[[str], bool] | bool | None = None,
 ) -> dict[str, Any]:
     """SSE streaming call to the home gateway supporting OpenAI tools, reasoning_content, and live callbacks."""
     cur_max = safe_max_tokens(model, messages, role_cap=max_tokens, tools=tools)
 
     attempts_limit = max(1, min(3, int(attempts)))
     last_err: Exception | None = None
+    loop_retried = False
 
     for attempt in range(attempts_limit):
         if cancel_event is not None and cancel_event.is_set():
@@ -1330,6 +1523,11 @@ def gateway_chat_stream(
         cancelled = False
         resp = None
         cancel_done_s: threading.Event | None = None
+        watch_s = _make_thinking_watch(
+            loop_judge,
+            is_direct=is_direct,
+            loop_retried=loop_retried,
+        )
 
         def _merge_tool_calls(tc_list: list[dict[str, Any]]) -> None:
             for pos, tc in enumerate(tc_list):
@@ -1408,10 +1606,18 @@ def gateway_chat_stream(
                     if not raw_line:
                         break
                     line = raw_line.decode("utf-8", errors="replace").strip()
-                    if not line or line.startswith(":") or not line.startswith("data:"):
+                    if not line:
+                        continue
+                    if line.startswith(":"):
+                        if line.startswith(GATEWAY_TRIES_AGAIN):
+                            reasoning_tail = ""
+                            watch_s.stop()
+                        continue
+                    if not line.startswith("data:"):
                         continue
                     payload = line[5:].strip()
                     if payload == "[DONE]":
+                        watch_s.stop()
                         break
                     try:
                         ev = json.loads(payload)
@@ -1425,11 +1631,14 @@ def gateway_chat_stream(
                     ch = choices[0]
                     if ch.get("finish_reason") is not None:
                         finish_reason = ch.get("finish_reason")
+                        watch_s.stop()
                     delta = ch.get("delta") or ch.get("message") or {}
                     dc = delta.get("content")
                     dr = delta.get("reasoning_content")
                     if dr is None:
                         dr = delta.get("reasoning")
+                    if dc or bool(delta.get("tool_calls")):
+                        watch_s.stop()
                     if dr:
                         if t_first is None:
                             t_first = time.monotonic()
@@ -1438,6 +1647,10 @@ def gateway_chat_stream(
                         hit = detect_repetition_loop(reasoning_tail, long_period=True)
                         if hit is not None:
                             loop_hit = ("reasoning", hit[0], hit[1])
+                            finish_reason = "repetition_loop"
+                            break
+                        if watch_s.feed_reasoning(dr):
+                            loop_hit = ("reasoning_judge", 0, watch_s.thought_chars)
                             finish_reason = "repetition_loop"
                             break
                         if on_reasoning_delta is not None:
@@ -1517,6 +1730,7 @@ def gateway_chat_stream(
                     break
                 continue
         finally:
+            watch_s.stop()
             if cancel_done_s is not None:
                 cancel_done_s.set()
             _force_close_response(resp)
@@ -1537,11 +1751,26 @@ def gateway_chat_stream(
         if loop_hit is not None:
             loop_detected = True
             lkind, lperiod, lchars = loop_hit
-            loop_detail = f"{lkind} period={lperiod} run={lchars}c"
+            if lkind == "reasoning_judge":
+                loop_detail = f"reasoning_judge circles=2x thought={lchars}c"
+            else:
+                loop_detail = f"{lkind} period={lperiod} run={lchars}c"
             if lkind == "content":
                 final_content = trim_repetition_tail(final_content, lperiod)
-            else:
+            elif lperiod > 0:
                 final_reasoning = trim_repetition_tail(final_reasoning, lperiod)
+            if (
+                lkind == "reasoning_judge"
+                and not emitted_any
+                and not final_content.strip()
+                and not assembled_calls
+                and not loop_retried
+                and attempt + 1 < attempts_limit
+            ):
+                presence_penalty = max(float(presence_penalty or 0.0), 0.5)
+                temperature = max(float(temperature), 0.9)
+                loop_retried = True
+                continue
 
         actual_served_s = served_model_hdr_s or (req_model if is_direct else model)
         cat_s = get_catalog()
