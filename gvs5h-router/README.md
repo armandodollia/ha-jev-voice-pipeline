@@ -1,54 +1,99 @@
 # gvs5h-router
 
-Lets the gateway in this repo ([`scripts/gateway.py`](../scripts/gateway.py)) use models on any of your machines. It finds the model servers, keeps track of what they serve, and sends each request to one that can handle it. You don't list models by hand.
+[The gateway](../scripts/gateway.py) gives your apps one OpenAI-compatible address for the models on your machines. `gvs5h-router` finds the servers and lists each model as `model@machine`.
 
-The gateway is the one address your apps talk to. This package adds machines to it. It also has the small agent that runs on those machines.
+## Quick start on one machine
 
-It runs on macOS, Linux and Windows with Python 3.11 or newer.
+Start a local chat model in Ollama, llama.cpp, LM Studio, vLLM or [another supported server](#which-servers-it-finds). You need Python 3.11 or newer, Git and curl. These commands use Bash on macOS or Linux. In Git Bash on Windows, use `python` for `python3`, `.venv/Scripts/activate` for `.venv/bin/activate` and `$(pwd -W)` for `$PWD`.
+
+> **Before you run the solver**
+>
+> The solver runs model-written code on the computer where you start it, even when the model runs elsewhere. It has no container or OS sandbox. Worker copies and command timeouts don't prevent access to your files or environment variables. Run it in a VM, a container or a separate account without access to your personal files or credentials. You can use the gateway alone and skip the solver.
+
+### Start the gateway
+
+```bash
+git clone https://github.com/armandodollia/ha-jev-voice-pipeline
+cd ha-jev-voice-pipeline
+python3 -m venv .venv
+source .venv/bin/activate
+pip install ./gvs5h-router
+gvs5h-router init
+```
+
+`init` writes `cluster.json`, creates a `cluster.key` for other machines and lists the models it finds. The smallest `cluster.json` is `{}`. If your model is missing, edit the file at the path `init` printed. For example, `{"local":{"ports":[9000]}}` checks only port 9000. Run `gvs5h-router models` and look for a row marked `chat`.
+
+Create a separate key for apps and start the gateway. These settings keep it on this computer and use only the models it finds.
+
+```bash
+umask 077
+mkdir -p scripts/secrets
+python -c 'import secrets; print(secrets.token_urlsafe(32))' > scripts/secrets/gateway-key.txt
+echo '{"only_added_machines":true,"host":"127.0.0.1"}' > scripts/config.json
+python scripts/gateway.py
+```
+
+### Get an answer
+
+Leave the gateway running. In a second terminal, start in the cloned repo and run the following.
+
+```bash
+source .venv/bin/activate
+export GVS5H_GATEWAY_BASE=http://127.0.0.1:8090/v1
+export GVS5H_GATEWAY_KEY_FILE="$PWD/scripts/secrets/gateway-key.txt"
+curl -sS "$GVS5H_GATEWAY_BASE/chat/completions" \
+  -H "Authorization: Bearer $(cat "$GVS5H_GATEWAY_KEY_FILE")" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"auto","messages":[{"role":"user","content":"Say hello."}]}'
+```
+
+Look for the answer in `choices[0].message.content`. If the gateway is still finding models, wait a few seconds and try again.
+
+### Run the solver
+
+In the same terminal, install the [solver](../gvs5h-local/README.md). Check for `Gateway: OK`, your `model@machine` and the `solo` and `batch` presets before continuing. Cached presets can still say `source=remote` when the gateway is down.
+
+```bash
+pip install -e ./gvs5h-local
+gvs5h-presets
+```
+
+Give it an empty folder and a check it can run locally. This example works without model tool calls.
+
+```bash
+mkdir first-task
+GVS5H_WORKER_TOOLS=0 gvs5h-solve --preset auto --workdir first-task \
+  --task 'Write add.py with a function add(a, b) that returns their sum.' \
+  --output-file add.py --verify-cmd 'python -c "from add import add; assert add(2, 3) == 5"'
+```
+
+A passing run prints `[PASS]` and writes `first-task/add.py`. For independent tasks, `gvs5h-batch` prints results only after the whole batch finishes. Use `--checkpoint progress.jsonl` to follow completed tasks. See [how the gateway builds solver presets](../gvs5h-local/README.md#gateways-with-only-added-machines).
 
 ## Which servers it finds
 
 | Server | Context size | Tool support | Slots | Loaded or not |
 |---|---|---|---|---|
-| Ollama | while a model is loaded | yes | no | yes |
+| Ollama | when loaded or configured | yes | no | yes |
 | LM Studio | while a model is loaded | yes | yes | yes |
 | llama.cpp (`llama-server`) | yes | yes | yes | yes |
-| vLLM, SGLang | yes | no | no | yes |
-| MLX (`mlx_lm.server`) | no | no | no | no |
+| vLLM, SGLang | if reported | no | no | yes |
+| MLX (`mlx_lm.server`) | if reported | no | no | no |
 | Basalt, Strata, Splash | yes | no | yes | yes |
 | Anything else with `/v1/models` | if reported | no | no | no |
 
-"No" means the server doesn't report it. The router leaves it unknown instead of guessing, and you can [set it yourself](#settings).
+"No" means discovery leaves that field unknown. You can [set context, tools and slots yourself](#settings).
 
-It looks at the usual ports (11434, 1234, 8000, 8080 and a few more) and recognises a server by its replies, not its port. Ollama cloud models are left out, since a prompt sent to them leaves your machine.
+Discovery checks common ports including 11434, 1234, 8000 and 8080. It identifies each server by its replies. Ollama cloud models are left out, since a prompt sent to them leaves your machine.
 
-A server that gives errors or asks for a login where others say what they are is shown as `unclear`, and its models aren't used. The same goes for an Ollama that only lets `/v1` through, because its list there doesn't say which models run in the cloud.
+If discovery shows `needs_key`, configure the [server key](#settings). If it can't identify a server reliably, it can mark it `unclear` and leave out its models. For example, Ollama with only `/v1` exposed can hide which models run in the cloud.
 
-## Set up
+## Add another machine
 
-**1. The gateway**
+Keep `host` set to `127.0.0.1` if only local apps need the gateway. It can still reach other machines. For apps on other computers, change `host` in `scripts/config.json` to an address they can reach and restart the gateway. If omitted, `host` defaults to `0.0.0.0` (all IPv4 interfaces) and `port` to `8090`.
 
-On the machine that is always on:
+### On the other machine
 
-```bash
-git clone https://github.com/armandodollia/ha-jev-voice-pipeline && cd ha-jev-voice-pipeline
-python3 -m venv .venv
-.venv/bin/pip install ./gvs5h-router
-.venv/bin/gvs5h-router init                 # makes the cluster key and lists the models on this machine
-mkdir scripts/secrets
-.venv/bin/python -c "import json, secrets, pathlib; p = pathlib.Path('scripts'); (p / 'secrets/gateway-key.txt').write_text(secrets.token_urlsafe(32)); (p / 'config.json').write_text(json.dumps(dict(only_added_machines=True)))"
-.venv/bin/python scripts/gateway.py         # http://<this machine>:8090/v1
-```
-
-The long line writes the gateway's key and settings. On Windows, use `python` instead of `python3`, `.venv\Scripts\` instead of `.venv/bin/`, and run the lines of the first block one at a time.
-
-`only_added_machines` matters. Without it the gateway expects the exact machines and models of this repo's owner. With it, it only uses this machine and the ones you add.
-
-It listens on every network address, and each request needs the key from `gateway-key.txt`. Add `"host": "127.0.0.1"` to `config.json` to keep it to this machine, or `"port"` to change the port.
-
-**2. Each other machine**
-
-Most model servers only listen on their own machine, so a small agent shares them. Copy `cluster.key` from the gateway's machine (`init` prints where it is), then:
+If the server listens only on localhost, run the agent there. Copy `cluster.key` from the path printed by `init` on the gateway machine into the current directory on this machine. With uv installed, run the following.
 
 ```bash
 uv tool install "git+https://github.com/armandodollia/ha-jev-voice-pipeline#subdirectory=gvs5h-router"
@@ -59,7 +104,9 @@ gvs5h-router agent --key-file cluster.key
 
 `gvs5h-router service` prints how to start the agent at login, for the machine you run it on.
 
-**3. Back on the gateway's machine**
+### Back on the gateway machine
+
+Use the virtual environment from the quick start.
 
 ```bash
 gvs5h-router scan                  # your computers on Tailscale. Nothing is contacted yet
@@ -67,7 +114,7 @@ gvs5h-router nodes add gaming-pc   # a Tailscale name, or any address
 gvs5h-router models                # everything found, on every machine
 ```
 
-The gateway picks up new machines and models within about 30 seconds, without a restart.
+The gateway polls about every 30 seconds. You can add models and machines without restarting it.
 
 `scan` leaves out phones, tagged devices, and machines owned by someone else. `gvs5h-router nodes never work-laptop` makes sure a machine is never contacted, even by `scan --probe`.
 
@@ -75,63 +122,67 @@ The gateway picks up new machines and models within about 30 seconds, without a 
 
 ### If the gateway already serves its own models
 
-Leave `only_added_machines` out. Put the `gvs5h_router` folder beside `gateway.py` and add machines with `python -m gvs5h_router nodes add ...`. The gateway's own models, keys and routing stay as they are.
+Leave `only_added_machines` out. Install `./gvs5h-router` in the gateway environment or copy the `gvs5h_router` package beside `gateway.py`. Run `python -m gvs5h_router init` and add machines as the same user who runs the gateway. In this mode the gateway skips local discovery. The gateway's own models, keys and routing stay as they are.
 
 - Added models are listed as `model@machine`. You ask for them by name. The gateway's own `auto` models don't pick them.
 - Model servers the gateway already handles are not listed twice, as long as you add the machine under the same address.
 
 ## Use it
 
-Point any OpenAI-compatible client at `http://<gateway>:8090/v1`.
+Point an OpenAI-compatible client at `http://<gateway>:8090/v1` and use the gateway key. With `only_added_machines` enabled, you can use these names.
 
 | Model name | What you get |
 |---|---|
-| `auto` | the strongest model that fits the request |
-| `auto-fast` | the smallest model that fits |
-| `qwen3:8b` | that model, on whichever machine is least busy |
+| `auto` | favors a higher tier among models that fit |
+| `auto-fast` | favors a lower tier among models that fit |
+| `qwen3:8b` | that model, preferring loaded copies with less work |
 | `qwen3:8b@gaming-pc` | that model on that machine, never a substitute |
 
 When two servers on one machine have a model with the same name, the port is added, as in `qwen3:8b@gaming-pc:1234`. `gvs5h-router models` shows the names.
 
-`auto` checks context length, images and tools first. Then it prefers models you rated, models that are already loaded, and bigger ones. It won't unload a model that is in use, or load one that looks too big for its machine. If nothing else fits, you get an error that says so, and you can still ask for that model by name. If a machine fails before the reply starts, the gateway tries another one. Once a reply has started it can't switch, so the stream ends with an error.
+Both automatic choices check the estimated prompt size, media and tool support. They prefer rated models, account for load and use model size to estimate a missing tier. They won't load a model on a server that is busy with another one, or one that looks too big for its machine. You can still ask for it by name. If the first server fails before the reply starts, the gateway can try up to two more. Once a stream starts, it can't switch servers.
 
 The `X-GVS5H-Served-Model` header tells you which model answered.
 
 To give an app its own key, put one in `scripts/secrets/keys/<name>.txt`. Delete the file to stop it. Everyone with a key can use the added models.
 
-### Models that repeat themselves
+## Models that repeat themselves
 
-Sometimes a model gets stuck and writes the same text until it runs out of room. The gateway stops it and asks once more, with settings that make repetition less likely.
+The gateway checks chat replies for exact repetition. It looks for at least four copies of a pattern up to 2,000 characters long, covering at least 2,000 characters of thinking or 16,000 characters of an answer. It can retry once at a temperature of at least 0.9.
 
-- If the app wants the reply in one piece, it only sees the second try. A plain request with tools is left alone, because servers treat an unfinished tool call differently in a stream.
-- If the reply is streamed and the model was still thinking, the second try follows in the same stream.
-- If the answer had already started, it can't be taken back. The stream ends with `finish_reason: "length"`, like any reply that was cut off.
+- For a plain request, the gateway asks the server to stream and rebuilds the JSON reply. If the model loops, you see only the retry when it succeeds. If the gateway can't reconstruct a normal text reply, it can resend the original plain request.
+- For a stream, the retry continues in the same stream if only thinking has gone out. Once the client has seen answer text, the gateway ends a loop with `finish_reason: "length"`. If the retry loops or can't start, the gateway marks the reply as cut short with the same finish reason.
 
-It takes 2,000 characters of exact repetition while thinking, or 16,000 in an answer, so tables and padding are left alone. Solver runs have their own check. `"loop_guard": false` in the gateway's `config.json` turns this off.
+The gateway skips solver requests, requests with multiple choices or `logprobs`, and plain requests with tools. Set `"loop_guard": false` in `scripts/config.json` to disable both gateway checks. The [solver checks its own runs](../gvs5h-local/README.md#loop-judge).
 
-If you have a server with `/v1/decision`, set `decision_url` and `"loop_judge": true` in `config.json`. The gateway then also asks it about long or very repetitive thinking, which catches a model that goes in circles in other words. Without one, only exact repetition is caught.
+### Optional decision models
 
-### With the GVS5H solver
+A loop judge can catch a model that keeps making the same point in different words. It reads the last 6,000 characters of thinking in the background. After a positive result it checks again after another 3,000 characters. It takes two consecutive positive results to stop the model. The judge only sees thinking. Errors and responses that take three seconds or longer count as a no.
 
-[`gvs5h-local`](../gvs5h-local/README.md) works with whatever the gateway finds:
+By default the gateway enables the judge only if it loads a local loop model. Set `"loop_judge": false` to disable it or `true` to use a decision server when there's no local loop model. Set `decision_url` to the server's base URL. The gateway appends `/v1/decision`. That endpoint must understand the [loop question](../scripts/loop_guard.py). Without a local model, the judge checks highly compressible thinking or starts checking after 50,000 characters, then waits 25,000 characters after each negative result.
 
-```bash
-export GVS5H_GATEWAY_BASE=http://127.0.0.1:8090/v1
-export GVS5H_GATEWAY_KEY_FILE=~/ha-jev-voice-pipeline/scripts/secrets/gateway-key.txt
-gvs5h-solve --preset auto ...
+Neither small model has published weights. This repo includes only the code to run them. To use your own, set `"small_models": "/path/to/weights"` in `scripts/config.json` and restart the gateway. Either subfolder can be omitted.
+
+```text
+weights/
+  loops/model.json
+  tasks/model.json
+  tasks/model.onnx
+  tasks/tokenizer.json
 ```
 
-With `only_added_machines`, the gateway builds three presets from your live models: `solo` (your best model), `batch` (every slot) and `team` (your best model, with others checking its work).
+- [loops](../scripts/small_models/loops.py) runs on the CPU every 6,000 characters with no extra packages. Its JSON contains `window`, `bias`, `cutoff` and `weights`. Each row in `weights` is `[name, weight, mean, scale]`. Use the [feature names](../scripts/small_models/features.py) the detector computes.
+- [tasks](../scripts/small_models/tasks.py) answers supported questions about a prompt, such as whether it asks for a difficult coding task. The gateway uses it directly with `only_added_machines`. Otherwise it steps in if the decision server fails to connect, returns a 5xx error or takes more than two seconds. Install its dependencies with `pip install -r scripts/small_models/requirements.txt`. Its JSON sets the question and answer order (`heads`), which answers to return (`use`), `temperature`, `cutoff` and the [encoder](../scripts/small_models/encoder.py) limits (`chars_from_start`, `chars_from_end`, `max_tokens`, `tokens_from_start`).
 
-The solver and its tools run on the machine you start it on. The gateway only gets the model requests.
+If either model fails to load, the gateway logs the error and runs without both.
 
-### Where tools run
+## Where tools run
 
-A model never runs anything. It can only ask for a tool, and the app that sent the request decides whether to run it, on the machine that app is on. The gateway and the agent pass the question and the answer along as text. So a coding app works on the files of the machine it runs on, wherever the model is.
+The gateway and agent forward tool calls. The client decides whether to run them. The solver runs commands on its own machine with the permissions of the account that started it.
 
 ## Settings
 
-`~/.config/gvs5h-router/cluster.json`, or `%APPDATA%\gvs5h-router\cluster.json` on Windows. Everything is optional.
+`~/.config/gvs5h-router/cluster.json`, or `%APPDATA%\gvs5h-router\cluster.json` on Windows. Set `GVS5H_ROUTER_HOME` to change the directory for both `cluster.json` and `cluster.key`. Every field in this example is optional.
 
 ```json
 {
@@ -150,19 +201,18 @@ A model never runs anything. It can only ask for a tool, and the app that sent t
 }
 ```
 
-- `tier`: your own rating, higher is better. A model's size says little about how good it is, so rate the ones you know.
-- `context`: needed when a server doesn't report it. Until then the gateway assumes 4096 tokens. For Ollama, set `OLLAMA_CONTEXT_LENGTH` on that machine too, because it cuts long prompts without an error.
-- `tools`, `slots`, `modalities`: fill in what a server doesn't report.
-- `ports`: extra ports to look at.
-- `engines`: a server that needs its own key, or runs at an unusual address. Set this on the machine it runs on.
+- Rate a model with `tier` from 1 to 5. Higher is better.
+- Set `context` to the server's actual token limit if discovery misses it. The gateway otherwise assumes up to 4,096 tokens. For Ollama, set `OLLAMA_CONTEXT_LENGTH` on the server too.
+- Fill in missing `tools`, `slots` or `modalities` under `models`. Use `drop_params` to omit fields a server rejects, e.g. `["reasoning_effort"]`.
+- Add extra ports under `ports`. A nonempty `local.ports` list replaces the defaults on this machine.
+- For a server that needs a key, set `local.engines` on the machine running it. Use the base URL without `/v1` and supply the key file path.
 
 ## Limits
 
-- Your own machines all hold the same key and can read the prompts sent to them. Don't give that key to anyone else. If you did, delete `cluster.key` everywhere and run `gvs5h-router init` for a new one.
+- All agents share the cluster key and can read prompts sent to them. If the key leaks, stop the agents, delete `cluster.key` on each machine including the gateway, then run `gvs5h-router init` on the gateway. Copy the new key to each agent and restart it with `--key-file`.
 - Traffic is plain HTTP. Tailscale encrypts it between machines. On a normal network, others could read it.
 - The gateway can't switch off tools that a model server runs by itself. Leave such features off in the server, for example built-in web search or MCP tools.
 - It doesn't start or stop model servers on added machines, or free the GPU when a game starts there.
-- The solver runs the code its models write on your machine, without a container.
 
 ## Tests
 

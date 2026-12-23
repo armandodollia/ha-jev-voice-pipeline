@@ -12,6 +12,12 @@ description: >-
 
 # Local GPU Batch Orchestration
 
+Run `gvs5h-presets` before sizing a batch. If the gateway generates `solo` and `batch`, use `--preset auto` and size the wave from the reported `batch` parallelism. Skip the home cluster's GPU, PS5 and escalation rules below. `gvs5h-batch` prints results only when the whole batch finishes. Follow the JSONL file specified by `--checkpoint` for progress.
+
+The solver runs model-written code locally without an OS sandbox. Use a VM, container or separate account without access to personal files or credentials.
+
+## Home cluster
+
 Maximize throughput on the local 3-GPU GVS5H pool while keeping frontier cloud context tiny. Live models, slot caps, and auto-routing live on the Steam Deck control plane (`GET /v1/gvs5h/catalog` and `GET /v1/gvs5h/presets`, cached with local fallback; inspect live with `gvs5h-presets`). Auto-batch scales across **41 arms** (`cascade-batch-32`: `32x` RTX 4090 CachyOS Basalt `0.10.0` `home-batch` `spec=0` @ 806-870 t/s decode / 765 t/s <4K + `1x` Apple M5 Pro Splash `1.8.1` `1m` `nvfp4` + `8x` RTX 3080 64GB Strata `v0.2.37` `16K`), **31 arms** (`cascade-fast-22` / `cascade-32` on `22x` `home` `spec=8`), **27 arms** (`cascade-28-32k`), or **7 arms** (`cascade-8`), plus wave-2 **Muse Glimmer 1.5** pools (`cascade-glimmer-8` / `cascade-glimmer-22`) and PS5 `jev-decision` single-call routing. Use this playbook whenever a project has a queue of 8+ verifiable tasks.
 
 For reusable packer, `--check-task` validator, merger, and autonomous wave-driver code templates, read [references/patterns.md](./references/patterns.md).
@@ -86,7 +92,7 @@ Inspect `.local/inv_waves_status.json` (or equivalent status file) and the 200-c
 ## Pre-launch checklist
 
 - [ ] Deterministic non-LLM work filtered out first
-- [ ] `gvs5h-presets` healthy (fetched via Steam Deck `/v1/gvs5h/presets`) and no competing `gvs5h-batch` running on the 4090
+- [ ] `gvs5h-presets` shows the expected gateway and pool, with no competing batch on those machines
 - [ ] Every task has disjoint `output_files` and no shared-ledger edits
 - [ ] Task size capped to ~100 to 250 output lines / ~900 to 1,100 B code cluster
 - [ ] Context file includes shared-harness boilerplate, pre-computed live execution probes, pinned window/range args, and 1 short working example

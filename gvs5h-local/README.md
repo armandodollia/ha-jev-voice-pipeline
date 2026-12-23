@@ -1,23 +1,71 @@
 # gvs5h-local
 
-Local multi-machine GVS5H fresh-context solver exposed as an MCP server (`gvs5h-mcp`), T3 Code ACP provider (`gvs5h-acp`), and CLI (`gvs5h-solve`, `gvs5h-batch`, `gvs5h-presets`) for T3 Code, Claude, Codex, OpenCode, and Hermes.
+The solver asks a model to write code, runs your check and can retry with the failure output. Use it from the command line, as an MCP server (`gvs5h-mcp`) or in T3 Code (`gvs5h-acp`).
 
-It runs fresh-context manager/worker loops, parallel adversarial test boards, and high-throughput batch pools across your home gateway (RTX 4090 Basalt + Apple M5 Pro Splash + RTX 3080 Strata + PS5 `jev-decision` with 4090 fallback) with local `verify_cmd` execution, per-role `reasoning_budget_tokens`, `x-session-id` slot spreading, and resumable batch checkpoints.
+> **Before you run the solver**
+>
+> The CLI, MCP server and ACP bridge can run model-written code with your account's permissions on the machine running the solver. This applies even if the model runs on another computer. There's no container or OS sandbox. Use a VM, a container or a separate user without access to your personal files or credentials.
 
-## Live Gateway Models & Single Capability Catalog
+Tool workers start in temporary copies of the workspace. Their shell and Python commands inherit the solver's environment with some changes for the working directory and Python paths. They can still access files outside the copy and read environment variables. Worker commands default to 60 seconds (up to 240). The CLI's `--timeout` defaults to 120 seconds per verification command.
 
-Live models, modalities, slot counts, and context limits live in [`gvs5h_local/data/cluster_catalog.json`](gvs5h_local/data/cluster_catalog.json) (mirrored byte-identically on the Steam Deck gateway at `GET /v1/gvs5h/catalog` with live Basalt/Strata/Splash overlays):
+## Connect to the gateway
+
+For a first run, follow the [one-machine quick start](../gvs5h-router/README.md#quick-start-on-one-machine). If you already have a gateway, run these commands from the repo root in a Python 3.11 or newer virtual environment. Set the URL and key file to match your gateway.
+
+```bash
+pip install -e ./gvs5h-local
+export GVS5H_GATEWAY_BASE=http://127.0.0.1:8090/v1
+export GVS5H_GATEWAY_KEY_FILE="$PWD/scripts/secrets/gateway-key.txt"
+gvs5h-presets
+```
+
+Use the gateway API key for clients. Keep `cluster.key` for the agents on the model servers. Pass the same environment variables to the process that starts MCP or ACP.
+
+### Gateways with only added machines
+
+With `"only_added_machines": true`, the gateway builds its catalog and presets from the models it finds. Check for `Gateway: OK` and your `model@machine` names in `gvs5h-presets`. Cached presets can also say `source=remote` during an outage. The [solver](gvs5h_local/served.py) recognizes `"generated_by": "gvs5h-router"` in the response from `GET /v1/gvs5h/presets`.
+
+- `auto` and `daily` both select `solo` for one task and `batch` for a batch. `solo` uses one lead model and retries failed checks.
+- `batch` uses one model per eligible server, with up to 16 slots each. It skips other servers' models known to be unloaded.
+- `team` appears when at least one other server has an eligible peer. Up to three peers write tests for the lead model's work. Select it explicitly with `--preset team`.
+
+The CLI, MCP tools and ACP chat use that catalog without the home cluster's PS5 routing or automatic Splash fallback. The ACP menu lists `auto` and the generated presets. If the gateway reports no models, start a chat model and retry after discovery. If you see the bundled presets instead, check the URL and key and unset `GVS5H_PRESETS_FILE`, which forces a local file.
+
+## Loop judge
+
+The solver checks for exact repetition itself, so the gateway skips those requests. The optional [loop judge](gvs5h_local/loop_judge.py) also detects a model that keeps rephrasing the same thoughts. It sends the last 6,000 characters of thinking to the gateway's `/v1/decision` endpoint while the reply streams. Two positive results at least 3,000 characters apart stop the attempt. An error or a reply that takes three seconds or longer counts as a no.
+
+By default the solver enables judging only when the presets document has `"loop_judge": true` at the top level. When the gateway loads a [small loop model](../gvs5h-router/README.md#optional-decision-models), it can enable judging automatically and send `"loop_judge_every": 6000` to set the interval in characters. Set `GVS5H_LOOP_JUDGE=1` to enable it or `GVS5H_LOOP_JUDGE=0` to disable it for the solver. These overrides leave exact repetition checks in place.
+
+The solver skips judging for direct Splash requests and when there's no retry left. After a judge stops an attempt, the solver can retry once without judging the retry. If a streaming caller has already received output, the solver reports the loop to the caller.
+
+## CLI usage
+
+```bash
+gvs5h-solve --preset auto --workdir /path/to/repo \
+  --task "Implement foo" \
+  --output-file src/foo.py \
+  --context-file src/bar.py:1-120 \
+  --verify-cmd "pytest tests/test_foo.py"
+gvs5h-batch tasks.jsonl --preset auto --workdir /path/to/repo --checkpoint progress.jsonl
+```
+
+`gvs5h-batch` accepts a JSON array or one task object per line. It prints the results only when the whole batch finishes. Use `--checkpoint` to record completed tasks as they finish and resume an interrupted run.
+
+## Home cluster
+
+The machines and presets below apply to this repo's home cluster. The gateway combines its [base catalog](../control-plane/cluster_catalog.json) with live server information and serves it at `GET /v1/gvs5h/catalog`.
 
 - **RTX 4090 (CachyOS Linux, Basalt v0.10.0, CUDA 13.5, +700 MHz VRAM OC, `O_DIRECT`/`io_uring`, `idle-sleep`):** `qwen4-35b-a3b` (`home`, `CodeAgent-v3-BF16-MTP`, 1M elastic KV, 22x `max-running`, `vram-reserve-mib: 512`, vision+video, **249 t/s** solo), `qwen4-35b-a3b-batch` (`home-batch`, 32x `1M` `int8` `spec=0`, **806-870 t/s** decode / **311.4 E2E**, **765 t/s** <4K), `muse-glimmer-1.5` (30B NVFP4, 8x 512K / auto-1M via `-1m`, DFlash-2 `spec: 16`, vision+video, **104.6/383.6 t/s** 1-slot, **219 t/s** 8-slot), `muse-glimmer-1.5-swarm` (22x 64K `fp8` `spec=0`, **291.9 t/s** agg), `mistral5-nano` (95B Unbound MXFP4, 512K fast default / auto-1M >420K with 360K hysteresis, **157-159 t/s** warm), `mistral5-nano-vision` (256K, Pixtral, >220K vision overflows to Glimmer), and experimental explicit-only `deepseek-v4.1-flash` (`1M` Abliterated EXL3 2.28bpw, DSpark `spec: 8`, `route-tail-skip: 2`, **42.2-47.0 t/s**, gated `auto_selectable: false`, `supports_tools: false`, `overnight_only: true`).
 - **Apple M5 Pro (Splash `1.8.1`, 15 GiB cap, `nvfp4`, `m5_max_lanes: 1`):** `qwen4-m5-pro` / `qwen4-m5-pro-1m` (1 lane x 1M ctx, **93.8-116.7 t/s**, text-only).
 - **RTX 3080 (64 GB RAM, Strata `v0.2.37` on Gen4 SN850X, 5-mode auto-swap with 45s dwell guard):** `qwen4-3080` (`1x 1M` default, `STRATA_ADAPT_FETCH=2`, **200-236 t/s**), `qwen4-3080-256k` (`1x 256K`, **244-286 t/s**), `qwen4-3080-swarm` (`4x 32K`, `STRATA_BATCH_DF2=1`), `qwen4-3080-micro` (`8x 16K`, **167+ t/s**), plus **`mistral5-3080`** (`Concise-NemoChonk-Nano-95B-A7B-Heretic-Uncensored-Compact.strata` + CPU Pixtral vision, `1x 1M` elastic, **50-62 t/s**, zero SSD spill).
 - **PS5 (`PS5LM` via HomeRouter):** `jev-decision` (4K ctx, single-call `gvs5h-auto` classifier at 269.8 ms median vs 353.0 ms concurrent 2-call, `P>=0.80` frontier swap gate, live ACP progress watchdog, board coach, test-board triage).
 
-## Clean Preset Roster (`presets.json`)
+### Home presets
 
-The control-plane gateway serves its shared `presets.json` at `GET /v1/gvs5h/presets`. Every client loads that copy, caches it for 60s, and keeps its own `default_preset` (`auto` on Mac, `daily` on Steam Deck), `default_gateway_base`, and `default_gateway_key_file`.
+The gateway serves its shared `presets.json` at `GET /v1/gvs5h/presets`. By default the solver caches it in memory for 60 seconds and saves a copy on disk. If a fetch fails, it tries the cache and then its local presets. The gateway address, key file and default preset stay local.
 
-### Primary Modes (`auto`, `daily`, and `gvs5h-overnight`)
+#### Primary modes
 
 - **`auto` (default on Mac):** PS5 `jev-decision` classifies each request and picks the best preset automatically:
   - Simple verified code: `home-race` (2x 4090 `home` + M5 + 1x 3080 1M race, falls back to `gvs5h-qwen4-256k-board`)
@@ -47,31 +95,19 @@ The control-plane gateway serves its shared `presets.json` at `GET /v1/gvs5h/pre
   - `3080-micro` (8x 16K), `3080-swarm` (4x 32K), `3080-only` (1x 1M), `micro-board-16k` (2x 16K board)
   - `mbp-1m` (1x M5 Pro 1M standalone / away-from-home offline direct Splash)
 
-## Offline / Away-from-Home Mode (Direct Local Splash)
+### Direct local Splash
 
-When your MacBook Pro is away from home and the home gateway is unreachable (or when `GVS5H_DIRECT_SPLASH=1` / `GVS5H_OFFLINE=1` is set), `gvs5h-local` and `gvs5h-acp` automatically fall back to local Splash on `http://127.0.0.1:8095/v1` and `:8096/switch` (`mbp-1m`), short-circuiting PS5 `jev-decision` with zero timeout stalls.
-
-## CLI usage
-
-```bash
-gvs5h-presets
-gvs5h-solve --preset auto --workdir /path/to/repo \
-  --task "Implement foo" \
-  --output-file src/foo.py \
-  --context-file src/bar.py:1-120 \
-  --verify-cmd "pytest tests/test_foo.py"
-gvs5h-batch tasks.jsonl --preset auto --workdir /path/to/repo --checkpoint progress.jsonl
-```
+With a local Splash key configured, the home solver can fall back to Splash at `http://127.0.0.1:8095/v1` when the gateway is unavailable. Profile changes use port 8096. Setting `GVS5H_DIRECT_SPLASH=1` or `GVS5H_OFFLINE=1` disables remote preset loading and requests direct Splash.
 
 ## T3 Code Native ACP Provider (`gvs5h-acp`)
 
-`gvs5h-acp` (`python -m gvs5h_local.acp_bridge`) exposes the local 4-machine GVS5H orchestrator directly as a native T3 Code `acpRegistry` provider (`GVS5H Local (Apex / Swarm)`) with zero cloud models.
+`gvs5h-acp` (`python -m gvs5h_local.acp_bridge`) connects T3 Code to the solver as an `acpRegistry` provider.
 
 ```bash
 gvs5h-acp --check
 ```
 
-### Harness Guardrails and KV-Cache Optimizations
+### Home cluster chat and caching
 
 - **PS5 `jev-decision` progress watchdog & worker stall guard (no hardcoded round cap):** `GVS5H_ACP_MAX_ROUNDS` defaults to `0` (unlimited rounds while making real progress). Both `_handle_prompt` and `worker_agent.run_tool_worker` track exact `(call, output)` no-op duplicate pairs (never false-triggering when different commands return identical output or when checks re-run with new output) and reset their seen-pair state after workspace mutations or any passing solve. They also track parameter-normalized `tool_template_signature()` streaks (`template_streak`) so consecutive near-identical `run_command`/`read_file`/`run_python` sweeps differing only by numeric or hex literals emit an inline `[harness:batch]` hint at streak 6 (and every 4 rounds after) urging the model to batch the sweep into one loop instead of stepping one LLM round at a time. `_handle_prompt` also tracks non-solve inspection rounds (`inspect_since_solve`), repeated unfulfilled solver-dispatch announcements (`deferred_solves`), and `inspected_files` (carried across compactions so the orchestrator passes `context_files` to `gvs5h_solve` instead of re-reading files in circles). It calls `evaluate_turn_progress_ps5()` (`~0.2s`, strict enum `continue` / `nudge_synthesize` / `force_wrap`, deterministic offline fallback) on genuine stagnation (`dup>=3` or `stall>=2`, `tmpl>=10`, `exp>=4`, `inspect_since_solve>=8` on coding turns, `deferred_solves>=2`, `failed_solves>=2`, `fail>=4`) or periodically from round 14 onward (every 8 rounds), always nudging at least once before `force_wrap`. A 1-shot mid-turn narration guard also auto-continues if the model emits a short "I'll now..." status line without a tool call.
 - **Basalt KV prefix cache, PS5 direct-to-solver kickoff, 3080 orchestration & live 750K Mistral solver:**
@@ -81,6 +117,6 @@ gvs5h-acp --check
   - Context-scaled compaction triggers at `750K` tokens (`GVS5H_1M_COMPACT_TOKENS`) for `>=512K` models (`deepseek-v4.1-flash`, `mistral5-nano`, `qwen4-35b-a3b`, `qwen4-m5-pro`) with `tail_keep=24`, `180K` for `>=256K` (`tail_keep=16`), and up to `46K` for smaller models, shrinking the kept tail below `55%` of trigger with a 6-message middle guard. Every real human user directive/correction is pinned verbatim across repeated compactions (and explicit session constraints are forwarded into `gvs5h_solve` worker prompts) so mid-thread "do not" constraints are never summarized away or overridden by docs on disk.
   - System prompts stay static across turns for a given `(cwd, preset, model)` by attaching volatile per-turn routing notes onto the user turn and stripping repeated identical `<t3_code_instructions>` blocks from the later turn rather than mutating turn 1.
   - `x-llm-flow-id` stays constant across all rounds of a session or worker arm (and includes `session_suffix` for parallel solver arms so Basalt spreads arms across slots), while per-round labels go in `x-client-request-id`.
-- **Worker sandbox recursion guard:** `worker_agent` sets `GVS5H_IN_WORKER_SANDBOX=1` in every sandbox subprocess and blocks nested `gvs5h-solve` / `gvs5h-batch` / `gvs5h-acp` calls at the command, CLI, and Python API layers so a worker can never steal its parent's GPU slot or write outside its copy-on-write sandbox.
+- Worker subprocesses set `GVS5H_IN_WORKER_SANDBOX=1` to prevent accidental nested solver runs. This flag doesn't restrict filesystem access.
 - **Compact LLM tool wire format & artifact access:** tool results sent to models across ACP, `swarm_explore`, and `worker_agent` use a 1-line `k=v` header plus raw unescaped newline-delimited body (with minified JSON fallback), eliminating JSON newline/quote escaping overhead and cutting `cluster_status` in `auto`/`daily` mode by ~98% (`6.2 KB -> ~120 B`) while preserving full structured `rawOutput` for T3 Code UI. Failed `gvs5h_solve` / `gvs5h_batch` headers retain `art=<artifact_dir>`, and `read_file` permits explicit reads inside `DEFAULT_ARTIFACT_ROOT` so the orchestrator can inspect `best_candidate/` and `notes.md` directly.
 - **Splash single-lane gating in `swarm_explore`:** scouts draw from a dynamic slot queue gated by an `m5_max_lanes` semaphore so M5 Pro (`1` lane) is never oversubscribed alongside 2x RTX 3080 slots.

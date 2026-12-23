@@ -1,6 +1,6 @@
 ---
 name: gvs5h-swarm
-description: Use the local gvs5h_local MCP server for verified multi-GPU coding solves and parallel batches while keeping routine chat single-agent on gvs5h-auto.
+description: Use the local gvs5h_local MCP server for verified multi-GPU coding solves and parallel batches while keeping routine chat single-agent.
 version: 2
 author: hermes
 license: Apache-2.0
@@ -11,11 +11,11 @@ metadata:
 
 # GVS5H Local Swarm Routing
 
-Use `gvs5h_local` MCP tools only when local multi-GPU verification or parallel throughput helps. Live models, capabilities, and presets come from the Steam Deck control plane (`GET /v1/gvs5h/catalog` and `GET /v1/gvs5h/presets`, cached locally with fallback).
+Check `gvs5h_presets` for the gateway's models and presets. The solver runs model-written code on the MCP host without an OS sandbox. Use an isolated account, container or VM without access to personal files or credentials.
 
-## Stay Single-Agent by Default
+## Stay single-agent by default
 
-Stay single-agent on `gvs5h-auto` for normal conversation, quick Q&A, Home Assistant control, email triage, and simple 1-file edits. Do NOT call `gvs5h_solve` or `gvs5h_batch` for routine chat or trivial tasks.
+Keep normal conversation, quick questions, Home Assistant control, email triage and simple edits in chat. Skip solver calls for routine work. Use `gvs5h-auto` on the home cluster or `auto` on a gateway with only added machines.
 
 ## When to Call `gvs5h_local` Tools
 
@@ -23,7 +23,9 @@ Stay single-agent on `gvs5h-auto` for normal conversation, quick Q&A, Home Assis
 - Call `gvs5h_solve` for a hard or self-contained task that benefits from iterative verification, SwarmBoard peer testing, cross-family auditing, or Mistral 5 Nano 95B escalation.
 - Call `gvs5h_batch` when you have 3 or more independent verified tasks to drain in parallel across local GPUs.
 
-## Quick Routing Reference (Verify Live via `gvs5h_presets`)
+With only added machines, leave the solver preset on `auto`. It picks `solo` for one task and `batch` for many. Request `team` for peer tests only when listed. Skip the home cluster routing rules below.
+
+## Home cluster routing
 
 - **`auto` (default):** Self-adapting catalog router (single-call 3-field PS5 `P>=0.80` frontier gate at 269.8 ms median, modality/tool checks, warm multi-slot reuse, active-slot/lease protection, automatic gaming offload):
   - **Frontier 95B (`mistral5-nano` Unbound MXFP4, 512K / auto-1M, 158 t/s):** `nano-solo` (75/76 Suite 4 in 44.2m; prior OpenUncensored 76/76), `gvs5h-nano-swarm32k` (80/80 Suite 6, `<= 120K` chars, advisory peer tests), `gvs5h-nano-board` (`> 120K` chars), `gvs5h-nano-audit` (cross-family 3080 Qwen4 256K white-box auditor, 32K cap).
