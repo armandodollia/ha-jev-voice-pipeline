@@ -386,9 +386,9 @@ class AgentTest(Base):
         engine = fakes.basalt()
         engine.replies["/v1/models"]["data"][0].pop("status")
         await self.fake(engine)
-        agent = await self.agent(engine)
         for status in (403, 503):
             engine.replies["/health"] = (status, {})
+            agent = await self.agent(engine)
             for cfg in ({"nodes": {"pc": {"host": "127.0.0.1", "agent_port": agent.port, "ports": [9]}}}, {"local": [engine]}):
                 await agent.server.app[REGISTRY].refresh()
                 c = await self.router(*cfg.get("local", ()), nodes=cfg.get("nodes"), models={"home": {"hidden": True}})
