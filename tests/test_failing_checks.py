@@ -60,7 +60,13 @@ class FailingChecks(unittest.TestCase):
         for command in ("head -n 1 Makefile", ["tail", "-n", "10", "LOG"], "tail -5"):
             self.assertEqual(self.most(run(command, FAILED), run(command, FAILED)), 2, command)
         self.assertEqual(self.most(run("make | tail -5 one", FAILED), run("make | tail -5 two", FAILED)), 1)   # reads a file, not make
-        self.assertEqual(self.most(*[run(f"make | {end}", FAILED) for end in ("head", "tail -5", "tail -n 5", "head -c100", "tail --lines=3 -q")]), 5)
+
+    def test_every_way_to_show_a_part_is_known(self):
+        hidden = {"output": "1 failed", "exit_code": 0}
+        for end in ("head", "tail -5", "tail  -n 5", "head -c100", "head -c 2k", "tail -n +3", "tail +3", "tail -qn 5", "head -n -2", "tail --lines=3 -q",
+                    "tail --lines 20", "head --bytes 20", "head --bytes=1K", "tail --quiet -n 5"):
+            self.assertEqual(self.most(run("make", FAILED), run(f"make | {end}", hidden)), 2, end)
+            self.assertEqual(self.most(run("make", FAILED), run(f"make | {end}", PASSED), run("make", FAILED)), 1, end)
 
     def test_an_empty_command_is_no_check(self):
         self.assertEqual(self.most(run("  ", FAILED), run(" | tail -3", FAILED)), 0)

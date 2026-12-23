@@ -1,5 +1,6 @@
 """What a chat's messages say about the chat: which one it is, and which job the last message belongs to."""
 import hashlib
+import json
 
 from gvs5h_routing import extract_text_and_media
 
@@ -28,7 +29,9 @@ def _said(messages, role):
 
 
 def has_reply(messages):
-    return bool(_of(messages, "assistant"))
+    """Whether anything answers the first message of the user. A greeting before it does not."""
+    asked = _said(messages, "user")
+    return bool(asked) and any(position > asked[0][0] for position, _ in _of(messages, "assistant"))
 
 
 def ids(messages, client):
@@ -38,13 +41,13 @@ def ids(messages, client):
     system = next((text for _, text in _said(messages, "system")), "")
     found, replied = [], True
     for _, message in _of(messages, "user", "assistant"):
-        text, calls = text_of(message.get("content")).strip(), message.get("tool_calls")
+        text = text_of(message.get("content")).strip()
         if message["role"] == "user" and text:
             found.append(fingerprint(found[-1] if found else fingerprint(str(client), system), "user", text))
             replied = False
         elif message["role"] == "assistant" and not replied:
-            call_ids = [str(call.get("id")) for call in calls if isinstance(call, dict)] if isinstance(calls, list) else []
-            found.append(fingerprint(found[-1], "assistant", text, *call_ids))
+            calls = json.dumps(message.get("tool_calls"), sort_keys=True)
+            found.append(fingerprint(found[-1], "assistant", text, calls))
             replied = True
     return found[::-1]
 

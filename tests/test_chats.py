@@ -40,8 +40,9 @@ class WhichChat(unittest.TestCase):
 
     def test_the_same_words_with_another_reply_are_another_chat(self):
         call = {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "function": {"name": "t", "arguments": "{}"}}]}
-        other_call = {**call, "tool_calls": [{**call["tool_calls"][0], "id": "c2"}]}
-        self.assertEqual(len({ids(user(TASK), reply)[0] for reply in (said(), said("No."), call, other_call)}), 4)
+        other_id = {**call, "tool_calls": [{**call["tool_calls"][0], "id": "c2"}]}
+        other_command = {**call, "tool_calls": [{"id": "c1", "function": {"name": "t", "arguments": '{"command": "ls"}'}}]}
+        self.assertEqual(len({ids(user(TASK), reply)[0] for reply in (said(), said("No."), call, other_id, other_command)}), 5)
 
     def test_another_task_system_prompt_or_client_is_another_chat(self):
         helper = {"role": "system", "content": "You are a helper."}
@@ -61,6 +62,7 @@ class WhichChat(unittest.TestCase):
 
     def test_a_chat_is_new_until_it_has_a_reply(self):
         self.assertFalse(chats.has_reply([SYSTEM, user("Context"), user(TASK)]))
+        self.assertFalse(chats.has_reply([said("Hello, what can I do?"), user(TASK)]))
         self.assertTrue(chats.has_reply([user(TASK), said()]))
         self.assertFalse(chats.has_reply(None))
 
