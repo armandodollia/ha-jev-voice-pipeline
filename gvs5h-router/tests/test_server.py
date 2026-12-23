@@ -302,10 +302,17 @@ class AgentTest(Base):
         basalt = fakes.basalt()
         basalt.replies["/v1/models"]["data"][0]["status"]["value"] = "unloaded"
         basalt.replies["/health"] = {"status": "ok", "service": "basalt", "model": None, "loaded": False}
+        no_status = fakes.basalt()
+        no_status.replies["/v1/models"]["data"][0]["status"] = "unloaded"
+        no_status.replies["/health"] = basalt.replies["/health"]
+        no_slots = fakes.llamacpp(slots=8)
+        no_slots.replies["/slots"] = (501, {})
         for old, new, path, name, want in (
                 (fakes.llamacpp(n_ctx=8192), fakes.llamacpp(n_ctx=2048, slots=3), "/props", "Tiny-1.7B-Q4_0@me", {"context": 2048, "slots": 3}),
                 (fakes.llamacpp(n_ctx=2048), fakes.llamacpp(n_ctx=8192), "/props", "Tiny-1.7B-Q4_0@me", {"context": 8192, "slots": 2}),
                 (fakes.basalt(), basalt, "/slots", "home@me", {"loaded": False, "busy": 0}),
+                (fakes.basalt(), no_status, "/slots", "home@me", {"loaded": False, "busy": 0}),
+                (fakes.llamacpp(slots=8), no_slots, "/props", "Tiny-1.7B-Q4_0@me", {"slots": 8}),
                 (ollama(8192), ollama(2048), "/api/ps", "a:8b@me", {"context": 2048, "loaded": False}),
                 (ollama(8192, **{"a:8b": 4096}), ollama(8192), "/api/ps", "a:8b@me", {"context": 4096, "loaded": True}),
                 (ollama(8192, **{"a:8b": 4096}), ollama(8192, **{"a:8b": 2048}), "/api/show", "a:8b@me", {"context": 2048, "loaded": True})):
@@ -336,7 +343,7 @@ class AgentTest(Base):
                 self.assertEqual(len(reg.endpoints), 2)
 
     async def test_an_engine_that_says_what_it_is_needs_no_other_answers(self):
-        engine = await self.fake(fakes.openai_like("vllm", "org/m-7B"))
+        engine = await self.fake(fakes.openai_like("vllm", "org/m:7b-cloud"))
         engine.breaks = ("/props", "/status", "/api/version")
         self.assertEqual(len((await self.router(engine)).server.app[REGISTRY].endpoints), 1)
 
@@ -393,7 +400,7 @@ class AgentTest(Base):
         engine = await self.fake(ollama)
         engine.replies["/v1/models"] = {"object": "list", "data": [{"id": n, "object": "model", "owned_by": "library"} for n in names]}
         own = dict(engine.replies)
-        for paths, status, models in ((("/api/version",), 503, ["a:8b@me"]), (("/api/version",), 429, ["a:8b@me"]), (("/api/tags",), 429, []),
+        for paths, status, models in ((("/api/version",), 503, ["a:8b@me"]), (("/api/version",), 429, ["a:8b@me"]), (("/api/version",), 404, ["a:8b@me"]), (("/api/version",), 501, ["a:8b@me"]), (("/api/tags",), 429, []),
                                       (("/api/version", "/api/tags"), 502, []), (("/api/version", "/api/tags"), 429, []),
                                       (("/api/version", "/api/tags"), 403, []),
                                       (("/api/version", "/api/tags"), 404, ["a:8b@me", "helper:latest@me"])):      # then only the name can tell

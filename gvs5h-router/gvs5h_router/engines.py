@@ -202,7 +202,7 @@ async def _detect_ollama(p: Probe) -> EngineInfo | None:
     version, tags = await asyncio.gather(p.get("/api/version"), p.get("/api/tags"))
     number, listed = version.obj().get("version"), tags.obj().get("models")
     # llama.cpp has such a list too, but without digests.
-    if not isinstance(listed, list) or not number and not (_silent(version) and all(m.get("digest") for m in _dicts(listed))):
+    if not isinstance(listed, list) or not (number or any(m.get("digest") for m in _dicts(listed)) or _silent(version) and not listed):
         return EngineInfo("ollama", p.url, state="unclear") if number and _silent(tags) else None
     ps = await p.get("/api/ps")
     running = {str(m.get("name")): m for m in _dicts(ps.obj().get("models"))}
@@ -290,12 +290,13 @@ async def _detect_basalt(p: Probe) -> EngineInfo | None:
     for m in items:
         own, status = _dict(m.get("basalt")), _dict(m.get("status")).get("value")
         loaded = status == "loaded" or (is_loaded and m["id"] == current)
+        known = status or not _silent(health)
         models.append(ModelInfo(
             backend_id=str(m["id"]), kind=_kind(str(m["id"])), loaded=loaded,
             context=as_int(m.get("context_length")) or as_int(_dict(m.get("meta")).get("n_ctx")),
             slots=as_int(own.get("slots")), busy=_busy(slots) if loaded else 0,
             modalities=_input_modalities(m), params_b=params_from(str(m["id"])),
-            unsaid=() if status and not loaded else (*_lacks(slots, "busy"), *(() if status else _lacks(health, "loaded", "busy"))),
+            unsaid=("loaded", "busy") if not known else _lacks(slots, "busy") if loaded else (),
         ))
     version = str(_dict(metrics.obj().get("engine")).get("version") or "")
     return EngineInfo("basalt", p.url, version, _state(listing), models)
@@ -353,6 +354,7 @@ async def _detect_llamacpp(p: Probe) -> EngineInfo | None:
     inputs = [name for flag, name in (("vision", "image"), ("video", "video"), ("audio", "audio"))
               if _dict(cfg.get("modalities")).get(flag)]
     awake = not cfg.get("is_sleeping", False)
+    parallel = as_int(cfg.get("total_slots")) or len(_dicts(slots.data)) or None
     models = []
     for m in items:
         meta = _dict(m.get("meta"))
@@ -364,13 +366,13 @@ async def _detect_llamacpp(p: Probe) -> EngineInfo | None:
             # n_ctx in /props is already the share of one slot, not the whole --ctx-size.
             context=as_int(_dict(cfg.get("default_generation_settings")).get("n_ctx")) or as_int(meta.get("n_ctx")),
             context_max=as_int(meta.get("n_ctx_train")),
-            slots=as_int(cfg.get("total_slots")) or len(_dicts(slots.data)) or None, busy=_busy(slots),
+            slots=parallel, busy=_busy(slots),
             modalities=["text", *inputs],
             tools=_bool(template.get("supports_tools")),
             params_b=round(weights / 1e9, 2) if weights else params_from(str(m["id"])),
             size_bytes=as_int(meta.get("size")), quant=str(meta.get("ftype") or ""),
-            unsaid=(*_lacks(props, "loaded", "modalities", "tools", *([] if meta.get("n_ctx") else ["context"])),
-                    *(_lacks(slots, "busy", *_lacks(props, "slots")) if awake else ())),
+            unsaid=(*_lacks(props, "loaded", "modalities", "tools", *([] if meta.get("n_ctx") else ["context"]), *([] if parallel else ["slots"])),
+                    *(_lacks(slots, "busy") if awake else ())),
         ))
     return EngineInfo("llama.cpp", p.url, version, _state(listing), models)
 
@@ -393,7 +395,7 @@ def _llama_router_model(m: dict[str, Any]) -> ModelInfo:
 async def _detect_openai(p: Probe) -> EngineInfo | None:
     """vLLM, SGLang, mlx_lm.server and any other server with a /v1/models list."""
     reply = await p.get("/v1/models")
-    items = [m for m in _openai_items(reply) if not _CLOUD_RE.search(str(m["id"]))]
+    items = _openai_items(reply)
     if not items and not isinstance(reply.obj().get("data"), list):
         return None
     engine, version = "openai", ""
@@ -403,6 +405,8 @@ async def _detect_openai(p: Probe) -> EngineInfo | None:
         engine = "sglang"
     elif "BaseHTTP" in reply.server and all(set(m) <= {"id", "object", "created"} for m in items):
         engine = "mlx"
+    else:
+        items = [m for m in items if not _CLOUD_RE.search(str(m["id"]))]
     return EngineInfo(engine, p.url, version, models=[ModelInfo(
         backend_id=str(m["id"]), kind=_kind(str(m["id"])),
         # vLLM and SGLang load at start-up. mlx_lm.server lists its whole download cache instead.

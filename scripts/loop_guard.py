@@ -241,7 +241,8 @@ class _Reply:
             self.odd = self.odd or bool(self.data)
             self.data = b""
         elif value:
-            event = _json(self.data + value)
+            data = self.data + value
+            event = _json(data) if not data.startswith(b"{") or data.endswith(b"}") else None
             if event is None and self.data and (event := _json(value)) is not None:
                 self.odd = True                       # this one is fine, but the one before never made sense
             if event is not None:
