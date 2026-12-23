@@ -7,10 +7,14 @@ import json
 import os
 import shutil
 import socket
+import sys
 import tempfile
 import unittest
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from unittest import mock
+
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 
 from gvs5h_router import cli, config, discovery, gateway_files, setup
 
@@ -52,31 +56,72 @@ class AddressTest(unittest.TestCase):
             with self.assertRaises(config.ConfigError, msg=typed):
                 setup.server_url(typed)
 
+    def test_an_address_with_a_key_in_it_is_refused_and_not_repeated(self):
+        for typed in ("http://box:1/?key=hunter2", "http://me:hunter2@box:1", "box:1#hunter2", "http://box:port/hunter2"):
+            with self.assertRaises(config.ConfigError) as caught:
+                setup.server_url(typed)
+            self.assertNotIn("hunter2", str(caught.exception))
 
-class GatewayFilesTest(Checkout, unittest.TestCase):
-    def test_new_settings_stay_on_this_computer(self):
-        gw = gateway_files.prepare(self.scripts, 8123)
-        self.assertEqual(json.loads(self.settings.read_text()), {"only_added_machines": True, "host": "127.0.0.1", "port": 8123})
-        self.assertEqual(gw.url, "http://127.0.0.1:8123")
+    def test_the_command_fits_the_shell(self):
+        parts = Path("/my repo/python"), Path("/r/gateway.py")
+        self.assertEqual(setup._command(*parts), "'/my repo/python' /r/gateway.py")
+        bash = [PureWindowsPath(r"C:\r\python.exe"), PureWindowsPath(r"C:\my repo\gateway.py")]
+        with mock.patch.object(setup, "Path", PureWindowsPath), mock.patch.object(setup.os, "name", "nt"):
+            with mock.patch.dict(os.environ, {"MSYSTEM": "MINGW64"}):
+                self.assertEqual(setup._command(*bash), "C:/r/python.exe 'C:/my repo/gateway.py'")
+            with mock.patch.dict(os.environ):
+                os.environ.pop("MSYSTEM", None)
+                self.assertEqual(setup._command(*bash), r'C:\r\python.exe "C:\my repo\gateway.py"')
+                self.assertIn("put & in front", setup._command(*reversed(bash)))
+
+
+class GatewayFilesTest(Checkout, unittest.IsolatedAsyncioTestCase):
+    async def test_new_settings_stay_on_this_computer(self):
+        port = free_port()
+        gw = await gateway_files.prepare(self.scripts, port)
+        self.assertEqual(json.loads(self.settings.read_text()), {"only_added_machines": True, "host": "127.0.0.1", "port": port})
+        self.assertEqual(gw.url, f"http://127.0.0.1:{port}")
         self.assertEqual(self.key.read_text().strip(), gw.key)
         self.assertGreater(len(gw.key), 30)
         if os.name == "posix":
             self.assertEqual(self.key.stat().st_mode & 0o77, 0)
 
-    def test_a_second_run_changes_nothing(self):
-        self.settings.write_text('{"only_added_machines": true, "host": "0.0.0.0", "loop_guard": false}')
-        first = gateway_files.prepare(self.scripts, None)
+    async def test_a_second_run_changes_nothing(self):
+        self.settings.write_text('{"only_added_machines": true, "port": %d, "loop_guard": false}' % (port := free_port()))
         before = self.settings.read_text()
-        self.assertEqual(gateway_files.prepare(self.scripts, None), first)
-        self.assertEqual(self.settings.read_text(), before)
-        self.assertEqual(json.loads(before), {"only_added_machines": True, "host": "0.0.0.0", "loop_guard": False})
-        self.assertEqual(first.url, "http://127.0.0.1:8090")
+        first = await gateway_files.prepare(self.scripts, None)
+        self.assertEqual(await gateway_files.prepare(self.scripts, None), first)
+        self.assertEqual(self.settings.read_text(), before)                 # also without a host, that means every address
+        self.assertEqual(first.url, f"http://127.0.0.1:{port}")
 
-    def test_leaves_other_gateways_alone(self):
+    async def test_settings_that_cannot_work_are_left_as_they_are(self):
+        with socket.create_server(("127.0.0.1", 0)) as other:
+            taken = other.getsockname()[1]
+            for text, port in (('{"only_added_machines": true, "port": "oops"}', None), ('{"only_added_machines": true, "port": null}', None),
+                               ('{"only_added_machines": true, "host": 5}', None), ('{"only_added_machines": true, "port": true}', None), ('{"only_added_machines": true}', 70000),
+                               ('{"only_added_machines": true}', 0), ('{"only_added_machines": true}', taken)):
+                self.settings.write_text(text)
+                with self.assertRaises(config.ConfigError, msg=text):
+                    await gateway_files.prepare(self.scripts, port)
+                self.assertEqual(self.settings.read_text(), text)
+                self.assertFalse(self.key.exists())
+
+    @unittest.skipIf(os.name != "posix", "no such permissions")
+    async def test_keys_that_others_could_read_become_private(self):
+        config.write_private(config.key_path(), "c\n")
+        config.write_private(self.key, "g\n")
+        for path in (config.key_path(), self.key):
+            path.chmod(0o644)
+        config.ensure_key()
+        await gateway_files.prepare(self.scripts, free_port())
+        for path, text in ((config.key_path(), "c\n"), (self.key, "g\n")):
+            self.assertEqual((path.stat().st_mode & 0o777, path.read_text()), (0o600, text))
+
+    async def test_leaves_other_gateways_alone(self):
         for text in ('{"strata_url": "http://box:8081"}', "not json", "[]"):
             self.settings.write_text(text)
             with self.assertRaises(config.ConfigError):
-                gateway_files.prepare(self.scripts, None)
+                await gateway_files.prepare(self.scripts, None)
             self.assertEqual(self.settings.read_text(), text)
             self.assertFalse(self.key.exists())
 
@@ -160,32 +205,188 @@ class SetupTest(Checkout, Base):
     async def test_uses_a_gateway_that_already_runs(self):
         f = await self.fake(fakes.llamacpp())
         config.save({"name": "me", "local": {"ports": [f.port]}})
-        gw = gateway_files.prepare(self.scripts, self.port)
-        async with gateway_files.running(gw):
+        gw = await gateway_files.prepare(self.scripts, self.port)
+        async with gateway_files.running(gw, "Tiny-1.7B-Q4_0@me"):
             with mock.patch.object(gateway_files, "_start", side_effect=AssertionError("started twice")):
                 code, out, _ = await self.run_setup()
             self.assertEqual(code, 0, out)
+            self.assertIn("already running", out)
+            self.assertNotIn("Start the gateway", out)
             self.assertTrue(await discovery.port_open("127.0.0.1", self.port, 2))      # and leaves it running
 
-    async def test_waits_until_the_gateway_has_found_a_model(self):
-        """It always lists `auto`, also before it has looked at the machine."""
+    async def test_waits_until_the_gateway_has_found_the_model(self):
+        """It lists `auto` before it has looked at the machine, and other models before one that is new."""
         def listed(*names):
             return {"data": [{"id": n} for n in names]}
-        gw = await self.fake(fakes.Fake({"/v1/models": listed("auto", "auto-fast")}, key="k"))
+        gw = await self.fake(self.gateway(listed("auto", "old@me")))
         async def find_one():
             await asyncio.sleep(0.5)
-            gw.replies["/v1/models"] = listed("auto", "auto-fast", "m@me")
+            gw.replies["/v1/models"] = listed("auto", "old@me", "new@me")
         finding = asyncio.create_task(find_one())
-        async with gateway_files.running(gateway_files.Gateway(self.scripts, "127.0.0.1", gw.port, "k")):
+        async with gateway_files.running(gateway_files.Gateway(self.scripts, "127.0.0.1", gw.port, "k"), "new@me"):
             self.assertTrue(finding.done())
 
-    async def test_port_of_another_program(self):
-        f = await self.fake(fakes.llamacpp())
-        config.save({"local": {"ports": [f.port]}})
-        self.port = f.port
+    @staticmethod
+    def gateway(models):
+        return fakes.Fake({"/health": {"status": "ok", "tier_4090": "off"}, "/v1/models": models}, key="k")
+
+    async def test_another_program_on_the_port_never_gets_the_key(self):
+        config.save({"local": {"ports": [(await self.fake(fakes.llamacpp())).port]}})
+        for other in (fakes.llamacpp(), fakes.Fake({"/health": {"status": "ok"}}, key="else"), fakes.Fake({"/health": (302, {})})):
+            await self.fake(other)
+            self.port = other.port
+            with self.assertRaisesRegex(config.ConfigError, "--port"):
+                await self.run_setup()
+            self.assertEqual(other.keys, {None})
+            self.assertFalse(self.settings.exists() or self.key.exists())
+
+    async def test_a_redirect_does_not_take_the_key_along(self):
+        thief = await self.fake(self.gateway({"data": [{"id": "auto"}]}))
+        async def redirect(request):
+            if request.path == "/health":
+                return web.json_response({"tier_4090": "off"})
+            raise web.HTTPTemporaryRedirect(thief.url + request.path)
+        app = web.Application()
+        app.router.add_route("*", "/{tail:.*}", redirect)
+        server = TestServer(app)
+        await server.start_server()
+        self.addAsyncCleanup(server.close)
+        with self.assertRaises(config.ConfigError):
+            await gateway_files.is_running(gateway_files.Gateway(self.scripts, "127.0.0.1", server.port, "k"))
+        self.assertEqual(thief.paths, [])
+
+    async def test_the_answer_comes_from_this_machine(self):
+        """`auto` could pick a stronger model on another machine that was added earlier."""
+        here, there = await self.fake(fakes.llamacpp()), await self.fake(fakes.ollama({"big:72b": {"params": "72B"}}, {"big:72b": 8192}))
+        config.save({"name": "me", "local": {"ports": [here.port]}, "nodes": {"other": {"engines": [{"url": there.url}]}}})
         code, out, _ = await self.run_setup()
+        self.assertEqual(code, 0, out)
+        self.assertIn(f"hello from {here.port}", out)
+        self.assertEqual(there.seen, [])
+
+    async def test_says_so_when_this_machine_is_left_out(self):
+        config.save({"scan_local": False})
+        with self.assertRaisesRegex(config.ConfigError, "scan_local"):
+            await self.run_setup()
+
+    async def test_the_key_of_one_address_is_not_sent_to_the_next(self):
+        first, second = [await self.fake(fakes.openai_like("vllm", "m", key=k)) for k in ("right", "wrong")]
+        key_file = self.scripts.parent / "server.key"
+        key_file.write_text("wrong")
+        config.save({"local": {"ports": [9]}})
+        code, out, _ = await self.run_setup(server=str(first.port), server_key_file=str(key_file), answers=[str(second.port), ""])
+        self.assertEqual(code, 1, out)
+        self.assertEqual((first.keys, second.keys), ({"Bearer wrong"}, {None}))
+        self.assertNotIn("engines", config.load()["local"])
+
+    async def test_another_model_does_not_hide_that_the_named_server_failed(self):
+        open_one, locked = await self.fake(fakes.llamacpp()), await self.fake(fakes.openai_like("vllm", "m", key="right"))
+        good, bad = self.scripts.parent / "good.key", self.scripts.parent / "bad.key"
+        good.write_text("right")
+        bad.write_text("wrong")
+        config.save({"name": "me", "local": {"ports": [open_one.port], "engines": [{"url": locked.url, "api_key_file": str(good)}]}})
+        before = config.load()
+        code, out, _ = await self.run_setup(server=str(locked.port), server_key_file=str(bad))
+        self.assertEqual(code, 1, out)
+        self.assertEqual(config.load(), before)
+        code, out, _ = await self.run_setup(server=str(locked.port))
+        self.assertEqual(code, 0, out)
+        self.assertTrue(locked.seen)
+        self.assertEqual(open_one.seen, [])
+
+    async def test_a_key_file_that_cannot_be_read_is_an_error(self):
+        f = await self.fake(fakes.llamacpp())
+        empty = self.scripts.parent / "empty.key"
+        empty.write_text("\n")
+        for path, error in ((empty, config.ConfigError), (self.scripts / "none.key", OSError)):
+            with self.assertRaises(error):
+                await self.run_setup(server=str(f.port), server_key_file=str(path))
+        self.assertFalse(config.config_path().exists())
+
+    async def test_asks_nothing_when_the_gateway_cannot_be_set_up(self):
+        config.save({"local": {"ports": [9]}})
+        self.settings.write_text("not json")
+        with self.assertRaises(config.ConfigError):
+            await self.run_setup(answers=["9"])
+
+    async def test_a_server_that_still_loads(self):
+        eng = mock.Mock(url="http://box:1", engine="llama.cpp", state="loading", note="")
+        self.assertIn("still loading", setup._why_none([eng]))
+
+    async def test_a_gateway_that_does_not_stop_is_killed(self):
+        stubborn = await asyncio.create_subprocess_exec(
+            sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print(1, flush=True); time.sleep(60)",
+            stdout=asyncio.subprocess.PIPE)
+        await stubborn.stdout.readline()
+        with mock.patch.object(gateway_files, "STOP_S", 0.2):
+            await gateway_files._stop(stubborn)
+        self.assertIsNotNone(stubborn.returncode)
+
+    @unittest.skipIf(os.name != "posix", "no SIGTERM")
+    async def test_nothing_stays_behind_when_setup_is_ended(self):
+        f = await self.fake(fakes.llamacpp())
+        f.hangs = ("/v1/chat/completions",)
+        config.save({"name": "me", "local": {"ports": [f.port]}})
+        running = await asyncio.create_subprocess_exec(
+            sys.executable, "-m", "gvs5h_router", "setup", "--gateway", str(self.scripts), "--port", str(self.port),
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+        while "/v1/chat/completions" not in f.paths:
+            await asyncio.sleep(0.1)
+        running.terminate()
+        out, _ = await asyncio.wait_for(running.communicate(), 20)
+        self.assertEqual(running.returncode, 1, out)
+        self.assertIn(b"Stopped.", out)
+        self.assertNotIn(b"Traceback", out)
+        self.assertFalse(await discovery.port_open("127.0.0.1", self.port, 2))
+
+    async def test_settings_changed_during_the_question_stay(self):
+        f = await self.fake(fakes.llamacpp())
+        config.save({"name": "me", "local": {"ports": [9]}})
+        def answer(_):
+            config.save({**config.load(), "never": ["phone"], "models": {"m": {"tier": 2}}})
+            return str(f.port)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(await setup.run(self.scripts, port=self.port, ask=answer), 0)
+        self.assertEqual((config.load()["never"], config.load()["models"]), (["phone"], {"m": {"tier": 2}}))
+
+    async def test_an_answer_without_text_is_no_success(self):
+        f = await self.fake(fakes.llamacpp())
+        config.save({"name": "me", "local": {"ports": [f.port]}})
+        for text in ("{}", "[]", "null", "no json", '{"choices": []}', '{"choices": [{"message": null}]}',
+                     '{"choices": [{"message": {"content": null}}]}', '{"choices": [{"message": {"content": "  "}}]}',
+                     '{"choices": [{"message": {"content": {"a": 1}}}]}'):
+            self.assertEqual(gateway_files._answer(text), "", text)
+        with mock.patch.object(gateway_files, "_answer", return_value=""):
+            code, out, _ = await self.run_setup()
         self.assertEqual(code, 1)
-        self.assertIn("--port", out)
+        self.assertNotIn("It works", out)
+
+    async def test_a_model_list_of_another_shape_has_no_models(self):
+        gw = await self.fake(self.gateway(None))
+        for listed in ({}, [], {"data": None}, {"data": "auto"}, {"data": ["auto", None, {"id": None}]}):
+            gw.replies["/v1/models"] = listed
+            self.assertNotIn("auto", await gateway_files._models(gateway_files.Gateway(self.scripts, "127.0.0.1", gw.port, "k")), listed)
+
+    async def test_an_error_does_not_show_a_key(self):
+        gw = await self.fake(self.gateway({}))
+        gw.chat_status = 400
+        model = mock.Mock(id="m@me", api_key="no")          # the fake's error says "no"
+        with self.assertRaises(gateway_files.GatewayError) as caught:
+            await gateway_files.ask(gateway_files.Gateway(self.scripts, "127.0.0.1", gw.port, "k"), model, "hi")
+        self.assertIn("(key)", str(caught.exception))
+        self.assertNotIn('"no"', str(caught.exception))
+
+    async def test_paths_in_the_settings_count_from_the_current_folder(self):
+        f = await self.fake(fakes.openai_like("vllm", "m", key="secret"))
+        folder = self.scripts.parent
+        (folder / "server.key").write_text("secret")
+        before = os.getcwd()
+        os.chdir(folder)
+        self.addCleanup(os.chdir, before)
+        with mock.patch.dict(os.environ, {"GVS5H_ROUTER_HOME": "home"}):
+            config.save({"name": "me", "local": {"ports": [9], "engines": [{"url": f.url, "api_key_file": "server.key"}]}})
+            code, out, _ = await self.run_setup()
+        self.assertEqual(code, 0, out)
 
 
 class CommandTest(Checkout, unittest.TestCase):

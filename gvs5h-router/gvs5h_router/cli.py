@@ -72,7 +72,7 @@ def cmd_setup(args: argparse.Namespace) -> int:
     try:
         return asyncio.run(setup.run(scripts, server=args.server, server_key_file=args.server_key_file, port=args.port,
                                      ask=input if sys.stdin.isatty() else None))
-    except (EOFError, KeyboardInterrupt):
+    except (EOFError, KeyboardInterrupt, asyncio.CancelledError):
         print("\nStopped.")
         return 1
 

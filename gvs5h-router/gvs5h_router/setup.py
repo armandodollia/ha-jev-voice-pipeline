@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import os
+import shlex
 import sys
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -13,15 +16,33 @@ import aiohttp
 
 from . import config, gateway_files
 from .config import ConfigError
+from .engines import EngineInfo
 from .gateway_files import GatewayError
-from .registry import Endpoint, Node, Registry
+from .registry import Endpoint, Registry
+from .selection import NoModel, need_of, rank
 
 PROMPT = "Say hello in one short sentence."
 QUESTION = "Port or address of your model server, e.g. 9000 (Enter to stop): "
 
 
+@dataclass(frozen=True)
+class Server:
+    """A model server that the user named."""
+
+    url: str
+    key_file: str | None = None
+
+    def added_to(self, cfg: dict[str, Any]) -> dict[str, Any]:
+        """The settings with this server in them once, and with its key file if one is given."""
+        local = cfg.get("local") or {}
+        engines = local.get("engines") or []
+        before = next((e for e in engines if str(e.get("url")).rstrip("/") == self.url), {"url": self.url})
+        entry = {**before, **({"api_key_file": str(Path(self.key_file).expanduser().absolute())} if self.key_file else {})}
+        return {**cfg, "local": {**local, "engines": [*(e for e in engines if e is not before), entry]}}
+
+
 def server_url(typed: str) -> str:
-    """The base URL behind a port, a host:port or a URL."""
+    """The base URL behind a port, a host:port or a URL. What was typed may hold a key, so no message repeats it."""
     text = typed.strip().rstrip("/").removesuffix("/v1")
     url = text if "://" in text else f"http://127.0.0.1:{text}" if text.isdecimal() else f"http://{text}"
     try:
@@ -29,82 +50,102 @@ def server_url(typed: str) -> str:
         fits = parts.scheme in ("http", "https") and parts.hostname and parts.port != 0 and (parts.port or "://" in text)
     except ValueError:                        # a port that is none
         fits = False
+    if fits and (parts.username or parts.password or parts.query or parts.fragment):
+        raise ConfigError("The address must not hold a name, a password or anything after ? or #. Put a key in a file and use --server-key-file")
     if not fits:
-        raise ConfigError(f"{typed.strip()!r} is not a port, a host:port or a URL")
+        raise ConfigError("That is not a port, a host:port or a URL")
     return url
 
 
-def _with_server(cfg: dict[str, Any], url: str, key_file: str | None) -> dict[str, Any]:
-    """The settings with this server in them once, and with its key file if one is given."""
-    local = cfg.get("local") or {}
-    engines = local.get("engines") or []
-    before = next((e for e in engines if str(e.get("url")).rstrip("/") == url), {"url": url})
-    entry = {**before, **({"api_key_file": str(Path(key_file).expanduser().absolute())} if key_file else {})}
-    return {**cfg, "local": {**local, "engines": [*(e for e in engines if e is not before), entry]}}
-
-
-async def _look(cfg: dict[str, Any]) -> tuple[Node, list[Endpoint]]:
-    """This machine and its chat models. Other machines are not contacted."""
+async def _look(cfg: dict[str, Any], server: Server | None) -> tuple[list[EngineInfo], list[Endpoint]]:
+    """The model servers on this machine, or only the named one, and their chat models with the best first. Other machines
+    are not contacted."""
     async with aiohttp.ClientSession() as session:
-        registry = Registry({**cfg, "scan_local": True, "nodes": {}}, "", session)
+        registry = Registry({**cfg, "nodes": {}}, "", session)
         await registry.refresh()
-    return next(iter(registry.nodes.values())), [e for e in registry.endpoints.values() if e.model.kind == "chat"]
+    wanted = [e for node in registry.nodes.values() for e in node.engines if not server or e.url == server.url]
+    urls = {e.url for e in wanted}
+    try:
+        return wanted, rank([m for m in registry.endpoints.values() if m.url in urls and m.model.kind == "chat"],
+                            need_of(gateway_files.question(PROMPT)))[0]
+    except NoModel:
+        return wanted, []
 
 
-def _why_none(node: Node) -> str:
+def _without_secrets(url: str) -> str:
+    """The address without what may be a key."""
+    parts = urlsplit(url)
+    return f"{parts.scheme}://{parts.netloc.rpartition('@')[2]}{parts.path}"
+
+
+def _why_none(engines: list[EngineInfo]) -> str:
     """What was found instead of a chat model."""
     lines = []
-    for eng in node.engines:
+    for eng in engines:
+        url = _without_secrets(eng.url)
         if eng.state == "needs_key":
-            lines.append(f"The server at {eng.url} wants a key, or not the one it was given. Put its key in a file and run:\n"
-                         f"  gvs5h-router setup --server {eng.url} --server-key-file <that file>")
+            lines.append(f"The server at {url} wants a key, or not the one it was given. Put its key in a file and run:\n"
+                         f"  gvs5h-router setup --server {url} --server-key-file <that file>")
+        elif eng.state == "loading":
+            lines.append(f"{eng.engine} at {url} is still loading its model. Try again in a moment.")
         else:
-            lines.append(f"{eng.engine} at {eng.url} has no chat model to use" + (f": {eng.note}" if eng.note else "."))
+            lines.append(f"{eng.engine} at {url} has no chat model to use" + (f": {eng.note}" if eng.note else "."))
     return "\n".join(lines) or "No model server answered."
 
 
-async def _find(cfg: dict[str, Any], server: str | None, key_file: str | None,
-                ask: Callable[[str], str] | None) -> tuple[dict[str, Any], list[Endpoint]]:
-    """Settings that lead to a chat model, and the models. Asks for an address while there is none, if it can."""
-    typed = server
+async def _find(cfg: dict[str, Any], typed: str | None, key_file: str | None,
+                ask: Callable[[str], str] | None) -> tuple[Server | None, list[Endpoint]]:
+    """The server that was named, if any, and the chat models. Asks for an address while there is none, if it can."""
     while True:
         try:
-            tried = _with_server(cfg, server_url(typed), key_file) if typed else cfg
-            node, models = await _look(tried)
+            server = Server(server_url(typed), key_file) if typed else None
+            engines, models = await _look(server.added_to(cfg) if server else cfg, server)
             if models:
-                return tried, models
-            print(_why_none(node))
+                return server, models
+            print(_why_none(engines))
         except ConfigError as e:
             print(e)
-        typed = ask(QUESTION).strip() if ask else ""
+        typed, key_file = ask(QUESTION).strip() if ask else "", None      # the key was for the address before
         if not typed:
             print("Run this again once a model server is ready. If it isn't found by itself, add --server <port or address>.")
-            return cfg, []
+            return None, []
 
 
 async def run(scripts: Path, *, server: str | None = None, server_key_file: str | None = None, port: int | None = None,
               ask: Callable[[str], str] | None = None) -> int:
+    cfg = config.load()
+    if server_key_file and not Path(server_key_file).expanduser().read_text(encoding="utf-8").strip():
+        raise ConfigError(f"{server_key_file} is empty")
+    await gateway_files.plan(scripts, port)             # before any question, because without a gateway the answers are useless
+    if not cfg["scan_local"]:
+        raise ConfigError(f'"scan_local" is false in {config.config_path()}, so the gateway does not look for models on this machine. '
+                          "Set it to true and run this again")
     print("Looking for model servers on this machine...")
-    cfg, models = await _find(config.load(), server, server_key_file, ask)
+    named, models = await _find(cfg, server, server_key_file, ask)
     if not models:
         return 1
-    print("Found " + ", ".join(sorted(e.id for e in models)))
-    gw = gateway_files.prepare(scripts, port)
+    print("Found " + ", ".join(sorted(m.id for m in models)))
+    gw = await gateway_files.prepare(scripts, port)
     config.ensure_key()
-    config.save(cfg)
-    print("Starting the gateway and asking for a first answer. This can take a while if the model has to load.")
+    if named:
+        config.save(named.added_to(config.load()))      # read again, because the question may have been open for a while
+    print("Asking for a first answer through the gateway. This can take a while if the model has to load.")
     began = time.monotonic()
     try:
-        async with gateway_files.running(gw):
-            answer, model = await gateway_files.ask(gw, PROMPT)
+        async with gateway_files.running(gw, models[0].id) as ran_before:
+            answer = await gateway_files.ask(gw, models[0], PROMPT)
     except GatewayError as e:
         print(f"The settings are written, but {e}")
         return 1
-    print(f"{model} answered after {time.monotonic() - began:.0f} s: {answer or '(only thinking, no text)'}\n")
-    print(f"It works. Start the gateway with:\n  {_quoted(sys.executable)} {_quoted(gw.program)}\n\n"
-          f"Then use this in your apps:\n  Address: {gw.url}/v1\n  Key:     the text in {gw.key_file}\n  Model:   auto")
+    print(f"{models[0].id} answered after {time.monotonic() - began:.0f} s: {answer}\n")
+    print("It works. " + ("The gateway is already running." if ran_before else f"Start the gateway with:\n  {_command(sys.executable, gw.program)}"))
+    print(f"\nThen use this in your apps:\n  Address: {gw.url}/v1\n  Key:     the text in {gw.key_file}\n  Model:   auto")
     return 0
 
 
-def _quoted(path: str | Path) -> str:
-    return f'"{path}"' if " " in str(path) else str(path)
+def _command(*parts: str | Path) -> str:
+    """For the shell it is printed in. Git Bash on Windows (it sets MSYSTEM) drops backslashes."""
+    if os.name == "nt" and "MSYSTEM" not in os.environ:
+        words = [f'"{part}"' if " " in str(part) else str(part) for part in parts]
+        return " ".join(words) + ("    (in PowerShell, put & in front)" if words[0].startswith('"') else "")
+    return " ".join(shlex.quote(Path(part).as_posix()) for part in parts)

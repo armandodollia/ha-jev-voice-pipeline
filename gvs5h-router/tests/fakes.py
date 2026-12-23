@@ -56,6 +56,7 @@ class Fake:
         self.replies, self.key, self.server_header = replies, key, server_header
         self.seen: list[dict[str, Any]] = []
         self.paths: list[str] = []
+        self.keys: set[str | None] = set()    # what was sent as a key
         self.chat_status = 200
         self.die_mid_stream = False
         self.unknown_status = 404
@@ -79,6 +80,7 @@ class Fake:
 
     async def handle(self, request: web.Request) -> web.StreamResponse:
         self.paths.append(request.path)
+        self.keys.add(request.headers.get("Authorization"))
         if request.path in self.hangs:
             await asyncio.sleep(60)
         if request.path in self.breaks and request.transport:
