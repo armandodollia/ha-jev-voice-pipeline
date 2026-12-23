@@ -14,12 +14,13 @@
   "open_browser": false,
   "args": [
     "--model",
-    "C:\\strata-models\\mistral5-nano\\Concise-NemoChonk-Nano-95B-A7B-Heretic-Uncensored-Ultra.strata",
+    "C:\\strata-models\\mistral5-nano\\Concise-NemoChonk-Nano-95B-A7B-Heretic-Uncensored-Compact.strata",
     "--ctx",
-    "262144"
+    "1048576"
   ],
   "env": {
-    "CUDA_DEVICE_ORDER": "PCI_BUS_ID"
+    "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+    "NCX_PROMO_BUDGET": "4"
   },
   "host": "0.0.0.0",
   "port": 8080,

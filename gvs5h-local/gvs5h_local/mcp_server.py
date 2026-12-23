@@ -9,31 +9,37 @@ from typing import Any
 from mcp.server.mcpserver import MCPServer
 
 from .gateway import check_gateway_health, check_mac_resources
-from .presets import list_presets, load_config, presets_path
+from .presets import get_catalog, list_presets, load_config, presets_path
+from .router import explain_route
 from .solver import solve_batch, solve_task
+
+
+def _dynamic_presets_description() -> str:
+    try:
+        names = ", ".join(sorted(list_presets().keys()))
+        models = ", ".join(sorted(m for m, r in get_catalog().all_models().items() if r.get("kind") != "auto"))
+        return (
+            "List available local GVS5H modes (auto, daily, gvs5h-overnight) and active presets "
+            f"({names}) across catalog models ({models}) along with live gateway health and M5 Pro status."
+        )
+    except Exception:
+        return "List available local GVS5H presets along with live gateway health and M5 Pro status."
+
 
 mcp = MCPServer(
     name="gvs5h-local",
     instructions=(
-        "Local multi-machine GVS5H fresh-context solver backed by RTX 4090 (Basalt), "
-        "Apple M5 Pro (Splash), PS5 (jev-decision), and RTX 3080 (Strata). "
-        "Use gvs5h_presets to check live health and presets, gvs5h_solve for one verified task, "
-        "and gvs5h_batch to drain multiple independent tasks in parallel across up to 31 GPU arms "
-        "without swapping the 4090 model mid-batch."
+        "Local multi-machine GVS5H fresh-context solver backed by your self-adapting capability catalog "
+        "(RTX 4090 Basalt, Apple M5 Pro Splash, PS5 jev-decision, RTX 3080 Strata). "
+        "Use gvs5h_presets to inspect live health, models, and presets; gvs5h_solve for one verified task; "
+        "and gvs5h_batch to drain independent tasks in parallel without mid-batch 4090 swaps."
     ),
 )
 
 
 @mcp.tool(
     name="gvs5h_presets",
-    description=(
-        "List available local GVS5H modes (auto, daily, gvs5h-overnight) and active presets (nano-solo, gvs5h-nano-swarm32k, "
-        "gvs5h-nano-board, gvs5h-nano-audit, gvs5h-overnight, glimmer-solo, gvs5h-glimmer-board, cascade-glimmer-8, "
-        "cascade-glimmer-22, home-race, apex-multi, gvs5h-qwen4-256k-board, swarm-board-32k, cascade-fast-22, "
-        "cascade-32, cascade-28-32k, cascade-8, daily, daily-race, gvs5h-daily, gvs5h-daily-256k, daily-board, "
-        "gvs5h-offload, gvs5h-offload-nano, nano-3080-solo, offload-batch-16k, offload-batch-32k, 3080-micro, "
-        "3080-swarm, 3080-only, micro-board-16k, mbp-1m) along with live home gateway health and Mac M5 Pro memory status."
-    ),
+    description=_dynamic_presets_description(),
 )
 def tool_gvs5h_presets(check_health: bool = True) -> dict[str, Any]:
     cfg = load_config()
@@ -64,15 +70,10 @@ def tool_gvs5h_presets(check_health: bool = True) -> dict[str, Any]:
     name="gvs5h_solve",
     description=(
         "Solve one self-contained coding, assembly, or verification task using the local GVS5H "
-        "fresh-context loop across your 4090 + M5 Pro + 3080 GPUs. Provide output_files and "
-        "verify_cmd whenever possible so the loop retries with real compiler/test feedback until "
-        "exit code 0. Primary modes: auto (default: PS5 smart cluster + auto-offload), daily (Hermes-safe zero-swap), "
-        "gvs5h-overnight (DeepSeek V4.1 Flash 1M). "
-        "All explicit preset IDs work — Mistral 5 Nano 95B runs at 512K fast / auto-1M ctx and is the strongest model at all context lengths "
-        "(gvs5h-nano-board for strongest long-context 1M board, nano-solo for solo, gvs5h-nano-swarm32k for <=120K 5-peer swarm, "
-        "gvs5h-nano-audit for white-box audit); Muse Glimmer 1.5 30B (glimmer-solo, gvs5h-glimmer-board, cascade-glimmer-8, cascade-glimmer-22) "
-        "is the fast mid-tier dense solver; 3080 64GB frontier offload uses gvs5h-offload-nano / nano-3080-solo; "
-        "35B zero-swap options: gvs5h-qwen4-256k-board, gvs5h-daily, etc."
+        "fresh-context loop across live cluster GPUs. Provide output_files and verify_cmd whenever possible "
+        "so the loop retries with real compiler/test feedback until exit code 0. Primary modes: auto "
+        "(self-adapting cluster router), daily (Hermes-safe zero heavy swap), gvs5h-overnight (lead-fleet "
+        "overnight mode), or any explicit preset returned by gvs5h_presets."
     ),
 )
 def tool_gvs5h_solve(
@@ -104,11 +105,10 @@ def tool_gvs5h_solve(
 @mcp.tool(
     name="gvs5h_batch",
     description=(
-        "Run a batch of independent tasks in parallel across the preset's GPU slot pool (preset='auto' picks "
-        "31-arm cascade-fast-22 / cascade-32, 27-arm cascade-28-32k, or 7-arm cascade-8 with auto-offload; "
-        "preset='daily' caps at 1 of 2 4090 home slots + 1x M5 Pro + 2x 3080 64K with zero 4090 swap). Each item in tasks needs: id, task, "
-        "and optional workdir, output_files (must be non-overlapping across parallel items), "
-        "context_files, verify_cmd, max_iters. Pass checkpoint_file (JSONL path) for resume."
+        "Run a batch of independent tasks in parallel across the preset's GPU slot pool (preset='auto' "
+        "picks the optimal catalog-sized pool with auto-offload and optional wave escalation; preset='daily' "
+        "uses the Hermes-safe zero-swap pool). Each item needs: id, task, and optional workdir, non-overlapping "
+        "output_files, context_files, verify_cmd, max_iters. Pass checkpoint_file (JSONL path) for fingerprinted resume."
     ),
 )
 def tool_gvs5h_batch(

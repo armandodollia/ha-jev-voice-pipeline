@@ -13,192 +13,407 @@
       },
       "models": {
         "gvs5h-auto": {
-          "name": "GVS5H Auto (PS5 smart cluster router across 4090, M5 Pro, 3080)",
+          "name": "GVS5H Auto (self-adapting cluster router across 4090, M5 Pro, 3080)",
           "tool_call": true,
           "reasoning": true,
           "attachment": true,
-          "limit": { "context": 1048576, "output": 32768 },
-          "options": { "reasoningEffort": "high" },
+          "limit": {
+            "context": 1048576,
+            "output": 40960
+          },
+          "options": {
+            "reasoningEffort": "high"
+          },
           "variants": {
-            "none":   { "reasoningEffort": "none" },
-            "low":    { "reasoningEffort": "low", "reasoning_budget_tokens": 4096 },
-            "medium": { "reasoningEffort": "medium" },
-            "high":   { "reasoningEffort": "high" },
-            "xhigh":  { "reasoningEffort": "xhigh" }
+            "none": {
+              "reasoningEffort": "none"
+            },
+            "low": {
+              "reasoningEffort": "low",
+              "reasoning_budget_tokens": 4096
+            },
+            "medium": {
+              "reasoningEffort": "medium"
+            },
+            "high": {
+              "reasoningEffort": "high"
+            },
+            "xhigh": {
+              "reasoningEffort": "xhigh"
+            }
+          }
+        },
+        "gvs5h-daily": {
+          "name": "GVS5H Daily (zero heavy swap, warm multi-slot reuse + M5/3080 overflow)",
+          "tool_call": true,
+          "reasoning": true,
+          "attachment": true,
+          "limit": {
+            "context": 1048576,
+            "output": 32768
+          },
+          "options": {
+            "reasoningEffort": "high"
+          },
+          "variants": {
+            "none": {
+              "reasoningEffort": "none"
+            },
+            "low": {
+              "reasoningEffort": "low",
+              "reasoning_budget_tokens": 4096
+            },
+            "medium": {
+              "reasoningEffort": "medium"
+            },
+            "high": {
+              "reasoningEffort": "high"
+            }
           }
         },
         "qwen4-35b-a3b": {
-          "name": "ThinkingCap Qwen4 35B-A3B (Basalt, 4090, 2x 512K / 1M)",
+          "name": "CodeAgent-v3 Qwen4 35B-A3B (Basalt, 4090, 22x 1M elastic, spec=8, vision+video)",
           "tool_call": true,
           "reasoning": true,
           "attachment": true,
-          "limit": { "context": 1048576, "output": 32768 },
-          "options": { "reasoningEffort": "high" },
+          "limit": {
+            "context": 1048576,
+            "output": 32768
+          },
+          "options": {
+            "reasoningEffort": "high"
+          },
           "variants": {
-            "none":   { "reasoningEffort": "none" },
-            "low":    { "reasoningEffort": "low", "reasoning_budget_tokens": 4096 },
-            "medium": { "reasoningEffort": "medium" },
-            "high":   { "reasoningEffort": "high" },
-            "xhigh":  { "reasoningEffort": "xhigh" }
+            "none": {
+              "reasoningEffort": "none"
+            },
+            "low": {
+              "reasoningEffort": "low",
+              "reasoning_budget_tokens": 4096
+            },
+            "medium": {
+              "reasoningEffort": "medium"
+            },
+            "high": {
+              "reasoningEffort": "high"
+            },
+            "xhigh": {
+              "reasoningEffort": "xhigh"
+            }
+          }
+        },
+        "qwen4-35b-a3b-batch": {
+          "name": "CodeAgent-v3 Qwen4 35B-A3B Batch (Basalt, 4090, 32x 1M elastic, int8, spec=0)",
+          "tool_call": true,
+          "reasoning": true,
+          "attachment": false,
+          "limit": {
+            "context": 1048576,
+            "output": 32768
+          },
+          "options": {
+            "reasoningEffort": "low"
+          },
+          "variants": {
+            "none": {
+              "reasoningEffort": "none"
+            },
+            "low": {
+              "reasoningEffort": "low",
+              "reasoning_budget_tokens": 4096
+            },
+            "high": {
+              "reasoningEffort": "high"
+            }
           }
         },
         "qwen4-35b-a3b-swarm": {
-          "name": "ThinkingCap Qwen4 35B-A3B Swarm (Basalt, 4090, 6x 256K)",
+          "name": "CodeAgent-v3 Qwen4 35B-A3B Swarm (Basalt, 4090, 22x 256K logical)",
           "tool_call": true,
           "reasoning": true,
           "attachment": true,
-          "limit": { "context": 262144, "output": 32768 },
-          "options": { "reasoningEffort": "high" },
+          "limit": {
+            "context": 262144,
+            "output": 32768
+          },
+          "options": {
+            "reasoningEffort": "high"
+          },
           "variants": {
-            "none":   { "reasoningEffort": "none" },
-            "low":    { "reasoningEffort": "low", "reasoning_budget_tokens": 4096 },
-            "medium": { "reasoningEffort": "medium" },
-            "high":   { "reasoningEffort": "high" },
-            "xhigh":  { "reasoningEffort": "xhigh" }
+            "none": {
+              "reasoningEffort": "none"
+            },
+            "low": {
+              "reasoningEffort": "low",
+              "reasoning_budget_tokens": 4096
+            },
+            "medium": {
+              "reasoningEffort": "medium"
+            },
+            "high": {
+              "reasoningEffort": "high"
+            },
+            "xhigh": {
+              "reasoningEffort": "xhigh"
+            }
           }
         },
         "qwen4-35b-a3b-swarm-32k": {
-          "name": "ThinkingCap Qwen4 35B-A3B Swarm 32K (Basalt, 4090, 8x 32K)",
+          "name": "CodeAgent-v3 Qwen4 35B-A3B Swarm 32K (Basalt, 4090, 22x 32K logical)",
           "tool_call": true,
           "reasoning": true,
           "attachment": true,
-          "limit": { "context": 32768, "output": 16384 },
-          "options": { "reasoningEffort": "low" },
+          "limit": {
+            "context": 32768,
+            "output": 16384
+          },
+          "options": {
+            "reasoningEffort": "low"
+          },
           "variants": {
-            "none":   { "reasoningEffort": "none" },
-            "low":    { "reasoningEffort": "low", "reasoning_budget_tokens": 4096 },
-            "medium": { "reasoningEffort": "medium" },
-            "high":   { "reasoningEffort": "high" },
-            "xhigh":  { "reasoningEffort": "xhigh" }
+            "none": {
+              "reasoningEffort": "none"
+            },
+            "low": {
+              "reasoningEffort": "low",
+              "reasoning_budget_tokens": 4096
+            },
+            "medium": {
+              "reasoningEffort": "medium"
+            },
+            "high": {
+              "reasoningEffort": "high"
+            },
+            "xhigh": {
+              "reasoningEffort": "xhigh"
+            }
           }
         },
         "qwen4-35b-a3b-micro": {
-          "name": "ThinkingCap Qwen4 35B-A3B Micro (Basalt, 4090, 8x 16K)",
+          "name": "CodeAgent-v3 Qwen4 35B-A3B Micro (Basalt, 4090, 22x 16K logical)",
           "tool_call": true,
           "reasoning": true,
           "attachment": true,
-          "limit": { "context": 16384, "output": 8192 },
-          "options": { "reasoningEffort": "low" },
+          "limit": {
+            "context": 16384,
+            "output": 8192
+          },
+          "options": {
+            "reasoningEffort": "low"
+          },
           "variants": {
-            "none":   { "reasoningEffort": "none" },
-            "low":    { "reasoningEffort": "low", "reasoning_budget_tokens": 4096 },
-            "medium": { "reasoningEffort": "medium" },
-            "high":   { "reasoningEffort": "high" }
+            "none": {
+              "reasoningEffort": "none"
+            },
+            "low": {
+              "reasoningEffort": "low",
+              "reasoning_budget_tokens": 4096
+            },
+            "medium": {
+              "reasoningEffort": "medium"
+            },
+            "high": {
+              "reasoningEffort": "high"
+            }
           }
         },
         "qwen4-35b-a3b-uncensored": {
-          "name": "ThinkingCap Qwen4 35B-A3B Uncensored (Basalt cvec, 4090, 1M)",
+          "name": "CodeAgent-v3 Qwen4 35B-A3B Uncensored (Basalt, 4090, 22x 1M elastic)",
           "tool_call": true,
           "reasoning": true,
           "attachment": true,
-          "limit": { "context": 1048576, "output": 32768 },
-          "options": { "reasoningEffort": "high" },
+          "limit": {
+            "context": 1048576,
+            "output": 32768
+          },
+          "options": {
+            "reasoningEffort": "high"
+          },
           "variants": {
-            "none":   { "reasoningEffort": "none" },
-            "low":    { "reasoningEffort": "low", "reasoning_budget_tokens": 4096 },
-            "medium": { "reasoningEffort": "medium" },
-            "high":   { "reasoningEffort": "high" },
-            "xhigh":  { "reasoningEffort": "xhigh" }
+            "none": {
+              "reasoningEffort": "none"
+            },
+            "low": {
+              "reasoningEffort": "low",
+              "reasoning_budget_tokens": 4096
+            },
+            "medium": {
+              "reasoningEffort": "medium"
+            },
+            "high": {
+              "reasoningEffort": "high"
+            },
+            "xhigh": {
+              "reasoningEffort": "xhigh"
+            }
           }
         },
         "qwen4-m5-pro": {
-          "name": "ThinkingCap Qwen4 35B-A3B IQ3_XXS (Splash, M5 Pro, 2x 256K)",
+          "name": "CodeAgent-v3 Qwen4 35B-A3B IQ3_XXS (Splash, M5 Pro, 1x 1M, text)",
           "tool_call": true,
           "reasoning": true,
-          "attachment": true,
-          "limit": { "context": 262144, "output": 32768 },
-          "options": { "reasoningEffort": "high" },
+          "attachment": false,
+          "limit": {
+            "context": 1048576,
+            "output": 32768
+          },
+          "options": {
+            "reasoningEffort": "high"
+          },
           "variants": {
-            "none":   { "reasoningEffort": "none" },
-            "low":    { "reasoningEffort": "low", "reasoning_budget_tokens": 4096 },
-            "medium": { "reasoningEffort": "medium" },
-            "high":   { "reasoningEffort": "high" },
-            "xhigh":  { "reasoningEffort": "xhigh" }
+            "none": {
+              "reasoningEffort": "none"
+            },
+            "low": {
+              "reasoningEffort": "low",
+              "reasoning_budget_tokens": 4096
+            },
+            "high": {
+              "reasoningEffort": "high"
+            },
+            "xhigh": {
+              "reasoningEffort": "xhigh"
+            }
           }
         },
         "qwen4-m5-pro-swarm": {
-          "name": "ThinkingCap Qwen4 35B-A3B IQ3_XXS Swarm (Splash, M5 Pro, 4x 32K)",
+          "name": "CodeAgent-v3 Qwen4 35B-A3B IQ3_XXS Alias (Splash, M5 Pro, 1x 1M, text)",
           "tool_call": true,
           "reasoning": true,
-          "attachment": true,
-          "limit": { "context": 32768, "output": 16384 },
-          "options": { "reasoningEffort": "low" },
+          "attachment": false,
+          "limit": {
+            "context": 32768,
+            "output": 16384
+          },
+          "options": {
+            "reasoningEffort": "low"
+          },
           "variants": {
-            "none":   { "reasoningEffort": "none" },
-            "low":    { "reasoningEffort": "low", "reasoning_budget_tokens": 4096 },
-            "medium": { "reasoningEffort": "medium" },
-            "high":   { "reasoningEffort": "high" }
+            "none": {
+              "reasoningEffort": "none"
+            },
+            "low": {
+              "reasoningEffort": "low",
+              "reasoning_budget_tokens": 4096
+            },
+            "medium": {
+              "reasoningEffort": "medium"
+            },
+            "high": {
+              "reasoningEffort": "high"
+            }
           }
         },
         "qwen4-3080": {
-          "name": "ThinkingCap Qwen4 35B-A3B IQ3_XXS (Strata, 3080, 2x 64K, cyber cvec)",
+          "name": "CodeAgent-v3 Qwen4 35B-A3B IQ3_XXS (Strata, 3080, 1x 1M, ADAPT_FETCH=2, CPU vision)",
           "tool_call": true,
           "reasoning": true,
           "attachment": true,
-          "limit": { "context": 65536, "output": 16384 },
-          "options": { "reasoningEffort": "low" },
+          "limit": {
+            "context": 1048576,
+            "output": 131072
+          },
+          "options": {
+            "reasoningEffort": "low"
+          },
           "variants": {
-            "none":   { "reasoningEffort": "none" },
-            "low":    { "reasoningEffort": "low", "reasoning_budget_tokens": 4096 },
-            "medium": { "reasoningEffort": "medium" },
-            "high":   { "reasoningEffort": "high" },
-            "xhigh":  { "reasoningEffort": "xhigh" }
+            "none": {
+              "reasoningEffort": "none"
+            },
+            "low": {
+              "reasoningEffort": "low",
+              "reasoning_budget_tokens": 4096
+            },
+            "medium": {
+              "reasoningEffort": "medium"
+            },
+            "high": {
+              "reasoningEffort": "high"
+            },
+            "xhigh": {
+              "reasoningEffort": "xhigh"
+            }
           }
         },
         "qwen4-3080-swarm": {
-          "name": "ThinkingCap Qwen4 35B-A3B IQ3_XXS Swarm (Strata, 3080, 4x 32K, cyber cvec)",
+          "name": "CodeAgent-v3 Qwen4 35B-A3B IQ3_XXS Swarm (Strata, 3080, 4x 32K, BATCH_DF2=1)",
           "tool_call": true,
           "reasoning": true,
           "attachment": true,
-          "limit": { "context": 32768, "output": 16384 },
-          "options": { "reasoningEffort": "low" },
+          "limit": {
+            "context": 32768,
+            "output": 16384
+          },
+          "options": {
+            "reasoningEffort": "low"
+          },
           "variants": {
-            "none":   { "reasoningEffort": "none" },
-            "low":    { "reasoningEffort": "low", "reasoning_budget_tokens": 4096 },
-            "medium": { "reasoningEffort": "medium" },
-            "high":   { "reasoningEffort": "high" }
+            "none": {
+              "reasoningEffort": "none"
+            },
+            "low": {
+              "reasoningEffort": "low",
+              "reasoning_budget_tokens": 4096
+            },
+            "medium": {
+              "reasoningEffort": "medium"
+            },
+            "high": {
+              "reasoningEffort": "high"
+            }
           }
         },
         "qwen4-3080-micro": {
-          "name": "ThinkingCap Qwen4 35B-A3B IQ3_XXS Micro (Strata, 3080, 8x 16K, cyber cvec)",
+          "name": "CodeAgent-v3 Qwen4 35B-A3B IQ3_XXS Micro (Strata, 3080, 8x 16K, BATCH_DF2=1)",
           "tool_call": true,
           "reasoning": true,
           "attachment": true,
-          "limit": { "context": 16384, "output": 8192 },
-          "options": { "reasoningEffort": "low" },
+          "limit": {
+            "context": 16384,
+            "output": 8192
+          },
+          "options": {
+            "reasoningEffort": "low"
+          },
           "variants": {
-            "none":   { "reasoningEffort": "none" },
-            "low":    { "reasoningEffort": "low", "reasoning_budget_tokens": 4096 },
-            "medium": { "reasoningEffort": "medium" },
-            "high":   { "reasoningEffort": "high" }
+            "none": {
+              "reasoningEffort": "none"
+            },
+            "low": {
+              "reasoningEffort": "low",
+              "reasoning_budget_tokens": 4096
+            },
+            "medium": {
+              "reasoningEffort": "medium"
+            },
+            "high": {
+              "reasoningEffort": "high"
+            }
           }
         },
-        "qwen3.8-flash-next": {
-          "name": "Qwen3.8 Flash-Next / Swift IQ3_S (Basalt, 4090, 256K)",
+        "qwen4-3080-256k": {
+          "name": "CodeAgent-v3 Qwen4 35B-A3B IQ3_XXS Long (Strata, 3080, 1x 256K, CPU vision)",
           "tool_call": true,
           "reasoning": true,
           "attachment": true,
-          "limit": { "context": 262144, "output": 32768 },
-          "options": { "reasoningEffort": "medium" },
+          "limit": {
+            "context": 262144,
+            "output": 32768
+          },
+          "options": {
+            "reasoningEffort": "high"
+          },
           "variants": {
-            "none":   { "reasoningEffort": "none" },
-            "low":    { "reasoningEffort": "low", "reasoning_budget_tokens": 4096 },
-            "medium": { "reasoningEffort": "medium" },
-            "high":   { "reasoningEffort": "high" }
-          }
-        },
-        "qwen3.8-flash-next-uncensored": {
-          "name": "Qwen3.8 Flash-Next / Swift IQ3_S Uncensored (Basalt cvec, 4090, 256K)",
-          "tool_call": true,
-          "reasoning": true,
-          "attachment": true,
-          "limit": { "context": 262144, "output": 32768 },
-          "options": { "reasoningEffort": "medium" },
-          "variants": {
-            "none":   { "reasoningEffort": "none" },
-            "low":    { "reasoningEffort": "low", "reasoning_budget_tokens": 4096 },
-            "medium": { "reasoningEffort": "medium" },
-            "high":   { "reasoningEffort": "high" }
+            "none": {
+              "reasoningEffort": "none"
+            },
+            "low": {
+              "reasoningEffort": "low",
+              "reasoning_budget_tokens": 4096
+            },
+            "high": {
+              "reasoningEffort": "high"
+            }
           }
         },
         "mistral5-nano": {
@@ -206,13 +421,53 @@
           "tool_call": true,
           "reasoning": true,
           "attachment": true,
-          "limit": { "context": 1048576, "output": 40960 },
-          "options": { "reasoningEffort": "high" },
+          "limit": {
+            "context": 1048576,
+            "output": 40960
+          },
+          "options": {
+            "reasoningEffort": "high"
+          },
           "variants": {
-            "none":   { "reasoningEffort": "none" },
-            "low":    { "reasoningEffort": "low" },
-            "high":   { "reasoningEffort": "high" },
-            "max":    { "reasoningEffort": "max" }
+            "none": {
+              "reasoningEffort": "none"
+            },
+            "low": {
+              "reasoningEffort": "low"
+            },
+            "high": {
+              "reasoningEffort": "high"
+            },
+            "max": {
+              "reasoningEffort": "max"
+            }
+          }
+        },
+        "mistral5-nano-vision": {
+          "name": "Mistral 5 Nano 95B-A7B Uncensored MXFP4 Vision (Basalt, 4090, 1x 256K, Pixtral)",
+          "tool_call": true,
+          "reasoning": true,
+          "attachment": true,
+          "limit": {
+            "context": 262144,
+            "output": 32768
+          },
+          "options": {
+            "reasoningEffort": "high"
+          },
+          "variants": {
+            "none": {
+              "reasoningEffort": "none"
+            },
+            "low": {
+              "reasoningEffort": "low"
+            },
+            "high": {
+              "reasoningEffort": "high"
+            },
+            "max": {
+              "reasoningEffort": "max"
+            }
           }
         },
         "mistral5-nano-1m": {
@@ -220,13 +475,26 @@
           "tool_call": true,
           "reasoning": true,
           "attachment": false,
-          "limit": { "context": 1048576, "output": 40960 },
-          "options": { "reasoningEffort": "high" },
+          "limit": {
+            "context": 1048576,
+            "output": 40960
+          },
+          "options": {
+            "reasoningEffort": "high"
+          },
           "variants": {
-            "none":   { "reasoningEffort": "none" },
-            "low":    { "reasoningEffort": "low" },
-            "high":   { "reasoningEffort": "high" },
-            "max":    { "reasoningEffort": "max" }
+            "none": {
+              "reasoningEffort": "none"
+            },
+            "low": {
+              "reasoningEffort": "low"
+            },
+            "high": {
+              "reasoningEffort": "high"
+            },
+            "max": {
+              "reasoningEffort": "max"
+            }
           }
         },
         "muse-glimmer-1.5": {
@@ -234,14 +502,29 @@
           "tool_call": true,
           "reasoning": true,
           "attachment": true,
-          "limit": { "context": 1048576, "output": 32768 },
-          "options": { "reasoningEffort": "high" },
+          "limit": {
+            "context": 1048576,
+            "output": 32768
+          },
+          "options": {
+            "reasoningEffort": "high"
+          },
           "variants": {
-            "none":   { "reasoningEffort": "none" },
-            "low":    { "reasoningEffort": "low" },
-            "medium": { "reasoningEffort": "medium" },
-            "high":   { "reasoningEffort": "high" },
-            "xhigh":  { "reasoningEffort": "xhigh" }
+            "none": {
+              "reasoningEffort": "none"
+            },
+            "low": {
+              "reasoningEffort": "low"
+            },
+            "medium": {
+              "reasoningEffort": "medium"
+            },
+            "high": {
+              "reasoningEffort": "high"
+            },
+            "xhigh": {
+              "reasoningEffort": "xhigh"
+            }
           }
         },
         "muse-glimmer-1.5-1m": {
@@ -249,14 +532,29 @@
           "tool_call": true,
           "reasoning": true,
           "attachment": true,
-          "limit": { "context": 1048576, "output": 40960 },
-          "options": { "reasoningEffort": "high" },
+          "limit": {
+            "context": 1048576,
+            "output": 40960
+          },
+          "options": {
+            "reasoningEffort": "high"
+          },
           "variants": {
-            "none":   { "reasoningEffort": "none" },
-            "low":    { "reasoningEffort": "low" },
-            "medium": { "reasoningEffort": "medium" },
-            "high":   { "reasoningEffort": "high" },
-            "xhigh":  { "reasoningEffort": "xhigh" }
+            "none": {
+              "reasoningEffort": "none"
+            },
+            "low": {
+              "reasoningEffort": "low"
+            },
+            "medium": {
+              "reasoningEffort": "medium"
+            },
+            "high": {
+              "reasoningEffort": "high"
+            },
+            "xhigh": {
+              "reasoningEffort": "xhigh"
+            }
           }
         },
         "muse-glimmer-1.5-swarm": {
@@ -264,54 +562,100 @@
           "tool_call": true,
           "reasoning": true,
           "attachment": false,
-          "limit": { "context": 65536, "output": 24576 },
-          "options": { "reasoningEffort": "medium" },
+          "limit": {
+            "context": 65536,
+            "output": 24576
+          },
+          "options": {
+            "reasoningEffort": "medium"
+          },
           "variants": {
-            "none":   { "reasoningEffort": "none" },
-            "low":    { "reasoningEffort": "low" },
-            "medium": { "reasoningEffort": "medium" },
-            "high":   { "reasoningEffort": "high" },
-            "xhigh":  { "reasoningEffort": "xhigh" }
+            "none": {
+              "reasoningEffort": "none"
+            },
+            "low": {
+              "reasoningEffort": "low"
+            },
+            "medium": {
+              "reasoningEffort": "medium"
+            },
+            "high": {
+              "reasoningEffort": "high"
+            },
+            "xhigh": {
+              "reasoningEffort": "xhigh"
+            }
           }
         },
         "mistral5-3080": {
-          "name": "Concise NemoChonk Nano 95B Heretic Ultra (Strata v0.2.37, 3080 64GB, 1x 256K + CPU vision)",
+          "name": "Concise NemoChonk Nano 95B Heretic Compact (Strata v0.2.37, 3080 64GB, 1x 1M + CPU vision)",
           "tool_call": true,
           "reasoning": true,
           "attachment": true,
-          "limit": { "context": 262144, "output": 32768 },
-          "options": { "reasoningEffort": "high" },
+          "limit": {
+            "context": 1048576,
+            "output": 131072
+          },
+          "options": {
+            "reasoningEffort": "high"
+          },
           "variants": {
-            "none":   { "reasoningEffort": "none" },
-            "low":    { "reasoningEffort": "low" },
-            "high":   { "reasoningEffort": "high" },
-            "max":    { "reasoningEffort": "max" }
+            "none": {
+              "reasoningEffort": "none"
+            },
+            "low": {
+              "reasoningEffort": "low"
+            },
+            "high": {
+              "reasoningEffort": "high"
+            },
+            "max": {
+              "reasoningEffort": "max"
+            }
           }
         },
         "deepseek-v4.1-flash": {
           "name": "DeepSeek V4.1 Flash 1214 Uncensored UD-IQ1_M (Basalt, 4090, 1M, DSpark spec=3, overnight)",
-          "tool_call": true,
+          "tool_call": false,
           "reasoning": true,
           "attachment": false,
-          "limit": { "context": 1048576, "output": 40960 },
-          "options": { "reasoningEffort": "high" },
+          "limit": {
+            "context": 1048576,
+            "output": 40960
+          },
+          "options": {
+            "reasoningEffort": "high"
+          },
           "variants": {
-            "none":   { "reasoningEffort": "none" },
-            "low":    { "reasoningEffort": "low" },
-            "high":   { "reasoningEffort": "high" },
-            "max":    { "reasoningEffort": "max" }
+            "none": {
+              "reasoningEffort": "none"
+            },
+            "low": {
+              "reasoningEffort": "low"
+            },
+            "high": {
+              "reasoningEffort": "high"
+            },
+            "max": {
+              "reasoningEffort": "max"
+            }
           }
         },
         "jev-decision": {
           "name": "Jev decision (PS5) - fixed-choice answers",
           "tool_call": false,
           "reasoning": false,
-          "limit": { "context": 4096, "output": 512 }
+          "limit": {
+            "context": 4096,
+            "output": 512
+          }
         }
       }
     }
   },
-  "enabled_providers": ["home"],
+  "enabled_providers": [
+    "home"
+  ],
   "model": "home/gvs5h-auto",
   "small_model": "home/qwen4-3080"
 }

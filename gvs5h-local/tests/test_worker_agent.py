@@ -45,8 +45,9 @@ class TestWorkerSandboxAndTools(unittest.TestCase):
             try:
                 # .git is never exposed inside sandbox
                 self.assertFalse((sbx1.root / ".git").exists())
-                # Big binary stays a zero-copy symlink
-                self.assertTrue((sbx1.root / "big.bin").is_symlink())
+                # Binary fixture is isolated privately (never a writable host symlink)
+                self.assertTrue((sbx1.root / "big.bin").is_file())
+                self.assertFalse((sbx1.root / "big.bin").is_symlink())
 
                 # Both sandboxes edit the exact same file concurrently without touching real workdir or each other
                 r1 = sbx1.edit_file("tools/existing.py", "VAL = 1", "VAL = 100")
@@ -481,27 +482,27 @@ class TestWorkerSandboxAndTools(unittest.TestCase):
         self.assertTrue(cluster["m5_pro"]["available"])
         self.assertTrue(cluster["direct_local_splash"])
 
-        # Normal single_code offline -> 1x M5 Pro 1M (mbp-1m)
+        # Normal single_code offline -> 1x M5 Pro 1M (mbp-1m, canonical qwen4-m5-pro)
         r_std = router.resolve_session_route(
             "auto",
             {"work_type": "single_code", "needs_125b": False, "needs_manager": False, "tooling_domain": "none", "tool_mode": "python"},
             cluster,
             prompt_chars=5000,
         )
-        self.assertEqual(r_std["orchestrator_model"], "qwen4-m5-pro-1m")
+        self.assertEqual(r_std["orchestrator_model"], "qwen4-m5-pro")
         self.assertEqual(r_std["solve_preset"], "mbp-1m")
 
-        # Large-context (>240K) offline -> 1x full-ctx + vision mbp-1m
+        # Large-context (>240K) offline -> 1x full-ctx mbp-1m
         r_big = router.resolve_session_route(
             "auto",
             {"work_type": "single_code", "needs_125b": False, "needs_manager": False, "tooling_domain": "none", "tool_mode": "python"},
             cluster,
             prompt_chars=300000,
         )
-        self.assertEqual(r_big["orchestrator_model"], "qwen4-m5-pro-1m")
+        self.assertEqual(r_big["orchestrator_model"], "qwen4-m5-pro")
         self.assertEqual(r_big["solve_preset"], "mbp-1m")
 
-        # Image prompt offline -> 1x full-ctx + vision mbp-1m
+        # Image prompt offline -> sole live node fallback (mbp-1m; M5 Splash is text-only when online)
         r_vis = router.resolve_session_route(
             "auto",
             {"work_type": "quick_chat", "needs_125b": False, "needs_manager": False, "tooling_domain": "none", "tool_mode": "none"},
@@ -509,7 +510,7 @@ class TestWorkerSandboxAndTools(unittest.TestCase):
             prompt_chars=200,
             needs_vision=True,
         )
-        self.assertEqual(r_vis["orchestrator_model"], "qwen4-m5-pro-1m")
+        self.assertEqual(r_vis["orchestrator_model"], "qwen4-m5-pro")
         self.assertEqual(r_vis["solve_preset"], "mbp-1m")
 
         # Direct local Splash endpoint resolution switches profile and targets 127.0.0.1:8095
@@ -811,9 +812,9 @@ class TestWorkerSandboxAndTools(unittest.TestCase):
         # Verify preset registration and ACP orchestrator mapping
         _, p = presets.get_preset("gvs5h-nano-audit")
         self.assertEqual(p["slot_4090"], "mistral5-nano")
-        self.assertEqual(p["auditor_model"], "mistral5-nano")
-        self.assertEqual(p["auditor_max_rounds"], 0)
-        self.assertEqual(len(p["test_board_pool"]), 5)
+        self.assertEqual(p["auditor_model"], "qwen4-m5-pro")
+        self.assertEqual(p["auditor_max_rounds"], 6)
+        self.assertEqual(len(p["test_board_pool"]), 4)
         self.assertEqual(acp_bridge.orchestrator_model_for_preset("gvs5h-nano-audit"), "qwen4-3080-swarm")
 
         with tempfile.TemporaryDirectory() as td:

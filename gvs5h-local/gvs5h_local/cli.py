@@ -11,6 +11,7 @@ from typing import Any
 
 from .gateway import check_gateway_health, check_mac_resources
 from .presets import list_presets, load_config, presets_path
+from .router import explain_route
 from .solver import solve_batch, solve_task
 
 
@@ -22,9 +23,11 @@ def main_presets(argv: list[str] | None = None) -> None:
 
     cfg = load_config()
     presets = list_presets()
+    source = cfg.get("_presets_source") or str(presets_path())
     out: dict[str, Any] = {
         "default_preset": cfg.get("default_preset", "auto"),
         "presets_file": str(presets_path()),
+        "presets_source": source,
         "presets": presets,
     }
     if not args.no_health:
@@ -36,7 +39,7 @@ def main_presets(argv: list[str] | None = None) -> None:
         print(json.dumps(out, indent=2))
         return
 
-    print(f"Default preset: {out['default_preset']} ({out['presets_file']})\n")
+    print(f"Default preset: {out['default_preset']} (source={out['presets_source']})\n")
     for name, spec in presets.items():
         slot = spec.get("slot_4090") or "none"
         par = spec.get("max_parallel", 1)
@@ -74,6 +77,7 @@ def main_solve(argv: list[str] | None = None) -> None:
     p.add_argument("--timeout", type=int, default=120, help="Timeout per verify_cmd run in seconds")
     p.add_argument("--keep-failed", action="store_true", help="Keep modified files in workdir even if verify fails")
     p.add_argument("--task-id", default=None, help="Optional task ID for session headers and artifacts")
+    p.add_argument("--dry-run", action="store_true", help="Explain routing decision without executing inference")
     p.add_argument("--json", action="store_true", help="Print full JSON result to stdout")
     args = p.parse_args(argv)
 
@@ -82,6 +86,11 @@ def main_solve(argv: list[str] | None = None) -> None:
         task_text = Path(args.task_file).read_text(encoding="utf-8")
     if not task_text.strip():
         p.error("Provide --task or --task-file")
+
+    if args.dry_run:
+        exp = explain_route(task_text, mode=args.preset, has_verify_cmd=bool(args.verify_cmd))
+        print(json.dumps(exp, indent=2))
+        sys.exit(0)
 
     res = solve_task(
         task=task_text,

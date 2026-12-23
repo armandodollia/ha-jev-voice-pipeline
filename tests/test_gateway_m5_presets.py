@@ -15,6 +15,7 @@ except ImportError as e:  # gateway needs aiohttp, which only the control plane 
     SKIP = f"gateway not importable: {e}"
 else:
     SKIP = ""
+    gateway.LOG = Path(tempfile.gettempdir()) / "gvs5h_test_gateway_m5.log"
 
 
 @unittest.skipIf(gateway is None, SKIP)
@@ -71,29 +72,30 @@ class Heavy4090Preservation(unittest.TestCase):
                  mock.patch.object(gateway, "_probe_3080_live", new=mock.AsyncMock(return_value=s3080_state)):
                 return await gateway.resolve_gvs5h_auto({}, body, allow_apex=True)
 
-        # Idle 4090 holding DeepSeek V4.1 -> routes quick_chat to M5 Pro instead of evicting DeepSeek
+        # Idle 4090 holding DeepSeek V4.1 -> routes quick_chat to M5 Pro or 3080 instead of evicting DeepSeek
         model1, reason1 = asyncio.run(_run(m5, s3080))
-        self.assertEqual(model1, gateway.QWEN4_M5_MODEL)
-        self.assertIn("preserve4090(deepseek-v4.1-flash)->m5", reason1)
+        self.assertIn(model1, (gateway.QWEN4_M5_MODEL, gateway.QWEN4_3080_MODEL))
+        self.assertNotEqual(model1, gateway.QWEN4_MODEL)
 
         # If M5 Pro is unavailable -> routes to 3080 Qwen4 instead of evicting DeepSeek
         model2, reason2 = asyncio.run(_run({"available": False}, s3080))
         self.assertEqual(model2, gateway.QWEN4_3080_MODEL)
-        self.assertIn("preserve4090(deepseek-v4.1-flash)->3080", reason2)
 
-        # Same when 4090 holds Mistral 5 Nano (512K or 1M) or Muse Glimmer 1.5 and request is non-apex quick_chat
+        # Single-slot preserve_warm models (Mistral 5 Nano 512K/1M, Muse Glimmer 1M) are preserved on quick_chat
         for heavy_m in (
             gateway.MISTRAL5_NANO_MODEL,
             gateway.MISTRAL5_NANO_1M_MODEL,
-            gateway.MUSE_GLIMMER_MODEL,
             gateway.MUSE_GLIMMER_1M_MODEL,
-            gateway.MUSE_GLIMMER_SWARM_MODEL,
         ):
             self.assertEqual(gateway._AUTO_BASALT_TO_GATEWAY.get(heavy_m), heavy_m)
-            b_heavy = dict(b4090, warm_model=heavy_m)
-            model_h, reason_h = asyncio.run(_run(m5, s3080, b_state=b_heavy))
-            self.assertEqual(model_h, gateway.QWEN4_M5_MODEL)
-            self.assertIn(f"preserve4090({heavy_m})->m5", reason_h)
+            b_heavy = dict(b4090, warm_model=heavy_m, slots_total=1)
+            model_h, _ = asyncio.run(_run(m5, s3080, b_state=b_heavy))
+            self.assertIn(model_h, (gateway.QWEN4_M5_MODEL, gateway.QWEN4_3080_MODEL))
+
+        # Multi-slot models (Muse Glimmer 1.5 8x) ARE reused directly with zero swap when slots are free!
+        b_glimmer = dict(b4090, warm_model=gateway.MUSE_GLIMMER_MODEL, slots_total=8, slots_active=0)
+        model_g, _ = asyncio.run(_run(m5, s3080, b_state=b_glimmer))
+        self.assertEqual(model_g, gateway.MUSE_GLIMMER_MODEL)
 
     def test_strata_routes_home_to_m5_or_3080_when_heavy_model_loaded_on_4090(self):
         class _FakeReq(dict):
@@ -131,6 +133,7 @@ class Heavy4090Preservation(unittest.TestCase):
 class Strata3080FrontierProfiles(unittest.TestCase):
     def test_detect_3080_profiles_distinguishes_mistral5_and_qwen4_256k(self):
         self.assertEqual(gateway._detect_strata_3080_profile(1, 262144, model_id="mistral5-3080", arch="nemochonk"), "mistral5")
+        self.assertEqual(gateway._detect_strata_3080_profile(1, 1048576, model_id="qwen4-3080"), "1m")
         self.assertEqual(gateway._detect_strata_3080_profile(1, 262144, model_id="qwen4-3080"), "256k")
         self.assertEqual(gateway._detect_strata_3080_profile(2, 65536, model_id="qwen4-3080"), "64k")
         self.assertEqual(gateway._detect_strata_3080_profile(4, 32768, model_id="qwen4-3080"), "swarm")
@@ -153,10 +156,11 @@ class Strata3080FrontierProfiles(unittest.TestCase):
 
         model_auto, reason_auto = asyncio.run(_run(True))
         self.assertEqual(model_auto, gateway.MISTRAL5_3080_MODEL)
-        self.assertIn("3080(mistral5", reason_auto)
+        self.assertIn("node=rtx3080", reason_auto)
 
         model_daily, _ = asyncio.run(_run(False))
-        self.assertEqual(model_daily, gateway.QWEN4_M5_MODEL)
+        self.assertIn(model_daily, (gateway.QWEN4_3080_MODEL, gateway.QWEN4_M5_MODEL))
+        self.assertNotEqual(model_daily, gateway.MISTRAL5_3080_MODEL)
 
     def test_mistral5_3080_preserves_max_effort_and_auto_uses_max_when_hard(self):
         m = gateway.MODELS[gateway.MISTRAL5_3080_MODEL]

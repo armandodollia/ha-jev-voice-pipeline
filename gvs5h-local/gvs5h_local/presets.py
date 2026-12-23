@@ -10,8 +10,11 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from .routing_core import ModelCatalog, load_catalog_dict
+
 PACKAGE_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_PRESETS_PATH = PACKAGE_ROOT / "presets.json"
+BUNDLED_PRESETS_PATH = Path(__file__).resolve().parent / "data" / "presets.json"
 
 PRIMARY_MANAGE_JSON_SCHEMA: dict[str, Any] = {
     "type": "json_schema",
@@ -47,14 +50,86 @@ def presets_path() -> Path:
     env_path = os.environ.get("GVS5H_PRESETS_FILE", "").strip()
     if env_path:
         return Path(os.path.expanduser(env_path)).resolve()
+    if DEFAULT_PRESETS_PATH.is_file():
+        return DEFAULT_PRESETS_PATH
+    if BUNDLED_PRESETS_PATH.is_file():
+        return BUNDLED_PRESETS_PATH
     return DEFAULT_PRESETS_PATH
+
+
+_CATALOG_LOCK = threading.Lock()
+_CATALOG_CACHE: dict[str, Any] = {"key": None, "catalog": None}
+
+
+def _fetch_remote_catalog(local: dict[str, Any]) -> dict[str, Any] | None:
+    """Fallback fetch for /v1/gvs5h/catalog if /v1/gvs5h/presets did not embed 'catalog'."""
+    url = remote_presets_url(local)
+    if not url or not url.endswith("/gvs5h/presets"):
+        return None
+    cat_url = url[: -len("/presets")] + "/catalog"
+    headers = {"Accept": "application/json"}
+    key = _gateway_key(local)
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    try:
+        timeout = min(2.0, float(os.environ.get("GVS5H_PRESETS_TIMEOUT", "3")))
+    except ValueError:
+        timeout = 2.0
+    try:
+        with urllib.request.urlopen(urllib.request.Request(cat_url, headers=headers), timeout=timeout) as r:
+            data = json.loads(r.read().decode("utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("models"), dict):
+            return data
+    except Exception:
+        pass
+    return None
+
+
+def get_catalog(cfg: dict[str, Any] | None = None) -> ModelCatalog:
+    """Return the active ModelCatalog, overlaying any catalog/models block from presets config."""
+    loaded = cfg
+    if loaded is None:
+        try:
+            loaded = load_config()
+        except Exception:
+            loaded = {}
+    base_dict = load_catalog_dict()
+    overlay_models = (loaded or {}).get("models")
+    overlay_cat = (loaded or {}).get("catalog")
+    if not isinstance(overlay_cat, dict) and cfg is None and (loaded or {}).get("_presets_source") == "remote":
+        with _CATALOG_LOCK:
+            now = time.monotonic()
+            if _CATALOG_CACHE.get("remote_cat") is not None and (now - float(_CATALOG_CACHE.get("remote_ts") or 0.0)) < _remote_ttl():
+                overlay_cat = _CATALOG_CACHE["remote_cat"]
+            else:
+                fetched_cat = _fetch_remote_catalog(loaded or {})
+                _CATALOG_CACHE["remote_cat"] = fetched_cat
+                _CATALOG_CACHE["remote_ts"] = now
+                overlay_cat = fetched_cat
+    if isinstance(overlay_cat, dict) and isinstance(overlay_cat.get("models"), dict):
+        merged = dict(base_dict)
+        merged["models"] = dict(base_dict.get("models") or {})
+        merged["models"].update(overlay_cat["models"])
+        if isinstance(overlay_cat.get("nodes"), dict):
+            merged["nodes"] = dict(base_dict.get("nodes") or {})
+            merged["nodes"].update(overlay_cat["nodes"])
+        if isinstance(overlay_cat.get("tier_ranks"), dict):
+            merged["tier_ranks"] = dict(base_dict.get("tier_ranks") or {})
+            merged["tier_ranks"].update(overlay_cat["tier_ranks"])
+        return ModelCatalog(merged)
+    if isinstance(overlay_models, dict) and overlay_models:
+        merged = dict(base_dict)
+        merged["models"] = dict(base_dict.get("models") or {})
+        merged["models"].update(overlay_models)
+        return ModelCatalog(merged)
+    return ModelCatalog(base_dict)
 
 
 # Keys that stay per machine even when the presets come from the control plane.
 LOCAL_ONLY_KEYS = ("default_gateway_base", "default_gateway_key_file", "default_preset")
 
 _REMOTE_LOCK = threading.Lock()
-_REMOTE: dict[str, Any] = {"cfg": None, "ts": 0.0, "fail_ts": 0.0}
+_REMOTE: dict[str, Any] = {"cfg": None, "ts": 0.0, "fail_ts": 0.0, "url": ""}
 
 
 def _read_json(path: Path) -> dict[str, Any]:
@@ -135,6 +210,14 @@ def _fetch_remote(url: str, local: dict[str, Any]) -> dict[str, Any] | None:
         return None
     if not isinstance(cfg, dict) or not isinstance(cfg.get("presets"), dict) or not cfg["presets"]:
         return None
+    schema_v = cfg.get("schema_version")
+    if schema_v is not None:
+        try:
+            if int(schema_v) > 3:
+                return None
+        except (TypeError, ValueError):
+            return None
+    cfg["_fetched_from_url"] = url
     return cfg
 
 
@@ -163,17 +246,19 @@ def load_config() -> dict[str, Any]:
     now = time.monotonic()
     ttl = _remote_ttl()
     with _REMOTE_LOCK:
+        if _REMOTE.get("url") and _REMOTE["url"] != url:
+            _REMOTE.update(cfg=None, ts=0.0, fail_ts=0.0, url=url)
         cached = _REMOTE["cfg"]
         if cached is not None and now - _REMOTE["ts"] < ttl:
             return _merge_local(cached, local)
         if not _REMOTE["fail_ts"] or now - _REMOTE["fail_ts"] >= max(ttl, 300.0):
             remote = _fetch_remote(url, local)
             if remote is not None:
-                _REMOTE.update(cfg=remote, ts=now, fail_ts=0.0)
+                _REMOTE.update(cfg=remote, ts=now, fail_ts=0.0, url=url)
                 try:
                     cp = _cache_path()
                     cp.parent.mkdir(parents=True, exist_ok=True)
-                    tmp = cp.with_suffix(".tmp")
+                    tmp = cp.with_name(f".{cp.name}.{os.getpid()}.{threading.get_ident()}.tmp")
                     tmp.write_text(json.dumps(remote), encoding="utf-8")
                     os.replace(tmp, cp)
                 except OSError:
@@ -184,10 +269,15 @@ def load_config() -> dict[str, Any]:
             return _merge_local(cached, local)
     try:
         disk = _read_json(_cache_path())
-        if isinstance(disk.get("presets"), dict) and disk["presets"]:
+        disk_url = str(disk.get("_fetched_from_url") or "")
+        if (
+            isinstance(disk.get("presets"), dict)
+            and disk["presets"]
+            and (not disk_url or disk_url == url)
+        ):
             with _REMOTE_LOCK:
                 if _REMOTE["cfg"] is None:
-                    _REMOTE.update(cfg=disk, ts=0.0)
+                    _REMOTE.update(cfg=disk, ts=0.0, url=url)
             return _merge_local(disk, local)
     except (OSError, ValueError):
         pass
@@ -240,6 +330,14 @@ def build_role_route(
     return route
 
 
+def _default_cutoff_model() -> str:
+    cat = get_catalog()
+    m5 = cat.default_model_for_node("m5_pro")
+    if m5:
+        return m5
+    return cat.default_model_for_node("rtx3080") or cat.default_model_for_node("rtx4090")
+
+
 def build_multiagent_routes(
     model: str,
     *,
@@ -247,19 +345,21 @@ def build_multiagent_routes(
     wrk_effort: str = "medium",
     max_tokens: int = 32768,
     use_json_mgr: bool = True,
-    cutoff_model: str = "qwen4-3080",
+    cutoff_model: str | None = None,
 ) -> dict[str, dict[str, Any]]:
+    eff_cutoff = cutoff_model or _default_cutoff_model()
     pm_extra = {"response_format": PRIMARY_MANAGE_JSON_SCHEMA} if use_json_mgr else None
     wrk = build_role_route(model, wrk_effort, "worker", max_tokens)
     return {
         "default": wrk,
         "primary_plan": build_role_route(model, mgr_effort, "primary_plan", max_tokens),
+        "lead_oracle": build_role_route(model, mgr_effort, "primary_plan", max_tokens),
         "primary_manage": build_role_route(model, mgr_effort, "primary_manage", max_tokens, extra=pm_extra),
         "ideation": build_role_route(model, wrk_effort, "ideation", max_tokens),
         "worker": wrk,
         "finalize": build_role_route(model, wrk_effort, "finalize", max_tokens),
         "cutoff_summary": {
-            "model": cutoff_model,
+            "model": eff_cutoff,
             "reasoning_effort": "none",
             "max_tokens": 1024,
         },
@@ -273,27 +373,34 @@ def build_heterogeneous_routes(
     plan_effort: str = "high",
     worker_effort: str = "medium",
     mgr_effort: str | None = None,
+    manage_model: str | None = None,
+    ideation_model: str | None = None,
     max_tokens: int = 32768,
     use_json_mgr: bool = True,
-    cutoff_model: str = "qwen4-3080",
+    cutoff_model: str | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Plan, ideation and finalize run on plan_model, manage and workers on worker_model.
+    """Plan, manage, and finalize run on plan_model (the lead), workers on worker_model.
 
-    mgr_effort, when set, applies to both manager roles (primary_plan and primary_manage).
+    manage_model defaults to plan_model so the lead grades worker output and directs repairs;
+    cutoff_model defaults to a no-swap helper model derived from the capability catalog.
     """
+    eff_mgr_model = manage_model or plan_model
+    eff_ideate_model = ideation_model or plan_model
+    eff_cutoff = cutoff_model or _default_cutoff_model()
     pm_extra = {"response_format": PRIMARY_MANAGE_JSON_SCHEMA} if use_json_mgr else None
     wrk = build_role_route(worker_model, worker_effort, "worker", max_tokens)
     return {
         "default": wrk,
         "primary_plan": build_role_route(plan_model, mgr_effort or plan_effort, "primary_plan", max_tokens),
-        "ideation": build_role_route(plan_model, plan_effort, "ideation", max_tokens),
+        "lead_oracle": build_role_route(plan_model, mgr_effort or plan_effort, "primary_plan", max_tokens),
+        "ideation": build_role_route(eff_ideate_model, plan_effort, "ideation", max_tokens),
         "finalize": build_role_route(plan_model, plan_effort, "finalize", max_tokens),
         "primary_manage": build_role_route(
-            worker_model, mgr_effort or worker_effort, "primary_manage", max_tokens, extra=pm_extra
+            eff_mgr_model, mgr_effort or plan_effort, "primary_manage", max_tokens, extra=pm_extra
         ),
         "worker": wrk,
         "cutoff_summary": {
-            "model": cutoff_model,
+            "model": eff_cutoff,
             "reasoning_effort": "none",
             "max_tokens": 1024,
         },

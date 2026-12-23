@@ -442,7 +442,7 @@ class TestAcpBridgeLogic(unittest.TestCase):
                 }
             )
             msgs.append({"role": "tool", "tool_call_id": f"tc_{i}", "name": "read_file", "content": "X" * 8000})
-        trimmed = acp_bridge._trim_history_for_model("qwen4-3080", sys_msg, msgs)
+        trimmed = acp_bridge._trim_history_for_model("qwen4-3080-swarm", sys_msg, msgs)
         self.assertEqual(trimmed[0]["content"], "ORIGINAL GOAL")
         self.assertTrue(
             any("compacted" in str(m.get("content", "")) for m in trimmed if m.get("role") == "tool")
@@ -1236,7 +1236,7 @@ class TestAcpBridgeLogic(unittest.TestCase):
             with mock.patch.object(acp_bridge, "gateway_chat", side_effect=fake_gateway_chat), \
                  mock.patch.object(acp_bridge, "_persist_session"), \
                  mock.patch.object(acp_bridge, "_notify"):
-                acp_bridge._maybe_compact_session("pin-ut", s, "qwen4-3080", sys_msg)
+                acp_bridge._maybe_compact_session("pin-ut", s, "qwen4-3080-swarm", sys_msg)
 
             self.assertEqual(len(captured_comp_prompts), 1)
             self.assertIn("I do not want custom firmware or Thingino. Stock firmware only.", captured_comp_prompts[0])
@@ -1395,18 +1395,20 @@ class TestGvs5hOvernightPreset(unittest.TestCase):
         nano = all_p["gvs5h-nano-audit"]
         self.assertEqual(ds["slot_4090"], "deepseek-v4.1-flash")
         self.assertEqual(ds["model"], "deepseek-v4.1-flash")
-        self.assertEqual(ds["auditor_model"], "deepseek-v4.1-flash")
+        self.assertEqual(ds["auditor_model"], "mistral5-3080")
         self.assertEqual(ds["cutoff_model"], "qwen4-m5-pro")
-        self.assertEqual(ds["engine"], nano["engine"])
+        self.assertEqual(ds["engine"], "lead_fleet")
+        self.assertEqual(ds["pin_3080_profile"], "mistral5")
         self.assertEqual(ds["mgr_effort"], nano["mgr_effort"])
-        self.assertEqual(ds["wrk_effort"], nano["wrk_effort"])
+        self.assertEqual(ds["plan_effort"], "xhigh")
+        self.assertEqual(ds["wrk_effort"], "high")
         self.assertEqual(ds["multi_max_iters"], nano["multi_max_iters"])
         self.assertEqual(ds["auditor_effort"], nano["auditor_effort"])
         self.assertEqual(ds["auditor_max_tokens"], nano["auditor_max_tokens"])
         self.assertEqual(ds["max_tokens"], nano["max_tokens"])
         self.assertTrue(ds["uses_m5"])
-        # Max-context helper pool only: M5 Pro 1M + RTX 3080 256K (no 64K/32K downgrade)
-        self.assertEqual(ds["test_board_pool"], ["qwen4-m5-pro", "qwen4-3080-256k"])
+        # Zero-swap helper pool: M5 Pro 1M + pinned mistral5-3080 (zero 3080 swap ping-pong!)
+        self.assertEqual(ds["test_board_pool"], ["qwen4-m5-pro", "mistral5-3080"])
         self.assertEqual(ds["test_board_decision_model"], "jev-decision")
         self.assertEqual(cfg["model_ctx"]["deepseek-v4.1-flash"], 1048576)
         self.assertEqual(cfg["model_ctx"]["qwen4-m5-pro"], 1048576)
@@ -1434,9 +1436,13 @@ class TestGvs5hOvernightPreset(unittest.TestCase):
             with mock.patch.object(acp_bridge, "_poll_cluster_availability", return_value=full_cluster), \
                  mock.patch.object(acp_bridge, "_notify"):
                 model, route, hint = acp_bridge._triage_prompt_route("ds-test", s, "Solve this hard bug")
-            self.assertEqual(model, "deepseek-v4.1-flash")
+            # Opus B3: DeepSeek has supports_tools=false, so ACP orchestrates from a tool-capable non-4090 helper
+            # (keeping DeepSeek warm on the 4090 with zero KV eviction while enabling read_file/gvs5h_solve!).
+            cat_ds = presets.get_catalog()
+            self.assertTrue(cat_ds.supports_tools(model))
+            self.assertNotEqual(cat_ds.node_of(model), "rtx4090")
             self.assertEqual(route["solve_preset"], "gvs5h-overnight")
-            self.assertEqual(route["batch_preset"], "gvs5h-overnight")
+            self.assertEqual(route["batch_preset"], "auto")
             self.assertEqual(hint, "")
 
             # Full toolset enabled including swarm_explore
@@ -1674,7 +1680,8 @@ class TestGvs5hOvernightPreset(unittest.TestCase):
                      mock.patch.object(worker_agent, "gateway_chat_stream", side_effect=fake_worker_stream), \
                      mock.patch.object(acp_bridge, "_notify"):
                     s = acp_bridge._load_or_create_session(sid, cwd=workdir)
-                    s["preset"] = "gvs5h-nano-board"
+                    # Astra #6: Persistent live solver applies strictly to solo presets (never bypasses board/swarm/audit!)
+                    s["preset"] = "nano-solo"
                     s["_turn_route"] = {"cluster": fake_cluster, "orchestrator_model": "qwen4-3080-256k"}
 
                     # Turn 1: starts live solver session on mistral5-nano
@@ -1749,8 +1756,8 @@ class TestGvs5hOvernightPreset(unittest.TestCase):
                 "qwen4-3080-swarm",
                 {
                     "mode": "auto",
-                    "orchestrator_model": "qwen4-3080-swarm",
-                    "solve_preset": "gvs5h-nano-swarm32k",
+                    "orchestrator_model": "qwen4-3080",
+                    "solve_preset": "nano-solo",
                     "batch_preset": "cascade-28-32k",
                     "sticky_4090_tier": "apex",
                     "work_type": "hard_reasoning",

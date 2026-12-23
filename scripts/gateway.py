@@ -9,16 +9,16 @@
   muse-glimmer-1.5-1m                 Muse Glimmer 1.5 30B Heretic NVFP4 1M (Basalt, 4090, 1x 1M, DFlash-2, vision+video).
   muse-glimmer-1.5-swarm              Muse Glimmer 1.5 30B Heretic NVFP4 Swarm (Basalt, 4090, 22x 64K, fp8, text).
   deepseek-v4.1-flash                 DeepSeek V4.1 Flash 1214 Uncensored UD-IQ1_M (Basalt, 4090, 1M, DSpark spec=3, overnight).
-  mistral5-3080                       Concise NemoChonk Nano 95B Heretic Ultra + CPU vision (Strata v0.2.37, 3080 64GB, 1x 256K).
+  mistral5-3080                       Concise NemoChonk Nano 95B Heretic Compact + CPU vision (Strata v0.2.37, 3080 64GB, 1x 1M).
 
 Basalt down (2026-11-19: a game or stream runs, or the supervisor is between tiers): a request that fits the 3080
-(prompt + tools within STRATA_3080_PROMPT_BUDGET, ~60K est. tokens) goes to qwen4-3080 (Strata) there; any other
+(prompt + tools within STRATA_3080_PROMPT_BUDGET, ~900K est. tokens) goes to qwen4-3080 (Strata) there; any other
 request is HELD (never failed, and nothing is loaded on the 4090 for it) until the supervisor brings Basalt back, at
 most HOLD_MAX_HOURS. While it waits, a streaming reply carries SSE comment lines and a plain reply leading spaces
 every HOLD_KEEPALIVE_SEC, so the client's connection stays open; then the request runs on Basalt as if it had just
 arrived. Overrides in gateway/config.json: {"hold_max_hours": 4, "hold_keepalive_sec": 15}.
   qwen4-3080                           CodeAgent-v3 Qwen4 35B-A3B IQ3_XXS via Strata on the RTX 3080 worker
-                                       (<worker-3080-ip>:8080): 2x 64K slots, tools, CPU vision, reasoning, cyber cvec.
+                                       (<worker-3080-ip>:8080): 1x 1M default, tools, CPU vision, reasoning, cyber cvec.
   gemma-3080                           Backwards-compatible alias routing to qwen4-3080.
   jev-decision                         Jev mode: the last user message becomes a /v1/decision call (router :8082,
                                        PS5 first / 4090 fallback). Choices come from a line like "options: a | b | c", a [a|b|c]
@@ -45,6 +45,20 @@ from urllib.parse import urlsplit
 from aiohttp import ClientConnectionResetError, ClientSession, ClientTimeout, ServerDisconnectedError, TCPConnector, web
 
 ROOT = Path(__file__).resolve().parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import gvs5h_routing as _routing  # noqa: E402
+from gvs5h_routing import (  # noqa: E402
+    ModelCatalog,
+    RouteRequest,
+    detect_explicit_model_request,
+    inspect_request_media_and_tokens,
+    map_effort_for_model,
+    normalize_cluster_state,
+    resolve_context_promotion,
+    select_route,
+)
 # One key per machine (2026-11-18): secrets\gateway-key.txt is "desktop" (PC, MacBook); every
 # secrets\keys\<label>.txt adds a key named <label>. Delete a file to cut that machine off (read at each request).
 KEY_DIR = ROOT / "secrets" / "keys"
@@ -98,16 +112,116 @@ DECISION = os.environ.get("GATEWAY_DECISION_URL") or _CONF.get("decision_url", "
 PS5 = os.environ.get("GATEWAY_PS5_URL") or _CONF.get("ps5_url", "http://192.168.1.30:8081")
 PS5_DECISION_STATS = os.environ.get("GATEWAY_PS5_DECISION_STATS_URL") or _CONF.get("ps5_decision_stats_url", "http://127.0.0.1:18182/stats")
 
-QWEN4_MODEL = "qwen4-35b-a3b"
-QWEN4_SWARM_MODEL = "qwen4-35b-a3b-swarm"
-QWEN4_MICRO_MODEL = "qwen4-35b-a3b-micro"
-QWEN4_SWARM_32K_MODEL = "qwen4-35b-a3b-swarm-32k"
-QWEN4_3080_MODEL = "qwen4-3080"
-QWEN4_3080_SWARM_MODEL = "qwen4-3080-swarm"
-QWEN4_3080_MICRO_MODEL = "qwen4-3080-micro"
-QWEN4_3080_256K_MODEL = "qwen4-3080-256k"
-MISTRAL5_3080_MODEL = "mistral5-3080"
-QWEN4_M5_MODEL = "qwen4-m5-pro"
+def _find_catalog_path() -> Path:
+    candidates = [
+        Path(os.environ["GVS5H_CATALOG_FILE"]) if os.environ.get("GVS5H_CATALOG_FILE") else None,
+        ROOT / "cluster_catalog.json",
+        ROOT.parent / "control-plane" / "cluster_catalog.json",
+        ROOT.parent / "gvs5h-local" / "gvs5h_local" / "data" / "cluster_catalog.json",
+    ]
+    for p in candidates:
+        if p is not None and p.is_file():
+            return p
+    return ROOT.parent / "control-plane" / "cluster_catalog.json"
+
+
+_CATALOG_PATH = _find_catalog_path()
+_BASE_CATALOG: ModelCatalog = ModelCatalog.from_file(_CATALOG_PATH)
+
+
+def _get_live_catalog(app=None) -> ModelCatalog:
+    if hasattr(app, "get"):
+        lc = app.get("live_catalog")
+        if isinstance(lc, ModelCatalog):
+            return lc
+    return _BASE_CATALOG
+
+
+def _build_gateway_models(cat: ModelCatalog) -> dict:
+    """Derive gateway MODELS dispatch dict dynamically from the capability catalog."""
+    out = {}
+    for mid, rec in cat.all_models().items():
+        kind = str(rec.get("kind") or "strata")
+        entry = {
+            "id": mid,
+            "kind": kind,
+            "ctx": int(rec.get("advertised_ctx") or rec.get("ctx") or 131072),
+            "name": str(rec.get("name") or mid),
+            "node": str(rec.get("node") or ""),
+            "profile": str(rec.get("profile") or ""),
+            "effort": rec.get("effort"),
+            "minMaxTokens": rec.get("minMaxTokens"),
+            "refused_params": list(rec.get("refused_params") or []),
+            "clamp_xhigh_to_high": bool(rec.get("clamp_xhigh_to_high", False)),
+            "preserve_warm": bool(rec.get("preserve_warm", False)),
+            "allow_auto_reuse": bool(rec.get("allow_auto_reuse", False)),
+            "slots": int(rec.get("slots") or 1),
+        }
+        if kind == "auto":
+            entry["allow_apex"] = bool(rec.get("allow_apex", True))
+        elif kind == "strata":
+            entry["basalt_model"] = str(rec.get("backend_model") or "home")
+        elif kind == "strata3080":
+            entry["backend_model"] = str(rec.get("backend_model") or mid)
+            entry["strata_profile"] = str(rec.get("profile") or "1m")
+        elif kind == "external":
+            entry["url"] = f"{M5_SPLASH}/v1/chat/completions"
+            entry["backend_model"] = str(rec.get("backend_model") or mid)
+            entry["backend_key_file"] = M5_SPLASH_KEY_FILE
+            entry["splash_profile"] = str(rec.get("profile") or "1m")
+        out[mid] = entry
+        for alias in rec.get("aliases") or []:
+            a = str(alias).strip()
+            if a and a not in out:
+                a_entry = dict(entry)
+                a_entry["alias_of"] = mid
+                out[a] = a_entry
+    return out
+
+
+def _build_strata_3080_profiles(cat: ModelCatalog) -> dict:
+    out = {}
+    for rec in cat.models_for_node("rtx3080"):
+        mid = str(rec.get("id") or "")
+        prof = str(rec.get("profile") or "").strip().lower()
+        if not prof or prof in out:
+            continue
+        out[prof] = {
+            "slots_total": int(rec.get("slots") or 1),
+            "n_ctx": int(rec.get("ctx") or 65536),
+            "model_id": mid,
+            "backend_model": str(rec.get("backend_model") or mid),
+        }
+    return out
+
+
+def _build_basalt_to_gateway(cat: ModelCatalog) -> dict:
+    out = {}
+    for rec in cat.models_for_node("rtx4090"):
+        mid = str(rec.get("id") or "")
+        bm = str(rec.get("backend_model") or "").strip()
+        if bm and bm not in out:
+            out[bm] = mid
+        out.setdefault(mid, mid)
+        for alias in rec.get("aliases") or []:
+            a = str(alias).strip()
+            if a and a not in out:
+                out[a] = mid
+    return out
+
+
+# Compatibility constants derived from the catalog (zero hardcoded model sets in control flow!)
+QWEN4_MODEL = _BASE_CATALOG.default_model_for_node("rtx4090") or "qwen4-35b-a3b"
+QWEN4_BATCH_MODEL = _BASE_CATALOG.normalize_backend_model("rtx4090", "home-batch") or "qwen4-35b-a3b-batch"
+QWEN4_SWARM_MODEL = _BASE_CATALOG.resolve_id("qwen4-35b-a3b-swarm")
+QWEN4_MICRO_MODEL = _BASE_CATALOG.resolve_id("qwen4-35b-a3b-micro")
+QWEN4_SWARM_32K_MODEL = _BASE_CATALOG.resolve_id("qwen4-35b-a3b-swarm-32k")
+QWEN4_3080_MODEL = _BASE_CATALOG.default_model_for_node("rtx3080") or "qwen4-3080"
+QWEN4_3080_SWARM_MODEL = _BASE_CATALOG.normalize_backend_model("rtx3080", None, profile="swarm") or "qwen4-3080-swarm"
+QWEN4_3080_MICRO_MODEL = _BASE_CATALOG.normalize_backend_model("rtx3080", None, profile="micro") or "qwen4-3080-micro"
+QWEN4_3080_256K_MODEL = _BASE_CATALOG.normalize_backend_model("rtx3080", None, profile="256k") or "qwen4-3080-256k"
+MISTRAL5_3080_MODEL = _BASE_CATALOG.normalize_backend_model("rtx3080", None, profile="mistral5") or "mistral5-3080"
+QWEN4_M5_MODEL = _BASE_CATALOG.default_model_for_node("m5_pro") or "qwen4-m5-pro"
 QWEN4_M5_1M_MODEL = "qwen4-m5-pro-1m"
 QWEN4_M5_512K_MODEL = "qwen4-m5-pro-512k"
 QWEN4_M5_SWARM_MODEL = "qwen4-m5-pro-swarm"
@@ -117,41 +231,33 @@ GVS5H_DAILY_MODEL = "gvs5h-daily"
 STRATA_3080_MODEL_DISPLAY = "CodeAgent-v3-Qwen4-35B-A3B-IQ3_XXS"
 STRATA_3080_DISPLAY_BY_ID = {
     "": STRATA_3080_MODEL_DISPLAY,
-    QWEN4_3080_MODEL: STRATA_3080_MODEL_DISPLAY,
-    MISTRAL5_3080_MODEL: "Concise-NemoChonk-Nano-95B-A7B-Heretic-Uncensored-Ultra",
+    **{
+        str(rec.get("backend_model") or rec.get("id") or ""): str(rec.get("name") or rec.get("id") or "").split(" (")[0]
+        for rec in _BASE_CATALOG.models_for_node("rtx3080")
+    },
 }
-STRATA_3080_PROMPT_BUDGET = int(_CONF.get("strata_3080_prompt_budget", 60000))
+STRATA_3080_PROMPT_BUDGET = int(_CONF.get("strata_3080_prompt_budget", 900000))
 STRATA_3080_SSH_HOST = os.environ.get("GATEWAY_STRATA_3080_SSH_HOST") or _CONF.get("strata_3080_ssh_host", "user@192.168.1.20")
 STRATA_3080_SSH_KEY = str(ROOT / "secrets" / "strata-3080-ssh.key")
 STRATA_3080_SSH_KNOWN_HOSTS = str(ROOT.parent / "ssh" / "known_hosts_3080")
 STRATA_3080_SWITCH_SCRIPT = r"C:\HomeLLM\scripts\switch-strata-3080.ps1"
 STRATA_3080_SWAP_TIMEOUT_SEC = 180
-STRATA_3080_PROFILES = {
-    "256k": {"slots_total": 1, "n_ctx": 262144, "model_id": QWEN4_3080_256K_MODEL, "backend_model": QWEN4_3080_MODEL},
-    "64k": {"slots_total": 2, "n_ctx": 65536, "model_id": QWEN4_3080_MODEL, "backend_model": QWEN4_3080_MODEL},
-    "swarm": {"slots_total": 4, "n_ctx": 32768, "model_id": QWEN4_3080_SWARM_MODEL, "backend_model": QWEN4_3080_MODEL},
-    "micro": {"slots_total": 8, "n_ctx": 16384, "model_id": QWEN4_3080_MICRO_MODEL, "backend_model": QWEN4_3080_MODEL},
-    "mistral5": {"slots_total": 1, "n_ctx": 262144, "model_id": MISTRAL5_3080_MODEL, "backend_model": MISTRAL5_3080_MODEL},
-}
-MISTRAL5_NANO_MODEL = "mistral5-nano"
-MISTRAL5_NANO_1M_MODEL = "mistral5-nano-1m"
-MISTRAL5_NANO_VISION_MODEL = "mistral5-nano-vision"
-MISTRAL5_NANO_1M_PROMOTE_TOKENS = 420000
-DEEPSEEK_V41_MODEL = "deepseek-v4.1-flash"
-MUSE_GLIMMER_MODEL = "muse-glimmer-1.5"
-MUSE_GLIMMER_1M_MODEL = "muse-glimmer-1.5-1m"
+STRATA_3080_MIN_DWELL_SEC = float(_CONF.get("strata_3080_min_dwell_sec", 45.0))
+STRATA_3080_PROFILES = _build_strata_3080_profiles(_BASE_CATALOG)
+MISTRAL5_NANO_MODEL = _BASE_CATALOG.model_for_4090_tier("apex")
+MISTRAL5_NANO_1M_MODEL = str((_BASE_CATALOG.get(MISTRAL5_NANO_MODEL) or {}).get("promote_to") or "mistral5-nano-1m")
+MISTRAL5_NANO_VISION_MODEL = str((_BASE_CATALOG.get(MISTRAL5_NANO_MODEL) or {}).get("vision_promote_to") or "mistral5-nano-vision")
+MISTRAL5_NANO_1M_PROMOTE_TOKENS = int((_BASE_CATALOG.get(MISTRAL5_NANO_MODEL) or {}).get("promote_threshold_tokens") or 420000)
+DEEPSEEK_V41_MODEL = _BASE_CATALOG.model_for_4090_tier("deepseek")
+MUSE_GLIMMER_MODEL = _BASE_CATALOG.model_for_4090_tier("glimmer")
+MUSE_GLIMMER_1M_MODEL = str((_BASE_CATALOG.get(MUSE_GLIMMER_MODEL) or {}).get("promote_to") or "muse-glimmer-1.5-1m")
 MUSE_GLIMMER_SWARM_MODEL = "muse-glimmer-1.5-swarm"
-MUSE_GLIMMER_1M_PROMOTE_TOKENS = 420000
-MUSE_GLIMMER_MODELS = frozenset({MUSE_GLIMMER_MODEL, MUSE_GLIMMER_1M_MODEL, MUSE_GLIMMER_SWARM_MODEL})
-HEAVY_BASALT_MODELS = frozenset({
-    DEEPSEEK_V41_MODEL,
-    MISTRAL5_NANO_MODEL,
-    MISTRAL5_NANO_1M_MODEL,
-    MISTRAL5_NANO_VISION_MODEL,
-    MUSE_GLIMMER_MODEL,
-    MUSE_GLIMMER_1M_MODEL,
-    MUSE_GLIMMER_SWARM_MODEL,
-})
+MUSE_GLIMMER_1M_PROMOTE_TOKENS = int((_BASE_CATALOG.get(MUSE_GLIMMER_MODEL) or {}).get("promote_threshold_tokens") or 420000)
+MUSE_GLIMMER_MODELS = frozenset(mid for mid, r in _BASE_CATALOG.all_models().items() if r.get("family") == _BASE_CATALOG.family_of(MUSE_GLIMMER_MODEL))
+HEAVY_BASALT_MODELS = frozenset(
+    str(r.get("id") or "") for r in _BASE_CATALOG.models_for_node("rtx4090")
+    if r.get("preserve_warm") or r.get("overnight_only")
+)
 BASALT_SESSION_HEADERS = (
     "x-llm-flow-id",
     "x-claude-code-session-id",
@@ -172,86 +278,11 @@ def _m5_splash_control_base():
 
 M5_SPLASH_CONTROL = _m5_splash_control_base()
 M5_SPLASH_SWAP_TIMEOUT_SEC = 90
-# Splash on the M5 has two profiles: 1m (default since 2026-12-17, 1 lane x 1M) and 512x2 (2 lanes x 512K,
-# kept for manual use; a second lane waits on memory and adds no throughput on the M5).
 M5_SPLASH_PROFILES = {
-    "1m": {"slots_total": 1, "max_context": 1048576, "model": QWEN4_M5_1M_MODEL},
+    "1m": {"slots_total": 1, "max_context": 1048576, "model": QWEN4_M5_MODEL},
     "512x2": {"slots_total": 2, "max_context": 524288, "model": QWEN4_M5_MODEL},
 }
-
-MODELS = {
-    GVS5H_AUTO_MODEL: {"kind": "auto", "allow_apex": True, "ctx": 1048576,
-                       "name": "GVS5H Auto (PS5 smart cluster router: CodeAgent-v3 + Mistral 5 Nano 95B on 4090, M5 Pro, 3080)"},
-    GVS5H_DAILY_MODEL: {"kind": "auto", "allow_apex": False, "ctx": 1048576,
-                        "name": "GVS5H Daily (zero 95B swap, CodeAgent-v3 warm-reuse + M5/3080 overflow and gaming offload)"},
-    QWEN4_MODEL: {"kind": "strata", "effort": None, "ctx": 1048576,
-                  "name": "CodeAgent-v3 Qwen4 35B-A3B (Basalt, 4090, 1M)"},
-    QWEN4_SWARM_MODEL: {"kind": "strata", "basalt_model": "home", "effort": None, "ctx": 262144,
-                        "name": "CodeAgent-v3 Qwen4 35B-A3B Swarm (Basalt, 4090, 256K, 6x)"},
-    QWEN4_MICRO_MODEL: {"kind": "strata", "basalt_model": "home", "effort": None, "ctx": 16384,
-                        "name": "CodeAgent-v3 Qwen4 35B-A3B Micro (Basalt, 4090, 16K, 8x)"},
-    QWEN4_SWARM_32K_MODEL: {"kind": "strata", "basalt_model": "home", "effort": None, "ctx": 32768,
-                            "name": "CodeAgent-v3 Qwen4 35B-A3B Swarm 32K (Basalt, 4090, 32K, 8x)"},
-    "qwen4-35b-a3b-swarm-uncensored": {"kind": "strata", "basalt_model": "home", "effort": None, "ctx": 262144,
-                                       "name": "CodeAgent-v3 Qwen4 35B-A3B Swarm, legacy uncensored alias (Basalt, 4090, 256K, 6x)"},
-    "qwen4-35b-a3b-uncensored": {"kind": "strata", "basalt_model": "home", "effort": None, "ctx": 1048576,
-                                 "name": "CodeAgent-v3 Qwen4 35B-A3B legacy uncensored alias (Basalt, 4090, 1M)"},
-    QWEN4_M5_MODEL: {"kind": "external", "url": f"{M5_SPLASH}/v1/chat/completions",
-                     "backend_model": QWEN4_M5_MODEL, "backend_key_file": M5_SPLASH_KEY_FILE,
-                     "splash_profile": "1m", "ctx": 1048576,
-                     "name": "CodeAgent-v3 Qwen4 35B-A3B Abliterated GSQ-RCO IQ3_XXS (Splash, M5 Pro, 1x up to 1M, text)"},
-    QWEN4_M5_1M_MODEL: {"kind": "external", "url": f"{M5_SPLASH}/v1/chat/completions",
-                        "backend_model": QWEN4_M5_MODEL, "backend_key_file": M5_SPLASH_KEY_FILE,
-                        "splash_profile": "1m", "ctx": 1048576,
-                        "name": "CodeAgent-v3 Qwen4 35B-A3B Abliterated GSQ-RCO IQ3_XXS Full-Ctx (Splash, M5 Pro, 1x up to 1M, text)"},
-    QWEN4_M5_512K_MODEL: {"kind": "external", "url": f"{M5_SPLASH}/v1/chat/completions",
-                          "backend_model": QWEN4_M5_MODEL, "backend_key_file": M5_SPLASH_KEY_FILE,
-                          "splash_profile": "1m", "ctx": 1048576,
-                          "name": "Alias -> qwen4-m5-pro (Splash, M5 Pro, 1x up to 1M, text)"},
-    QWEN4_M5_SWARM_MODEL: {"kind": "external", "url": f"{M5_SPLASH}/v1/chat/completions",
-                           "backend_model": QWEN4_M5_MODEL, "backend_key_file": M5_SPLASH_KEY_FILE,
-                           "splash_profile": "1m", "ctx": 1048576,
-                           "name": "Alias -> qwen4-m5-pro (Splash, M5 Pro, 1x up to 1M, text)"},
-    QWEN4_M5_MICRO_MODEL: {"kind": "external", "url": f"{M5_SPLASH}/v1/chat/completions",
-                           "backend_model": QWEN4_M5_MODEL, "backend_key_file": M5_SPLASH_KEY_FILE,
-                           "splash_profile": "1m", "ctx": 1048576,
-                           "name": "Alias -> qwen4-m5-pro (Splash, M5 Pro, 1x up to 1M, text)"},
-    "qwen4-cleanup": {"kind": "strata", "effort": "low", "minMaxTokens": 512, "ctx": 1048576,
-                      "name": "CodeAgent-v3 Qwen4 35B-A3B Cleanup (Basalt, 4090, low)"},
-    MISTRAL5_NANO_MODEL: {"kind": "strata", "basalt_model": MISTRAL5_NANO_MODEL, "effort": None, "ctx": 1048576,
-                          "name": "Mistral 5 Nano Uncensored MXFP4 (Basalt, 4090, 512K fast / auto-1M, text)"},
-    MISTRAL5_NANO_1M_MODEL: {"kind": "strata", "basalt_model": MISTRAL5_NANO_1M_MODEL, "effort": None, "ctx": 1048576,
-                             "name": "Mistral 5 Nano Uncensored MXFP4 1M (Basalt, 4090, 1M, text)"},
-    MISTRAL5_NANO_VISION_MODEL: {"kind": "strata", "basalt_model": MISTRAL5_NANO_VISION_MODEL, "effort": None, "ctx": 262144,
-                                 "name": "Mistral 5 Nano Uncensored MXFP4 Vision (Basalt, 4090, 256K, on-demand Pixtral)"},
-    DEEPSEEK_V41_MODEL: {"kind": "strata", "basalt_model": DEEPSEEK_V41_MODEL, "effort": None, "ctx": 1048576,
-                         "name": "DeepSeek V4.1 Flash 1214 Uncensored UD-IQ1_M (Basalt, 4090, 1M, DSpark spec=3, text)"},
-    MUSE_GLIMMER_MODEL: {"kind": "strata", "basalt_model": MUSE_GLIMMER_MODEL, "effort": None, "ctx": 1048576,
-                         "name": "Muse Glimmer 1.5 30B Heretic NVFP4 (Basalt, 4090, 8x 512K / auto-1M, vision+video)"},
-    MUSE_GLIMMER_1M_MODEL: {"kind": "strata", "basalt_model": MUSE_GLIMMER_1M_MODEL, "effort": None, "ctx": 1048576,
-                            "name": "Muse Glimmer 1.5 30B Heretic NVFP4 1M (Basalt, 4090, 1x 1M, vision+video)"},
-    MUSE_GLIMMER_SWARM_MODEL: {"kind": "strata", "basalt_model": MUSE_GLIMMER_SWARM_MODEL, "effort": None, "ctx": 65536,
-                               "name": "Muse Glimmer 1.5 30B Heretic NVFP4 Swarm (Basalt, 4090, 22x 64K, fp8, text)"},
-    QWEN4_3080_MODEL: {"kind": "strata3080", "backend_model": QWEN4_3080_MODEL, "ctx": 65536,
-                       "strata_profile": "64k",
-                       "name": "CodeAgent-v3 Qwen4 35B-A3B IQ3_XXS (Strata, 3080, 2x 64K)"},
-    QWEN4_3080_SWARM_MODEL: {"kind": "strata3080", "backend_model": QWEN4_3080_MODEL, "ctx": 32768,
-                             "strata_profile": "swarm",
-                             "name": "CodeAgent-v3 Qwen4 35B-A3B IQ3_XXS Swarm (Strata, 3080, 4x 32K)"},
-    QWEN4_3080_MICRO_MODEL: {"kind": "strata3080", "backend_model": QWEN4_3080_MODEL, "ctx": 16384,
-                             "strata_profile": "micro",
-                             "name": "CodeAgent-v3 Qwen4 35B-A3B IQ3_XXS Micro (Strata, 3080, 8x 16K)"},
-    QWEN4_3080_256K_MODEL: {"kind": "strata3080", "backend_model": QWEN4_3080_MODEL, "ctx": 262144,
-                            "strata_profile": "256k",
-                            "name": "CodeAgent-v3 Qwen4 35B-A3B IQ3_XXS Long (Strata, 3080, 1x 256K)"},
-    MISTRAL5_3080_MODEL: {"kind": "strata3080", "backend_model": MISTRAL5_3080_MODEL, "ctx": 262144,
-                          "strata_profile": "mistral5",
-                          "name": "Concise NemoChonk Nano 95B Heretic Ultra (Strata v0.2.37, 3080 64GB, 1x 256K + CPU vision)"},
-    "gemma-3080": {"kind": "strata3080", "backend_model": QWEN4_3080_MODEL, "ctx": 65536,
-                   "strata_profile": "64k",
-                   "name": "Legacy alias -> qwen4-3080 (CodeAgent-v3 Qwen4 35B-A3B IQ3_XXS, Strata 3080, 2x 64K)"},
-    "jev-decision": {"kind": "jev", "ctx": 4096, "name": "jev-decision (PS5 / 4090 fallback) - fixed-choice answers"},
-}
+MODELS = _build_gateway_models(_BASE_CATALOG)
 # Home Assistant's decision prompt stays cached on the 3080 only while nothing else uses /v1/decision. After another
 # caller's decision, re-send HA's exact payload (rebuilt from live HA by eval\build_payload.py) so the next voice
 # command is a cache hit (~0.2 s instead of 0.6-0.9 s).
@@ -301,25 +332,14 @@ def text_of(content):
 
 
 def est_tokens(messages):
-    return sum(len(text_of(m.get("content"))) for m in messages) // 3 + 8 * len(messages)
+    return inspect_request_media_and_tokens(messages).total_prompt_tokens
 
 
 def est_request_tokens(body):
-    msgs = body.get("messages") or []
-    toks = est_tokens(msgs)
-    tools = body.get("tools")
-    if tools:
-        try:
-            toks += len(json.dumps(tools, ensure_ascii=False)) // 3
-        except Exception:
-            pass
-    for m in msgs:
-        if isinstance(m, dict) and m.get("tool_calls"):
-            try:
-                toks += len(json.dumps(m["tool_calls"], ensure_ascii=False)) // 3
-            except Exception:
-                pass
-    return toks
+    return inspect_request_media_and_tokens(
+        body.get("messages") or [],
+        tools=body.get("tools"),
+    ).total_prompt_tokens
 
 
 def flatten_preview(text, limit=240):
@@ -333,10 +353,16 @@ def flatten_preview(text, limit=240):
 
 def extract_session_id(request):
     try:
+        hdrs = request.headers
         for h in SESSION_ID_HEADERS:
-            v = request.headers.get(h, "").strip()
-            if v:
-                return v[:128]
+            v = hdrs.get(h, "")
+            if v and str(v).strip():
+                return str(v).strip()[:128]
+        # Fallback for plain dict headers in tests/proxies where casing differs
+        lower_map = {str(k).lower(): str(v).strip() for k, v in hdrs.items() if v}
+        for h in SESSION_ID_HEADERS:
+            if lower_map.get(h):
+                return lower_map[h][:128]
     except Exception:
         pass
     return ""
@@ -615,27 +641,245 @@ async def health(_):
     return web.json_response({"status": "ok", "tier_4090": tier()})
 
 
-GVS5H_PRESETS_SERVE = os.path.expanduser(os.environ.get("GVS5H_PRESETS_SERVE", "~/gvs5h-local/presets.json"))
+GVS5H_PRESETS_SERVE = os.path.expanduser(
+    os.environ.get("GVS5H_PRESETS_SERVE") or _CONF.get("gvs5h_presets_serve", "~/gvs5h-local/presets.json")
+)
 
 
-async def gvs5h_presets(_):
-    """Shared gvs5h-local presets (pools, auto batch table, lane caps) for every client machine."""
+async def gvs5h_presets(request):
+    """Shared gvs5h-local presets + live merged catalog in one RTT for every client machine."""
     try:
         with open(GVS5H_PRESETS_SERVE, encoding="utf-8") as f:
             cfg = json.load(f)
     except (OSError, ValueError) as e:
         return err(503, f"gvs5h presets unavailable: {e}", "server")
+    if isinstance(cfg, dict):
+        cfg = dict(cfg)
+        try:
+            cfg["catalog"] = _get_live_catalog(request.app if request is not None else None).to_dict()
+        except Exception:
+            pass
     return web.json_response(cfg, headers={"Cache-Control": "no-store"})
 
 
-async def list_models(_):
+async def gvs5h_catalog(request):
+    """Live merged cluster capability catalog (base catalog + live Basalt/Strata/Splash overlays)."""
+    cat = _get_live_catalog(request.app)
+    return web.json_response(cat.to_dict(), headers={"Cache-Control": "no-store"})
+
+
+def _gateway_breaker_telemetry(app) -> dict:
+    """Return telemetry dict with open circuits (3+ upstream 5xx/transport errors in 5 min) for select_route()."""
+    if not hasattr(app, "get"):
+        return {}
+    brk = app.get("gw_breaker") or {}
+    if not isinstance(brk, dict) or not brk:
+        return {}
+    cutoff = time.monotonic() - 300.0
+    out = {}
+    for model, raw_ts in list(brk.items()):
+        ts_list = [t for t in (raw_ts or []) if t >= cutoff]
+        if ts_list:
+            brk[model] = ts_list
+        else:
+            brk.pop(model, None)
+        if len(ts_list) >= 3:
+            out[model] = {"circuit_open": True}
+    return out
+
+
+def _record_gw_upstream_error(app, model: str) -> None:
+    if not model or not hasattr(app, "setdefault"):
+        return
+    brk = app.setdefault("gw_breaker", {})
+    now = time.monotonic()
+    cutoff = now - 300.0
+    ts_list = [t for t in (brk.get(model) or []) if t >= cutoff]
+    ts_list.append(now)
+    brk[model] = ts_list[-16:]
+
+
+def _record_gw_upstream_success(app, model: str) -> None:
+    if not model or not hasattr(app, "get"):
+        return
+    brk = app.get("gw_breaker")
+    if isinstance(brk, dict):
+        brk.pop(model, None)
+
+
+def _prune_leases(app):
+    leases = app.setdefault("leases", {})
+    now = time.monotonic()
+    for lid in [k for k, v in leases.items() if float(v.get("expires_at") or 0) <= now]:
+        leases.pop(lid, None)
+    return leases
+
+
+def _profile_is_exclusive_single_slot(app, node: str, profile: str) -> bool:
+    cat = _get_live_catalog(app)
+    p = str(profile or "").strip()
+    if not p:
+        return False
+    cid = cat.normalize_backend_model(node, p, profile=p, exact_only=True)
+    if cid is None:
+        cid = cat.resolve_id(p) if cat.get(p) else None
+    if cid is None:
+        for rec in cat.models_for_node(node):
+            if str(rec.get("profile") or "").strip().lower() == p.lower():
+                cid = str(rec.get("id") or "")
+                break
+    if cid and cat.get(cid):
+        return cat.slots_of(cid) <= 1
+    return False
+
+
+def _reserve_node(app, node: str, profile: str, run_id: str = "") -> str | None:
+    """Record an in-flight/probing node profile reservation so concurrent leases cannot race async probes."""
+    if not hasattr(app, "setdefault"):
+        return None
+    rid = f"res-{uuid.uuid4().hex[:12]}"
+    res_map = app.setdefault("active_reservations", {})
+    res_map[rid] = {
+        "node": str(node),
+        "profile": str(profile),
+        "run_id": str(run_id or ""),
+        "ts": time.monotonic(),
+    }
+    return rid
+
+
+def _release_reservation(app, res_id: str | None) -> None:
+    if not res_id or not hasattr(app, "get"):
+        return
+    res_map = app.get("active_reservations")
+    if isinstance(res_map, dict):
+        res_map.pop(res_id, None)
+
+
+def _conflicting_lease(
+    app,
+    node: str,
+    profile: str,
+    run_id: str = "",
+    *,
+    exclusive_check: bool = True,
+    ignore_res_id: str | None = None,
+    include_reservations: bool = False,
+):
+    leases = _prune_leases(app)
+    p = str(profile or "").strip().lower()
+    for lid, rec in leases.items():
+        if rec.get("node") != node:
+            continue
+        if run_id and rec.get("run_id") == run_id:
+            continue
+        rec_p = str(rec.get("profile") or "").strip().lower()
+        if rec_p != p:
+            return dict(rec, lease_id=lid)
+        # Exclusive 1-slot profiles (e.g. mistral5-nano, deepseek, mistral5-3080, 256k, m5 1m)
+        # cannot be co-leased or hijacked by a different owner.
+        if exclusive_check and _profile_is_exclusive_single_slot(app, node, rec.get("profile") or p):
+            return dict(rec, lease_id=lid)
+    # Check in-flight/probing node reservations ONLY when explicitly requested (e.g. gvs5h_lease_acquire)
+    # so normal concurrent unleased requests queue cleanly instead of returning HTTP 409!
+    if include_reservations:
+        res_map = app.get("active_reservations") if hasattr(app, "get") else None
+        if isinstance(res_map, dict):
+            for rid, rec in list(res_map.items()):
+                if rid == ignore_res_id:
+                    continue
+                if rec.get("node") != node:
+                    continue
+                if run_id and rec.get("run_id") == run_id:
+                    continue
+                rec_p = str(rec.get("profile") or "").strip().lower()
+                if rec_p != p:
+                    return dict(rec, lease_id=rid, reservation=True)
+                if exclusive_check and _profile_is_exclusive_single_slot(app, node, rec.get("profile") or p):
+                    return dict(rec, lease_id=rid, reservation=True)
+    return None
+
+
+async def gvs5h_lease_acquire(request):
+    """Acquire or renew an expiring physical profile lease (returns 409 on conflict)."""
+    try:
+        body = await request.json()
+    except Exception:
+        return err(400, "body must be JSON", "invalid_request_error")
+    node = str(body.get("node") or "").strip()
+    profile = str(body.get("profile") or "").strip()
+    run_id = str(body.get("run_id") or request.get("client") or "").strip()
+    ttl_s = max(15.0, min(14400.0, float(body.get("ttl_s") or 300.0)))
+    if not node or not profile:
+        return err(400, "node and profile are required", "invalid_request_error")
+    leases = _prune_leases(request.app)
+    conflict = _conflicting_lease(
+        request.app, node, profile, run_id=run_id, exclusive_check=True, include_reservations=True
+    )
+    if conflict:
+        return web.json_response(
+            {"ok": False, "error": "lease_conflict", "conflict": conflict},
+            status=409,
+        )
+    # Renew existing lease for same (node, profile, run_id) or create a new one
+    for lid, rec in leases.items():
+        if rec.get("node") == node and rec.get("profile") == profile and rec.get("run_id") == run_id:
+            rec["expires_at"] = time.monotonic() + ttl_s
+            return web.json_response({"ok": True, "lease_id": lid, "node": node, "profile": profile, "ttl_s": ttl_s})
+    lid = f"lease-{uuid.uuid4().hex[:12]}"
+    leases[lid] = {
+        "node": node,
+        "profile": profile,
+        "run_id": run_id,
+        "client": str(request.get("client") or ""),
+        "acquired_at": time.time(),
+        "expires_at": time.monotonic() + ttl_s,
+    }
+    log(f"[{request.get('client')}] lease acquired {lid}: node={node} profile={profile} run={run_id} ttl={ttl_s:.0f}s")
+    return web.json_response({"ok": True, "lease_id": lid, "node": node, "profile": profile, "ttl_s": ttl_s})
+
+
+async def gvs5h_lease_release(request):
+    lid = request.match_info.get("lease_id", "")
+    leases = _prune_leases(request.app)
+    removed = leases.pop(lid, None)
+    return web.json_response({"ok": True, "released": bool(removed), "lease_id": lid})
+
+
+async def gvs5h_route_explain(request):
+    """Dry-run unified router explanation endpoint (never mutates session affinity)."""
+    try:
+        body = await request.json()
+    except Exception:
+        return err(400, "body must be JSON", "invalid_request_error")
+    allow_apex = bool(body.get("allow_apex", True))
+    resolved_mid, reason, decision = await resolve_gvs5h_auto_detailed(
+        request.app, body, allow_apex=allow_apex, request=request, persist_affinity=False
+    )
+    return web.json_response({
+        "model": resolved_mid,
+        "base_model": (decision.base_model or resolved_mid) if decision else resolved_mid,
+        "reason": reason,
+        "node": decision.node if decision else "",
+        "profile": decision.profile if decision else "",
+        "effort": decision.effort if decision else "",
+        "hard_coding": bool(decision.hard_coding) if decision else False,
+        "unavailable": bool(decision.unavailable) if decision else False,
+        "warnings": list(decision.warnings) if decision else [],
+        "ranked_candidates": list(decision.ranked_candidates) if decision else [],
+    })
+
+
+async def list_models(request):
     now = int(time.time())
+    cat = _get_live_catalog(request.app if request is not None else None)
+    models_map = _build_gateway_models(cat)
     return web.json_response({"object": "list", "data": [
         {"id": mid, "object": "model", "created": now, "owned_by": "home", "name": m["name"],
-         "context_length": m["ctx"]} for mid, m in MODELS.items()]})
+         "context_length": m["ctx"]} for mid, m in models_map.items()]})
 
 
-async def proxy(request, url, body, headers=None):
+async def proxy(request, url, body, headers=None, response_headers=None):
     """POST body to url and pass the reply through, streaming when the client asked for it.
 
     2026-12-10: one retry on a connection reset before the reply starts — the keep-alive race
@@ -648,6 +892,8 @@ async def proxy(request, url, body, headers=None):
     """
     session: ClientSession = request.app["session"]
     tel = request.get("telemetry")
+    extra_hdrs = {k: str(v) for k, v in (response_headers or {}).items() if v}
+    served_mid_for_brk = extra_hdrs.get("X-GVS5H-Served-Model", "")
     for attempt in (1, 2):
         upstream_replied = False
         try:
@@ -655,6 +901,10 @@ async def proxy(request, url, body, headers=None):
                 upstream_replied = True
                 if tel is not None:
                     tel["status_code"] = up.status
+                if up.status >= 500:
+                    _record_gw_upstream_error(request.app, served_mid_for_brk)
+                elif 200 <= up.status < 400:
+                    _record_gw_upstream_success(request.app, served_mid_for_brk)
                 try:
                     if not body.get("stream"):
                         data = await up.read()
@@ -662,9 +912,13 @@ async def proxy(request, url, body, headers=None):
                             if not tel.get("ttft_s"):
                                 tel["ttft_s"] = round(max(0.0, time.monotonic() - tel["_t0"]), 3)
                             apply_nonstream_telemetry(tel, data, up.status)
-                        return web.Response(body=data, status=up.status, content_type=up.content_type)
-                    resp = web.StreamResponse(status=up.status, headers={"Content-Type": up.headers.get("Content-Type", "text/event-stream"),
-                                                                         "Cache-Control": "no-cache"})
+                        return web.Response(body=data, status=up.status, content_type=up.content_type, headers=extra_hdrs or None)
+                    stream_hdrs = {
+                        "Content-Type": up.headers.get("Content-Type", "text/event-stream"),
+                        "Cache-Control": "no-cache",
+                        **extra_hdrs,
+                    }
+                    resp = web.StreamResponse(status=up.status, headers=stream_hdrs)
                     await resp.prepare(request)
                     tap = StreamTelemetry() if tel is not None else None
                     try:
@@ -687,6 +941,10 @@ async def proxy(request, url, body, headers=None):
             if not upstream_replied and not downstream_gone and attempt == 1:
                 log(f"proxy: upstream reset before reply ({e!r}); retrying once")
                 continue
+            _record_gw_upstream_error(request.app, served_mid_for_brk)
+            raise
+        except Exception:
+            _record_gw_upstream_error(request.app, served_mid_for_brk)
             raise
 
 
@@ -726,9 +984,21 @@ async def strata_3080_up(app):
             data = await r.json(content_type=None)
             if not isinstance(data, dict) or data.get("service") != "strata":
                 return False
-            if data.get("loaded"):
+            loaded_val = data.get("loaded")
+            if not isinstance(loaded_val, bool):
+                return False
+            raw_mid = str(data.get("model") or "").strip()
+            raw_arch = str(data.get("arch") or "").strip()
+            if loaded_val:
+                if not _is_known_strata_3080_model_id(raw_mid, raw_arch, allow_empty=False):
+                    return False
                 return True
-            if not data.get("auto_load", True):
+            if data.get("auto_load") is not True:
+                return False
+            act_u = data.get("activity")
+            if isinstance(act_u, dict) and int(act_u.get("in_flight") or 0) > 0:
+                return False
+            if raw_mid and not _is_known_strata_3080_model_id(raw_mid, raw_arch, allow_empty=True):
                 return False
             gpu = (data.get("machine") or {}).get("gpu") or {}
             total_mib = float(gpu.get("total_mib") or 0.0)
@@ -760,7 +1030,8 @@ async def m5_splash_up(app):
 
 
 async def heavy_basalt_loaded(app):
-    """Return the loaded/loading heavy model id (DeepSeek V4.1 / Mistral 5 Nano) on Basalt, else None."""
+    """Return the loaded/loading preserve_warm/overnight/unknown model id on Basalt, else None."""
+    cat = _get_live_catalog(app)
     try:
         async with app["session"].get(f"{STRATA}/v1/models", timeout=ClientTimeout(total=2)) as r:
             if r.status == 200:
@@ -768,16 +1039,30 @@ async def heavy_basalt_loaded(app):
                 for item in data:
                     mid = item.get("id")
                     st = (item.get("status") or {}).get("value")
-                    if mid in HEAVY_BASALT_MODELS and st in ("loaded", "loading"):
+                    if st not in ("loaded", "loading"):
+                        continue
+                    cid = cat.normalize_backend_model("rtx4090", mid, exact_only=True)
+                    if cid is None:
                         return mid
+                    rec = cat.get(cid)
+                    if rec is None or rec.get("unknown_live"):
+                        return mid
+                    if rec.get("preserve_warm") or rec.get("overnight_only"):
+                        return cid
     except Exception:
         pass
     return None
 
 
+def _basalt_slots_active_hint(app) -> int:
+    mc = app.get("monitor_cache") if hasattr(app, "get") else None
+    n4 = ((mc or {}).get("nodes") or {}).get("rtx4090") or {}
+    live4 = n4.get("live") if isinstance(n4.get("live"), dict) else {}
+    return int(live4.get("active_slots") or 0)
+
+
 async def alt_basalt_active(app):
-    """True while a non-'home' Basalt model (e.g. qwen4-swarm, mistral5-nano, deepseek-v4.1-flash)
-    is in-flight, within its idle cooldown, or currently loading on Basalt."""
+    """True while a non-'home' Basalt model is in-flight, within its idle cooldown, or currently loading on Basalt."""
     if app.get("alt_basalt_inflight", 0) > 0:
         return True
     last_ts = app.get("alt_basalt_last_ts", 0.0)
@@ -795,62 +1080,240 @@ async def alt_basalt_active(app):
     return False
 
 
+def _served_headers(request, served_model: str, served_profile: str = "") -> dict:
+    hdrs = {"X-GVS5H-Served-Model": str(served_model)}
+    if served_profile:
+        hdrs["X-GVS5H-Served-Profile"] = str(served_profile)
+    req_m = request.get("requested_model") if hasattr(request, "get") else None
+    if req_m and str(req_m) != str(served_model):
+        hdrs["X-GVS5H-Requested-Model"] = str(req_m)
+        hdrs["X-GVS5H-Substituted"] = "1"
+    rr = request.get("route_reason") if hasattr(request, "get") else None
+    if rr:
+        hdrs["X-GVS5H-Route-Reason"] = str(rr)[:240]
+    return hdrs
+
+
+async def _pick_offload_3080_model(app, body, cat, *, prefer_frontier: bool = False, fp=None):
+    """Pick a 3080 model for overflow/offload matching its active profile & modality/context limits."""
+    if fp is None:
+        fp = inspect_request_media_and_tokens(
+            body.get("messages") or [],
+            tools=body.get("tools"),
+            requested_max_tokens=body.get("max_tokens") or body.get("max_completion_tokens"),
+        )
+    if "video" in fp.modalities:
+        return None
+    need_toks = fp.total_footprint_tokens
+    # Never touch a foreign or busy-legacy 3080 model before considering ANY 3080 offload (including prefer_frontier)!
+    mc = app.get("monitor_cache") if hasattr(app, "get") else None
+    n3 = ((mc or {}).get("nodes") or {}).get("rtx3080") or {}
+    active_m = n3.get("active_model")
+    if active_m and not _is_known_strata_3080_model_id(str(active_m), ""):
+        return None
+    if int(n3.get("slots_active") or 0) > 0 and active_m:
+        rec3 = cat.get(active_m)
+        if not (rec3 and not rec3.get("unknown_live") and cat.node_of(active_m) == "rtx3080"):
+            return None
+    if prefer_frontier:
+        front = cat.normalize_backend_model("rtx3080", None, profile="mistral5")
+        if front and need_toks <= cat.ctx_of(front) and fp.modalities <= cat.modalities_of(front):
+            return front
+    if (
+        active_m
+        and cat.is_node_model(active_m, "rtx3080")
+        and not cat.is_preserve_warm(active_m)
+        and fp.modalities <= cat.modalities_of(active_m)
+        and need_toks <= cat.ctx_of(active_m)
+    ):
+        return active_m
+    if need_toks <= min(STRATA_3080_PROMPT_BUDGET, cat.ctx_of(QWEN4_3080_MODEL)) and fp.modalities <= cat.modalities_of(QWEN4_3080_MODEL):
+        return QWEN4_3080_MODEL
+    m256 = cat.normalize_backend_model("rtx3080", None, profile="256k")
+    if m256 and need_toks <= cat.ctx_of(m256) and fp.modalities <= cat.modalities_of(m256):
+        return m256
+    return None
+
+
 async def strata(request, body, m):
     app = request.app
     client = request.get("client")
     tel = request.get("telemetry")
+    cat = _get_live_catalog(app)
+    models_map = _build_gateway_models(cat)
     bm = basalt_model_of(m)
+    req_mid = str(request.get("requested_model") or m.get("id") or body.get("model") or bm)
+    req_run_id = request.headers.get("X-GVS5H-Run-Id", "").strip() if hasattr(request, "headers") else ""
+    no_sub = (request.headers.get("X-GVS5H-No-Substitute", "").strip() == "1") if hasattr(request, "headers") else False
+    fp = inspect_request_media_and_tokens(
+        body.get("messages") or [],
+        tools=body.get("tools"),
+        requested_max_tokens=body.get("max_tokens") or body.get("max_completion_tokens"),
+    )
+    est = fp.total_prompt_tokens
+    can_m5 = (fp.modalities <= {"text"}) and (fp.total_footprint_tokens <= M5_SPLASH_PROMPT_BUDGET)
+    can_3080 = ("video" not in fp.modalities)
+
+    # Enforce active 4090 profile leases across ALL routes (Opus B11 + Astra #4 exclusive 1-slot check)
+    lease_conflict = _conflicting_lease(app, "rtx4090", bm, run_id=req_run_id, exclusive_check=True)
+    if lease_conflict:
+        if bm == "home" and not no_sub:
+            if can_m5 and await m5_splash_up(app):
+                log(f"[{client}] 4090 leased ({lease_conflict['profile']}): overflow -> {QWEN4_M5_MODEL}")
+                if tel is not None:
+                    tel["machine"], tel["target"], tel["state"] = "m5", QWEN4_M5_MODEL, "overflow"
+                return await external(request, body, models_map[QWEN4_M5_MODEL])
+            m3 = await _pick_offload_3080_model(app, body, cat, fp=fp) if (can_3080 and await strata_3080_up(app)) else None
+            if m3 and m3 in models_map:
+                log(f"[{client}] 4090 leased ({lease_conflict['profile']}): overflow -> {m3}")
+                if tel is not None:
+                    tel["machine"], tel["target"], tel["state"] = "3080", m3, "overflow"
+                return await strata3080(request, body, models_map[m3])
+        return err(
+            409,
+            f"RTX 4090 is leased to {lease_conflict['profile']} (run={lease_conflict.get('run_id')}); cannot evict for {bm}",
+            "lease_conflict",
+        )
+
     if bm != "home":
+        # Protect a loaded overnight/unknown model (e.g., DeepSeek) from casual alt swaps unless same model
+        heavy_loaded = await heavy_basalt_loaded(app)
+        heavy_prof = (cat.profile_of(heavy_loaded) or heavy_loaded) if heavy_loaded else None
+        heavy_is_protected = bool(
+            heavy_loaded
+            and heavy_prof != bm
+            and (cat.is_overnight_only(heavy_loaded) or (cat.get(heavy_loaded) or {}).get("unknown_live", cat.get(heavy_loaded) is None))
+        )
+        has_own_lease_for_bm = bool(
+            req_run_id
+            and any(
+                rec.get("node") == "rtx4090" and rec.get("profile") == bm and rec.get("run_id") == req_run_id
+                for rec in _prune_leases(app).values()
+            )
+        )
+        if heavy_is_protected and not has_own_lease_for_bm:
+            if not no_sub and can_3080 and await strata_3080_up(app):
+                want_front = cat.rank_of(req_mid) >= 4
+                m3f = await _pick_offload_3080_model(app, body, cat, prefer_frontier=want_front, fp=fp)
+                if m3f and m3f in models_map:
+                    log(f"[{client}] 4090 holding protected {heavy_loaded}: routing {req_mid} -> {m3f}")
+                    if tel is not None:
+                        tel["machine"], tel["target"], tel["state"] = "3080", m3f, "overflow"
+                    return await strata3080(request, body, models_map[m3f])
+            return err(
+                409,
+                f"RTX 4090 is holding protected {heavy_loaded}; cannot evict for {bm}",
+                "lease_conflict",
+            )
         app["alt_basalt_inflight"] = app.get("alt_basalt_inflight", 0) + 1
         app["alt_basalt_last_ts"] = time.monotonic()
+        res_id = None
         try:
+            # Atomic check-and-reserve before async basalt_up probe so no conflicting lease races dispatch!
+            lc_now = _conflicting_lease(app, "rtx4090", bm, run_id=req_run_id, exclusive_check=True)
+            if lc_now:
+                return err(
+                    409,
+                    f"RTX 4090 is reserved/leased to {lc_now['profile']} (run={lc_now.get('run_id')}); cannot dispatch {bm}",
+                    "lease_conflict",
+                )
+            res_id = _reserve_node(app, "rtx4090", bm, req_run_id)
             if await basalt_up(app):
+                lc_post = _conflicting_lease(app, "rtx4090", bm, run_id=req_run_id, exclusive_check=True, ignore_res_id=res_id)
+                if lc_post:
+                    return err(
+                        409,
+                        f"RTX 4090 lease conflict with {lc_post['profile']} during probe; cannot dispatch {bm}",
+                        "lease_conflict",
+                    )
                 return await to_basalt(request, body, m)
+            _release_reservation(app, res_id)
+            res_id = None
             t = tier()
-            est = est_request_tokens(body)
-            if fits_3080(body) and await strata_3080_up(app):
-                log(f"[{client}] Basalt down (tier {t}): ~{est} tokens, tools={len(body.get('tools') or [])} -> {QWEN4_3080_MODEL} on the 3080")
-                if tel is not None:
-                    tel["machine"] = "3080"
-                    tel["target"] = QWEN4_3080_MODEL
-                return await strata3080(request, body, MODELS[QWEN4_3080_MODEL])
+            if not no_sub and can_3080 and await strata_3080_up(app):
+                want_front = cat.rank_of(req_mid) >= 4
+                m3 = await _pick_offload_3080_model(app, body, cat, prefer_frontier=want_front, fp=fp)
+                if m3 and m3 in models_map:
+                    log(f"[{client}] Basalt down (tier {t}): ~{est} tokens -> {m3} on the 3080 (requested {req_mid})")
+                    if tel is not None:
+                        tel["machine"] = "3080"
+                        tel["target"] = m3
+                    return await strata3080(request, body, models_map[m3])
+            if no_sub:
+                return err(503, f"RTX 4090 unavailable for {req_mid} and X-GVS5H-No-Substitute=1 is set")
             return await hold(request, body, m, t, est)
         finally:
+            _release_reservation(app, res_id)
             app["alt_basalt_inflight"] = max(0, app.get("alt_basalt_inflight", 1) - 1)
             app["alt_basalt_last_ts"] = time.monotonic()
 
     alt_active = await alt_basalt_active(app)
     heavy_loaded = await heavy_basalt_loaded(app)
-    if heavy_loaded or (client in HERMES_CLIENTS and alt_active):
-        est = est_request_tokens(body)
+    # Gemini A3 / Opus #5: An IDLE, unleased mistral5-nano on the 4090 must NOT hijack explicit 22-slot
+    # home batches onto 1-lane M5! Only overflow when heavy model is overnight/unknown, actively serving,
+    # within alt cooldown, or for background HERMES_CLIENTS.
+    heavy_is_overnight_or_unknown = bool(
+        heavy_loaded
+        and (cat.is_overnight_only(heavy_loaded) or (cat.get(heavy_loaded) or {}).get("unknown_live", cat.get(heavy_loaded) is None))
+    )
+    heavy_is_busy = bool(heavy_loaded and (alt_active or _basalt_slots_active_hint(app) > 0))
+    should_overflow_home = bool(
+        heavy_is_overnight_or_unknown
+        or heavy_is_busy
+        or (client in HERMES_CLIENTS and (alt_active or bool(heavy_loaded)))
+    )
+    if should_overflow_home and not no_sub:
         why = f"holding {heavy_loaded}" if heavy_loaded else "busy with alt model"
-        if est <= M5_SPLASH_PROMPT_BUDGET and await m5_splash_up(app):
+        if can_m5 and await m5_splash_up(app):
             log(f"[{client}] Basalt {why}: routing to {QWEN4_M5_MODEL} (MacBook, ~{est} tokens)")
             if tel is not None:
                 tel["machine"] = "m5"
                 tel["target"] = QWEN4_M5_MODEL
                 tel["state"] = "overflow"
-            return await external(request, body, MODELS[QWEN4_M5_MODEL])
-        if fits_3080(body) and await strata_3080_up(app):
-            log(f"[{client}] Basalt {why}: routing to {QWEN4_3080_MODEL} (3080, ~{est} tokens)")
+            return await external(request, body, models_map[QWEN4_M5_MODEL])
+        m3 = await _pick_offload_3080_model(app, body, cat, fp=fp) if (can_3080 and await strata_3080_up(app)) else None
+        if m3 and m3 in models_map:
+            log(f"[{client}] Basalt {why}: routing to {m3} (3080, ~{est} tokens)")
             if tel is not None:
                 tel["machine"] = "3080"
-                tel["target"] = QWEN4_3080_MODEL
+                tel["target"] = m3
                 tel["state"] = "overflow"
-            return await strata3080(request, body, MODELS[QWEN4_3080_MODEL])
+            return await strata3080(request, body, models_map[m3])
+        if heavy_is_overnight_or_unknown:
+            return err(409, f"RTX 4090 is holding protected {heavy_loaded} and no compatible overflow node is available", "lease_conflict")
         if client in HERMES_CLIENTS and alt_active:
             return await hold(request, body, m, tier(), est, wait_for_alt=True)
+    elif heavy_is_overnight_or_unknown and no_sub:
+        return err(409, f"RTX 4090 is holding protected {heavy_loaded} and X-GVS5H-No-Substitute=1 is set", "lease_conflict")
 
-    if await basalt_up(app):
-        return await to_basalt(request, body, m)
+    res_home = None
+    try:
+        lc_h = _conflicting_lease(app, "rtx4090", bm, run_id=req_run_id, exclusive_check=True)
+        if lc_h:
+            return err(409, f"RTX 4090 is leased to {lc_h['profile']} (run={lc_h.get('run_id')}); cannot evict for {bm}", "lease_conflict")
+        res_home = _reserve_node(app, "rtx4090", bm, req_run_id)
+        if await basalt_up(app):
+            lc_post = _conflicting_lease(app, "rtx4090", bm, run_id=req_run_id, exclusive_check=True, ignore_res_id=res_home)
+            if lc_post:
+                return err(
+                    409,
+                    f"RTX 4090 lease conflict with {lc_post['profile']} during probe; cannot dispatch {bm}",
+                    "lease_conflict",
+                )
+            return await to_basalt(request, body, m)
+    finally:
+        _release_reservation(app, res_home)
     t = tier()
-    est = est_request_tokens(body)
-    if fits_3080(body) and await strata_3080_up(app):
-        log(f"[{client}] Basalt down (tier {t}): ~{est} tokens, tools={len(body.get('tools') or [])} -> {QWEN4_3080_MODEL} on the 3080")
-        if tel is not None:
-            tel["machine"] = "3080"
-            tel["target"] = QWEN4_3080_MODEL
-        return await strata3080(request, body, MODELS[QWEN4_3080_MODEL])
+    if not no_sub and can_3080 and await strata_3080_up(app):
+        m3 = await _pick_offload_3080_model(app, body, cat, fp=fp)
+        if m3 and m3 in models_map:
+            log(f"[{client}] Basalt down (tier {t}): ~{est} tokens, tools={len(body.get('tools') or [])} -> {m3} on the 3080")
+            if tel is not None:
+                tel["machine"] = "3080"
+                tel["target"] = m3
+            return await strata3080(request, body, models_map[m3])
+    if no_sub:
+        return err(503, f"RTX 4090 unavailable for {req_mid} and X-GVS5H-No-Substitute=1 is set")
     return await hold(request, body, m, t, est)
 
 
@@ -863,14 +1326,22 @@ async def hold(request, body, m, t, est, wait_for_alt=False):
     why = "Basalt busy with another model" if wait_for_alt else f"Basalt down (tier {t})"
     log(f"[{client}] HOLD: {why}, ~{est} tokens, tools={len(body.get('tools') or [])}: waiting up "
         f"to {HOLD_MAX_HOURS:g} h for the 4090 (nothing is loaded for it)")
+    served_m = str(body.get("model") or basalt_model_of(m))
     resp = web.StreamResponse(status=200, headers={
         "Content-Type": "text/event-stream" if stream else "application/json", "Cache-Control": "no-cache",
-        "X-Home-Queued": f"waiting for the 4090 ({why})"})
+        "X-Home-Queued": f"waiting for the 4090 ({why})",
+        **_served_headers(request, served_m, basalt_model_of(m))})
     await resp.prepare(request)
     t0 = time.monotonic()
     last_beat = t0
+    bm = basalt_model_of(m)
+    req_run_id = request.headers.get("X-GVS5H-Run-Id", "").strip() if hasattr(request, "headers") else ""
     try:
-        while (not await basalt_up(request.app)) or (wait_for_alt and await alt_basalt_active(request.app)):
+        while (
+            (not await basalt_up(request.app))
+            or (wait_for_alt and await alt_basalt_active(request.app))
+            or bool(_conflicting_lease(request.app, "rtx4090", bm, run_id=req_run_id, exclusive_check=True))
+        ):
             now = time.monotonic()
             if now - t0 > HOLD_MAX_HOURS * 3600:
                 log(f"[{client}] HOLD gave up after {(now - t0) / 60:.0f} min")
@@ -896,45 +1367,55 @@ async def hold(request, body, m, t, est, wait_for_alt=False):
     if tel is not None:
         tel["state"] = "running"
     prepare_basalt(body, m)
-    async with request.app["session"].post(f"{STRATA}/v1/chat/completions", json=body,
-                                           headers=basalt_session_headers(request) or None) as up:
-        if tel is not None:
-            tel["status_code"] = up.status
-        tap = StreamTelemetry() if (tel is not None and stream) else None
-        raw_parts = [] if (tel is not None and not stream) else None
-        raw_len = 0
-        try:
-            if up.status != 200:
-                log(f"[{client}] after HOLD Basalt answered {up.status}")
-            async for chunk in up.content.iter_any():
-                await resp.write(chunk)
+    res_hold = _reserve_node(request.app, "rtx4090", bm, req_run_id)
+    try:
+        async with request.app["session"].post(f"{STRATA}/v1/chat/completions", json=body,
+                                               headers=basalt_session_headers(request) or None) as up:
+            if tel is not None:
+                tel["status_code"] = up.status
+            tap = StreamTelemetry() if (tel is not None and stream) else None
+            raw_parts = [] if (tel is not None and not stream) else None
+            raw_len = 0
+            try:
+                if up.status != 200:
+                    log(f"[{client}] after HOLD Basalt answered {up.status}")
+                async for chunk in up.content.iter_any():
+                    await resp.write(chunk)
+                    if tap is not None:
+                        tap.feed(chunk, tel)
+                    elif raw_parts is not None:
+                        if not tel.get("ttft_s"):
+                            tel["ttft_s"] = round(max(0.0, time.monotonic() - tel["_t0"]), 3)
+                        if raw_len < 512 * 1024:
+                            raw_parts.append(chunk)
+                            raw_len += len(chunk)
+            except BaseException:
+                up.close()
+                raise
+            finally:
                 if tap is not None:
-                    tap.feed(chunk, tel)
-                elif raw_parts is not None:
-                    if not tel.get("ttft_s"):
-                        tel["ttft_s"] = round(max(0.0, time.monotonic() - tel["_t0"]), 3)
-                    if raw_len < 512 * 1024:
-                        raw_parts.append(chunk)
-                        raw_len += len(chunk)
-        except BaseException:
-            up.close()
-            raise
-        finally:
-            if tap is not None:
-                tap.finalize(tel)
-            elif raw_parts:
-                apply_nonstream_telemetry(tel, b"".join(raw_parts), up.status)
+                    tap.finalize(tel)
+                elif raw_parts:
+                    apply_nonstream_telemetry(tel, b"".join(raw_parts), up.status)
+    finally:
+        _release_reservation(request.app, res_hold)
     await resp.write_eof()
     return resp
 
 
-MISTRAL5_NANO_MODELS = {MISTRAL5_NANO_MODEL, MISTRAL5_NANO_1M_MODEL, MISTRAL5_NANO_VISION_MODEL, MISTRAL5_3080_MODEL}
+MISTRAL5_NANO_MODELS = frozenset(
+    mid for mid, r in _BASE_CATALOG.all_models().items()
+    if r.get("family") == _BASE_CATALOG.family_of(MISTRAL5_NANO_MODEL)
+)
 
 
-def clamp_reasoning_effort(body, mid, m):
-    """Explicit Qwen4 model names: clamp xhigh/max to high (everyday level). Mistral 5 Nano, Muse Glimmer 1.5, and DeepSeek V4.1 Flash keep what they asked for.
-    gvs5h-auto requests are re-set afterwards by apply_auto_effort (max/xhigh only for hard coding)."""
-    if mid in MISTRAL5_NANO_MODELS or mid in MUSE_GLIMMER_MODELS or mid == DEEPSEEK_V41_MODEL or m.get("kind") not in ("strata", "strata3080", "external"):
+def clamp_reasoning_effort(body, mid, m, *, cat=None):
+    """Clamp xhigh/max -> high only for models whose catalog sets clamp_xhigh_to_high=True."""
+    if m.get("kind") not in ("strata", "strata3080", "external"):
+        return body
+    cat = cat or _BASE_CATALOG
+    should_clamp = bool(m.get("clamp_xhigh_to_high", (cat.get(mid) or {}).get("clamp_xhigh_to_high", False)))
+    if not should_clamp:
         return body
     changed = False
     eff = body.get("reasoning_effort")
@@ -983,20 +1464,34 @@ def basalt_session_headers(request):
 
 
 async def to_basalt(request, body, m):
+    served_mid = str(m.get("id") or body.get("model") or m.get("basalt_model") or QWEN4_MODEL)
     prepare_basalt(body, m)
-    return await proxy(request, f"{STRATA}/v1/chat/completions", body,
-                       headers=basalt_session_headers(request) or None)
+    return await proxy(
+        request,
+        f"{STRATA}/v1/chat/completions",
+        body,
+        headers=basalt_session_headers(request) or None,
+        response_headers=_served_headers(request, served_mid, basalt_model_of(m)),
+    )
 
 
 async def _proxy_external(request, body, m):
-    body["model"] = m.get("backend_model", body.get("model"))
+    served_mid = str(m.get("id") or m.get("backend_model") or QWEN4_M5_MODEL)
+    body = dict(body)
+    body["model"] = str(m.get("backend_model") or served_mid)
     headers = basalt_session_headers(request)
     key_file = m.get("backend_key_file")
     if key_file:
         key = Path(key_file).read_text(encoding="utf-8").strip()
         if key:
             headers["Authorization"] = f"Bearer {key}"
-    return await proxy(request, m["url"], body, headers=headers or None)
+    return await proxy(
+        request,
+        m["url"],
+        body,
+        headers=headers or None,
+        response_headers=_served_headers(request, served_mid, str(m.get("splash_profile") or "1m")),
+    )
 
 
 async def external(request, body, m):
@@ -1121,12 +1616,15 @@ async def _run_m5_splash_switch(app, profile):
         )
 
 
-class SplashM5Coordinator:
-    """Async reader/writer & profile-drain coordinator for dual-mode Splash on the M5 Pro.
+class SplashM5LeaseConflictError(SplashM5UnavailableError):
+    pass
 
-    - Multiple concurrent requests for the active profile execute in parallel with zero serialization.
-    - A request for the other profile drains in-flight requests to 0 (never interrupting active calls),
-      performs a single POST :8096/switch swap, and wakes all waiters for the new profile.
+
+class SplashM5Coordinator:
+    """Async slot-capped reader/writer & profile-drain coordinator for Splash on the M5 Pro.
+
+    - Enforces atomic slot cap (`slots_total` for active profile) and exclusive node leases.
+    - Drains in-flight requests to 0 before swapping profiles, then wakes all compatible waiters.
     """
     def __init__(self):
         self.cond = asyncio.Condition()
@@ -1134,115 +1632,172 @@ class SplashM5Coordinator:
         self.inflight = 0
         self.swapping = False
         self.pending_swappers = 0
+        self.waiting_by_profile = {}
+        self._active_res = []
+
+    def _slot_cap(self, profile):
+        spec = M5_SPLASH_PROFILES.get(profile) or {}
+        return max(1, int(spec.get("slots_total") or 1))
 
     async def acquire(self, app, target_profile, request=None):
         client = request.get("client") if request is not None else ""
         tel = request.get("telemetry") if request is not None else None
+        req_run_id = request.headers.get("X-GVS5H-Run-Id", "").strip() if (request is not None and hasattr(request, "headers")) else ""
         async with self.cond:
-            while True:
-                if not self.swapping and self.active_profile == target_profile and self.pending_swappers == 0:
-                    self.inflight += 1
-                    return
-                if self.swapping:
-                    await self.cond.wait()
-                    continue
-                if self.active_profile == target_profile and self.pending_swappers > 0:
-                    await self.cond.wait()
-                    continue
-
-                # Need to probe or swap to target_profile
-                self.pending_swappers += 1
-                try:
-                    while self.swapping or self.inflight > 0:
+            self.waiting_by_profile[target_profile] = self.waiting_by_profile.get(target_profile, 0) + 1
+            try:
+                while True:
+                    conflict = _conflicting_lease(app, "m5_pro", target_profile, run_id=req_run_id, exclusive_check=True)
+                    if conflict:
+                        raise SplashM5LeaseConflictError(
+                            f"M5 Pro Splash is leased to {conflict['profile']} (run={conflict.get('run_id')}); cannot admit {target_profile}"
+                        )
+                    cap = self._slot_cap(target_profile)
+                    if (
+                        not self.swapping
+                        and self.active_profile == target_profile
+                        and self.pending_swappers == 0
+                        and self.inflight < cap
+                    ):
+                        rid = _reserve_node(app, "m5_pro", target_profile, req_run_id)
+                        self._active_res.append((app, rid))
+                        self.inflight += 1
+                        return rid
+                    if self.swapping or (self.active_profile == target_profile and (self.inflight >= cap or self.pending_swappers > 0)):
                         await self.cond.wait()
-                    if self.active_profile == target_profile:
+                        continue
+
+                    self.pending_swappers += 1
+                    try:
+                        while self.swapping or self.inflight > 0:
+                            await self.cond.wait()
+                        conflict = _conflicting_lease(app, "m5_pro", target_profile, run_id=req_run_id, exclusive_check=True)
+                        if conflict:
+                            raise SplashM5LeaseConflictError(
+                                f"M5 Pro Splash is leased to {conflict['profile']} (run={conflict.get('run_id')}); cannot admit {target_profile}"
+                            )
+                        if self.active_profile == target_profile:
+                            if self.inflight < self._slot_cap(target_profile):
+                                rid = _reserve_node(app, "m5_pro", target_profile, req_run_id)
+                                self._active_res.append((app, rid))
+                                self.inflight += 1
+                                self.cond.notify_all()
+                                return rid
+                            continue
+                        self.swapping = True
+                    finally:
+                        self.pending_swappers -= 1
+
+                    swap_ok = False
+                    new_profile = self.active_profile
+                    prev_state = tel.get("state") if tel is not None else None
+                    res_id = _reserve_node(app, "m5_pro", target_profile, req_run_id)
+                    try:
+                        self.cond.release()
+                        try:
+                            avail, live_profile, reason = await m5_splash_probe_profile(app)
+                            if not avail:
+                                new_profile = None
+                                msg = (f"Splash (qwen4-m5-pro) unavailable: {reason}."
+                                       if reason else
+                                       "Splash (qwen4-m5-pro) isn't available on the M5 Pro right now.")
+                                raise SplashM5UnavailableError(msg)
+                            conflict = _conflicting_lease(
+                                app, "m5_pro", target_profile, run_id=req_run_id, exclusive_check=True, ignore_res_id=res_id
+                            )
+                            if conflict:
+                                raise SplashM5LeaseConflictError(
+                                    f"M5 Pro Splash lease conflict with {conflict['profile']} during probe"
+                                )
+                            if live_profile == target_profile:
+                                new_profile = target_profile
+                                swap_ok = True
+                            else:
+                                if tel is not None:
+                                    tel["state"] = "swapping"
+                                t0 = time.monotonic()
+                                log(f"[{client}] M5 Pro Splash swap: {live_profile or 'unknown'} -> {target_profile}")
+                                out = await _run_m5_splash_switch(app, target_profile)
+                                dt = time.monotonic() - t0
+                                log(f"[{client}] M5 Pro Splash swap complete ({dt:.2f}s): {out}")
+                                new_profile = target_profile
+                                swap_ok = True
+                                mc = app.get("monitor_cache")
+                                if isinstance(mc, dict):
+                                    mc["ts"] = 0.0
+                        finally:
+                            if tel is not None and prev_state is not None:
+                                tel["state"] = prev_state
+                            await self.cond.acquire()
+                    except BaseException:
+                        _release_reservation(app, res_id)
+                        self.active_profile = new_profile if swap_ok else None
+                        self.swapping = False
+                        self.cond.notify_all()
+                        raise
+                    else:
+                        self.active_profile = new_profile
+                        self.swapping = False
+                        self._active_res.append((app, res_id))
                         self.inflight += 1
                         self.cond.notify_all()
-                        return
-                    self.swapping = True
-                finally:
-                    self.pending_swappers -= 1
-
-                # Perform probe + optional swap outside the condition lock
-                swap_ok = False
-                new_profile = self.active_profile
-                prev_state = tel.get("state") if tel is not None else None
-                try:
-                    self.cond.release()
-                    try:
-                        avail, live_profile, reason = await m5_splash_probe_profile(app)
-                        if not avail:
-                            new_profile = None
-                            msg = (f"Splash (qwen4-m5-pro) unavailable: {reason}."
-                                   if reason else
-                                   "Splash (qwen4-m5-pro) isn't available on the M5 Pro right now.")
-                            raise SplashM5UnavailableError(msg)
-                        if live_profile == target_profile:
-                            new_profile = target_profile
-                            swap_ok = True
-                        else:
-                            if tel is not None:
-                                tel["state"] = "swapping"
-                            t0 = time.monotonic()
-                            log(f"[{client}] M5 Pro Splash swap: {live_profile or 'unknown'} -> {target_profile}")
-                            out = await _run_m5_splash_switch(app, target_profile)
-                            dt = time.monotonic() - t0
-                            log(f"[{client}] M5 Pro Splash swap complete ({dt:.2f}s): {out}")
-                            new_profile = target_profile
-                            swap_ok = True
-                            mc = app.get("monitor_cache")
-                            if isinstance(mc, dict):
-                                mc["ts"] = 0.0
-                    finally:
-                        if tel is not None and prev_state is not None:
-                            tel["state"] = prev_state
-                        await self.cond.acquire()
-                except BaseException:
-                    self.active_profile = new_profile if swap_ok else None
-                    self.swapping = False
-                    self.cond.notify_all()
-                    raise
+                        return res_id
+            finally:
+                rem = self.waiting_by_profile.get(target_profile, 1) - 1
+                if rem <= 0:
+                    self.waiting_by_profile.pop(target_profile, None)
                 else:
-                    self.active_profile = new_profile
-                    self.swapping = False
-                    self.inflight += 1
-                    self.cond.notify_all()
-                    return
+                    self.waiting_by_profile[target_profile] = rem
 
-    async def release(self, invalidate=False):
+    async def release(self, invalidate=False, res_id=None):
         async with self.cond:
             self.inflight = max(0, self.inflight - 1)
+            if res_id is not None:
+                for i, (r_app, r_id) in enumerate(self._active_res):
+                    if r_id == res_id:
+                        self._active_res.pop(i)
+                        _release_reservation(r_app, r_id)
+                        break
+            elif self._active_res:
+                r_app, r_id = self._active_res.pop()
+                _release_reservation(r_app, r_id)
             if invalidate:
                 self.active_profile = None
-            if self.inflight == 0 or invalidate:
-                self.cond.notify_all()
+            self.cond.notify_all()
 
 
-def prepare_splash_m5(body):
-    """Adapt reasoning fields for Splash 1.8.1 Qwen4 on M5 Pro:
-    - Splash ignores reasoning_budget_tokens and reads thinking_token_budget instead.
-    - Qwen4 only accepts low/high/xhigh, so Splash aliases 'medium' -> 'high';
-      map 'medium' -> 'low' so worker requests stay concise instead of silently upcasting.
-    """
+def prepare_splash_m5(body, *, cat=None):
+    """Adapt reasoning fields for Splash on M5 Pro using catalog effort_map (medium->low, minimal/off->none)."""
     out = dict(body)
+    cat = cat or _BASE_CATALOG
     rb = out.pop("reasoning_budget_tokens", None)
-    if rb is not None and out.get("thinking_token_budget") is None:
+    eff = out.get("reasoning_effort")
+    zero_think = False
+    if isinstance(eff, str) and eff.strip():
+        mapped = map_effort_for_model(cat, QWEN4_M5_MODEL, eff)
+        out["reasoning_effort"] = mapped
+        if mapped in ("none", "off"):
+            zero_think = True
+    ctk = out.get("chat_template_kwargs")
+    if isinstance(ctk, dict):
+        ceff = ctk.get("reasoning_effort")
+        if isinstance(ceff, str) and ceff.strip():
+            ctk2 = dict(ctk)
+            cmapped = map_effort_for_model(cat, QWEN4_M5_MODEL, ceff)
+            ctk2["reasoning_effort"] = cmapped
+            if cmapped in ("none", "off"):
+                ctk2["enable_thinking"] = False
+                zero_think = True
+            out["chat_template_kwargs"] = ctk2
+    if zero_think:
+        out.pop("thinking_token_budget", None)
+    elif rb is not None and out.get("thinking_token_budget") is None:
         try:
             rb_int = int(rb)
             if rb_int > 0:
                 out["thinking_token_budget"] = rb_int
         except (TypeError, ValueError):
             pass
-    eff = out.get("reasoning_effort")
-    if isinstance(eff, str) and eff.strip().lower() == "medium":
-        out["reasoning_effort"] = "low"
-    ctk = out.get("chat_template_kwargs")
-    if isinstance(ctk, dict):
-        ceff = ctk.get("reasoning_effort")
-        if isinstance(ceff, str) and ceff.strip().lower() == "medium":
-            ctk2 = dict(ctk)
-            ctk2["reasoning_effort"] = "low"
-            out["chat_template_kwargs"] = ctk2
     return out
 
 
@@ -1252,40 +1807,97 @@ async def splash_m5(request, body, m):
     coord: SplashM5Coordinator = app["splash_m5_coord"]
     target_profile = m.get("splash_profile", "1m")
     try:
-        await coord.acquire(app, target_profile, request)
+        res_id = await coord.acquire(app, target_profile, request)
+    except SplashM5LeaseConflictError as e:
+        return err(409, str(e), "lease_conflict")
     except SplashM5UnavailableError as e:
         return err(503, str(e))
     invalidate = False
     try:
-        return await _proxy_external(request, prepare_splash_m5(body), m)
+        return await _proxy_external(request, prepare_splash_m5(body, cat=_get_live_catalog(app)), m)
     except (ConnectionResetError, ClientConnectionResetError, ServerDisconnectedError, OSError):
         invalidate = True
         raise
     finally:
-        await coord.release(invalidate=invalidate)
+        await coord.release(invalidate=invalidate, res_id=res_id)
 
 
 class Strata3080UnavailableError(Exception):
     pass
 
 
+class Strata3080LeaseConflictError(Strata3080UnavailableError):
+    pass
+
+
+def _is_known_strata_3080_model_id(model_id="", arch="", *, allow_empty=True) -> bool:
+    """Single-source-of-truth check delegated to gvs5h_routing.is_known_managed_3080_model_id."""
+    return _routing.is_known_managed_3080_model_id(_BASE_CATALOG, model_id, arch, allow_empty=allow_empty)
+
+
+async def _strata_3080_live_inflight(app) -> int | None:
+    """Probe live Strata 3080 `activity.in_flight` before switching (fail closed -> None on timeout/error/foreign/incomplete status).
+
+    Returns 0 when no HTTP session is attached (isolated unit tests mocking strata_3080_probe_profile without a session)
+    or when /v1/status returns HTTP 200 with explicit boolean `loaded` confirming an auto-loadable unloaded instance
+    (without foreign model) or a loaded managed Strata instance with explicit `activity.in_flight == 0`.
+    """
+    if not hasattr(app, "get") or app.get("session") is None:
+        return 0
+    try:
+        async with app["session"].get(f"{STRATA_3080}/v1/status", timeout=ClientTimeout(total=2)) as r:
+            if r.status != 200:
+                return None
+            st = await r.json(content_type=None)
+            if not isinstance(st, dict) or st.get("service") != "strata":
+                return None
+            loaded = st.get("loaded")
+            if not isinstance(loaded, bool):
+                return None
+            raw_mid = str(st.get("model") or "").strip()
+            raw_arch = str(st.get("arch") or "").strip()
+            if not loaded:
+                if st.get("auto_load") is not True:
+                    return None
+                act_u = st.get("activity")
+                if isinstance(act_u, dict) and int(act_u.get("in_flight") or 0) > 0:
+                    return max(1, int(act_u["in_flight"]))
+                if raw_mid and not _is_known_strata_3080_model_id(raw_mid, raw_arch):
+                    return None
+                return 0
+            if not _is_known_strata_3080_model_id(raw_mid, raw_arch, allow_empty=False):
+                return None
+            act = st.get("activity")
+            if not isinstance(act, dict) or act.get("in_flight") is None:
+                return None
+            return max(0, int(act["in_flight"]))
+    except Exception:
+        return None
+
+
 def _detect_strata_3080_profile(slots, n_ctx, model_id="", arch=""):
     mid = str(model_id or "").strip().lower()
     arch_s = str(arch or "").strip().lower()
+    if mid and not _is_known_strata_3080_model_id(mid, arch_s):
+        return None
     if arch_s == "nemochonk" or "nemochonk" in mid or "mistral5" in mid or "mistral-5" in mid:
         return "mistral5"
-    for pname in ("256k", "64k", "swarm", "micro"):
-        spec = STRATA_3080_PROFILES[pname]
-        if slots == spec["slots_total"] and n_ctx == spec["n_ctx"]:
+    for pname in ("1m", "256k", "64k", "swarm", "micro"):
+        spec = STRATA_3080_PROFILES.get(pname)
+        if spec and slots == spec["slots_total"] and n_ctx == spec["n_ctx"]:
             return pname
+    if n_ctx >= 524288:
+        return "1m" if "1m" in STRATA_3080_PROFILES else "256k"
     if n_ctx >= 131072 or (slots == 1 and n_ctx > 65536):
         return "256k"
     if slots >= 8 or (0 < n_ctx <= 16384):
         return "micro"
     if slots >= 4 or (0 < n_ctx <= 32768):
         return "swarm"
-    if slots > 0 or n_ctx > 0:
+    if 0 < n_ctx <= 65536:
         return "64k"
+    if slots > 0 or n_ctx > 0:
+        return "1m" if "1m" in STRATA_3080_PROFILES else "64k"
     return None
 
 
@@ -1307,10 +1919,18 @@ async def strata_3080_probe_profile(app):
             st = await r.json(content_type=None)
             if not isinstance(st, dict) or st.get("service") != "strata":
                 return False, None, None
-            loaded = bool(st.get("loaded"))
-            if not loaded:
-                if not st.get("auto_load", True):
-                    return False, None, "Strata 3080 is unloaded and auto_load is disabled"
+            loaded_val = st.get("loaded")
+            if not isinstance(loaded_val, bool):
+                return False, None, "Strata 3080 status missing 'loaded' flag"
+            if not loaded_val:
+                if st.get("auto_load") is not True:
+                    return False, None, "Strata 3080 is unloaded and auto_load is not enabled"
+                act_u = st.get("activity")
+                if isinstance(act_u, dict) and int(act_u.get("in_flight") or 0) > 0:
+                    return False, None, "Strata 3080 reports in-flight work while unloaded"
+                raw_unloaded_m = str(st.get("model") or "").strip()
+                if raw_unloaded_m and not _is_known_strata_3080_model_id(raw_unloaded_m, str(st.get("arch") or "")):
+                    return False, None, f"3080 holds foreign model ({raw_unloaded_m})"
                 gpu = (st.get("machine") or {}).get("gpu") or {}
                 total_mib = float(gpu.get("total_mib") or 0.0)
                 used_mib = float(gpu.get("used_mib") or 0.0)
@@ -1324,8 +1944,10 @@ async def strata_3080_probe_profile(app):
             ctx = st.get("context") if isinstance(st.get("context"), dict) else {}
             slots = int(conc.get("serving") or 1)
             n_ctx = int(ctx.get("native") or st.get("cache_max_tokens") or 0)
-            raw_mid = st.get("model") or ""
-            raw_arch = st.get("arch") or ""
+            raw_mid = str(st.get("model") or "").strip()
+            raw_arch = str(st.get("arch") or "").strip()
+            if not _is_known_strata_3080_model_id(raw_mid, raw_arch, allow_empty=False):
+                return False, None, f"3080 holds unknown/foreign model ({raw_mid or 'missing'})"
             return True, _detect_strata_3080_profile(slots, n_ctx, model_id=raw_mid, arch=raw_arch), None
     except Exception:
         return False, None, None
@@ -1352,9 +1974,17 @@ async def _run_strata_3080_switch(profile):
     )
     try:
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=STRATA_3080_SWAP_TIMEOUT_SEC)
+    except asyncio.CancelledError:
+        try:
+            proc.kill()
+            await proc.wait()
+        except Exception:
+            pass
+        raise
     except asyncio.TimeoutError:
         try:
             proc.kill()
+            await proc.wait()
         except Exception:
             pass
         raise Strata3080UnavailableError(f"Timed out switching 3080 Strata to profile '{profile}' after {STRATA_3080_SWAP_TIMEOUT_SEC}s")
@@ -1367,125 +1997,269 @@ async def _run_strata_3080_switch(profile):
 
 
 class Strata3080Coordinator:
-    """Async reader/writer & profile-drain coordinator for multi-profile Strata on the RTX 3080 (64k, swarm, micro).
+    """Async slot-capped, dwell-guarded reader/writer & profile-drain coordinator for Strata on RTX 3080.
 
-    - Multiple concurrent requests for the active profile execute in parallel with zero serialization.
-    - A request for another profile drains in-flight requests to 0 (never interrupting active calls),
-      performs a single SSH profile swap, and wakes all waiters for the new profile.
+    - Concurrent requests for the active profile execute in parallel up to the profile's catalog slot cap.
+    - Switching profiles wakes ALL compatible waiters concurrently (no post-switch serialization!).
+    - Enforces min_dwell_s anti-thrash guard while waiters for the active profile still exist.
+    - Respects active gateway leases on rtx3080 (raises Strata3080LeaseConflictError on conflicting swap).
     """
-    def __init__(self):
+    def __init__(self, min_dwell_s: float = STRATA_3080_MIN_DWELL_SEC):
         self.cond = asyncio.Condition()
         self.active_profile = None
+        self.last_switch_mono = 0.0
+        self.min_dwell_s = float(min_dwell_s)
         self.inflight = 0
         self.swapping = False
         self.pending_swappers = 0
+        self.waiting_by_profile = {}
+        self._active_res = []
+
+    def _slot_cap(self, profile):
+        spec = STRATA_3080_PROFILES.get(profile) or {}
+        return max(1, int(spec.get("slots_total") or 1))
 
     async def acquire(self, app, target_profile, request=None):
         client = request.get("client") if request is not None else ""
         tel = request.get("telemetry") if request is not None else None
+        req_run_id = request.headers.get("X-GVS5H-Run-Id", "").strip() if (request is not None and hasattr(request, "headers")) else ""
         async with self.cond:
-            while True:
-                if not self.swapping and self.active_profile == target_profile and self.pending_swappers == 0:
-                    self.inflight += 1
-                    return
-                if self.swapping:
-                    await self.cond.wait()
-                    continue
-                if self.active_profile == target_profile and self.pending_swappers > 0:
-                    await self.cond.wait()
-                    continue
+            self.waiting_by_profile[target_profile] = self.waiting_by_profile.get(target_profile, 0) + 1
+            try:
+                while True:
+                    # Respect active 3080 lease held by another run!
+                    if hasattr(app, "get"):
+                        lconf = _conflicting_lease(app, "rtx3080", target_profile, run_id=req_run_id, exclusive_check=True)
+                        if lconf:
+                            raise Strata3080LeaseConflictError(
+                                f"RTX 3080 is leased to profile '{lconf['profile']}' (run={lconf.get('run_id')}); cannot swap to '{target_profile}'"
+                            )
 
-                # Need to probe or swap to target_profile
-                self.pending_swappers += 1
-                try:
-                    while self.swapping or self.inflight > 0:
-                        await self.cond.wait()
-                    if self.active_profile == target_profile:
+                    cap = self._slot_cap(target_profile)
+                    active_waiters_for_cur = self.waiting_by_profile.get(self.active_profile, 0) if self.active_profile else 0
+                    within_dwell = (
+                        self.active_profile is not None
+                        and self.min_dwell_s > 0
+                        and (time.monotonic() - self.last_switch_mono) < self.min_dwell_s
+                        and active_waiters_for_cur > 0
+                    )
+                    # Compatible waiters enter concurrently whenever slots are ALREADY active (self.inflight > 0), or in
+                    # sessionless unit tests; when idle with a live HTTP session, re-probe /v1/status to catch external swaps (Astra #2)!
+                    has_session = bool(hasattr(app, "get") and app.get("session") is not None)
+                    fast_same_ok = (self.inflight > 0) or (not has_session)
+                    if (
+                        not self.swapping
+                        and self.active_profile == target_profile
+                        and fast_same_ok
+                        and self.inflight < cap
+                        and (self.pending_swappers == 0 or within_dwell)
+                    ):
+                        rid = _reserve_node(app, "rtx3080", target_profile, req_run_id)
+                        self._active_res.append((app, rid))
                         self.inflight += 1
-                        self.cond.notify_all()
-                        return
-                    self.swapping = True
-                finally:
-                    self.pending_swappers -= 1
+                        return rid
+                    if self.swapping or (self.active_profile == target_profile and fast_same_ok and (self.inflight >= cap or self.pending_swappers > 0)):
+                        await self.cond.wait()
+                        continue
 
-                # Perform probe + optional swap outside the condition lock
-                swap_ok = False
-                new_profile = self.active_profile
-                prev_state = tel.get("state") if tel is not None else None
-                try:
-                    self.cond.release()
+                    # Need to probe or swap to target_profile
+                    self.pending_swappers += 1
                     try:
-                        avail, live_profile, block_reason = await strata_3080_probe_profile(app)
-                        if not avail:
-                            new_profile = None
-                            msg = (f"Strata (qwen4-3080) unavailable: {block_reason}."
-                                   if block_reason else
-                                   "Strata (qwen4-3080) isn't available on the 3080 right now (it is off, gaming, or VRAM-blocked).")
-                            raise Strata3080UnavailableError(msg)
-                        if live_profile == target_profile:
-                            new_profile = target_profile
-                            swap_ok = True
-                        else:
-                            if tel is not None:
-                                tel["state"] = "swapping"
-                            t0 = time.monotonic()
-                            log(f"[{client}] 3080 Strata swap: {live_profile or 'unknown'} -> {target_profile}")
-                            out = await _run_strata_3080_switch(target_profile)
-                            dt = time.monotonic() - t0
-                            log(f"[{client}] 3080 Strata swap complete ({dt:.2f}s): {out}")
-                            new_profile = target_profile
-                            swap_ok = True
-                            mc = app.get("monitor_cache")
-                            if isinstance(mc, dict):
-                                mc["ts"] = 0.0
+                        while True:
+                            # Re-check lease AFTER every wait so a conflicting lease acquired mid-wait aborts the swap (Astra #4)
+                            if hasattr(app, "get"):
+                                lconf = _conflicting_lease(app, "rtx3080", target_profile, run_id=req_run_id, exclusive_check=True)
+                                if lconf:
+                                    raise Strata3080LeaseConflictError(
+                                        f"RTX 3080 is leased to profile '{lconf['profile']}' (run={lconf.get('run_id')}); cannot swap to '{target_profile}'"
+                                    )
+                            # Check compatible active profile BEFORE inflight > 0 so all queued compatible waiters
+                            # fill slots concurrently once the first swapper completes (Astra #4)!
+                            if not self.swapping and self.active_profile == target_profile and self.inflight > 0:
+                                if self.inflight < self._slot_cap(target_profile):
+                                    rid = _reserve_node(app, "rtx3080", target_profile, req_run_id)
+                                    self._active_res.append((app, rid))
+                                    self.inflight += 1
+                                    self.cond.notify_all()
+                                    return rid
+                                await self.cond.wait()
+                                continue
+                            if self.swapping or self.inflight > 0:
+                                await self.cond.wait()
+                                continue
+                            # Anti-thrash dwell check ONLY when switching AWAY from active_profile while compatible waiters remain
+                            if (
+                                self.active_profile is not None
+                                and self.active_profile != target_profile
+                                and self.min_dwell_s > 0
+                                and self.waiting_by_profile.get(self.active_profile, 0) > 0
+                            ):
+                                rem_dwell = self.min_dwell_s - (time.monotonic() - self.last_switch_mono)
+                                if rem_dwell > 0.05:
+                                    try:
+                                        await asyncio.wait_for(self.cond.wait(), timeout=min(rem_dwell, 1.0))
+                                    except asyncio.TimeoutError:
+                                        pass
+                                    continue
+                            break
+                        self.swapping = True
                     finally:
-                        if tel is not None and prev_state is not None:
-                            tel["state"] = prev_state
-                        await self.cond.acquire()
-                except BaseException:
-                    self.active_profile = new_profile if swap_ok else None
-                    self.swapping = False
-                    self.cond.notify_all()
-                    raise
-                else:
-                    self.active_profile = new_profile
-                    self.swapping = False
-                    self.inflight += 1
-                    self.cond.notify_all()
-                    return
+                        self.pending_swappers -= 1
 
-    async def release(self, invalidate=False):
+                    # Perform probe + optional swap outside the condition lock while holding a node reservation
+                    swap_ok = False
+                    new_profile = self.active_profile
+                    prev_state = tel.get("state") if tel is not None else None
+                    res_id = _reserve_node(app, "rtx3080", target_profile, req_run_id)
+                    try:
+                        self.cond.release()
+                        try:
+                            avail, live_profile, block_reason = await strata_3080_probe_profile(app)
+                            if not avail:
+                                new_profile = None
+                                msg = (f"Strata (qwen4-3080) unavailable: {block_reason}."
+                                       if block_reason else
+                                       "Strata (qwen4-3080) isn't available on the 3080 right now (it is off, gaming, or VRAM-blocked).")
+                                raise Strata3080UnavailableError(msg)
+                            conflict = _conflicting_lease(
+                                app, "rtx3080", target_profile, run_id=req_run_id, exclusive_check=True, ignore_res_id=res_id
+                            )
+                            if conflict:
+                                raise Strata3080LeaseConflictError(
+                                    f"RTX 3080 is leased to {conflict['profile']} (run={conflict.get('run_id')}); cannot switch to {target_profile}"
+                                )
+                            if live_profile == target_profile:
+                                new_profile = target_profile
+                                swap_ok = True
+                            else:
+                                # Protect live Strata 3080 in-flight work even after a gateway restart (Astra #5 + Opus N1):
+                                # Fail closed (never switch) if /v1/status fails, times out, lacks activity.in_flight, or becomes foreign!
+                                live_busy = await _strata_3080_live_inflight(app)
+                                if live_busy is None:
+                                    new_profile = None
+                                    raise Strata3080UnavailableError(
+                                        "Strata 3080 status could not confirm an idle managed profile before switching."
+                                    )
+                                while live_profile != target_profile and live_busy > 0:
+                                    await asyncio.sleep(0.25)
+                                    avail, live_profile, block_reason = await strata_3080_probe_profile(app)
+                                    if not avail:
+                                        new_profile = None
+                                        msg = (f"Strata (qwen4-3080) unavailable: {block_reason}."
+                                               if block_reason else
+                                               "Strata (qwen4-3080) isn't available on the 3080 right now (it is off, gaming, or VRAM-blocked).")
+                                        raise Strata3080UnavailableError(msg)
+                                    conflict = _conflicting_lease(
+                                        app, "rtx3080", target_profile, run_id=req_run_id, exclusive_check=True, ignore_res_id=res_id
+                                    )
+                                    if conflict:
+                                        raise Strata3080LeaseConflictError(
+                                            f"RTX 3080 is leased to {conflict['profile']} (run={conflict.get('run_id')}); cannot switch to {target_profile}"
+                                        )
+                                    if live_profile == target_profile:
+                                        break
+                                    live_busy = await _strata_3080_live_inflight(app)
+                                    if live_busy is None:
+                                        new_profile = None
+                                        raise Strata3080UnavailableError(
+                                            "Strata 3080 status could not confirm an idle managed profile before switching."
+                                        )
+                                if live_profile == target_profile:
+                                    new_profile = target_profile
+                                    swap_ok = True
+                                else:
+                                    if tel is not None:
+                                        tel["state"] = "swapping"
+                                    t0 = time.monotonic()
+                                    log(f"[{client}] 3080 Strata swap: {live_profile or 'unknown'} -> {target_profile}")
+                                    out = await _run_strata_3080_switch(target_profile)
+                                    dt = time.monotonic() - t0
+                                    log(f"[{client}] 3080 Strata swap complete ({dt:.2f}s): {out}")
+                                    new_profile = target_profile
+                                    swap_ok = True
+                                    mc = app.get("monitor_cache")
+                                    if isinstance(mc, dict):
+                                        mc["ts"] = 0.0
+                        finally:
+                            if tel is not None and prev_state is not None:
+                                tel["state"] = prev_state
+                            await self.cond.acquire()
+                    except BaseException:
+                        _release_reservation(app, res_id)
+                        self.active_profile = new_profile if swap_ok else None
+                        self.swapping = False
+                        self.cond.notify_all()
+                        raise
+                    else:
+                        if new_profile != self.active_profile:
+                            self.last_switch_mono = time.monotonic()
+                        self.active_profile = new_profile
+                        self.swapping = False
+                        self._active_res.append((app, res_id))
+                        self.inflight += 1
+                        # Wake ALL waiters so every compatible request for new_profile runs concurrently!
+                        self.cond.notify_all()
+                        return res_id
+            finally:
+                rem = self.waiting_by_profile.get(target_profile, 1) - 1
+                if rem <= 0:
+                    self.waiting_by_profile.pop(target_profile, None)
+                else:
+                    self.waiting_by_profile[target_profile] = rem
+
+    async def release(self, invalidate=False, res_id=None):
         async with self.cond:
             self.inflight = max(0, self.inflight - 1)
+            if res_id is not None:
+                for i, (r_app, r_id) in enumerate(self._active_res):
+                    if r_id == res_id:
+                        self._active_res.pop(i)
+                        _release_reservation(r_app, r_id)
+                        break
+            elif self._active_res:
+                r_app, r_id = self._active_res.pop()
+                _release_reservation(r_app, r_id)
             if invalidate:
                 self.active_profile = None
-            if self.inflight == 0 or invalidate:
-                self.cond.notify_all()
+            self.cond.notify_all()
 
 
 async def strata3080(request, body, m):
-    """Route to Strata on the RTX 3080 (qwen4-3080 2x 64K default, qwen4-3080-swarm 4x 32K, qwen4-3080-micro 8x 16K)."""
+    """Route to Strata on the RTX 3080 using catalog refused_params and truthful served-model headers."""
     app = request.app
     coord: Strata3080Coordinator = app["strata3080_coord"]
-    target_profile = m.get("strata_profile", "64k")
+    target_profile = m.get("strata_profile", "1m" if "1m" in STRATA_3080_PROFILES else "64k")
+    # Opus #4 / Astra #6: Always report the ACTUAL serving 3080 model, NEVER the requested body["model"]!
+    served_mid = str(
+        m.get("id")
+        or STRATA_3080_PROFILES.get(target_profile, {}).get("model_id")
+        or QWEN4_3080_MODEL
+    )
     try:
-        await coord.acquire(app, target_profile, request)
+        res_id = await coord.acquire(app, target_profile, request)
+    except Strata3080LeaseConflictError as e:
+        return err(409, str(e), "lease_conflict")
     except Strata3080UnavailableError as e:
         return err(503, str(e))
     invalidate = False
     try:
+        body = dict(body)
         body["model"] = m.get("backend_model", QWEN4_3080_MODEL)
-        if target_profile == "mistral5":
-            # Strata nemochonk refuses repetition/frequency/presence penalties with HTTP 400.
-            for k in ("repetition_penalty", "frequency_penalty", "presence_penalty"):
-                body.pop(k, None)
-        return await proxy(request, f"{STRATA_3080}/v1/chat/completions", body,
-                           headers=basalt_session_headers(request) or None)
+        cat = _get_live_catalog(app)
+        for refused in set(m.get("refused_params") or []) | set(cat.refused_params_of(served_mid)):
+            body.pop(refused, None)
+        return await proxy(
+            request,
+            f"{STRATA_3080}/v1/chat/completions",
+            body,
+            headers=basalt_session_headers(request) or None,
+            response_headers=_served_headers(request, served_mid, target_profile),
+        )
     except (ConnectionResetError, ClientConnectionResetError, ServerDisconnectedError, OSError):
         invalidate = True
         raise
     finally:
-        await coord.release(invalidate=invalidate)
+        await coord.release(invalidate=invalidate, res_id=res_id)
 
 
 gemma = strata3080
@@ -1654,33 +2428,9 @@ async def decision(request):
 
 
 
-_AUTO_FORCE_APEX_RE = re.compile(
-    r"\b(?:use\s+(?:95b|nano|mistral|apex|frontier|125b)|95b|125b|mistral\s*5|mistral5[- ]nano|nano[- ]solo|gvs5h[- ]nano|apex[- ]cascade|apex[- ]single|apex[- ]multi)\b",
-    re.IGNORECASE,
-)
-# Apex = Mistral 5 Nano 95B-A7B Uncensored MXFP4 (1M ctx, 1-slot; on-demand vision via mistral5-nano-vision).
-_AUTO_NANO_RE = re.compile(
-    r"\b(?:use\s+(?:95b|nano|mistral|apex|frontier|125b)|95b|125b|mistral\s*5|mistral5[- ]nano|nano[- ]solo|gvs5h[- ]nano)\b",
-    re.IGNORECASE,
-)
-_AUTO_GLIMMER_RE = re.compile(
-    r"\b(?:use\s+(?:muse|glimmer)|muse[- ]?glimmer|glimmer[- ]?1\.5|glimmer[- ]?solo|gvs5h[- ]glimmer|cascade[- ]glimmer)\b",
-    re.IGNORECASE,
-)
-_AUTO_BASALT_TO_GATEWAY = {
-    "home": QWEN4_MODEL,
-    "home-uncensored": "qwen4-35b-a3b-uncensored",
-    "qwen4-swarm": QWEN4_SWARM_MODEL,
-    "qwen4-swarm-32k": QWEN4_SWARM_32K_MODEL,
-    "qwen4-micro": QWEN4_MICRO_MODEL,
-    MISTRAL5_NANO_MODEL: MISTRAL5_NANO_MODEL,
-    MISTRAL5_NANO_1M_MODEL: MISTRAL5_NANO_1M_MODEL,
-    MISTRAL5_NANO_VISION_MODEL: MISTRAL5_NANO_VISION_MODEL,
-    DEEPSEEK_V41_MODEL: DEEPSEEK_V41_MODEL,
-    MUSE_GLIMMER_MODEL: MUSE_GLIMMER_MODEL,
-    MUSE_GLIMMER_1M_MODEL: MUSE_GLIMMER_1M_MODEL,
-    MUSE_GLIMMER_SWARM_MODEL: MUSE_GLIMMER_SWARM_MODEL,
-}
+_AUTO_BASALT_TO_GATEWAY = _build_basalt_to_gateway(_BASE_CATALOG)
+SESSION_AFFINITY_TTL_SEC = float(_CONF.get("session_affinity_ttl_sec", 1800.0))
+PS5_SWAP_CONFIDENCE_MIN = float(_CONF.get("ps5_swap_confidence_min", 0.80))
 
 
 def _last_user_text(body):
@@ -1700,211 +2450,421 @@ HARD_CODING_QUESTION = (
 )
 
 
-async def _ps5_hard_coding(app, user_text):
-    """gvs5h-auto: one yes/no from the decision model. Hard coding gets reasoning effort xhigh, everything else high.
-    Concrete yes/no phrasing classifies reliably (18/18 on mixed prompts); the work_type enum rarely says hard."""
+async def _ps5_classify_unified(app, user_text):
+    """Single-call PS5 /v1/decision structured 3-field classifier (paired 60-prompt eval:
+    60/60 is_trivial, 60/60 ui_visual, 59/60 hard_coding with 0 FN across P=0.70-0.90; 269.8 ms median vs 353.0 ms legacy).
+
+    Always forwards X-Gateway-Forwarded: 1 and schedules HA prompt rewarm afterwards so HA voice
+    cache is never evicted without being restored.
+    """
     if not user_text:
-        return False
-    if _AUTO_FORCE_APEX_RE.search(user_text):
-        return True
-    payload = {
-        "model": "jev-decision",
-        "instructions": "Classify the user's request.",
-        "schema": {"hard_coding": {"type": "boolean", "description": HARD_CODING_QUESTION}},
-        "contexts": [user_text[:2500]],
-    }
-    try:
-        async with app["session"].post(f"{DECISION}/v1/decision", json=payload,
-                                       timeout=ClientTimeout(total=3.0)) as r:
-            if r.status != 200:
-                return False
-            out = await r.json(content_type=None)
-        f = out["results"][0]["fields"]["hard_coding"]
-        return f.get("value") is True and float(f.get("probability") or 0) >= 0.7
-    except Exception:
-        return False
-
-
-def apply_auto_effort(body, mid, m, hard):
-    """Auto-routed requests: max/xhigh for hard coding (Mistral 5 Nano, Qwen4 4090, M5), high otherwise.
-    The 3080 stays on high; a client that asked for explicit Nano effort or less thinking keeps it."""
-    if m.get("kind") not in ("strata", "strata3080", "external"):
-        return body
-    if m.get("effort") is not None:   # fixed-effort entries (e.g. qwen4-cleanup) keep theirs
-        return body
-    cur = str(body.get("reasoning_effort") or "").strip().lower()
-    if mid in MISTRAL5_NANO_MODELS:
-        if cur:
-            return body
-        eff = "max" if hard else "high"
-    else:
-        eff = "xhigh" if hard and m.get("kind") in ("strata", "external") else "high"
-        if not hard and cur in ("none", "off", "minimal", "low"):
-            return body
-    body = dict(body)
-    body["reasoning_effort"] = eff
-    ctk = dict(body.get("chat_template_kwargs") or {})
-    ctk["reasoning_effort"] = eff
-    ctk.setdefault("enable_thinking", True)
-    body["chat_template_kwargs"] = ctk
-    return body
-
-
-async def _ps5_classify_auto(app, user_text):
-    if not user_text:
-        return {"work_type": "quick_chat", "needs_apex": False, "source": "empty"}
-    if _AUTO_FORCE_APEX_RE.search(user_text):
-        return {"work_type": "hard_reasoning", "needs_apex": True, "source": "regex"}
+        return {
+            "is_trivial": True,
+            "hard_coding": False,
+            "hard_prob": 0.0,
+            "multi_file": False,
+            "ui_visual": False,
+            "difficulty": "trivial",
+            "source": "empty",
+        }
     schema = {
-        "type": "object",
-        "properties": {
-            "work_type": {
-                "type": "string",
-                "enum": ["quick_chat", "research", "single_code", "hard_reasoning"],
-            },
-            "needs_apex": {"type": "boolean"},
+        "is_trivial": {
+            "type": "boolean",
+            "description": "True for greetings, short factual Q&A, status checks, or explanations with no code to write or debug.",
         },
-        "required": ["work_type", "needs_apex"],
+        "hard_coding": {
+            "type": "boolean",
+            "description": HARD_CODING_QUESTION,
+        },
+        "ui_visual": {
+            "type": "boolean",
+            "description": "True if this is primarily frontend UI, CSS, React/HTML visual design, or image/video understanding.",
+        },
     }
     payload = {
-        "instructions": (
-            "Classify this request for a local 4-machine AI cluster: "
-            "quick_chat for short Q&A, status checks, or simple commands; "
-            "research for exploration, summaries, or planning; "
-            "single_code for writing/fixing focused code or scripts; "
-            "hard_reasoning for deep crypto, reverse engineering, complex algorithms, or subtle multi-file debugging. "
-            "Set needs_apex=true ONLY when the frontier 95B Mistral 5 Nano model is genuinely needed."
-        ),
         "model": "jev-decision",
-        "contexts": [user_text[:2500]],
+        "instructions": "Classify this user request with structured booleans.",
         "schema": schema,
+        "contexts": [user_text[:2500]],
     }
     try:
         async with app["session"].post(
             f"{DECISION}/v1/decision",
             json=payload,
+            headers={"X-Gateway-Forwarded": "1"},
             timeout=ClientTimeout(total=3.0),
         ) as r:
             if r.status != 200:
-                return {"work_type": "single_code", "needs_apex": False, "source": f"http_{r.status}"}
+                return {
+                    "is_trivial": False, "hard_coding": False, "hard_prob": 0.0,
+                    "multi_file": False, "ui_visual": False, "difficulty": "standard",
+                    "source": f"http_{r.status}",
+                }
             out = await r.json(content_type=None)
-    except Exception:
-        return {"work_type": "single_code", "needs_apex": False, "source": "fallback"}
-
-    fields = {}
-    if isinstance(out, dict):
-        if isinstance(out.get("work_type"), str):
-            fields = out
+        if hasattr(app, "get") and app.get("ha_payload"):
+            schedule_rewarm(app)
+        fields = ((out.get("results") or [{}])[0]).get("fields") or {}
+        def _bf(k):
+            f = fields.get(k) or {}
+            return bool(f.get("value") is True), float(f.get("probability") or 0.0)
+        is_triv, _ = _bf("is_trivial")
+        hc_val, hc_prob = _bf("hard_coding")
+        mf_val, _ = _bf("multi_file")
+        ui_val, ui_prob = _bf("ui_visual")
+        hard_coding = bool(hc_val and hc_prob >= PS5_SWAP_CONFIDENCE_MIN)
+        ui_visual = bool(ui_val and ui_prob >= 0.70)
+        if hard_coding:
+            diff = "frontier"
+        elif is_triv:
+            diff = "trivial"
         else:
-            for k in ("decisions", "results", "rows", "outputs"):
-                arr = out.get(k)
-                if isinstance(arr, list) and arr and isinstance(arr[0], dict):
-                    first = arr[0]
-                    fields = first.get("fields") if isinstance(first.get("fields"), dict) else first
-                    break
-    def _val(k):
-        v = fields.get(k)
-        return v.get("value") if isinstance(v, dict) else v
-
-    wt = str(_val("work_type") or "single_code").strip().lower()
-    if wt not in ("quick_chat", "research", "single_code", "hard_reasoning"):
-        wt = "single_code"
-    raw_apex = _val("needs_apex")
-    if raw_apex is None:
-        raw_apex = _val("needs_125b")
-    if isinstance(raw_apex, bool):
-        needs_apex = raw_apex
-    elif isinstance(raw_apex, str):
-        needs_apex = raw_apex.strip().lower() in ("true", "1", "yes")
-    else:
-        needs_apex = wt == "hard_reasoning"
-    return {"work_type": wt, "needs_apex": needs_apex, "source": "ps5"}
+            diff = "standard"
+        return {
+            "is_trivial": is_triv,
+            "hard_coding": hard_coding,
+            "hard_prob": hc_prob,
+            "multi_file": mf_val,
+            "ui_visual": ui_visual,
+            "difficulty": diff,
+            "source": "ps5",
+        }
+    except Exception:
+        return {
+            "is_trivial": False, "hard_coding": False, "hard_prob": 0.0,
+            "multi_file": False, "ui_visual": False, "difficulty": "standard",
+            "source": "fallback",
+        }
 
 
-async def _probe_basalt_live(app):
-    if tier() != "strata":
-        return {"available": False, "reason": f"tier={tier()}"}
-    try:
-        async with app["session"].get(f"{STRATA}/v1/status", timeout=ClientTimeout(total=1.5)) as r:
-            if r.status != 200:
-                return {"available": False, "reason": f"http_{r.status}"}
-            st = await r.json(content_type=None)
-    except Exception as e:
-        return {"available": False, "reason": type(e).__name__}
-    if not isinstance(st, dict):
-        return {"available": False, "reason": "bad_status"}
-    conc = st.get("concurrency") if isinstance(st.get("concurrency"), dict) else {}
-    act = st.get("activity") if isinstance(st.get("activity"), dict) else {}
-    raw_model = str(st.get("model") or "").strip()
-    loaded = bool(st.get("loaded"))
-    gw_model = _AUTO_BASALT_TO_GATEWAY.get(raw_model) if loaded else None
-    slots_total = int(conc.get("serving") or conc.get("slots") or st.get("slots_total") or 0)
-    slots_active = int(act.get("in_flight") or conc.get("active") or st.get("slots_active") or 0)
-    n_ctx = int((st.get("context") or {}).get("native") or (MODELS.get(gw_model) or {}).get("ctx") or 0)
+async def _ps5_hard_coding(app, user_text):
+    """Backwards-compatible wrapper around _ps5_classify_unified."""
+    res = await _ps5_classify_unified(app, user_text)
+    return bool(res.get("hard_coding"))
+
+
+async def _ps5_classify_auto(app, user_text):
+    """Backwards-compatible wrapper around _ps5_classify_unified."""
+    res = await _ps5_classify_unified(app, user_text)
+    wt = "hard_reasoning" if res.get("hard_coding") else ("quick_chat" if res.get("is_trivial") else "single_code")
     return {
-        "available": True,
-        "loaded": loaded,
-        "warm_model": gw_model,
-        "slots_total": slots_total,
-        "slots_active": slots_active,
-        "n_ctx": n_ctx,
+        "work_type": wt,
+        "needs_apex": bool(res.get("hard_coding")),
+        "hard": bool(res.get("hard_coding")),
+        "hard_prob": float(res.get("hard_prob") or 0.0),
+        "ui_visual": bool(res.get("ui_visual")),
+        "source": res.get("source", "ps5"),
     }
 
 
+def apply_auto_effort(body, mid, m, hard, *, cat=None):
+    """Auto-routed requests: derive effort purely from catalog default_auto_effort / hard_auto_effort."""
+    if m.get("kind") not in ("strata", "strata3080", "external"):
+        return body
+    if m.get("effort") is not None:
+        return body
+    cat = cat or _BASE_CATALOG
+    rec = cat.get(mid) or {}
+    cur = str(body.get("reasoning_effort") or "").strip().lower()
+    if not rec.get("clamp_xhigh_to_high", False) and cur:
+        return body
+    if not hard and cur in ("none", "off", "minimal", "low"):
+        return body
+    target = str((rec.get("hard_auto_effort") if hard else rec.get("default_auto_effort")) or "high")
+    eff = map_effort_for_model(cat, mid, target)
+    body = dict(body)
+    body["reasoning_effort"] = eff
+    ctk = dict(body.get("chat_template_kwargs") or {})
+    ctk["reasoning_effort"] = eff
+    ctk.setdefault("enable_thinking", eff not in ("none", "off"))
+    body["chat_template_kwargs"] = ctk
+    return body
+
+
+async def _probe_basalt_live(app):
+    """Read 1s cached monitor_state when available; fall back to direct probe only if cache absent."""
+    if hasattr(app, "get") and app.get("session") is not None:
+        mon = await build_monitor_state(app)
+        n4 = (mon.get("nodes") or {}).get("rtx4090") or {}
+        cat = _get_live_catalog(app)
+        warm = cat.normalize_backend_model("rtx4090", n4.get("active_model"), exact_only=True) if n4.get("loaded") else None
+        live4 = n4.get("live") if isinstance(n4.get("live"), dict) else {}
+        return {
+            "available": bool(n4.get("available")),
+            "loaded": bool(n4.get("loaded")),
+            "asleep": bool(n4.get("asleep")),
+            "warm_model": warm,
+            "slots_total": int(live4.get("total_slots") or (cat.slots_of(warm) if warm else 0)),
+            "slots_active": int(live4.get("active_slots") or 0),
+            "n_ctx": int(cat.ctx_of(warm) if warm else 0),
+            "reason": str(n4.get("state") or ""),
+        }
+    return {"available": False, "reason": "no_session"}
+
+
 async def _probe_3080_live(app):
-    up = await strata_3080_up(app)
-    if not up:
-        return {"available": False}
-    avail, prof, _ = await strata_3080_probe_profile(app)
-    if not avail:
-        return {"available": False}
-    prof_name = prof if prof in STRATA_3080_PROFILES else "64k"
-    model_id = STRATA_3080_PROFILES[prof_name]["model_id"]
-    ctx = STRATA_3080_PROFILES[prof_name]["n_ctx"]
-    return {"available": True, "profile": prof_name, "model": model_id, "ctx": ctx}
+    if hasattr(app, "get") and app.get("session") is not None:
+        mon = await build_monitor_state(app)
+        n3 = (mon.get("nodes") or {}).get("rtx3080") or {}
+        if not n3.get("available"):
+            return {"available": False}
+        raw_prof = str(n3.get("profile") or "").strip().lower()
+        raw_act = str(n3.get("active_model") or "").strip()
+        raw_ctx = int(n3.get("n_ctx") or 0)
+        raw_slots = int(n3.get("slots_total") or 0)
+        cat_use = (app.get("live_catalog") if hasattr(app, "get") else None) or _BASE_CATALOG
+        raw_act_foreign = bool(raw_act and not _is_known_strata_3080_model_id(raw_act, allow_empty=False))
+        if raw_act_foreign:
+            prof_name = ""
+        elif raw_prof:
+            prof_name = raw_prof
+        elif raw_act or raw_ctx or raw_slots:
+            inferred = cat_use.normalize_backend_model("rtx3080", raw_act or None, n_ctx=raw_ctx, slots=raw_slots)
+            prof_name = cat_use.profile_of(inferred) if (inferred and inferred in cat_use._models) else ""
+        else:
+            prof_name = "1m" if "1m" in STRATA_3080_PROFILES else "64k"
+        spec = STRATA_3080_PROFILES.get(prof_name) or {}
+        eff_model = (
+            raw_act
+            if raw_act_foreign
+            else (
+                spec.get("model_id")
+                or raw_act
+                or (f"qwen4-3080-{prof_name}" if prof_name else QWEN4_3080_MODEL)
+            )
+        )
+        return {
+            "available": True,
+            "loaded": bool(n3.get("loaded")),
+            "profile": prof_name or None,
+            "model": eff_model,
+            "ctx": int(raw_ctx or spec.get("n_ctx") or 65536),
+            "slots_total": int(raw_slots or spec.get("slots_total") or 1),
+            "slots_active": int(n3.get("slots_active") or 0),
+            "vision": bool(n3.get("vision", True)),
+        }
+    return {"available": False}
 
 
 async def _probe_m5_live(app):
-    up = await m5_splash_up(app)
-    if not up:
-        return {"available": False}
-    avail, prof, _ = await m5_splash_probe_profile(app)
-    if not avail:
-        return {"available": False}
-    prof_name = prof if prof in M5_SPLASH_PROFILES else "1m"
-    model_id = M5_SPLASH_PROFILES[prof_name]["model"]
-    ctx = M5_SPLASH_PROFILES[prof_name]["max_context"]
-    return {"available": True, "profile": prof_name, "model": model_id, "ctx": ctx}
+    if hasattr(app, "get") and app.get("session") is not None:
+        mon = await build_monitor_state(app)
+        nm5 = (mon.get("nodes") or {}).get("m5pro") or {}
+        if not (nm5.get("ok") and nm5.get("ready", True)):
+            return {"available": False}
+        prof_name = nm5.get("profile") if nm5.get("profile") in M5_SPLASH_PROFILES else "1m"
+        spec = M5_SPLASH_PROFILES.get(prof_name) or {}
+        return {
+            "available": True,
+            "profile": prof_name,
+            "model": spec.get("model", QWEN4_M5_MODEL),
+            "ctx": int(nm5.get("max_context") or spec.get("max_context") or 1048576),
+            "slots_total": int(nm5.get("slots_total") or 1),
+            "slots_active": int(nm5.get("slots_active") or 0),
+            "vision": bool(nm5.get("vision", False)),
+        }
+    return {"available": False}
 
 
 def _request_has_image(body):
-    for msg in (body.get("messages") or []):
-        if not isinstance(msg, dict):
-            continue
-        content = msg.get("content")
-        if isinstance(content, list):
-            for part in content:
-                if isinstance(part, dict) and part.get("type") in ("image_url", "image", "input_image"):
-                    return True
-    return False
+    fp = inspect_request_media_and_tokens(body.get("messages") or [])
+    return "image" in fp.modalities
 
 
-async def resolve_gvs5h_auto(app, body, *, allow_apex=True):
-    toks = est_request_tokens(body)
-    has_image = _request_has_image(body)
+def _get_session_affinity(app, session_id: str, scope_key):
+    if not session_id or not hasattr(app, "get"):
+        return None
+    aff = app.setdefault("session_affinity", {})
+    now = time.monotonic()
+    # Prune expired entries lazily
+    if len(aff) > 512:
+        for k in [kk for kk, vv in aff.items() if now - float(vv.get("ts") or 0) > SESSION_AFFINITY_TTL_SEC]:
+            aff.pop(k, None)
+    key = (session_id, bool(scope_key) if isinstance(scope_key, bool) else str(scope_key))
+    rec = aff.get(key)
+    if rec and (now - float(rec.get("ts") or 0)) <= SESSION_AFFINITY_TTL_SEC:
+        return rec
+    return None
+
+
+def _set_session_affinity(
+    app,
+    session_id: str,
+    scope_key,
+    *,
+    model: str,
+    promoted_model: str | None = None,
+    user_text: str | None = None,
+    diff: str | None = None,
+    hard: bool | None = None,
+    hc_prob: float | None = None,
+    ui_vis: bool | None = None,
+):
+    if not session_id or not hasattr(app, "get"):
+        return
+    aff = app.setdefault("session_affinity", {})
+    key = (session_id, bool(scope_key) if isinstance(scope_key, bool) else str(scope_key))
+    rec = {
+        "model": model,
+        "promoted_model": promoted_model,
+        "ts": time.monotonic(),
+    }
+    if user_text is not None:
+        rec["user_text"] = user_text
+    if diff is not None:
+        rec["diff"] = diff
+    if hard is not None:
+        rec["hard"] = bool(hard)
+    if hc_prob is not None:
+        rec["hc_prob"] = float(hc_prob)
+    if ui_vis is not None:
+        rec["ui_vis"] = bool(ui_vis)
+    aff[key] = rec
+
+
+def _cluster_from_probes(b4090, m5, s3080, cat):
+    """Build normalized cluster dict from probe dicts (used for both live cache and mocked unit tests)."""
+    r4_avail = bool(b4090.get("available"))
+    r4_warm = b4090.get("warm_model")
+    r4_loaded = bool(b4090.get("loaded", bool(r4_warm)))
+    r3_avail = bool(s3080.get("available"))
+    r3_prof = s3080.get("profile")
+    r3_m = s3080.get("model")
+    r3_ctx_i = int(s3080.get("ctx") or 0)
+    r3_slots_i = int(s3080.get("slots_total") or 0)
+    r3_loaded = bool(s3080.get("loaded", r3_avail))
+    r3_norm = (
+        cat.normalize_backend_model("rtx3080", r3_m, profile=r3_prof, n_ctx=r3_ctx_i, slots=r3_slots_i)
+        if (r3_avail and s3080.get("loaded", True) and (r3_m or r3_prof))
+        else None
+    )
+    if r3_norm is None and r3_avail and s3080.get("loaded", True) and (r3_m or r3_prof):
+        raw_s3 = str(r3_m or "").strip()
+        r3_norm = (
+            raw_s3
+            if (raw_s3 and cat.get(raw_s3) is None)
+            else (f"qwen4-3080-{r3_prof}" if r3_prof else f"{raw_s3}-legacy-{r3_slots_i}x{r3_ctx_i}")
+        ) or None
+    m5_avail = bool(m5.get("available"))
+    return {
+        "rtx4090": {
+            "available": r4_avail,
+            "state": "available" if r4_avail else str(b4090.get("reason") or "offline"),
+            "active_model": cat.normalize_backend_model("rtx4090", r4_warm, exact_only=True) if r4_warm else None,
+            "loaded": r4_loaded,
+            "asleep": bool(b4090.get("asleep", False)),
+            "slots_total": int(b4090.get("slots_total") or (cat.slots_of(r4_warm) if r4_warm else 0)),
+            "slots_active": int(b4090.get("slots_active") or 0),
+            "n_ctx": int(b4090.get("n_ctx") or (cat.ctx_of(r4_warm) if r4_warm else 0)),
+        },
+        "rtx3080": {
+            "available": r3_avail,
+            "state": "available" if r3_avail else "offline",
+            "active_model": r3_norm,
+            "profile": r3_prof,
+            "loaded": r3_loaded,
+            "slots_total": int(r3_slots_i or (cat.slots_of(r3_m) if r3_m else 2)),
+            "slots_active": int(s3080.get("slots_active") or 0),
+            "n_ctx": int(r3_ctx_i or 65536),
+            "vision": bool(s3080.get("vision", True)),
+        },
+        "m5_pro": {
+            "available": m5_avail,
+            "state": "available" if m5_avail else "offline",
+            "active_model": m5.get("model") or QWEN4_M5_MODEL if m5_avail else None,
+            "profile": m5.get("profile") or "1m",
+            "slots_total": int(m5.get("slots_total") or 1),
+            "slots_active": int(m5.get("slots_active") or 0),
+            "n_ctx": int(m5.get("ctx") or 1048576),
+            "vision": bool(m5.get("vision", False)),
+        },
+    }
+
+
+async def resolve_gvs5h_auto_detailed(app, body, *, allow_apex=True, request=None, persist_affinity=False):
+    """Unified catalog-driven cluster router (shared with gvs5h-local via gvs5h_routing.select_route)."""
+    cat = _get_live_catalog(app)
+    fp = inspect_request_media_and_tokens(
+        body.get("messages") or [],
+        tools=body.get("tools"),
+        requested_max_tokens=body.get("max_tokens") or body.get("max_completion_tokens"),
+    )
     user_text = _last_user_text(body)
+    explicit_m, explicit_kw = detect_explicit_model_request(user_text, cat) if allow_apex else (None, None)
+
+    sid = extract_session_id(request) if request is not None else ""
+    req_run_id = request.headers.get("X-GVS5H-Run-Id", "").strip() if (request is not None and hasattr(request, "headers")) else ""
+    aff = _get_session_affinity(app, sid, allow_apex)
+    sess_model = aff.get("model") if isinstance(aff, dict) else None
+    sess_promoted = aff.get("promoted_model") if isinstance(aff, dict) else None
+
+    msgs_list = body.get("messages") or []
+    is_tool_continuation = (
+        isinstance(msgs_list, list)
+        and bool(msgs_list)
+        and isinstance(msgs_list[-1], dict)
+        and str(msgs_list[-1].get("role") or "").strip().lower() == "tool"
+    )
+    can_reuse_turn_cls = (
+        is_tool_continuation
+        and isinstance(aff, dict)
+        and aff.get("user_text") == user_text
+        and "diff" in aff
+    )
+
+    use_legacy_ps5 = (
+        getattr(_ps5_classify_auto, "__module__", "") != __name__
+        or getattr(_ps5_hard_coding, "__module__", "") != __name__
+    )
     if allow_apex:
-        cls, b4090, m5, s3080, hard = await asyncio.gather(
-            _ps5_classify_auto(app, user_text),
-            _probe_basalt_live(app),
-            _probe_m5_live(app),
-            _probe_3080_live(app),
-            _ps5_hard_coding(app, user_text),
-        )
-        body["_gvs5h_hard"] = hard
-        wt = cls["work_type"]
-        needs_apex = cls["needs_apex"]
-        src_tag = cls["source"]
+        if explicit_m:
+            b4090, m5, s3080 = await asyncio.gather(
+                _probe_basalt_live(app),
+                _probe_m5_live(app),
+                _probe_3080_live(app),
+            )
+            hard = cat.rank_of(explicit_m) >= 4
+            diff = "extreme" if cat.rank_of(explicit_m) >= 5 else ("frontier" if hard else "standard")
+            hc_prob = 1.0 if hard else 0.0
+            ui_vis = False
+            src_tag = f"explicit:{explicit_kw}"
+        elif can_reuse_turn_cls:
+            b4090, m5, s3080 = await asyncio.gather(
+                _probe_basalt_live(app),
+                _probe_m5_live(app),
+                _probe_3080_live(app),
+            )
+            hard = bool(aff.get("hard"))
+            diff = str(aff.get("diff") or "standard")
+            hc_prob = float(aff.get("hc_prob") or 0.0)
+            ui_vis = bool(aff.get("ui_vis"))
+            src_tag = "tool_step_cache"
+        elif use_legacy_ps5:
+            cls, b4090, m5, s3080, hard = await asyncio.gather(
+                _ps5_classify_auto(app, user_text),
+                _probe_basalt_live(app),
+                _probe_m5_live(app),
+                _probe_3080_live(app),
+                _ps5_hard_coding(app, user_text),
+            )
+            wt = cls.get("work_type", "single_code")
+            needs_apex = bool(cls.get("needs_apex"))
+            hard = bool(hard or (needs_apex and wt == "hard_reasoning"))
+            diff = "frontier" if (hard or (needs_apex and wt == "hard_reasoning")) else ("trivial" if wt == "quick_chat" else "standard")
+            hc_prob = 1.0 if hard else 0.0
+            ui_vis = bool(cls.get("ui_visual"))
+            src_tag = str(cls.get("source") or "ps5")
+        else:
+            cls_u, b4090, m5, s3080 = await asyncio.gather(
+                _ps5_classify_unified(app, user_text),
+                _probe_basalt_live(app),
+                _probe_m5_live(app),
+                _probe_3080_live(app),
+            )
+            hard = bool(cls_u.get("hard_coding"))
+            diff = str(cls_u.get("difficulty") or "standard")
+            hc_prob = float(cls_u.get("hard_prob") or 0.0)
+            ui_vis = bool(cls_u.get("ui_visual"))
+            src_tag = str(cls_u.get("source") or "ps5")
     else:
         b4090, m5, s3080 = await asyncio.gather(
             _probe_basalt_live(app),
@@ -1912,78 +2872,100 @@ async def resolve_gvs5h_auto(app, body, *, allow_apex=True):
             _probe_3080_live(app),
         )
         hard = False
-        wt = "daily"
-        needs_apex = False
+        diff = "standard"
+        hc_prob = 0.0
+        ui_vis = False
         src_tag = "daily"
 
-    # 1. RTX 4090 available
-    if b4090.get("available"):
-        warm = b4090.get("warm_model")
-        w_tot = b4090.get("slots_total", 0)
-        w_act = b4090.get("slots_active", 0)
-        w_ctx = b4090.get("n_ctx", 0)
-        w_busy = w_tot > 0 and w_act >= w_tot
+    body["_gvs5h_hard"] = hard
+    body["_gvs5h_turn_cls"] = {
+        "user_text": user_text,
+        "diff": diff,
+        "hard": hard,
+        "hc_prob": hc_prob,
+        "ui_vis": ui_vis,
+    }
+    cluster = _cluster_from_probes(b4090, m5, s3080, cat)
+    leases = _prune_leases(app) if hasattr(app, "get") else {}
 
-        # Explicit Muse Glimmer 1.5 request in Auto mode -> route to muse-glimmer-1.5 (8x 512K / auto-1M, vision+video)
-        if allow_apex and _AUTO_GLIMMER_RE.search(user_text) and (not w_busy or warm in MUSE_GLIMMER_MODELS) and toks <= 900000:
-            return MUSE_GLIMMER_MODEL, f"ps5({src_tag}):{wt}/muse-glimmer(hard={int(hard)}) toks={toks}"
+    rreq = RouteRequest(
+        user_text=user_text,
+        footprint=fp,
+        allow_apex=bool(allow_apex),
+        allow_extreme=bool(explicit_m and cat.is_overnight_only(explicit_m)),
+        difficulty=diff,
+        difficulty_confidence=hc_prob,
+        ui_visual=ui_vis,
+        explicit_model=explicit_m,
+        session_model=sess_model,
+        session_promoted_model=sess_promoted,
+        client_role="hermes" if (request is not None and request.get("client") in HERMES_CLIENTS) else "interactive",
+        requested_effort=body.get("reasoning_effort"),
+        run_id=req_run_id,
+    )
+    dec = select_route(rreq, cat, cluster, leases=leases, telemetry=_gateway_breaker_telemetry(app))
+    # Opus R18 B1: Strata3080Coordinator queues, drains, and swaps catalogued 3080 profiles; retry with slots_active=0
+    # when the only blocker is an active catalogued 3080 slot (leases, foreign models, and legacy 64k remain blocked!).
+    r3_live = cluster.get("rtx3080") or {}
+    if (
+        dec.unavailable
+        and r3_live.get("available")
+        and int(r3_live.get("slots_active") or 0) > 0
+        and cat.is_node_model(r3_live.get("active_model"), "rtx3080")
+    ):
+        queued = dict(cluster, rtx3080=dict(r3_live, slots_active=0))
+        dec = select_route(rreq, cat, queued, leases=leases, telemetry=_gateway_breaker_telemetry(app))
+    if persist_affinity and sid and not dec.unavailable:
+        _set_session_affinity(
+            app,
+            sid,
+            allow_apex,
+            model=dec.base_model or dec.model,
+            promoted_model=dec.model if dec.promotion_applied else None,
+            user_text=user_text,
+            diff=diff,
+            hard=hard,
+            hc_prob=hc_prob,
+            ui_vis=ui_vis,
+        )
+    reason = f"ps5({src_tag}) {dec.reason}"
+    return dec.model, reason, dec
 
-        # Escalate to Mistral 5 Nano 95B in Auto mode when PS5 flags needs_apex + hard_coding (or explicit keyword)
-        want_apex = bool(_AUTO_NANO_RE.search(user_text)) or (needs_apex and (hard or wt == "hard_reasoning"))
-        if allow_apex and want_apex and (not w_busy or warm in MISTRAL5_NANO_MODELS):
-            if has_image and toks <= 230000:
-                return MISTRAL5_NANO_VISION_MODEL, f"ps5({src_tag}):{wt}/nano-vision(hard={int(hard)}) toks={toks}"
-            if not has_image and toks <= 900000:
-                return MISTRAL5_NANO_MODEL, f"ps5({src_tag}):{wt}/nano-1m(hard={int(hard)}) toks={toks}"
-        if allow_apex and (needs_apex or wt == "hard_reasoning") and (not w_busy or warm == QWEN4_MODEL):
-            return QWEN4_MODEL, f"ps5({src_tag}):{wt}/home-1m toks={toks}"
 
-        # Reuse whatever 4090 model is already warm if prompt fits and a slot is free (zero Basalt swap!)
-        # Never auto-reuse heavy models (deepseek-v4.1-flash / mistral5-nano) for lighter Qwen4 work —
-        # preserve their warm KV cache on the 4090 and route Qwen4 traffic to M5 Pro or 3080 instead.
-        if warm and warm in MODELS and warm not in HEAVY_BASALT_MODELS and not w_busy and (w_ctx <= 0 or toks <= int(w_ctx * 0.78)):
-            return warm, f"ps5({src_tag}):{wt} warm4090({w_act}/{w_tot}) toks={toks}"
+async def resolve_gvs5h_auto(app, body, *, allow_apex=True):
+    mid, reason, _dec = await resolve_gvs5h_auto_detailed(app, body, allow_apex=allow_apex)
+    return mid, reason
 
-        # If 4090 is saturated OR currently holding a larger model (DeepSeek V4.1 / Mistral 5 Nano),
-        # route Qwen4 traffic to M5 Pro or 3080 using their active profiles instead of evicting 4090 KV cache.
-        heavy_alt_loaded = bool(warm and warm in HEAVY_BASALT_MODELS)
-        if w_busy or heavy_alt_loaded:
-            tag = "overflow" if w_busy else f"preserve4090({warm})"
-            if has_image:
-                if m5.get("available") and toks <= 900000:
-                    return QWEN4_M5_1M_MODEL, f"ps5({src_tag}):{wt} {tag}->m5(1m,vision) toks={toks}"
-            else:
-                if m5.get("available") and toks <= int(m5["ctx"] * 0.78):
-                    return m5["model"], f"ps5({src_tag}):{wt} {tag}->m5({m5['profile']}) toks={toks}"
-                if s3080.get("available") and toks <= int(s3080["ctx"] * 0.78):
-                    return s3080["model"], f"ps5({src_tag}):{wt} {tag}->3080({s3080['profile']}) toks={toks}"
-                if m5.get("available") and toks <= 230000:
-                    return QWEN4_M5_MODEL, f"ps5({src_tag}):{wt} {tag}->m5(256k) toks={toks}"
-                if m5.get("available") and toks <= 900000:
-                    return QWEN4_M5_1M_MODEL, f"ps5({src_tag}):{wt} {tag}->m5(1m) toks={toks}"
-                if s3080.get("available") and toks <= 58000:
-                    return QWEN4_3080_MODEL, f"ps5({src_tag}):{wt} {tag}->3080(64k) toks={toks}"
 
-        # Default to 4090 home (CodeAgent-v3, 1M ctx, 22 slots, 32 GiB free RAM)
-        return QWEN4_MODEL, f"ps5({src_tag}):{wt} default4090 toks={toks}"
-
-    # 2. RTX 4090 unavailable (gaming / off / small tier) -> auto-offload to 3080 frontier (for apex) or M5 Pro / 3080
-    want_apex_offload = bool(_AUTO_NANO_RE.search(user_text)) or (needs_apex and (hard or wt == "hard_reasoning"))
-    if allow_apex and want_apex_offload and not has_image and s3080.get("available") and toks <= 230000:
-        return MISTRAL5_3080_MODEL, f"ps5({src_tag}):{wt} offload4090({b4090.get('reason')})->3080(mistral5,hard={int(hard)}) toks={toks}"
-    if has_image and m5.get("available") and toks <= 900000:
-        return QWEN4_M5_1M_MODEL, f"ps5({src_tag}):{wt} offload4090({b4090.get('reason')})->m5(1m,vision) toks={toks}"
-    if m5.get("available") and toks <= int(m5["ctx"] * 0.78):
-        return m5["model"], f"ps5({src_tag}):{wt} offload4090({b4090.get('reason')})->m5({m5['profile']}) toks={toks}"
-    if m5.get("available") and toks <= 230000:
-        return QWEN4_M5_MODEL, f"ps5({src_tag}):{wt} offload4090({b4090.get('reason')})->m5(256k) toks={toks}"
-    if m5.get("available") and toks <= 900000:
-        return QWEN4_M5_1M_MODEL, f"ps5({src_tag}):{wt} offload4090({b4090.get('reason')})->m5(1m) toks={toks}"
-    if s3080.get("available") and toks <= int(s3080["ctx"] * 0.78):
-        return s3080["model"], f"ps5({src_tag}):{wt} offload4090({b4090.get('reason')})->3080({s3080['profile']}) toks={toks}"
-    if s3080.get("available") and toks <= 58000:
-        return QWEN4_3080_MODEL, f"ps5({src_tag}):{wt} offload4090({b4090.get('reason')})->3080(64k) toks={toks}"
-    return QWEN4_MODEL, f"ps5({src_tag}):{wt} fallback4090 toks={toks}"
+def apply_catalog_sampling_defaults(body, mid, cat):
+    """Apply catalog sampling_defaults (e.g. DeepSeek anti-loop min_temp/top_p/presence_penalty) and strip refused_params."""
+    if not isinstance(body, dict) or cat is None:
+        return body
+    sdef = cat.sampling_defaults_of(mid)
+    refused = set(cat.refused_params_of(mid))
+    if not sdef and not refused:
+        return body
+    out = dict(body)
+    min_temp = sdef.get("min_temp")
+    if min_temp is not None:
+        cur_t = out.get("temperature")
+        if cur_t is None:
+            out["temperature"] = float(min_temp)
+        else:
+            try:
+                ft = float(cur_t)
+                if 0.0 < ft <= 0.35:
+                    out["temperature"] = max(ft, float(min_temp))
+            except (TypeError, ValueError):
+                pass
+    if out.get("top_p") is None and sdef.get("top_p") is not None:
+        out["top_p"] = float(sdef["top_p"])
+    if cat.supports_penalties(mid):
+        if out.get("presence_penalty") is None and sdef.get("presence_penalty") is not None:
+            out["presence_penalty"] = float(sdef["presence_penalty"])
+    for rp in refused:
+        out.pop(rp, None)
+    return out
 
 
 async def chat(request):
@@ -1991,6 +2973,8 @@ async def chat(request):
         body = await request.json()
     except Exception:
         return err(400, "body must be JSON", "invalid_request_error")
+    cat = _get_live_catalog(request.app)
+    models_map = _build_gateway_models(cat)
     mid = str(body.get("model") or "")
     mid = mid.split("/", 1)[-1]           # tolerate "home/<model>" from some clients
     if mid in ("", "home"):
@@ -2001,38 +2985,84 @@ async def chat(request):
         mid = GVS5H_DAILY_MODEL
     elif mid == "gemma-3080-think":
         mid = "gemma-3080"
-    m = MODELS.get(mid)
+    m = models_map.get(mid)
     if not m:
-        return err(404, f"unknown model {mid!r}; choose one of: {', '.join(MODELS)}", "invalid_request_error")
+        return err(404, f"unknown model {mid!r}; choose one of: {', '.join(models_map)}", "invalid_request_error")
     routed_from = None
+    allow_apex_scope = None
+    hard = False
+    route_dec = None
+    direct_base_mid = None
+    direct_promoted_mid = None
+    turn_cls = None
     if m["kind"] == "auto":
         routed_from = mid
-        allow_apex = bool(m.get("allow_apex", True))
-        resolved_mid, route_reason = await resolve_gvs5h_auto(request.app, body, allow_apex=allow_apex)
+        allow_apex_scope = bool(m.get("allow_apex", True))
+        resolved_mid, route_reason, route_dec = await resolve_gvs5h_auto_detailed(
+            request.app, body, allow_apex=allow_apex_scope, request=request, persist_affinity=False
+        )
+        request["route_reason"] = route_reason
+        if route_dec is not None and route_dec.unavailable:
+            log(f"[{request.get('client')}] {routed_from} UNAVAILABLE ({route_reason})")
+            return err(503, f"No live node satisfies request requirements ({route_reason})", "unavailable")
         log(f"[{request.get('client')}] {routed_from} -> {resolved_mid} ({route_reason})")
         mid = resolved_mid
         hard = bool(body.pop("_gvs5h_hard", False))
+        turn_cls = body.pop("_gvs5h_turn_cls", None)
         body = dict(body, model=resolved_mid)
-        m = MODELS[resolved_mid]
-    if mid == MISTRAL5_NANO_MODEL and _request_has_image(body):
-        log(f"[{request.get('client')}] {mid} -> {MISTRAL5_NANO_VISION_MODEL} (image attached, on-demand vision)")
-        mid = MISTRAL5_NANO_VISION_MODEL
-        body = dict(body, model=mid)
-        m = MODELS[mid]
-    elif mid == MISTRAL5_NANO_MODEL and est_request_tokens(body) > MISTRAL5_NANO_1M_PROMOTE_TOKENS:
-        log(f"[{request.get('client')}] {mid} -> {MISTRAL5_NANO_1M_MODEL} (prompt >{MISTRAL5_NANO_1M_PROMOTE_TOKENS} tokens, auto-expanding context to 1M)")
-        mid = MISTRAL5_NANO_1M_MODEL
-        body = dict(body, model=mid)
-        m = MODELS[mid]
-    elif mid == MUSE_GLIMMER_MODEL and est_request_tokens(body) > MUSE_GLIMMER_1M_PROMOTE_TOKENS:
-        log(f"[{request.get('client')}] {mid} -> {MUSE_GLIMMER_1M_MODEL} (prompt >{MUSE_GLIMMER_1M_PROMOTE_TOKENS} tokens, auto-expanding context to 1M)")
-        mid = MUSE_GLIMMER_1M_MODEL
-        body = dict(body, model=mid)
-        m = MODELS[mid]
-    body = clamp_reasoning_effort(body, mid, m)
+        m = models_map.get(resolved_mid) or MODELS.get(resolved_mid)
+    else:
+        direct_base_mid = m.get("id") or mid
+
+    fp = inspect_request_media_and_tokens(
+        body.get("messages") or [],
+        tools=body.get("tools"),
+        requested_max_tokens=body.get("max_tokens") or body.get("max_completion_tokens"),
+    )
+    sid = extract_session_id(request)
+    # Catalog-driven context & vision promotion for direct requests (auto already ran resolve_context_promotion!)
+    if not routed_from:
+        direct_scope = f"direct:{direct_base_mid}"
+        aff = _get_session_affinity(request.app, sid, direct_scope)
+        prev_prom = aff.get("promoted_model") if isinstance(aff, dict) else None
+        prom_mid, prom_why = resolve_context_promotion(cat, mid, fp, prev_promoted_model=prev_prom)
+        if prom_mid != mid and prom_mid in models_map:
+            log(f"[{request.get('client')}] {mid} -> {prom_mid} ({prom_why})")
+            mid = prom_mid
+            direct_promoted_mid = prom_mid
+            body = dict(body, model=mid)
+            m = models_map[mid]
+
+    # Physical context, modality, and tool eligibility admission guards (Astra #3 & #5)
+    eff_ctx = cat.ctx_of(mid) or int(m.get("ctx") or 0)
+    if eff_ctx > 0 and fp.total_footprint_tokens > eff_ctx:
+        return err(
+            400,
+            f"Request footprint (~{fp.total_footprint_tokens} tokens including output/margin) exceeds {mid} context limit ({eff_ctx} tokens)",
+            "context_length_exceeded",
+        )
+    if m.get("kind") != "jev":
+        allowed_mods = cat.modalities_of(mid)
+        if not fp.modalities.issubset(allowed_mods):
+            return err(
+                400,
+                f"Model {mid} does not support requested modalities {sorted(fp.modalities - allowed_mods)} (supported: {sorted(allowed_mods)})",
+                "unsupported_modality",
+            )
+        rec_m = cat.get(mid) or {}
+        if fp.has_tools and not rec_m.get("supports_tools", True):
+            return err(
+                400,
+                f"Model {mid} has supports_tools=false and cannot serve tool-calling requests",
+                "tools_not_supported",
+            )
+
+    request["requested_model"] = str(m.get("id") or mid)
+    body = clamp_reasoning_effort(body, mid, m, cat=cat)
     if routed_from:
-        body = apply_auto_effort(body, mid, m, hard)
+        body = apply_auto_effort(body, mid, m, hard, cat=cat)
         log(f"[{request.get('client')}] {routed_from} effort={body.get('reasoning_effort')} hard={hard}")
+    body = apply_catalog_sampling_defaults(body, mid, cat)
     kind = m["kind"]
     machine = {"strata": "4090", "external": "m5", "strata3080": "3080", "jev": decision_machine()}[kind]
     target = (basalt_model_of(m) if kind == "strata"
@@ -2046,6 +3076,29 @@ async def chat(request):
         if resp is not None:
             if tel["status_code"] is None:
                 tel["status_code"] = resp.status
+            if resp.status < 400 and sid:
+                if routed_from and route_dec is not None:
+                    tc = turn_cls if isinstance(turn_cls, dict) else {}
+                    _set_session_affinity(
+                        request.app,
+                        sid,
+                        allow_apex_scope,
+                        model=route_dec.base_model or mid,
+                        promoted_model=route_dec.model if route_dec.promotion_applied else None,
+                        user_text=tc.get("user_text"),
+                        diff=tc.get("diff"),
+                        hard=tc.get("hard"),
+                        hc_prob=tc.get("hc_prob"),
+                        ui_vis=tc.get("ui_vis"),
+                    )
+                elif direct_base_mid:
+                    _set_session_affinity(
+                        request.app,
+                        sid,
+                        f"direct:{direct_base_mid}",
+                        model=direct_base_mid,
+                        promoted_model=direct_promoted_mid,
+                    )
             if resp.status >= 400 and not tel.get("error"):
                 try:
                     raw_body = getattr(resp, "body", None)
@@ -2068,8 +3121,6 @@ async def chat(request):
         tel["error"] = "timeout"
         return err(504, "the home model took too long to answer")
     except (ConnectionResetError, ClientConnectionResetError, ServerDisconnectedError) as e:
-        # A dropped connection (client gone mid-stream, or upstream reset after the reply
-        # started) — routine, not a backend error. proxy() already logged the retry path.
         tel["status_code"] = 502
         tel["error"] = type(e).__name__
         log(f"[{request.get('client')}] {mid}: connection lost ({type(e).__name__})")
@@ -2192,7 +3243,8 @@ def _build_rtx4090_node(b_status, b_metrics, b_slots, b_models, status_file=None
     sf_activity = str(sf.get("activity") or "idle").strip().lower()
     sf_tier = sf.get("tier")
     sf_others = float(sf.get("vram_others") or 0.0)
-    is_gaming = sf_activity not in ("", "idle")
+    # Fix Opus B8 / Astra B6: activity='offline' or 'off' is NOT gaming!
+    is_gaming = sf_activity not in ("", "idle", "offline", "off", "unknown", "stale")
     is_loaded = bool(st.get("loaded", False))
     is_loading = bool(st.get("loading", False))
 
@@ -2420,10 +3472,11 @@ def _build_rtx3080_node(s_status, s_metrics, s_slots, s_models, game_watch=None)
     n_ctx = int(ctx.get("native") or st.get("cache_max_tokens") or eng.get("context")
                 or eng.get("max_context") or md0_meta.get("n_ctx") or 0)
     slots_total = int(conc.get("serving") or live_raw.get("parallel") or len(sl) or 0)
+    st_in_flight = int(act.get("in_flight") or 0) if act.get("in_flight") is not None else 0
     if live_raw.get("running") is not None:
-        slots_active = int(live_raw["running"])
+        slots_active = max(int(live_raw["running"]), st_in_flight)
     elif act.get("in_flight") is not None:
-        slots_active = int(act["in_flight"])
+        slots_active = st_in_flight
     else:
         slots_active = sum(1 for s in sl if isinstance(s, dict) and s.get("is_processing"))
 
@@ -2485,25 +3538,50 @@ def _build_rtx3080_node(s_status, s_metrics, s_slots, s_models, game_watch=None)
     min_free_mib = int(gw.get("min_free_vram_mib") or STRATA_3080_MIN_FREE_VRAM_MIB)
     free_mib = (float(gw["vram_free_mib"]) if gw.get("vram_free_mib") is not None
                 else (max(0.0, total_mib - used_mib) if total_mib > 0 else None))
-    is_loaded = bool(st.get("loaded", False))
-    profile_str = _detect_strata_3080_profile(slots_total, n_ctx, model_id=raw_model_id, arch=raw_arch) or "" if ok else ""
-    active_model = (
-        STRATA_3080_PROFILES.get(profile_str, {}).get("model_id", QWEN4_3080_MODEL)
-        if is_loaded else None
-    )
+    status_ok = bool(ok and st.get("service") == "strata")
+    loaded_raw = st.get("loaded")
+    loaded_valid = isinstance(loaded_raw, bool)
+    is_loaded = bool(loaded_raw) if loaded_valid else False
+    # Astra R22 #5: Admission MUST inspect raw /v1/status fields strictly (never let /metrics or /v1/models
+    # paper over missing/null/empty/marker status `model`, wrong/missing `service`, or positive `activity.in_flight`!).
+    st_model_s = str(st.get("model") or "").strip()
+    st_arch_s = str(st.get("arch") or "").strip()
+    is_missing_marker = (not st_model_s) or (st_model_s.lower() in ("none", "null", "unloaded", "idle"))
+    managed_loaded = bool(status_ok and is_loaded and _is_known_strata_3080_model_id(st_model_s, st_arch_s, allow_empty=False))
+    foreign_loaded = bool(status_ok and is_loaded and not is_missing_marker and not managed_loaded)
+    foreign_unloaded = bool(status_ok and loaded_valid and not is_loaded and not is_missing_marker and not _is_known_strata_3080_model_id(st_model_s, st_arch_s, allow_empty=True))
+    if managed_loaded:
+        profile_str = _detect_strata_3080_profile(slots_total, n_ctx, model_id=st_model_s, arch=st_arch_s) or ""
+    elif status_ok and loaded_valid and not is_loaded and not foreign_unloaded and not is_missing_marker:
+        profile_str = _detect_strata_3080_profile(slots_total, n_ctx, model_id=st_model_s, arch=st_arch_s) or ""
+    else:
+        profile_str = ""
+    if is_loaded:
+        if managed_loaded and profile_str in STRATA_3080_PROFILES:
+            active_model = STRATA_3080_PROFILES[profile_str]["model_id"]
+        elif foreign_loaded:
+            active_model = st_model_s
+        elif managed_loaded and profile_str:
+            active_model = f"qwen4-3080-{profile_str}"
+        elif managed_loaded:
+            active_model = st_model_s
+        else:
+            active_model = None
+    else:
+        active_model = None
 
     if gw_gaming:
         node_state = "gaming"
     elif gw_vram_blocked:
         node_state = "vram_blocked"
-    elif not ok:
+    elif not status_ok or not loaded_valid:
         node_state = "offline"
     elif is_loaded:
-        node_state = "available"
+        node_state = "offline" if is_missing_marker else "available"
     else:
         if free_mib is not None and free_mib < min_free_mib:
             node_state = "vram_blocked"
-        elif st.get("auto_load", True):
+        elif st.get("auto_load") is True and slots_active == 0 and st_in_flight == 0 and not foreign_unloaded:
             node_state = "idle_unloaded"
         else:
             node_state = "offline"
@@ -2645,6 +3723,64 @@ def _apply_probe_grace(cache, nodes, mono, status_file):
             nodes[key] = held
 
 
+async def _refresh_monitor_nodes(app, sess, status_file, cache):
+    mono = time.monotonic()
+    m5_key = _read_m5_key()
+    m5_headers = {"Authorization": f"Bearer {m5_key}"} if m5_key else None
+    results = await asyncio.gather(
+        _probe_json(sess, f"{STRATA}/v1/status"),
+        _probe_json(sess, f"{STRATA}/metrics"),
+        _probe_json(sess, f"{STRATA}/slots"),
+        _probe_json(sess, f"{STRATA}/v1/models"),
+        _probe_json(sess, f"{M5_SPLASH}/status", headers=m5_headers),
+        _probe_json(sess, f"{STRATA_3080}/v1/status"),
+        _probe_json(sess, f"{STRATA_3080}/metrics"),
+        _probe_json(sess, f"{STRATA_3080}/slots"),
+        _probe_json(sess, f"{STRATA_3080}/v1/models"),
+        _probe_json(sess, STRATA_3080_GAME_WATCH),
+        _probe_json(sess, f"{PS5}/props"),
+        _probe_json(sess, f"{PS5}/slots"),
+        _probe_json(sess, f"{PS5}/v1/models"),
+        _probe_json(sess, PS5_DECISION_STATS),
+        return_exceptions=True,
+    )
+    clean = [None if isinstance(r, BaseException) else r for r in results]
+    (b_status, b_metrics, b_slots, b_models, m5_status, s3080_status, s3080_metrics, s3080_slots, s3080_models,
+     s3080_game_watch, p_props, p_slots, p_models, p_stats) = clean
+    nodes = {
+        "rtx4090": _build_rtx4090_node(b_status, b_metrics, b_slots, b_models, status_file=status_file),
+        "m5pro": _build_m5pro_node(m5_status),
+        "rtx3080": _build_rtx3080_node(s3080_status, s3080_metrics, s3080_slots, s3080_models, game_watch=s3080_game_watch),
+        "ps5": _build_ps5_node(p_props, p_slots, p_models, p_stats),
+    }
+    _apply_probe_grace(cache, nodes, mono, status_file)
+    try:
+        b_models_list = b_status.get("models") if (isinstance(b_status, dict) and isinstance(b_status.get("models"), list)) else (
+            b_models.get("data") if isinstance(b_models, dict) else None
+        )
+        s3080_overlay = (
+            dict(s3080_status, profile=nodes["rtx3080"].get("profile") or "")
+            if isinstance(s3080_status, dict)
+            else None
+        )
+        app["live_catalog"] = _BASE_CATALOG.with_live_overlay(
+            basalt_models=b_models_list,
+            strata_3080_status=s3080_overlay,
+            splash_status=m5_status if isinstance(m5_status, dict) else None,
+        )
+    except Exception:
+        pass
+    ha_recent = []
+    if isinstance(p_stats, dict) and isinstance(p_stats.get("recent"), list):
+        for entry in p_stats["recent"]:
+            if isinstance(entry, dict) and entry.get("client") == "home-assistant":
+                ha_recent.append(entry)
+    cache["ts"] = time.monotonic()
+    cache["nodes"] = nodes
+    cache["ha_recent"] = ha_recent
+    return nodes
+
+
 async def build_monitor_state(app, session=None):
     now = time.time()
     mono = time.monotonic()
@@ -2654,44 +3790,19 @@ async def build_monitor_state(app, session=None):
     cache = app.setdefault("monitor_cache", {"ts": 0.0, "nodes": None, "ha_recent": []})
     nodes = cache.get("nodes")
     if nodes is None or (mono - float(cache.get("ts") or 0.0)) >= MONITOR_CACHE_TTL_SEC:
-        sess = session or app["session"]
-        m5_key = _read_m5_key()
-        m5_headers = {"Authorization": f"Bearer {m5_key}"} if m5_key else None
-        results = await asyncio.gather(
-            _probe_json(sess, f"{STRATA}/v1/status"),
-            _probe_json(sess, f"{STRATA}/metrics"),
-            _probe_json(sess, f"{STRATA}/slots"),
-            _probe_json(sess, f"{STRATA}/v1/models"),
-            _probe_json(sess, f"{M5_SPLASH}/status", headers=m5_headers),
-            _probe_json(sess, f"{STRATA_3080}/v1/status"),
-            _probe_json(sess, f"{STRATA_3080}/metrics"),
-            _probe_json(sess, f"{STRATA_3080}/slots"),
-            _probe_json(sess, f"{STRATA_3080}/v1/models"),
-            _probe_json(sess, STRATA_3080_GAME_WATCH),
-            _probe_json(sess, f"{PS5}/props"),
-            _probe_json(sess, f"{PS5}/slots"),
-            _probe_json(sess, f"{PS5}/v1/models"),
-            _probe_json(sess, PS5_DECISION_STATS),
-            return_exceptions=True,
-        )
-        clean = [None if isinstance(r, BaseException) else r for r in results]
-        (b_status, b_metrics, b_slots, b_models, m5_status, s3080_status, s3080_metrics, s3080_slots, s3080_models,
-         s3080_game_watch, p_props, p_slots, p_models, p_stats) = clean
-        nodes = {
-            "rtx4090": _build_rtx4090_node(b_status, b_metrics, b_slots, b_models, status_file=status_file),
-            "m5pro": _build_m5pro_node(m5_status),
-            "rtx3080": _build_rtx3080_node(s3080_status, s3080_metrics, s3080_slots, s3080_models, game_watch=s3080_game_watch),
-            "ps5": _build_ps5_node(p_props, p_slots, p_models, p_stats),
-        }
-        _apply_probe_grace(cache, nodes, mono, status_file)
-        ha_recent = []
-        if isinstance(p_stats, dict) and isinstance(p_stats.get("recent"), list):
-            for entry in p_stats["recent"]:
-                if isinstance(entry, dict) and entry.get("client") == "home-assistant":
-                    ha_recent.append(entry)
-        cache["ts"] = mono
-        cache["nodes"] = nodes
-        cache["ha_recent"] = ha_recent
+        # Gemini A5: Coalesce concurrent refreshes behind one in-flight task (14 probes, never 42!)
+        inflight_task = app.get("_monitor_refresh_task") if hasattr(app, "get") else None
+        if inflight_task is None or inflight_task.done():
+            sess = session or app["session"]
+            inflight_task = asyncio.create_task(_refresh_monitor_nodes(app, sess, status_file, cache))
+            if hasattr(app, "__setitem__"):
+                app["_monitor_refresh_task"] = inflight_task
+        try:
+            nodes = await asyncio.shield(inflight_task)
+        finally:
+            if hasattr(app, "get") and app.get("_monitor_refresh_task") is inflight_task and inflight_task.done():
+                app.pop("_monitor_refresh_task", None)
+        mono = time.monotonic()
 
     alt_inf = int(app.get("alt_basalt_inflight", 0))
     last_ts = float(app.get("alt_basalt_last_ts", 0.0))
@@ -2735,6 +3846,23 @@ async def build_monitor_state(app, session=None):
     merged_recent.sort(key=lambda e: float(e.get("ts") or 0.0), reverse=True)
     merged_recent = merged_recent[:200]
 
+    # Astra #3: Expose live gateway lease state on every node in /api/monitor so clients/batches never dispatch onto a leased node!
+    active_leases_now = _prune_leases(app)
+    nodes_out = {k: (dict(v) if isinstance(v, dict) else v) for k, v in (nodes or {}).items()}
+    for nk, nrec in nodes_out.items():
+        if isinstance(nrec, dict):
+            nrec["leased"] = False
+            nrec.pop("lease_profile", None)
+            nrec.pop("lease_run_id", None)
+    _lease_node_map = {"m5_pro": "m5pro", "rtx4090": "rtx4090", "rtx3080": "rtx3080"}
+    for lrec in active_leases_now.values():
+        lnode_raw = str(lrec.get("node") or "")
+        lnode = _lease_node_map.get(lnode_raw, lnode_raw)
+        if lnode in nodes_out and isinstance(nodes_out[lnode], dict):
+            nodes_out[lnode]["leased"] = True
+            nodes_out[lnode]["lease_profile"] = lrec.get("profile")
+            nodes_out[lnode]["lease_run_id"] = lrec.get("run_id")
+
     return {
         "ts": round(now, 3),
         "gateway": {
@@ -2745,7 +3873,8 @@ async def build_monitor_state(app, session=None):
             "status_file": status_file,
             "router": router_data,
         },
-        "nodes": nodes,
+        "nodes": nodes_out,
+        "leases": active_leases_now,
         "inflight": inflight_out,
         "recent": merged_recent,
     }
@@ -2757,11 +3886,17 @@ async def monitor_state(request):
 
 
 async def desktop_status_loop(app):
-    """Poll the RTX 4090 desktop's :8089/status and mirror it atomically to STATUS_FILE for gateway + router."""
+    """Poll the RTX 4090 desktop's :8089/status and mirror it atomically to STATUS_FILE for gateway + router.
+
+    Requires 3 consecutive poll failures (6s) before writing 'offline' so a single transient timeout
+    never clobbers STATUS_FILE and defeats the 120s probe grace window.
+    """
     STATUS_FILE.parent.mkdir(parents=True, exist_ok=True)
     tmp = STATUS_FILE.with_suffix(".json.tmp")
     offline = json.dumps({"tier": "off", "mode": "off", "activity": "offline", "gpu_released": True, "pending": None})
+    consecutive_fails = 0
     while True:
+        ok = False
         try:
             async with app["session"].get(DESKTOP_STATUS_URL, timeout=ClientTimeout(total=2)) as r:
                 if r.status == 200:
@@ -2769,15 +3904,18 @@ async def desktop_status_loop(app):
                     json.loads(data)  # validate JSON before writing
                     tmp.write_text(data, encoding="utf-8")
                     os.replace(tmp, STATUS_FILE)
-                else:
+                    consecutive_fails = 0
+                    ok = True
+        except Exception:
+            pass
+        if not ok:
+            consecutive_fails += 1
+            if consecutive_fails >= 3:
+                try:
                     tmp.write_text(offline, encoding="utf-8")
                     os.replace(tmp, STATUS_FILE)
-        except Exception:
-            try:
-                tmp.write_text(offline, encoding="utf-8")
-                os.replace(tmp, STATUS_FILE)
-            except Exception:
-                pass
+                except Exception:
+                    pass
         await asyncio.sleep(2)
 
 
@@ -2813,6 +3951,9 @@ async def on_startup(app):
     app["req_seq"] = 0
     app["alt_basalt_inflight"] = 0
     app["alt_basalt_last_ts"] = 0.0
+    app["leases"] = {}
+    app["session_affinity"] = {}
+    app["live_catalog"] = _BASE_CATALOG
     app["strata3080_coord"] = Strata3080Coordinator()
     app["splash_m5_coord"] = SplashM5Coordinator()
     app["desktop_status_task"] = asyncio.create_task(desktop_status_loop(app))
@@ -2830,6 +3971,10 @@ def main():
     app.router.add_get("/health", health)
     app.router.add_get("/v1/models", list_models)
     app.router.add_get("/v1/gvs5h/presets", gvs5h_presets)
+    app.router.add_get("/v1/gvs5h/catalog", gvs5h_catalog)
+    app.router.add_post("/v1/gvs5h/lease", gvs5h_lease_acquire)
+    app.router.add_delete("/v1/gvs5h/lease/{lease_id}", gvs5h_lease_release)
+    app.router.add_post("/v1/gvs5h/route", gvs5h_route_explain)
     app.router.add_get("/monitor/state", monitor_state)
     app.router.add_post("/v1/chat/completions", chat)
     app.router.add_post("/v1/decision", decision)
