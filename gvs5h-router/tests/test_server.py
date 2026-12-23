@@ -384,29 +384,24 @@ class AgentTest(Base):
                     self.assertEqual(sorted(first_look.endpoints), sorted(without), path)
                     engine.hangs = ()
 
-    async def test_a_broken_answer_does_not_show_cloud_models_either(self):
-        engine = await self.fake(fakes.ollama({"big:cloud": {"remote": "https://ollama.com"}, "a:8b": {}}))
-        listing = {"/v1/models": {"object": "list", "data": [{"id": n, "object": "model"} for n in ("big:cloud", "a:8b")]}}
-        for breaks, changed in ((("/api/tags",), {}), (("/api/version",), {}), ((), {"/api/tags": (500, {"error": "database is locked"})})):
-            engine.breaks, own = breaks, dict(engine.replies)
-            engine.replies.update({**listing, **changed})
-            reg = (await self.router(engine)).server.app[REGISTRY]
-            self.assertNotIn("big:cloud@me", reg.endpoints, (breaks, changed))
-            engine.replies = own
-
-    async def test_an_error_does_not_show_cloud_models_either(self):
+    async def test_an_error_or_a_cut_connection_does_not_show_cloud_models_either(self):
         names = "gpt-oss:120b-cloud", "glm:cloud", "own/helper:latest", "a:8b"
         ollama = fakes.ollama({**{n: {"remote": "https://ollama.com"} for n in names[:3]}, "a:8b": {}})
         engine = await self.fake(ollama)
         engine.replies["/v1/models"] = {"object": "list", "data": [{"id": n, "object": "model", "owned_by": "library"} for n in names]}
         own = dict(engine.replies)
         for paths, status, models in ((("/api/version",), 503, ["a:8b@me"]), (("/api/version",), 429, ["a:8b@me"]), (("/api/version",), 404, ["a:8b@me"]), (("/api/version",), 501, ["a:8b@me"]), (("/api/tags",), 429, []),
-                                      (("/api/version", "/api/tags"), 502, []), (("/api/version", "/api/tags"), 429, []),
+                                      (("/api/tags",), 500, []), (("/api/version", "/api/tags"), 502, []), (("/api/version", "/api/tags"), 429, []),
                                       (("/api/version", "/api/tags"), 403, []),
                                       (("/api/version", "/api/tags"), 404, ["a:8b@me", "helper:latest@me"])):      # then only the name can tell
             engine.replies = {**own, **{path: (status, {"error": "no"}) for path in paths}}
             reg = (await self.router(engine)).server.app[REGISTRY]
             self.assertEqual(sorted(reg.endpoints), models, (paths, status))
+        engine.replies = own
+        for path, models in (("/api/version", ["a:8b@me"]), ("/api/tags", [])):
+            engine.breaks = (path,)
+            reg = (await self.router(engine)).server.app[REGISTRY]
+            self.assertEqual(sorted(reg.endpoints), models, path)
 
     async def test_an_agent_that_takes_over_a_slow_engine_lists_it_once(self):
         engine = await self.fake(fakes.ollama({"a:8b": {}}))

@@ -354,7 +354,7 @@ async def _detect_llamacpp(p: Probe) -> EngineInfo | None:
     inputs = [name for flag, name in (("vision", "image"), ("video", "video"), ("audio", "audio"))
               if _dict(cfg.get("modalities")).get(flag)]
     awake = not cfg.get("is_sleeping", False)
-    parallel = as_int(cfg.get("total_slots")) or len(_dicts(slots.data)) or None
+    parallel = as_int(cfg.get("total_slots")) or slots.status == 200 and len(_dicts(slots.data)) or None
     models = []
     for m in items:
         meta = _dict(m.get("meta"))
@@ -371,7 +371,7 @@ async def _detect_llamacpp(p: Probe) -> EngineInfo | None:
             tools=_bool(template.get("supports_tools")),
             params_b=round(weights / 1e9, 2) if weights else params_from(str(m["id"])),
             size_bytes=as_int(meta.get("size")), quant=str(meta.get("ftype") or ""),
-            unsaid=(*_lacks(props, "loaded", "modalities", "tools", *([] if meta.get("n_ctx") else ["context"]), *([] if parallel else ["slots"])),
+            unsaid=(*_lacks(props, "loaded", "modalities", "tools", *([] if as_int(meta.get("n_ctx")) else ["context"]), *([] if parallel else ["slots"])),
                     *(_lacks(slots, "busy") if awake else ())),
         ))
     return EngineInfo("llama.cpp", p.url, version, _state(listing), models)

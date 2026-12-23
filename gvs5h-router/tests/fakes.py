@@ -185,7 +185,7 @@ def basalt() -> Fake:
 
 
 def strata() -> Fake:
-    return Fake({"/v1/status": {"service": "strata", "engine": "0.2.37", "model": "coder-35b", "loaded": True,
+    return Fake({"/v1/models": {"object": "list", "data": [{"id": "coder-35b", "object": "model"}]}, "/v1/status": {"service": "strata", "engine": "0.2.37", "model": "coder-35b", "loaded": True,
                                 "concurrency": {"serving": 4}, "context": {"native": 32768}, "vision": {"available": False}}})
 
 
