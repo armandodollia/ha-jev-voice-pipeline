@@ -1,5 +1,6 @@
 """`gvs5h-router setup`: from a running model server to a first answer through the real gateway."""
 
+import asyncio
 import contextlib
 import io
 import json
@@ -165,6 +166,18 @@ class SetupTest(Checkout, Base):
                 code, out, _ = await self.run_setup()
             self.assertEqual(code, 0, out)
             self.assertTrue(await discovery.port_open("127.0.0.1", self.port, 2))      # and leaves it running
+
+    async def test_waits_until_the_gateway_has_found_a_model(self):
+        """It always lists `auto`, also before it has looked at the machine."""
+        def listed(*names):
+            return {"data": [{"id": n} for n in names]}
+        gw = await self.fake(fakes.Fake({"/v1/models": listed("auto", "auto-fast")}, key="k"))
+        async def find_one():
+            await asyncio.sleep(0.5)
+            gw.replies["/v1/models"] = listed("auto", "auto-fast", "m@me")
+        finding = asyncio.create_task(find_one())
+        async with gateway_files.running(gateway_files.Gateway(self.scripts, "127.0.0.1", gw.port, "k")):
+            self.assertTrue(finding.done())
 
     async def test_port_of_another_program(self):
         f = await self.fake(fakes.llamacpp())

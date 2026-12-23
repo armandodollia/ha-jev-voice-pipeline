@@ -18,6 +18,7 @@ import aiohttp
 
 from . import discovery
 from .config import ConfigError, write_private
+from .selection import AUTO, AUTO_FAST
 
 DEFAULT_PORT = 8090
 START_S = 60.0
@@ -137,9 +138,14 @@ async def running(gw: Gateway) -> AsyncIterator[None]:
             await process.wait()
 
 
+async def _has_models(gw: Gateway) -> bool:
+    """Whether it found a model. The automatic choices are listed before that too."""
+    return any(row.get("id") not in (AUTO, AUTO_FAST) for row in (await _list(gw, gw.key))[1])
+
+
 async def _wait_for_models(gw: Gateway, process: asyncio.subprocess.Process | None = None, output: Any = None) -> None:
     deadline = time.monotonic() + START_S
-    while not (await _list(gw, gw.key))[1]:
+    while not await _has_models(gw):
         if process and process.returncode is not None:
             output.seek(0)
             last = output.read().decode(errors="replace").strip().splitlines()[-1:]
