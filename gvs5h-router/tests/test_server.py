@@ -344,7 +344,7 @@ class AgentTest(Base):
                 for _ in range(2):
                     await reg.refresh()
                     ep = reg.endpoints[name]
-                    now = {**vars(ep.model), "busy": ep.engine_busy}
+                    now = {**vars(ep.model), "busy": ep.busy}
                     self.assertEqual({k: now[k] for k in want}, want, (path, name))
 
     async def test_limits_of_a_model_go_when_it_is_unloaded(self):
@@ -402,6 +402,21 @@ class AgentTest(Base):
                     self.assertEqual((await self.chat(c)).status, want, (status, cfg, slots))
                 engine.replies = now
                 engine.seen.clear()
+
+    async def test_requests_count_until_the_engine_says_that_they_are_done(self):
+        """Whatever it says about its models meanwhile: one may be loading for them."""
+        engine = await self.fake(fakes.basalt())
+        home, batch = (dict(row, status={"value": "unloaded"}) for row in engine.replies["/v1/models"]["data"])
+        nothing = {**engine.replies, "/health": {"status": "ok", "service": "basalt", "model": None, "loaded": False}, "/v1/models": {"data": [home, batch]}}
+        no_answer = [{"/slots": (status, {})} for status in (429, 503)]
+        loaded = {"/v1/models": {"data": [dict(home, status={"value": "loaded"}), batch]}}
+        idle = {"/slots": [{"id": 0, "is_processing": False}]}
+        engine.replies = nothing
+        c = await self.router(engine, models={"home": {"hidden": True}})
+        for change, want in [({}, 503), *((slots, 503) for slots in no_answer), *(({**slots, **loaded}, 503) for slots in no_answer), (idle, 200)]:
+            engine.replies = {**nothing, **change}
+            await c.server.app[REGISTRY].refresh()
+            self.assertEqual((await self.chat(c)).status, want, change)
 
     async def test_a_configured_context_goes_when_it_is_unset(self):
         """Also while the engine hides what runs. A limit it was seen to run with stays."""

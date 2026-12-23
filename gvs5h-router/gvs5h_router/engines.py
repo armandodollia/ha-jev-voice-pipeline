@@ -445,10 +445,7 @@ def settled(new: EngineInfo, old: EngineInfo | None) -> EngineInfo:
     same = old if old and old.engine == new.engine and new.partial else new
     before = {m.backend_id: m for m in same.told}
     told = [_remembered(m, before.get(m.backend_id, m)) for m in new.models]
-    # Requests from before may still run when a model that could have been working on them can still be loaded.
-    may_run = any(m.loaded is not False and m.backend_id in before and before[m.backend_id].loaded is not False for m in told)
-    busy = (same.busy if may_run else 0) if new.busy is None else new.busy
-    return replace(new, version=new.version or same.version, busy=busy or 0, told=told,
+    return replace(new, version=new.version or same.version, busy=(same.busy if new.busy is None else new.busy) or 0, told=told,
                    models=[_usable(m, USUALLY_LOADED.get(new.engine)) for m in told])
 
 
