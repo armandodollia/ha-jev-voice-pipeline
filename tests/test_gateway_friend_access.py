@@ -43,7 +43,7 @@ class FriendAccessTest(unittest.IsolatedAsyncioTestCase):
         engine = web.Application()
         engine.router.add_get("/v1/models", self.models)
         engine.router.add_post("/{path:.*}", self.engine)
-        self.on_4090 = None
+        self.on_4090, self.down = None, False
         self.server = TestServer(engine, handler_cancellation=True)
         await self.server.start_server()
         self.addAsyncCleanup(self.server.close)
@@ -80,6 +80,8 @@ class FriendAccessTest(unittest.IsolatedAsyncioTestCase):
 
     async def engine(self, request):
         body = await request.json()
+        if self.down:
+            return web.json_response({"error": {"message": "engine unavailable"}}, status=503)
         self.on_4090 = body.get("model")          # like Basalt, it loads what it is asked for
         self.seen.append(body)
         try:
@@ -195,9 +197,46 @@ class FriendAccessTest(unittest.IsolatedAsyncioTestCase):
         again = friend_access.FriendAccess(self.keys, lambda app: {}, self.access.state_file)
         self.assertTrue(again.loaded_by_friend("4090", loaded), "also after a restart")
         for model in (gateway.QWEN4_MODEL, gateway.MISTRAL5_NANO_MODEL):
-            self.on_4090, self.access.loaded["4090"] = loaded, loaded
+            self.on_4090, self.access.loaded["4090"] = loaded, {loaded}
             self.assertEqual((await self.ask(ME, model)).status, 200, model)
             self.assertNotEqual(self.on_4090, loaded)
+
+    async def test_a_switch_that_fails_leaves_a_friends_overnight_model_marked(self):
+        deepseek = gateway.DEEPSEEK_V41_MODEL
+        for who in (DAVE, ME):
+            self.assertEqual((await self.ask(DAVE, deepseek)).status, 200)
+            loaded, self.down = self.on_4090, True
+            self.assertEqual((await self.ask(who)).status, 503)
+            self.assertEqual(self.on_4090, loaded)
+            self.down = False
+            self.assertEqual((await self.ask(ME)).status, 200, who)
+            await self.quiet()
+
+    async def test_a_friend_who_reads_nothing_does_not_keep_the_owner_waiting(self):
+        self.slow.clear()
+        await self.ask(DAVE, stream=True)
+        never, write = asyncio.Event(), web.StreamResponse.write
+
+        async def stuck(response, data):
+            await (never.wait() if b"the owner needs" in data else write(response, data))
+        with mock.patch.object(web.StreamResponse, "write", stuck), mock.patch.object(friend_access, "GOODBYE_TIMEOUT_SEC", 1.5):
+            started = time.monotonic()
+            self.assertEqual((await self.ask(ME)).status, 200)
+            self.assertLess(time.monotonic() - started, 1.0)
+            await asyncio.sleep(1.6)
+
+    async def test_routing_a_friend_uses_the_decision_model_only_when_it_is_free(self):
+        body = {"messages": [{"role": "user", "content": "x"}]}
+        state = {"nodes": {"rtx4090": {"available": True, "loaded": True, "active_model": gateway.QWEN4_MODEL}}}
+        p = mock.patch.object(gateway, "build_monitor_state", mock.AsyncMock(return_value=state))
+        p.start()
+        self.addCleanup(p.stop)
+        for closed, owner, asked in ((["ps5"], 0, 0), ([], 1, 0), ([], 0, 1)):
+            self.access.closed, self.access.owner["ps5"] = frozenset(closed), owner
+            for path in ("/v1/gvs5h/route", "/v1/chat/completions"):
+                self.seen.clear()
+                r = await self.c.post(path, headers=DAVE, json={**body, "model": "gvs5h-auto"})
+                self.assertEqual((r.status, len([b for b in self.seen if "schema" in b])), (200, asked), (closed, owner, path, await r.text()))
 
     async def test_the_owners_overnight_model_stays_protected_from_friends(self):
         deepseek = gateway.DEEPSEEK_V41_MODEL
@@ -266,7 +305,7 @@ class FriendAccessTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([v["available"] for v in self.access.hide_busy(dave, cluster(), str).values()], [False, True, False])
         self.access.friends["3080"] = {"task": dave}
         self.assertEqual([v["slots_active"] for v in self.access.hide_busy(me, cluster(), str).values()], [1, 0, 1])
-        self.access.loaded["4090"] = "deepseek"
+        self.access.loaded["4090"] = {"deepseek"}
         for active, want in (("deepseek", None), ("home", "home")):
             c = {"rtx4090": {"available": True, "active_model": active}}
             self.assertEqual(self.access.hide_busy(me, c, str)["rtx4090"]["active_model"], want)

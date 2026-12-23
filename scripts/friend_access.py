@@ -21,6 +21,7 @@ MONITOR_NODES = {**NODES, "m5": "m5pro"}
 PATHS = {"/v1/models", "/v1/chat/completions", "/v1/decision", "/v1/gvs5h/presets", "/v1/gvs5h/catalog",
          "/v1/gvs5h/route", "/v1/gvs5h/lease", "/monitor/state"}
 LEAVE_TIMEOUT_SEC = 20.0
+GOODBYE_TIMEOUT_SEC = 5.0
 WATCH_EVERY_SEC = 10.0
 WATCH_STALE_SEC = 45.0
 
@@ -41,9 +42,9 @@ class FriendAccess:
         self.last_used = {}                       # machine -> when the owner's last one ended
         self.friends = {}                         # machine -> {task: friend's request}
         self.state_file = state_file
-        try:                                      # {machine: profile}, only what a friend had loaded
-            self.loaded = dict(json.loads(state_file.read_text(encoding="utf-8")))
-        except (OSError, ValueError, TypeError):
+        try:                                      # {machine: profiles that a friend loaded and the owner did not use since}
+            self.loaded = {m: set(p) for m, p in json.loads(state_file.read_text(encoding="utf-8")).items()}
+        except (OSError, ValueError, TypeError, AttributeError):
             self.loaded = {}
         self.started = time.monotonic()           # after a restart nobody knows, so that counts as use
 
@@ -96,20 +97,22 @@ class FriendAccess:
         return None
 
     def sending(self, request, machine, profile, already_loaded=False):
-        """Call right before a request goes to a machine with this profile, to remember who had it loaded."""
-        before = self.loaded.get(machine)
-        if is_friend(request) and not already_loaded:
-            self.loaded[machine] = profile
-        elif not is_friend(request) or before != profile:
-            self.loaded.pop(machine, None)        # the owner's
-        if self.loaded.get(machine) != before:
+        """Call right before a request goes to a machine with this profile, to remember who had it loaded. The machine may
+        fail to load it and keep what it had, so what is known about other profiles stays."""
+        profiles = self.loaded.setdefault(machine, set())
+        before = set(profiles)
+        if not is_friend(request):
+            profiles.discard(profile)             # the owner's
+        elif not already_loaded:
+            profiles.add(profile)
+        if profiles != before:
             try:
-                self.state_file.write_text(json.dumps(self.loaded), encoding="utf-8")
+                self.state_file.write_text(json.dumps({m: sorted(p) for m, p in self.loaded.items()}), encoding="utf-8")
             except OSError:
                 pass                              # only matters if the gateway restarts now
 
     def loaded_by_friend(self, machine, profile):
-        return bool(profile) and self.loaded.get(machine) == profile
+        return profile in self.loaded.get(machine, ())
 
     async def clear(self, machine):
         """Stop friends' requests on a machine and wait until they are gone."""
@@ -142,7 +145,7 @@ class FriendAccess:
             await asyncio.sleep(WATCH_EVERY_SEC)
 
     def _leave(self, request):
-        for machine in request.get("machines_entered") or ():
+        for machine in request.pop("machines_entered", ()):
             if is_friend(request):
                 self.friends.get(machine, {}).pop(asyncio.current_task(), None)
                 if machine == "4090":
@@ -217,13 +220,19 @@ class FriendAccess:
             if not request.get("stopped_for_owner"):
                 raise                             # the client left
             asyncio.current_task().uncancel()
+            self._leave(request)                  # the engine is free, and the owner must not wait for a slow friend
             started = request.get("reply_started")
             if started is None:
                 return refuse("stopped, because the owner needs this machine. Try again later")
             if started.content_type == "text/event-stream":
-                await started.write(b'\n\ndata: {"error": {"message": "stopped, because the owner needs this machine",'
-                                    b' "type": "owner_first", "code": 503}}\n\n')
-                await started.write_eof()
+                try:
+                    async with asyncio.timeout(GOODBYE_TIMEOUT_SEC):
+                        await started.write(b'\n\ndata: {"error": {"message": "stopped, because the owner needs this machine",'
+                                            b' "type": "owner_first", "code": 503}}\n\n')
+                        await started.write_eof()
+                except (TimeoutError, OSError):
+                    if request.transport is not None:
+                        request.transport.abort()
             elif request.transport is not None:
                 request.transport.abort()
             return started

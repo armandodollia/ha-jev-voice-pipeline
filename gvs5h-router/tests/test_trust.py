@@ -3,6 +3,8 @@
 import asyncio
 import gzip
 import json
+import sqlite3
+import time
 from unittest import mock
 
 from aiohttp import web
@@ -250,8 +252,42 @@ class SessionTest(TrustBase):
         await self.say(self.c, "open", model=FULL, headers={"X-Session-Id": "b"})
         again = await self.client(router_app(self.cfg, KEY, 3600))
         self.assertEqual((await self.say(again, model=FULL, headers=s)).status, 403)
-        r = await self.say(again, "open", assistant("reply"), "more", model=FULL, headers={"X-Session-Id": "b"})
-        self.assertEqual(r.status, 200)
+        chat = ["open", assistant("reply"), "more"]
+        self.assertEqual((await self.say(self.c, *chat, model=FULL, headers={"X-Session-Id": "b"})).status, 200)
+        self.assertEqual((await self.say(again, *chat, model=FULL, headers={"X-Session-Id": "b"})).status, 403, "nobody knows now")
+
+    async def test_ids_that_came_together_name_the_same_chat(self):
+        a, b, c = {"X-Session-Id": "a"}, {"X-LLM-Flow-Id": "b"}, {"X-Session-Affinity": "c"}
+        for both in ({**a, **b}, {**b, **c}):
+            self.assertEqual((await self.say(self.c, "open", model=FULL, headers=both)).status, 200)
+        chat = ["open", assistant("friend says hi"), SECRET]
+        await self.say(self.c, *chat, headers=a)
+        for app in (self.c, await self.client(router_app(self.cfg, KEY, 3600))):
+            for other in (b, c):
+                self.assertEqual((await self.say(app, *chat, assistant("own"), "more", model=FULL, headers=other)).status, 403)
+        self.assertNotIn(SECRET, self.f.everything())
+
+    async def test_a_private_turn_that_could_not_be_saved_stays_private_after_a_restart(self):
+        for case, unlock in {"still locked at the end": False, "free again at the end": True}.items():
+            s = {"X-Session-Id": case}
+            self.assertEqual((await self.say(self.c, "open", model=FULL, headers=s)).status, 200)
+            await self.say(self.c, "own", headers={"X-Session-Id": "opens the file"})
+            other = sqlite3.connect(self.c.server.app[SESSIONS].path, isolation_level=None)
+            other.execute("BEGIN IMMEDIATE")
+            started = time.monotonic()
+            chat = ["open", assistant("friend says hi"), SECRET]
+            with self.assertLogs("gvs5h_router", "ERROR"):
+                self.assertEqual((await self.say(self.c, *chat, headers=s)).status, 200)
+            self.assertLess(time.monotonic() - started, 1.5, "every request waits while the file is locked")
+            if unlock:
+                other.close()
+            await self.c.close()
+            other.close()
+            self.c = await self.client(router_app(self.cfg, KEY, 3600))
+            self.assertEqual((await self.say(self.c, *chat, assistant("own"), "more", model=FULL, headers=s)).status, 403, case)
+            if unlock:
+                self.assertEqual((await self.say(self.c, SECRET, model=FULL, headers=s)).status, 403, case)
+        self.assertNotIn(SECRET, self.f.everything())
 
     async def test_shared_session_with_an_id_continues(self):
         s = {"X-Session-Id": "a"}

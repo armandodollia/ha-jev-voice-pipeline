@@ -1,5 +1,6 @@
 """A model that repeats itself without end is stopped and asked again. Every other reply passes through unchanged."""
 import asyncio
+import gc
 import json
 from pathlib import Path
 import random
@@ -343,8 +344,25 @@ class Guard(unittest.IsolatedAsyncioTestCase):
         async with asyncio.timeout(10):
             text = await self.ask([*think(CIRCLES), *say("late answer")], judge=self.judge(True, True, wait=60), stream=True)
         self.assertEqual((self.joined(text, "content"), len(self.asked)), ("late answer", 1))
-        await asyncio.sleep(0)
-        self.assertEqual([t for t in asyncio.all_tasks() if "<locals>.judge" in repr(t.get_coro())], [])
+
+    async def test_a_question_that_nobody_waits_for_is_not_cancelled(self):
+        """PS5LM can crash when requests to it are cut off."""
+        ended = []
+
+        async def judge(_text):
+            try:
+                await asyncio.sleep(0.05)
+                ended.append("by itself")
+                raise TimeoutError
+            except asyncio.CancelledError:
+                ended.append("cancelled")
+                raise
+        unheard = []
+        asyncio.get_running_loop().set_exception_handler(lambda _loop, context: unheard.append(context))
+        await self.ask([*think(CIRCLES), *say("late answer")], judge=judge, stream=True)
+        await asyncio.sleep(0.1)
+        gc.collect()
+        self.assertEqual((set(ended), unheard), ({"by itself"}, []))
 
     def test_what_counts_as_a_yes(self):
         def answer(new, p_new, state, p_state):

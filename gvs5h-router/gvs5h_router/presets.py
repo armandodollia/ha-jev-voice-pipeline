@@ -72,7 +72,7 @@ def build_catalog(registry: Registry) -> dict[str, Any]:
     for e in registry.endpoints.values():
         models[e.id] = {
             "kind": "external", "node": e.node, "engine": e.engine, "resource_group": f"{e.node}:{e.engine}",
-            "backend_model": e.model.backend_id, "profile": e.id, "family": e.model.family or e.name,
+            "backend_model": e.name, "profile": e.id, "family": e.model.family or e.name,
             "tier": f"tier{e.tier}" if e.tier else "unrated", "rank": quality(e), "ctx": e.context,
             "ctx_reported": e.model.context is not None, "hard_max_tokens": max(256, e.context // 2),
             "slots": e.slots, "modalities": e.model.modalities, "supports_tools": bool(e.model.tools),

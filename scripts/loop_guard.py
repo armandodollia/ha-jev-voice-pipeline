@@ -74,6 +74,15 @@ def is_stuck(reply):
         return False
 
 
+_UNHEARD = set()
+
+
+def _forget(task):
+    _UNHEARD.discard(task)
+    if not task.cancelled():
+        task.exception()                              # else asyncio complains that nobody looked at it
+
+
 class _Watch:
     """Shows the thinking of one reply to the judge, now and then."""
 
@@ -100,8 +109,10 @@ class _Watch:
         return self.yeses == 2
 
     def close(self):
-        if self.task and not self.task.cancel():
-            self.task.exception()                     # it is over, and nobody needs to know how
+        """An open question is left to end by itself, because PS5LM can crash when requests to it are cut off."""
+        if self.task:
+            _UNHEARD.add(self.task)                   # asyncio itself does not keep a task alive
+            self.task.add_done_callback(_forget)
 
 
 def _strings(value):

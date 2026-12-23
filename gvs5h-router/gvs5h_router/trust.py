@@ -29,7 +29,8 @@ SESSION_HEADERS = ("x-session-id", "x-basalt-session-id", "x-llm-flow-id", "x-cl
                    "x-session-affinity", "x-grok-conv-id", "x-grok-session-id")
 KEEP_SESSIONS_S = 180 * 86400.0
 TOUCH_S = 86400.0
-MAX_TRANSCRIPTS = 4096
+LOCKED_S = 0.25           # every request waits while the file is locked
+MAX_CHATS = MAX_TRANSCRIPTS = 4096
 
 
 class PrivateRequest(Exception):
@@ -54,46 +55,72 @@ PRIVATE = Label()
 
 
 class Sessions:
-    """Remembers which chats had a private turn, across restarts. Holds hashes of session ids and no text."""
+    """Remembers which chats had a private turn, across restarts. Holds hashes of session ids and no text.
 
-    def __init__(self, path: Path) -> None:
+    That a chat was shareable so far is only remembered while the router runs. A private turn that could not be saved can
+    then never be forgotten in favour of an older "shareable". Ids that came on one request name one chat: a private turn
+    under one of them counts for all.
+    """
+
+    def __init__(self, path: Path, limit: int = MAX_CHATS) -> None:
         self.path = path
-        self.failed = False               # once a turn could not be recorded, nothing is shared until a restart
+        self.limit = limit
+        self.failed = False               # once a turn could not be saved, nothing is shared until a restart
+        self._shared: OrderedDict[str, set[str]] = OrderedDict()      # id -> all ids of that chat
+        self._unsaved: set[str] = set()
         self._db: sqlite3.Connection | None = None
 
     def _open(self) -> sqlite3.Connection:
         if self._db is None:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            db = sqlite3.connect(self.path, timeout=2, isolation_level=None)
-            db.execute("CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, private INTEGER NOT NULL, seen REAL NOT NULL)")
-            db.execute("DELETE FROM sessions WHERE seen < ?", (time.time() - KEEP_SESSIONS_S,))
+            db = sqlite3.connect(self.path, timeout=LOCKED_S, isolation_level=None)
+            db.execute("CREATE TABLE IF NOT EXISTS private_sessions (id TEXT PRIMARY KEY, seen REAL NOT NULL)")
+            db.execute("DELETE FROM private_sessions WHERE seen < ?", (time.time() - KEEP_SESSIONS_S,))
             self._db = db
         return self._db
 
     def close(self) -> None:
+        try:
+            self._save()
+        except (sqlite3.Error, OSError) as e:
+            log.error("%d private sessions could not be saved in %s: %s", len(self._unsaved), self.path, e)
         if self._db is not None:
             self._db.close()
             self._db = None
 
     def is_private(self, ids: Iterable[str]) -> bool | None:
         """True after a private turn, False when every turn was shareable, None when the chat is new to us."""
-        rows = [self._row(i) for i in ids]
-        if any(r and r[0] for r in rows):
+        hashes = [_hash(i) for i in ids]
+        if any(self._seen(h) for h in hashes):
             return True
-        return None if None in rows else False
+        return False if all(h in self._shared for h in hashes) else None
 
     def record(self, ids: Iterable[str], private: bool) -> None:
         """A chat never goes back from private to shareable."""
-        for i in ids:
-            row = self._row(i)
-            if row and row[0] >= private and row[1] > time.time() - TOUCH_S:
-                continue
-            self._open().execute(
-                "INSERT INTO sessions VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET "
-                "private = max(private, excluded.private), seen = excluded.seen", (_hash(i), int(private), time.time()))
+        chat = {_hash(i) for i in ids}
+        for h in list(chat):
+            chat |= self._shared.get(h, set())
+        for h in chat:
+            self._shared.pop(h, None)
+        if private:
+            self._unsaved |= chat
+            if not self.failed:
+                self._save()
+            return
+        self._shared.update(dict.fromkeys(chat, chat))
+        while len(self._shared) > self.limit:
+            for h in next(iter(self._shared.values())):
+                self._shared.pop(h, None)
 
-    def _row(self, session: str) -> tuple[int, float] | None:
-        return self._open().execute("SELECT private, seen FROM sessions WHERE id = ?", (_hash(session),)).fetchone()
+    def _save(self) -> None:
+        for h in list(self._unsaved):
+            if (self._seen(h) or 0) < time.time() - TOUCH_S:
+                self._open().execute("INSERT OR REPLACE INTO private_sessions VALUES (?, ?)", (h, time.time()))
+            self._unsaved.discard(h)
+
+    def _seen(self, h: str) -> float | None:
+        row = self._open().execute("SELECT seen FROM private_sessions WHERE id = ?", (h,)).fetchone()
+        return row[0] if row else None
 
 
 class Transcripts:
@@ -161,6 +188,7 @@ def label_for(headers: Mapping[str, str], body: dict[str, Any], kind: str, *, na
     label = _marked(headers, names_friend)
     try:
         if sessions.failed:
+            sessions.record(ids, True)
             return Label(False, "the router cannot use its session memory")
         known = sessions.is_private(ids) if ids else None
         if label.shareable and known:
@@ -169,11 +197,12 @@ def label_for(headers: Mapping[str, str], body: dict[str, Any], kind: str, *, na
             holders = transcripts.holders(outgoing["messages"], pairings) if outgoing and kind == "chat" else frozenset()
             label = Label(True, "", holders) if holders else Label(
                 False, "it holds earlier replies, and the router cannot tell that all of them were shareable. "
-                       "Start a new chat, or use a client that sends a session id")
+                       "Start a new chat")
         if ids:
             sessions.record(ids, not label.shareable)
     except (sqlite3.Error, OSError) as e:
         sessions.failed = True
+        sessions.record(ids, True)
         log.error("session memory %s cannot be used, so nothing is shared: %s", sessions.path, e)
         return Label(False, "the router cannot use its session memory")
     return label

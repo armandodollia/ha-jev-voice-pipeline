@@ -374,6 +374,8 @@ async def infer(request: web.Request) -> web.StreamResponse:
                     log.warning("%s, trying the next one", problem)
                     continue
                 result = await _relay(request, up, headers, guard)
+                if guard and not guard.streams and result.status in RETRY_STATUS and not last:
+                    raise BadReply(f"answered {result.status}")       # it stopped halfway, and nothing was sent on yet
                 if up.status < 400:
                     ep.cool_until = 0.0
                 log.info("%s %s -> %s %d %.1fs", request.method, body.get("model"), ep.id, up.status,

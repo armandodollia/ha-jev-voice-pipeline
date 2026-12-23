@@ -168,7 +168,7 @@ Your friend can read everything you send to their machine, so requests are priva
 
 Marking a request covers all of it, including earlier messages in the chat.
 
-- After one private message, that chat stays private, also after a restart. That includes chats answered by the gateway's own models. Start a new one to share. The gateway recognises a chat by the session id header that many clients send, such as `X-Session-Id`.
+- After one private message, that chat stays private, also after a restart. That includes chats answered by the gateway's own models. Start a new one to share. The gateway recognises a chat by the session id header that many clients send, such as `X-Session-Id`. After a restart of the gateway, a chat you shared has to be started again.
 - Without a session id, you can continue a chat only with the friend who already has all of it. The gateway compares the earlier messages with what it sent there. If anything differs, or the gateway was restarted, start a new chat.
 - User ids and metadata are never sent. Image links and `/v1/completions` are refused.
 - Replies are cut down to text, reasoning text, token counts and tool calls.

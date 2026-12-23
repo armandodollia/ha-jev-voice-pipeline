@@ -15,7 +15,7 @@ try:
     from aiohttp import web
     from aiohttp.test_utils import TestClient, TestServer
     from gvs5h_router import config, pairing
-    from gvs5h_router.server import REGISTRY
+    from gvs5h_router.server import REGISTRY, agent_app
     sys.path.insert(0, str(REPO / "gvs5h-router" / "tests"))
     import fakes
 except ImportError as e:  # needs aiohttp, which only the control plane venv has
@@ -263,6 +263,19 @@ class AddedMachines(GatewayCase):
             self.assertEqual((r.status, (await r.json())["choices"][0]["message"]["content"]), (200, f"hello from {b.port}"))
         self.assertTrue(broken, "the first machine was never asked")
 
+    async def test_an_engine_that_crashes_behind_its_agent_is_taken_over_by_another_machine(self):
+        first, second = [await self.start(fakes.ollama({"small": {}}, {"small": 8192})) for _ in range(2)]
+        agent = TestServer(agent_app({"local": {"ports": [first.port]}}, config.ensure_key(), interval=3600))
+        await agent.start_server()
+        self.addAsyncCleanup(agent.close)
+        self.save(attic={"host": "127.0.0.1", "ports": [9], "agent_port": agent.port},
+                  barn={"host": "127.0.0.1", "ports": [second.port], "agent_port": 9})
+        first.die_mid_stream = True
+        c = await self.gateway(2)
+        r = await self.ask(c, "small")
+        self.assertEqual((r.status, r.headers["X-GVS5H-Served-Node"], len(first.seen)), (200, "barn", 1))
+        self.assertEqual((await self.ask(c, "small@attic")).status, 500, "nothing else has this one")
+
     async def test_every_copy_of_a_model_is_checked_before_it_is_used(self):
         a, b = [await self.start(fakes.ollama({"gemma:27b": {}})) for _ in range(2)]
         self.save(attic={"host": "127.0.0.1", "ports": [a.port], "agent_port": 9}, barn={"host": "127.0.0.1", "ports": [b.port], "agent_port": 9})
@@ -328,6 +341,16 @@ class OnlyAddedMachines(GatewayCase):
         self.assertEqual((presets["auto_presets"]["task"], presets["presets"]["solo"]["model"]), ("solo", "big:27b@attic"))
         self.assertEqual(sorted((await (await c.get("/v1/gvs5h/catalog")).json())["models"]), ["big:27b@attic", "small:4b@me"])
         self.assertEqual(presets["catalog"]["models"].keys(), {"big:27b@attic", "small:4b@me"})
+
+    async def test_nobody_is_told_where_a_model_file_is(self):
+        engine = await self.start(fakes.llamacpp())
+        self.save(attic={"host": "127.0.0.1", "ports": [engine.port], "agent_port": 9})
+        c = await self.gateway(1)
+        self.assertIn("/home/someone/", self.app[REGISTRY].endpoints["Tiny-1.7B-Q4_0@attic"].model.backend_id)
+        for path in ("/v1/models", "/v1/gvs5h/presets", "/v1/gvs5h/catalog"):
+            text = await (await c.get(path)).text()
+            self.assertIn("Tiny-1.7B-Q4_0@attic", text)
+            self.assertNotIn("/home/someone", text)
 
     async def test_nothing_else_is_contacted(self):
         c = await self.gateway()

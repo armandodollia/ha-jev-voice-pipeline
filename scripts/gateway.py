@@ -115,7 +115,7 @@ HOLD_KEEPALIVE_SEC = float(_CONF.get("hold_keepalive_sec", 15))
 HOLD_POLL_SEC = 5
 LOOP_GUARD = bool(_CONF.get("loop_guard", True))              # false: never stop a model that repeats itself
 # Whether the decision model may say that a model's thinking goes in circles. Off when there is no such model.
-LOOP_JUDGE = bool(_CONF.get("loop_judge", os.environ.get("GATEWAY_DECISION_URL") or _CONF.get("decision_url")))
+LOOP_JUDGE = bool(_CONF.get("loop_judge", False))
 HERMES_CLIENTS = set(_CONF.get("hermes_clients", ["hermes-pc"]))
 BASALT_ALT_COOLDOWN_SEC = float(_CONF.get("basalt_alt_cooldown_sec", 180))  # idle window before Hermes reclaims Basalt
 M5_SPLASH_PROMPT_BUDGET = int(_CONF.get("m5_splash_prompt_budget", 900000))
@@ -2919,7 +2919,8 @@ async def resolve_gvs5h_auto_detailed(app, body, *, allow_apex=True, request=Non
         getattr(_ps5_classify_auto, "__module__", "") != __name__
         or getattr(_ps5_hard_coding, "__module__", "") != __name__
     )
-    if allow_apex:
+    ask_ps5 = not is_friend(request) or FRIENDS.open_to_friends(app, decision_machine())
+    if allow_apex and (explicit_m or can_reuse_turn_cls or ask_ps5):
         if explicit_m:
             b4090, m5, s3080 = await asyncio.gather(
                 _probe_basalt_live(app),
@@ -2979,7 +2980,7 @@ async def resolve_gvs5h_auto_detailed(app, body, *, allow_apex=True, request=Non
         diff = "standard"
         hc_prob = 0.0
         ui_vis = False
-        src_tag = "daily"
+        src_tag = "daily" if ask_ps5 else "not_asked"
 
     body["_gvs5h_hard"] = hard
     body["_gvs5h_turn_cls"] = {

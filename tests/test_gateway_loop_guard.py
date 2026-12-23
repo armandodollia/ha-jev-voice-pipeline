@@ -249,6 +249,12 @@ class LoopGuardInGateway(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(bool(self.asked), case not in ("off", "friend"))
                     self.assertEqual(warmed, len(self.asked))
 
+    def test_the_decision_model_is_only_asked_when_the_config_says_so(self):
+        """Its question makes a voice command that comes at the same time wait."""
+        self.assertFalse(gateway.LOOP_JUDGE)
+        example = json.loads((Path(gateway.__file__).parents[1] / "control-plane/gateway.example.json").read_text())
+        self.assertFalse(example["loop_judge"])
+
     async def test_each_loop_is_logged(self):
         self.loops = 2
         r = await self.ask(gateway.QWEN4_MODEL)
