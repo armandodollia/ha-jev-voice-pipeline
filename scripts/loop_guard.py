@@ -327,7 +327,7 @@ class LoopGuard:
             if (again := await self._ask_again()) is not None:
                 reply = _Reply()
                 try:
-                    async with aclosing(self._lines(again, reply)) as pieces:
+                    async with aclosing(self._lines(again, reply, last=True)) as pieces:
                         async for lines in pieces:
                             yield _before_done(lines)     # `ending` may have to say something before that
                             if reply.done:
@@ -358,12 +358,13 @@ class LoopGuard:
         finally:
             watch.close()
 
-    async def _lines(self, up, reply, judge=None):
+    async def _lines(self, up, reply, judge=None, last=False):
+        """The lines for a streaming client. Those in which a loop is seen are held back when the model can be asked again."""
         async with aclosing(self._read(up, reply, judge)) as pieces:
             async for lines in pieces:
                 if reply.loop:
                     self._stop(up, reply)
-                    if reply.kept:
+                    if reply.kept and not reply.odd and not last:
                         return
                 reply.kept = not reply.answering
                 if lines:
@@ -415,7 +416,7 @@ class LoopGuard:
             raise ServerDisconnectedError() from e
         if not reply.loop:
             reply.feed(b"\n")                         # the last event may come without a line end
-            reply.odd = reply.odd or not reply.choice.get("finish_reason")
+        reply.odd = reply.odd or not (reply.loop or reply.choice.get("finish_reason"))
         if reply.odd:
             up.close()                                # some engines only take one request at a time
         elif reply.loop:

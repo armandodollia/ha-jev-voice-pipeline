@@ -284,6 +284,28 @@ class Guard(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((reply["id"], reply["choices"][0]["finish_reason"]), ("c2", "length"))
         self.assertTrue(reply["choices"][0]["message"]["content"].startswith("The answer is 42. "))
 
+    async def test_how_the_engine_cuts_its_stream_into_pieces_makes_no_difference(self):
+        def event(text):
+            return b"data: " + json.dumps({"id": "c2", "choices": [{"index": 0, "delta": {"content": text}}]}).encode() + b"\n\n"
+        for second in (event("useful. ") + event(LOOP), (event("useful. ") + event(LOOP)).rstrip(b"\n")):
+            for stream in (False, True):
+                got = await self.ask(think(LOOP), web.Response(body=second, content_type="text/event-stream"), stream=stream)
+                if stream:
+                    self.assertTrue(self.joined(got, "content").startswith("useful. "))
+                    self.assertEqual(self.finish(got), ["length"])
+                else:
+                    choice = json.loads(got[2])["choices"][0]
+                    self.assertTrue(choice["message"]["content"].startswith("useful. "))
+                    self.assertEqual(choice["finish_reason"], "length")
+
+    async def test_an_error_next_to_a_loop_reaches_a_streaming_client(self):
+        loop = b"data: " + json.dumps({"choices": [{"index": 0, "delta": {"reasoning_content": LOOP}}]}).encode() + b"\n\n"
+        for before in ([], [think(LOOP)]):
+            both = web.Response(body=loop + b'data: {"error": {"message": "out of memory"}}\n\n', content_type="text/event-stream")
+            text = await self.ask(*before, both, stream=True)
+            self.assertIn({"error": {"message": "out of memory"}}, self.events(text))
+            self.assertEqual(len(self.engine.bodies), len(before) + 1)
+
     async def test_what_follows_a_loop_in_the_same_piece_does_not_count(self):
         event = lambda text: b"data: " + json.dumps({"id": "c2", "choices": [{"index": 0, "delta": {"content": text}}]}).encode()
         for rest in (event("late"), event("late")[:-9]):

@@ -2558,7 +2558,8 @@ def _triage_prompt_route(
     cluster = _poll_cluster_availability()
     preset = s["preset"]
     if served.discovered(cfg := load_config()):
-        cls = classify_work_ps5(clean, prompt_chars=max(len(clean), _text_chars(s.get("messages"))), use_remote=False)
+        cls = classify_work_ps5(clean, prompt_chars=max(len(clean), _text_chars(s.get("messages"))), use_remote=False,
+                                 catalog=served.catalog(cfg))
         route = served.route(cfg, preset, cls, needs_vision=needs_vision, needs_video=needs_video)
         return route["orchestrator_model"], route, ""
 

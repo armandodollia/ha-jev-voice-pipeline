@@ -1,5 +1,6 @@
 """Models on added machines, served through the gateway next to its own models."""
 import asyncio
+import itertools
 import os
 from pathlib import Path
 import sys
@@ -236,9 +237,10 @@ class AddedMachines(GatewayCase):
 
     async def test_a_second_try_never_goes_to_another_model_at_the_same_address(self):
         engine = await self.start(fakes.llamacpp("/models/alice/coder.gguf"))
-        other = fakes.llamacpp("/models/bob/coder.gguf")
-        self.addAsyncCleanup(other.server.close)
-        config.save({**config.load(), "models": {"coder": {"drop_params": ["model"]}}})
+        others = [fakes.llamacpp(f"/models/bob/{name}.gguf") for name in ("coder", "secret")]
+        for other in others:
+            self.addAsyncCleanup(other.server.close)
+        config.save({**config.load(), "models": {"coder": {"drop_params": ["model"]}, "secret": {"hidden": True}}})
         self.save(attic={"host": "127.0.0.1", "ports": [engine.port], "agent_port": 9})
         c = await self.gateway(1)
         asked = []
@@ -251,7 +253,7 @@ class AddedMachines(GatewayCase):
                 return web.json_response({}, status=503)
             return await fakes.stream(request, *({"choices": [{"delta": {"reasoning_content": "over and over again " * 5}}]} for _ in range(60)))
         engine.infer = swaps
-        for refuses, stream in ((True, False), (False, False), (False, True)):
+        for other, (refuses, stream) in itertools.product(others, ((True, False), (False, False), (False, True))):
             engine.replies = fakes.llamacpp("/models/alice/coder.gguf").replies
             await self.app[REGISTRY].refresh()
             asked.clear()

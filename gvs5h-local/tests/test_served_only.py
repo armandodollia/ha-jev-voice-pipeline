@@ -77,6 +77,18 @@ except ValueError as e:
 """)
         self.assertIn("Unknown preset 'bogus'. Valid presets: ", message)
 
+    def test_a_dry_run_reads_the_settings_once(self):
+        _, first, _ = self.run_solver("""
+import json
+from gvs5h_local import presets, router, served
+cfg, read = presets.load_config(), []
+router.load_config = lambda: read.append(1) or cfg
+router.get_catalog = lambda *a: read.append(1) or served.catalog(cfg)
+router.explain_route("fix it")
+print(json.dumps(len(read)))
+""")
+        self.assertEqual(first, 1)
+
     def test_a_chat_whose_preset_is_gone_uses_what_the_gateway_picks(self):
         route = served.route(served_config(), "gone", {})
         self.assertEqual((route["solve_preset"], route["batch_preset"], route["orchestrator_model"]), ("solo", "batch", LEAD))
