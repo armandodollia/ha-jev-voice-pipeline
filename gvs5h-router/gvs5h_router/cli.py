@@ -13,7 +13,7 @@ from typing import Any
 
 import aiohttp
 
-from . import __version__, config, discovery, engines, tailscale
+from . import __version__, config, discovery, engines, gateway_files, setup, tailscale
 from .config import AGENT_PORT, ConfigError
 from .registry import Registry
 from .server import agent_app, serve
@@ -63,6 +63,18 @@ def cmd_init(args: argparse.Namespace) -> int:
     _print_models(asyncio.run(_registry(cfg)))
     print("\nNext: start the gateway if this is its machine, or `gvs5h-router agent` if it is another one.")
     return 0
+
+
+def cmd_setup(args: argparse.Namespace) -> int:
+    if args.server_key_file and not args.server:
+        raise ConfigError("--server-key-file needs --server, to know which server the key is for")
+    scripts = gateway_files.find(Path(args.gateway).expanduser())
+    try:
+        return asyncio.run(setup.run(scripts, server=args.server, server_key_file=args.server_key_file, port=args.port,
+                                     ask=input if sys.stdin.isatty() else None))
+    except (EOFError, KeyboardInterrupt):
+        print("\nStopped.")
+        return 1
 
 
 def cmd_models(_: argparse.Namespace) -> int:
@@ -314,6 +326,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--version", action="version", version=__version__)
     p.add_argument("-v", "--verbose", action="store_true")
     sub = p.add_subparsers(dest="command", required=True)
+    s = sub.add_parser("setup", help="set up the gateway on this machine and get a first answer")
+    s.add_argument("--server", help="port or address of your model server, if it isn't found by itself")
+    s.add_argument("--server-key-file", help="file with the key of that server, if it wants one (use it with --server)")
+    s.add_argument("--port", type=int, help=f"port for the gateway (default {gateway_files.DEFAULT_PORT})")
+    s.add_argument("--gateway", default=".", help="folder of the cloned repo (default: the current one)")
+    s.set_defaults(run=cmd_setup)
     s = sub.add_parser("init", help="create the settings and key, and list this machine's models")
     s.add_argument("--key-file", help="use the cluster key from another machine")
     s.set_defaults(run=cmd_init)
