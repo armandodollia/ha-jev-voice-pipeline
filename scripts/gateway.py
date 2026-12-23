@@ -43,7 +43,7 @@ from contextlib import aclosing
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from aiohttp import ClientConnectionResetError, ClientSession, ClientTimeout, ServerDisconnectedError, TCPConnector, web
+from aiohttp import ClientConnectionResetError, ClientError, ClientSession, ClientTimeout, ServerDisconnectedError, TCPConnector, web
 
 ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
@@ -113,8 +113,9 @@ HOLD_MAX_HOURS = float(_CONF.get("hold_max_hours", 4))        # a held request g
 HOLD_KEEPALIVE_SEC = float(_CONF.get("hold_keepalive_sec", 15))
 HOLD_POLL_SEC = 5
 LOOP_GUARD = bool(_CONF.get("loop_guard", True))              # false: never stop a model that repeats itself
-# Whether the decision model may say that a model's thinking goes in circles. Off when there is no such model.
+# Whether a decision model may say that a model's thinking goes in circles. It can be the small one below, or the PS5's.
 LOOP_JUDGE = bool(_CONF.get("loop_judge", False))
+SMALL_MODELS = _CONF.get("small_models")                      # folder with the models of small_models/, None: don't use them
 HERMES_CLIENTS = set(_CONF.get("hermes_clients", ["hermes-pc"]))
 BASALT_ALT_COOLDOWN_SEC = float(_CONF.get("basalt_alt_cooldown_sec", 180))  # idle window before Hermes reclaims Basalt
 M5_SPLASH_PROMPT_BUDGET = int(_CONF.get("m5_splash_prompt_budget", 900000))
@@ -913,6 +914,40 @@ async def list_models(request):
         + added})
 
 
+def load_small_models():
+    """The small decision models, or None. A gateway that can't run them does everything else as usual."""
+    if not SMALL_MODELS:
+        return None
+    try:
+        from small_models import SmallModels
+        small = SmallModels(Path(SMALL_MODELS).expanduser())
+        if small.loops or small.tasks:
+            return small
+        log(f"small models not loaded: no loops/ or tasks/ in {SMALL_MODELS}")
+    except Exception as e:
+        log(f"small models not loaded: {e!r}")
+    return None
+
+
+async def ask_decision_model(app, payload, **options):
+    """(status, reply bytes) of a /v1/decision request, then an HA re-warm. The small models take the questions about
+    loops, so those never keep the decision machine busy, and the ones they know when that machine doesn't answer."""
+    small = app.get("small_models")
+    small = small if small and small.can_answer(payload) else None
+    if small and (ONLY_ADDED or small.asks_about_loops(payload)):
+        return 200, json.dumps(await small.answer(payload)).encode()
+    try:
+        async with app["session"].post(f"{DECISION}/v1/decision", json=payload, headers={"X-Gateway-Forwarded": "1"}, **options) as r:
+            if r.status < 500 or not small:
+                return r.status, await r.read()
+    except (ClientError, OSError, TimeoutError):
+        if not small:
+            raise
+    finally:
+        schedule_rewarm(app)
+    return 200, json.dumps(await small.answer(payload)).encode()
+
+
 def second_try(body, model, cat):
     """The same request with settings that make repetition less likely, as far as the model takes them."""
     def at_least(key, floor, default):
@@ -927,12 +962,8 @@ def second_try(body, model, cat):
 
 async def thinks_in_circles(app, text):
     """Asks the decision model. The guard takes an error, or no answer within 3 s, for a no."""
-    try:
-        async with app["session"].post(f"{DECISION}/v1/decision", json=question(text), headers={"X-Gateway-Forwarded": "1"},
-                                       timeout=ClientTimeout(total=3)) as r:
-            return r.status == 200 and is_stuck(await r.json(content_type=None))
-    finally:
-        schedule_rewarm(app)
+    status, reply = await ask_decision_model(app, question(text), timeout=ClientTimeout(total=3))
+    return status == 200 and is_stuck(json.loads(reply))
 
 
 def loop_guard_for(request, body, send, model):
@@ -2485,14 +2516,10 @@ async def decision(request):
     body.setdefault("model", "home")
     tel = start_telemetry(request, "decision", "decision", decision_machine(), False, prompt_preview_decision(body))
     try:
-        async with request.app["session"].post(f"{DECISION}/v1/decision", json=body,
-                                               headers={"X-Gateway-Forwarded": "1"}) as up:
-            data = await up.read()
-            status = up.status
-            tel["ttft_s"] = round(max(0.0, time.monotonic() - tel["_t0"]), 3)
-            tel["status_code"] = status
-            apply_nonstream_telemetry(tel, data, status)
-        schedule_rewarm(request.app)
+        status, data = await ask_decision_model(request.app, body)
+        tel["ttft_s"] = round(max(0.0, time.monotonic() - tel["_t0"]), 3)
+        tel["status_code"] = status
+        apply_nonstream_telemetry(tel, data, status)
         return web.Response(body=data, status=status, content_type="application/json")
     except asyncio.CancelledError:
         tel["status_code"] = 499
@@ -4089,6 +4116,7 @@ async def on_startup(app):
     app["live_catalog"] = _BASE_CATALOG
     app["strata3080_coord"] = Strata3080Coordinator()
     app["splash_m5_coord"] = SplashM5Coordinator()
+    app["small_models"] = load_small_models()
     if ONLY_ADDED:
         return
     app["desktop_status_task"] = asyncio.create_task(desktop_status_loop(app))

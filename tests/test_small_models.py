@@ -1,0 +1,93 @@
+"""scripts/small_models: from a decision request to the reply, with the numerical part replaced."""
+import asyncio
+import json
+import math
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import loop_guard  # noqa: E402
+from small_models import SmallModels  # noqa: E402
+
+LOOPS = {"prefix": "Thinking:\n", "window": 6000, "cutoff": 0.6}
+TASKS = {"heads": {"hard_coding": ["no", "yes"], "work_type": ["quick_chat", "research", "single_code"], "ui_visual": ["no", "yes"]},
+         "use": ["hard_coding", "work_type"], "temperature": {"work_type": 1.0}, "cutoff": {"hard_coding": 0.3},
+         "chars_from_start": 20, "chars_from_end": 10}
+
+
+def logit(probability):
+    return math.log(probability / (1 - probability))
+
+
+class FakeEncoder:
+    outputs, seen = {}, []
+
+    def __init__(self, folder):
+        self.name = Path(folder).name
+        self.settings = json.loads((Path(folder) / "model.json").read_text())
+
+    def __call__(self, text):
+        FakeEncoder.seen.append(text)
+        return list(FakeEncoder.outputs[self.name])
+
+
+class SmallModelsTest(unittest.TestCase):
+    def models(self, **settings):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for name, values in settings.items():
+            (folder / name).mkdir()
+            (folder / name / "model.json").write_text(json.dumps(values))
+        FakeEncoder.seen = []
+        return SmallModels(folder, load=FakeEncoder)
+
+    def ask(self, models, request):
+        self.assertTrue(models.can_answer(request))
+        return asyncio.run(models.answer(request))["results"]
+
+    def test_the_guards_question_is_answered_so_that_the_cutoff_is_where_it_says_yes(self):
+        models = self.models(loops=LOOPS)
+        for sure, stuck in ((0.59, False), (0.61, True), (0.99, True), (0.01, False)):
+            FakeEncoder.outputs = {"loops": [logit(sure)]}
+            reply = {"results": self.ask(models, loop_guard.question("x" * 9000))}
+            self.assertIs(loop_guard.is_stuck(reply), stuck, sure)
+            self.assertIs(asyncio.run(models.goes_in_circles("x")), stuck)
+        self.assertEqual(FakeEncoder.seen[0], "Thinking:\n" + "x" * 6000)
+
+    def test_task_questions_in_both_notations(self):
+        models = self.models(tasks=TASKS)
+        FakeEncoder.outputs = {"tasks": [logit(0.6), 0.0, 0.0, 3.0, 0.0, 5.0, 0.0]}
+        plain = {"schema": {"hard_coding": {"type": "boolean"}, "work_type": {"type": "enum", "choices": ["quick_chat", "research"]}},
+                 "contexts": ["a", "b"]}
+        nested = {"schema": {"type": "object", "properties": {"work_type": {"type": "string", "enum": ["quick_chat"]}}}, "contexts": ["a"]}
+        first, second = self.ask(models, plain)
+        self.assertEqual(first, second)
+        self.assertIs(first["fields"]["hard_coding"]["value"], True)            # 0.4 is over this question's cutoff
+        self.assertAlmostEqual(first["fields"]["hard_coding"]["probability"], 0.4, places=2)
+        self.assertEqual(first["fields"]["work_type"]["value"], "research")
+        self.assertEqual(self.ask(models, nested)[0]["fields"].keys(), {"work_type"})
+
+    def test_a_long_prompt_keeps_its_start_and_end(self):
+        models = self.models(tasks=TASKS)
+        FakeEncoder.outputs = {"tasks": [0.0] * 7}
+        self.ask(models, {"schema": {"work_type": {"choices": ["research"]}}, "contexts": ["s" * 50 + "e" * 50]})
+        self.assertEqual(FakeEncoder.seen, ["s" * 20 + "\n[...]\n" + "e" * 10])
+
+    def test_everything_else_is_left_to_the_decision_model(self):
+        both, no_loops = self.models(loops=LOOPS, tasks=TASKS), self.models(tasks=TASKS)
+        self.assertFalse(no_loops.can_answer(loop_guard.question("x")))
+        for schema in (None, {}, [], {"answer": {"type": "boolean"}}, {"work_type": {}, "room": {}}, {"ui_visual": {}},
+                       {"type": "object", "properties": {}}, {"new_info": {}, "state": {"choices": ["on", "off"]}}):
+            self.assertFalse(both.can_answer({"schema": schema, "contexts": ["x"]}), schema)
+
+    def test_only_the_models_that_are_there(self):
+        models = self.models()
+        self.assertIsNone(models.loops)
+        self.assertIsNone(models.tasks)
+
+
+if __name__ == "__main__":
+    unittest.main()

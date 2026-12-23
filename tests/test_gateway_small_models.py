@@ -1,0 +1,111 @@
+"""Who answers a /v1/decision request: the decision machine, or the small models in the gateway."""
+import asyncio
+from pathlib import Path
+import sys
+import unittest
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+try:
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+except ImportError as e:
+    gateway, SKIP = None, f"not importable: {e}"
+else:
+    import gateway
+    from loop_guard import question
+    SKIP = ""
+
+TASK = {"schema": {"hard_coding": {"type": "boolean"}}, "contexts": ["Write a parser"]}
+OTHER = {"schema": {"room": {"type": "boolean"}}, "contexts": ["Is it the kitchen?"]}
+
+
+async def _idle(_app):
+    await asyncio.Event().wait()
+
+
+class Small:
+    """Knows `hard_coding` and the question about loops."""
+    asks_about_loops = staticmethod(lambda request: "new_info" in request["schema"])
+
+    def can_answer(self, request):
+        return self.asks_about_loops(request) or request["schema"].keys() == {"hard_coding"}
+
+    async def answer(self, request):
+        return {"model": "small-models", "results": []}
+
+
+@unittest.skipIf(gateway is None, SKIP)
+class SmallModelsInGateway(unittest.IsolatedAsyncioTestCase):
+    async def start(self, *, small, machine_status=200):
+        self.asked = []
+
+        async def decide(request):
+            self.asked.append(await request.json())
+            return web.json_response({"model": "ps5"}, status=machine_status)
+
+        machine = web.Application()
+        machine.router.add_post("/v1/decision", decide)
+        server = TestServer(machine)
+        await server.start_server()
+        self.addAsyncCleanup(server.close)
+        self.rewarm = mock.Mock()
+        url = str(server.make_url("")).rstrip("/") if machine_status else "http://127.0.0.1:9"
+        for name, value in {"load_keys": lambda: {"k": "desktop"}, "log": mock.Mock(), "desktop_status_loop": _idle,
+                            "ha_payload_loop": _idle, "added_machines": None, "DECISION": url,
+                            "schedule_rewarm": self.rewarm, "load_small_models": lambda: small}.items():
+            p = mock.patch.object(gateway, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        with mock.patch.object(gateway.web, "run_app") as run:
+            gateway.main()
+        client = TestClient(TestServer(run.call_args.args[0]), headers={"Authorization": "Bearer k"})
+        await client.start_server()
+        self.addAsyncCleanup(client.close)
+        return client
+
+    async def ask(self, client, payload):
+        async with client.post("/v1/decision", json=payload) as r:
+            return r.status, (await r.json())["model"] if r.status == 200 else None
+
+    async def test_loops_go_to_the_small_model_and_the_rest_to_the_machine(self):
+        client = await self.start(small=Small())
+        self.assertEqual(await self.ask(client, question("x")), (200, "small-models"))
+        self.assertEqual((self.asked, self.rewarm.call_count), ([], 0))
+        for payload in (TASK, OTHER):
+            self.assertEqual(await self.ask(client, payload), (200, "ps5"))
+        self.assertEqual([a["schema"] for a in self.asked], [TASK["schema"], OTHER["schema"]])
+        self.assertEqual(self.rewarm.call_count, 2)
+
+    async def test_the_small_model_fills_in_when_the_machine_is_away_or_broken(self):
+        for status in (None, 503):
+            with self.subTest(status=status):
+                client = await self.start(small=Small(), machine_status=status)
+                self.assertEqual(await self.ask(client, TASK), (200, "small-models"))
+                self.assertEqual((await self.ask(client, OTHER))[0], status or 500)
+
+    async def test_a_refusal_of_the_machine_is_passed_on(self):
+        client = await self.start(small=Small(), machine_status=400)
+        self.assertEqual((await self.ask(client, TASK))[0], 400)
+
+    async def test_with_only_added_machines_no_other_machine_is_asked(self):
+        client = await self.start(small=Small())
+        self.enterContext(mock.patch.object(gateway, "ONLY_ADDED", True))
+        self.assertEqual(await self.ask(client, TASK), (200, "small-models"))
+        self.assertEqual(self.asked, [])
+
+    async def test_without_small_models_the_machine_gets_everything(self):
+        client = await self.start(small=None)
+        self.assertEqual(await self.ask(client, question("x")), (200, "ps5"))
+        self.assertEqual(self.asked, [{**question("x")}])
+
+    async def test_models_that_cannot_be_loaded_are_logged_and_left_out(self):
+        for folder, package, logs in ((None, {}, 0), ("/nowhere", {}, 1), ("x", {"small_models": None}, 1)):
+            with mock.patch.object(gateway, "SMALL_MODELS", folder), mock.patch.object(gateway, "log") as log, \
+                    mock.patch.dict(sys.modules, package):
+                self.assertIsNone(gateway.load_small_models())
+                self.assertEqual(log.call_count, logs)
+
+
+if __name__ == "__main__":
+    unittest.main()
