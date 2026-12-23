@@ -21,7 +21,6 @@ from .engines import EngineInfo, ModelInfo
 log = logging.getLogger("gvs5h_router")
 
 ASSUMED_CONTEXT = 4096                    # used for routing when an engine does not say
-MISSES_BEFORE_OFFLINE = 2                 # one lost poll is not an outage
 OVERRIDE_KEYS = {"tier", "context", "slots", "tools", "modalities", "hidden", "alias", "drop_params"}
 
 
@@ -81,7 +80,7 @@ class Node:
     config: dict[str, Any]
     local: bool = False
     online: bool = False
-    misses: int = 0
+    missed: set[str] = field(default_factory=set)      # urls of engines that are only listed because of the poll before
     facts: dict[str, Any] = field(default_factory=dict)
     engines: list[EngineInfo] = field(default_factory=list)
     error: str = ""
@@ -161,14 +160,14 @@ class Registry:
             node.error = str(e)
         except Exception:                         # whatever one machine sends, the others go on
             log.exception("%s could not be read", node.name)
-        if found or node.local or facts:
-            node.online, node.misses = True, 0
-            node.engines = [e for e in found if not self._skipped(e)]
+        awake = bool(found or node.local or facts)
+        # One lost poll is not an outage, neither for a machine nor for one of its engines that is too busy to answer.
+        kept = [] if node.error else [e for e in node.engines if e.url not in node.missed and (e.url in self._memory.slow or not awake)]
+        node.missed = {e.url for e in kept}
+        node.engines = kept + [e for e in found if e.url not in node.missed and not self._skipped(e)]
+        node.online = awake or bool(kept)
+        if awake:
             node.facts = {**facts, **({"memory_gb": node.config["memory_gb"]} if node.config.get("memory_gb") else {})}
-        else:
-            node.misses += 1
-            if node.misses >= MISSES_BEFORE_OFFLINE or not node.engines or node.error:
-                node.online, node.engines = False, []
         self._rebuild()
 
     async def _look_at(self, node: Node) -> tuple[dict[str, Any], list[EngineInfo]]:
@@ -180,7 +179,7 @@ class Registry:
         facts: dict[str, Any] = {}
         fixed = [e for e in cfg.get("engines") or [] if e.get("url")]
         for entry, info in zip(fixed, await asyncio.gather(*(
-                self._memory.identify(self.session, str(e["url"]), engine_key(e)) for e in fixed))):
+                self._memory.look(self.session, str(e["url"]), engine_key(e)) for e in fixed))):
             if info:
                 found.append(info)
             else:

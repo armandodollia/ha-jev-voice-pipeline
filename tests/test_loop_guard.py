@@ -326,33 +326,51 @@ class Guard(unittest.IsolatedAsyncioTestCase):
         status, _, data = await self.ask(both, web.json_response({"own": "reply"}, status=503))
         self.assertEqual((status, json.loads(data)), (503, {"own": "reply"}))
 
+    LOOPING = b"data: " + json.dumps({"choices": [{"index": 0, "delta": {"reasoning_content": LOOP}}]}).encode() + b"\n\n" if loop_guard else b""
+
     async def test_an_error_that_is_only_half_there_when_a_loop_is_seen_counts_too(self):
-        loop = b"data: " + json.dumps({"choices": [{"index": 0, "delta": {"reasoning_content": LOOP}}]}).encode() + b"\n\n"
-        known, unknown = {"error": {"message": "out of memory"}}, {"type": "overloaded"}
-        data = b"data: " + json.dumps(known).encode()
-        for event in (data + b"\n\n", data + b"\r\n\r\n", data, b"event: error\n" + data + b"\n\n", b"id: 7\n" + data + b"\n\n",
-                      b"event: error\nid: 7\ndata: " + json.dumps(unknown).encode() + b"\n\n"):
-            error = known if data in event else unknown
-            for at in range(1, len(event) + 1, 5):
-                for more in (b"", b"data: [DONE]\n\n") if event.endswith(b"\n") else (b"",):
+        choice = lambda **fields: {"choices": [{"index": 0, "delta": {}, **fields}]}
+        line = lambda error: b"data: " + json.dumps(error).encode()
+        plain, unknown = {"error": {"message": "out of memory"}}, {"type": "overloaded"}
+        for event, error in ((line(plain) + b"\n\n", plain), (line(plain) + b"\r\n\r\n", plain), (line(plain), plain),
+                             (b"id: 7\n" + line(plain) + b"\n\n", plain), (b"event: error\nid: 7\n" + line(unknown) + b"\n\n", unknown),
+                             *((line(e) + b"\n\n", e) for e in (choice(finish_reason="error"), choice(error="oom"), choice(delta={"error": "oom"})))):
+            for at in range(1, len(event.rstrip()) + 1, 4):
+                for more in (b"", b"data: [DO", b'data: {"choices": [], "us', b'data: {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}\n\n'):
+                    if more and not event.endswith(b"\n\n"):
+                        continue
                     with self.subTest(event=event, at=at, more=more):
-                        pieces = [loop + event[:at], event[at:] + more]
+                        pieces = [self.LOOPING + event[:at], event[at:] + more]
                         text = await self.ask(Raw(pieces), stream=True)
                         self.assertIn(error, self.events(text))
-                        self.assertEqual((len(self.engine.bodies), self.finish(text)), (1, ["length"]))
-                        status, _, reply = await self.ask(Raw(pieces), web.json_response(error, status=503))
-                        self.assertEqual((status, json.loads(reply)), (503, error))
+                        self.assertEqual((len(self.engine.bodies), self.finish(text)), (1, ["error" if "finish_reason" in str(error) else "length"]))
+                        status, _, reply = await self.ask(Raw(pieces), web.json_response(plain, status=503))
+                        self.assertEqual((status, json.loads(reply)), (503, plain))
 
-    async def test_an_ordinary_event_that_is_only_half_there_when_a_loop_is_seen_changes_nothing(self):
-        event = lambda text: b"data: " + json.dumps({"choices": [{"index": 0, "delta": {"reasoning_content": text}}]}).encode() + b"\n\n"
-        late = b"id: 7\n" + event("late")
-        for at in range(1, len(late) - 1, 5):
-            for pieces in ([event(LOOP) + late[:at], late[at:]], [event(LOOP) + late[:at]]):
-                for stream in (False, True):
-                    with self.subTest(at=at, pieces=len(pieces), stream=stream):
-                        got = await self.ask(Raw(pieces), GOOD, stream=stream)
-                        self.assertEqual(self.joined(got, "content") if stream else json.loads(got[2])["choices"][0]["message"]["content"], "the answer")
-                        self.assertEqual(len(self.engine.bodies), 2)
+    async def test_an_error_spread_over_several_lines_stays_whole(self):
+        event = b'data: {"error":\ndata: {"message": "out of memory"}}\n\n'
+        for at in range(1, len(event) - 1, 4):
+            text = await self.ask(Raw([self.LOOPING + event[:at], event[at:]]), stream=True)
+            self.assertIn(event.decode().strip(), text)
+            self.assertEqual(len(self.engine.bodies), 1)
+
+    async def test_anything_else_that_is_half_there_when_a_loop_is_seen_changes_nothing(self):
+        late = b"data: " + json.dumps({"choices": [{"index": 0, "delta": {"reasoning_content": "late"}}]}).encode() + b"\n\n"
+        call = b"data: " + json.dumps({"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "a"}]}}]}).encode() + b"\n\n"
+        for event in (b"id: 7\n" + late, b"event: message\n" + late, b": ping\n\n", b"data: [DONE]\n\n", call):
+            for at in range(1, event.rindex(b"\n") - 1, 5):
+                for pieces in ([event[:at], event[at:]], [event[:at], event[at:] + late[:20]], [event[:at]]):
+                    for stream in (False, True):
+                        with self.subTest(event=event, at=at, pieces=pieces[1:], stream=stream):
+                            got = await self.ask(Raw([self.LOOPING + pieces[0], *pieces[1:]]), GOOD, stream=stream)
+                            self.assertEqual(self.joined(got, "content") if stream else json.loads(got[2])["choices"][0]["message"]["content"], "the answer")
+                            self.assertEqual(len(self.engine.bodies), 2)
+
+    async def test_an_engine_that_never_finishes_its_event_does_not_hold_up_the_second_try(self):
+        for pieces in ([b": ping\n"] * 400, [b"id: 7\n", *[b": ping\n"] * 400], [b'data: {"cho', *[b" "] * 400]):
+            with mock.patch.object(loop_guard, "END_OF_EVENT", 0.1):
+                got = await asyncio.wait_for(self.ask(Raw([self.LOOPING + pieces[0], *pieces[1:]]), GOOD, stream=True), 1.5)
+            self.assertEqual(self.joined(got, "content"), "the answer")
 
     async def test_errors_come_back_as_they_are(self):
         for again in ({}, {"retry": None}, {"stream": True}):

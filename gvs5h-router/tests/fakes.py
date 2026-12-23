@@ -36,6 +36,9 @@ def router_app(cfg: dict[str, Any], key: str, interval: float = REFRESH_S) -> we
     return app
 
 
+ALL = object()
+
+
 class Fake:
     """`replies` maps a path to a JSON value, or to (status, value)."""
 
@@ -46,7 +49,7 @@ class Fake:
         self.chat_status = 200
         self.die_mid_stream = False
         self.unknown_status = 404
-        self.hangs = False
+        self.hangs: Any = ()                  # paths that take forever, or ALL
         app = web.Application()
         app.router.add_route("*", "/{tail:.*}", self.handle)
         self.server = TestServer(app)
@@ -65,7 +68,7 @@ class Fake:
 
     async def handle(self, request: web.Request) -> web.StreamResponse:
         self.paths.append(request.path)
-        if self.hangs:
+        if self.hangs is ALL or request.path in self.hangs:
             await asyncio.sleep(60)
         if self.key and request.path != "/health" and request.headers.get("Authorization") != f"Bearer {self.key}":
             return web.json_response({"error": {"message": "bad key"}}, status=401)

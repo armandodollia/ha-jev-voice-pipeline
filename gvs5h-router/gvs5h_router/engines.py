@@ -385,12 +385,21 @@ DETECTORS = (_detect_basalt, _detect_ollama, _detect_strata, _detect_splash, _de
 
 
 async def identify(session: aiohttp.ClientSession, url: str, api_key: str = "", timeout: float = 5.0) -> EngineInfo | None:
-    """What is running at `url`? None when it is not a model server (or is one of our own services). Raises TimeoutError
-    when it is too slow to tell. Some engines answer nothing else while they generate."""
+    """What is running at `url`? None when it is not a model server (or is one of our own services)."""
+    return (await look(session, url, api_key, timeout))[0]
+
+
+async def look(session: aiohttp.ClientSession, url: str, api_key: str = "", timeout: float = 5.0) -> tuple[EngineInfo | None, bool]:
+    """What `identify` says, and whether something took too long to answer. Then parts may be missing. Some engines answer
+    little else while they generate."""
     p = Probe(session, url, api_key, timeout)
-    health = await p.get("/health")
-    if p.timed_out:
-        raise TimeoutError
+    return await _identify(p), p.timed_out
+
+
+async def _identify(p: Probe) -> EngineInfo | None:
+    health, models = await asyncio.gather(p.get("/health"), p.get("/v1/models"))
+    if not health.status and not models.status and p.timed_out:
+        return None                           # it won't answer the rest either
     if health.obj().get("service") == AGENT_SERVICE:
         return None
     for detect in DETECTORS:
@@ -401,12 +410,9 @@ async def identify(session: aiohttp.ClientSession, url: str, api_key: str = "", 
             continue
         if found is not None:
             return found
-    models = await p.get("/v1/models")
     looks_like_openai = isinstance(models.data, dict) and "error" in models.data
     if models.status in (401, 403) and looks_like_openai:
         return EngineInfo("unknown", p.url, state="needs_key", note="needs an API key")
-    if p.timed_out:
-        raise TimeoutError
     return None
 
 

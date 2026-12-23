@@ -9,7 +9,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
-from gvs5h_router import cli, config, engines
+from gvs5h_router import cli, config, discovery, engines
 from gvs5h_router.config import ConfigError
 from gvs5h_router.server import REGISTRY, agent_app
 
@@ -236,18 +236,59 @@ class AgentTest(Base):
         await reg.refresh()
         self.assertEqual(list(reg.endpoints), [])
 
+    async def polls(self, settings, *steps):
+        """Each step is (what to do before the poll, the models that are listed after it)."""
+        c = await self.router(nodes={"pc": {"host": "127.0.0.1", "agent_port": 9, **settings}})
+        reg = c.server.app[REGISTRY]
+        with mock.patch.object(engines.look, "__defaults__", ("", 0.2)):
+            for i, (change, models) in enumerate(steps):
+                change()
+                await reg.refresh()
+                self.assertEqual(sorted(reg.endpoints), models, i)
+
     async def test_an_engine_too_busy_to_answer_one_poll_stays_and_comes_back_later(self):
         busy, idle = await self.fake(fakes.ollama({"a:8b": {}})), await self.fake(fakes.ollama({"b:8b": {}}))
-        for settings in ({"ports": [busy.port, idle.port]},
-                         {"ports": [9], "engines": [{"url": busy.url}, {"url": idle.url}]}):
-            c = await self.router(nodes={"pc": {"host": "127.0.0.1", "agent_port": 9, **settings}})
+        hangs = lambda what: lambda: setattr(busy, "hangs", what)
+        both, one = ["a:8b@pc", "b:8b@pc"], ["b:8b@pc"]
+        for settings in ({"ports": [busy.port, idle.port]}, {"ports": [9], "engines": [{"url": busy.url}, {"url": idle.url}]}):
+            await self.polls(settings, (hangs(fakes.ALL), both), (hangs(fakes.ALL), one), (hangs(fakes.ALL), one), (hangs(()), both),
+                             (hangs(fakes.ALL), both), (hangs(()), both))
+
+    async def test_a_machine_with_one_engine_gets_no_more_time_than_others(self):
+        busy = await self.fake(fakes.ollama({"a:8b": {}}))
+        for settings in ({"ports": [busy.port]}, {"ports": [9], "engines": [{"url": busy.url}]}):
+            busy.hangs = ()
+            await self.polls(settings, (lambda: setattr(busy, "hangs", fakes.ALL), ["a:8b@pc"]), (lambda: None, []), (lambda: None, []))
+
+    async def test_an_engine_whose_list_is_slow_is_taken_to_be_as_it_was(self):
+        for make in (fakes.llamacpp, fakes.llama_router, fakes.basalt, fakes.strata, fakes.splash):
+            busy = await self.fake(make())
+            c = await self.router(busy)
             reg = c.server.app[REGISTRY]
-            with mock.patch.object(engines.identify, "__defaults__", ("", 0.2)):
-                for busy.hangs, models in ((True, ["a:8b@pc", "b:8b@pc"]), (True, ["b:8b@pc"]), (True, ["b:8b@pc"]),
-                                           (False, ["a:8b@pc", "b:8b@pc"]), (True, ["a:8b@pc", "b:8b@pc"])):
-                    await reg.refresh()
-                    self.assertEqual(sorted(reg.endpoints), models)
-            busy.hangs = False
+            before = sorted(reg.endpoints)
+            self.assertTrue(before)
+            busy.hangs = ("/v1/models",)
+            with mock.patch.object(engines.look, "__defaults__", ("", 0.2)):
+                await reg.refresh()
+            self.assertEqual(sorted(reg.endpoints), before, make.__name__)
+
+    async def test_a_slow_health_check_hides_nothing(self):
+        engine = await self.fake(fakes.llamacpp())
+        engine.hangs = ("/health",)
+        c = await self.router()
+        with mock.patch.object(engines.look, "__defaults__", ("", 0.2)):
+            c = await self.router(engine)
+        self.assertEqual(len(c.server.app[REGISTRY].endpoints), 1)
+
+    async def test_an_engine_that_was_stopped_does_not_come_back_when_its_port_hangs(self):
+        gone, idle = await self.fake(fakes.ollama({"a:8b": {}})), await self.fake(fakes.ollama({"b:8b": {}}))
+        opened = discovery.port_open
+        refuse = mock.patch.object(discovery, "port_open", lambda host, port, timeout: asyncio.sleep(0, False) if port == gone.port else opened(host, port, timeout))
+
+        def hang():
+            refuse.stop()
+            gone.hangs = fakes.ALL
+        await self.polls({"ports": [gone.port, idle.port]}, (refuse.start, ["b:8b@pc"]), (hang, ["b:8b@pc"]))
 
     async def test_facts_that_make_no_sense_are_left_out(self):
         for said, taken in ((64, 64), (15.5, 15.5), ("32", None), (-1, None), (True, None), (float("nan"), None), ([], None)):
