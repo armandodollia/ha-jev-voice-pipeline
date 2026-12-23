@@ -243,7 +243,8 @@ class _Reply:
             self.odd = self.odd or bool(self.data)
             self.data = b""
         elif value:
-            if (event := _json(value)) is not None:
+            event = _json(value)
+            if isinstance(event, dict) or event is not None and not self.data:
                 self.odd = self.odd or bool(self.data)      # this one is fine, but the one before never made sense
                 self.data = b""
                 return self._event(event)

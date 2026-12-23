@@ -372,7 +372,7 @@ class Guard(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(text.encode(), b"id: 1\n" + event[:at])
 
     async def test_a_very_long_event_is_read_quickly(self):
-        for middle in ([b" "] * 2, [b'{"token": "x", "logprob": -0.1},'] * 2, [b'{"token": {"text": "x"}', b"},"]):
+        for middle in ([b" "] * 2, [b'{"token": "x", "logprob": -0.1},'] * 2, [b'{"token": {"text": "x"}', b"},"], [b"5", b","]):
             lines = [b"data: " + line + b"\n" for line in (b'{"choices": [{"index": 0, "delta": {"content": "x"}}], "top": [', *middle * 9999, b"{}]}")]
             reply, started = loop_guard._Reply(), time.monotonic()
             got = [reply.feed(line) for line in (*lines, b"\n")]

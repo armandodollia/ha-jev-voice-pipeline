@@ -369,10 +369,20 @@ class AgentTest(Base):
         cuts = lambda what: lambda: setattr(engine, "breaks", what)
         await self.polls({"ports": [engine.port]}, (cuts(fakes.ALL), ["m-7B@pc"]), (lambda: None, []), (cuts(()), ["m-7B@pc"]))
 
+    async def test_an_engine_that_hides_what_it_is_lists_nothing(self):
+        for fake, path in ((fakes.lmstudio(), "/api/v1/models"), (fakes.strata(), "/v1/status"), (fakes.splash(), "/status")):
+            engine = await self.fake(fake)
+            engine.replies[path] = (403, {})
+            node = (await self.router(engine)).server.app[REGISTRY].nodes["me"]
+            self.assertEqual([(e.state, e.models) for e in node.engines], [("unclear", [])], path)
+
     async def test_an_engine_that_hides_its_list_gets_no_made_up_model(self):
         engine = await self.fake(fakes.splash())
         engine.replies["/v1/models"] = (401, {"error": {"message": "bad key"}})
         self.assertEqual((await self.router(engine)).server.app[REGISTRY].endpoints, {})
+        engine = await self.fake(fakes.basalt())
+        engine.replies["/v1/models"] = (401, {"error": {"message": "bad key"}})
+        self.assertEqual([e.state for e in (await self.router(engine)).server.app[REGISTRY].nodes["me"].engines], ["unclear"])
 
     async def test_a_service_that_wants_a_login_is_left_alone(self):
         other = await self.fake(fakes.Fake({"/v1/models": (401, {"message": "log in first"})}))
