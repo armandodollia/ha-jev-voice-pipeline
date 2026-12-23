@@ -79,14 +79,15 @@ def quality(ep: Endpoint) -> int:
     return 1 + sum(size >= limit for limit in (3, 10, 25, 60))
 
 
-def _fits_memory(ep: Endpoint) -> bool:
+def _too_big(ep: Endpoint) -> bool:
     if ep.model.loaded or not ep.memory_gb or not ep.model.size_bytes:
-        return True
-    return ep.model.size_bytes / 1024 ** 3 <= 0.75 * ep.memory_gb
+        return False
+    return ep.model.size_bytes / 1024 ** 3 > 0.75 * ep.memory_gb
 
 
-def rank(endpoints: list[Endpoint], need: Need, mode: str = AUTO) -> tuple[list[Endpoint], str]:
-    """Best first, plus a warning when something had to be assumed. Raises NoModel when nothing fits."""
+def rank(endpoints: list[Endpoint], need: Need, mode: str = AUTO, now: bool = True) -> tuple[list[Endpoint], str]:
+    """Best first, plus a warning when something had to be assumed. Raises NoModel when nothing fits. `now=False` leaves
+    out what is only true at this moment, for choices that are made in advance."""
     pool = [e for e in endpoints if e.model.kind == need.kind]
     if not pool:
         raise NoModel(f"no {need.kind} model is available right now")
@@ -112,9 +113,15 @@ def rank(endpoints: list[Endpoint], need: Need, mode: str = AUTO) -> tuple[list[
                           f"{best.context} ({best.id})")
         warning = "the engine did not report its context size, so a long prompt may be cut"
     # Loading a model can push out the one in use, so never do it on an engine that is busy.
-    busy_urls = {e.url for e in endpoints if e.inflight or e.model.busy}
-    usable = [e for e in fitting if _fits_memory(e) and (e.model.loaded is not False or e.url not in busy_urls)]
-    usable = usable or fitting
+    usable = [e for e in fitting if not _too_big(e)]
+    if not usable:
+        raise NoModel(f"what fits this request may be too big for the memory of its machine. Ask for {fitting[0].id} by name to try it")
+    if now:
+        busy_urls = {e.url for e in endpoints if e.inflight or e.model.busy or e.engine_busy}
+        free = [e for e in usable if e.model.loaded is not False or e.url not in busy_urls]
+        if not free:
+            raise NoModel(f"{usable[0].id} fits, but loading it could push out a model that is in use. Try again in a moment")
+        usable = free
 
     def score(e: Endpoint) -> float:
         s = quality(e) * (10 if mode == AUTO else -10)

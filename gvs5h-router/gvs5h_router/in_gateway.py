@@ -9,9 +9,11 @@ Machines are added with `gvs5h-router nodes add`. A running gateway picks them u
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from collections.abc import Iterable
+from contextlib import suppress
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -25,7 +27,7 @@ from .server import GUARD, KEY, PICKED, REFRESH_S, REGISTRY, TAP, infer as serve
 
 log = logging.getLogger("gvs5h_router")
 
-__all__ = ["GUARD", "PICKED", "TAP", "attach", "catalog", "find", "picks", "presets", "rows", "serve"]
+__all__ = ["GUARD", "PICKED", "TAP", "attach", "catalog", "find", "picks", "presets", "ready", "rows", "serve"]
 
 
 def _load(scan_local: bool = False) -> dict[str, Any]:
@@ -40,7 +42,11 @@ def attach(app: web.Application, served: Iterable[str] = (), interval: float = R
     """Call before the app starts. `served` holds the URLs of model servers the gateway already handles itself:
     they are not listed a second time, because that would go around the gateway's own rules for them. `scan_local` also
     looks for model servers on the gateway's machine."""
-    app[KEY] = config.load_key()
+    try:
+        app[KEY] = config.load_key()
+    except (OSError, ValueError) as e:
+        app[KEY] = ""                                # read again before every poll
+        log.error("the cluster key could not be read: %s", e)
     skip = frozenset((parts.hostname or "", discovery.engine_port(url)) for url in served if (parts := urlsplit(url)).hostname)
     keep_fresh(app, {"scan_local": False}, interval, load=lambda: _load(scan_local), skip=skip)
 
@@ -57,6 +63,13 @@ def picks(app: web.Application, model: Any) -> bool:
     """Whether `model` leaves the choice to us. Only true while there is something to choose from."""
     name = str(model or AUTO).strip().lower().rsplit("/", 1)[-1]
     return name in (AUTO, AUTO_FAST) and REGISTRY in app and bool(app[REGISTRY].endpoints)
+
+
+async def ready(app: web.Application, seconds: float = 2.0) -> None:
+    """Waits until the machines were asked for the first time, so an app that just started does not say it has none. The
+    solver gives up after 3 seconds."""
+    with suppress(asyncio.TimeoutError):
+        await asyncio.wait_for(app[REGISTRY].looked.wait(), seconds)
 
 
 def presets(app: web.Application) -> dict[str, Any]:

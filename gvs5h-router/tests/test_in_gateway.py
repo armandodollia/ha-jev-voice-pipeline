@@ -1,5 +1,7 @@
 """The package inside another app that has its own models, keys and login."""
 
+import asyncio
+import time
 from unittest import mock
 
 from aiohttp import web
@@ -58,9 +60,47 @@ class InGatewayTest(Base):
     async def test_unchanged_machines_keep_their_state_when_settings_change(self):
         app = await self.gateway()
         registry, cfg = app[REGISTRY], in_gateway._load()
-        registry.endpoints["qwen:8b@barn"].inflight = 1
+        registry.endpoints["qwen:8b@barn"].state.inflight = 1
         cfg["nodes"].pop("attic")
         registry.configure(cfg)
         await registry.refresh()
         self.assertEqual([m["id"] for m in in_gateway.rows(app)], ["qwen:8b@barn"])
         self.assertEqual(registry.endpoints["qwen:8b@barn"].inflight, 1)
+
+    async def test_nothing_that_goes_wrong_ends_the_polling(self):
+        app = web.Application()
+        problems = [PermissionError("no"), RuntimeError("odd"), config.ConfigError("typo")]
+        done, loop = asyncio.Event(), asyncio.get_running_loop()
+
+        def load(_scan_local):
+            if problems:
+                raise problems.pop(0)
+            loop.call_soon_threadsafe(done.set)         # it runs in a thread
+            return {"scan_local": False}
+        with mock.patch.object(in_gateway, "_load", load), self.assertLogs("gvs5h_router", "ERROR") as logged:
+            in_gateway.attach(app, interval=0.01)
+            await self.client(app)
+            await asyncio.wait_for(done.wait(), 5)
+        self.assertEqual(len(logged.output), 3)
+
+    async def test_a_key_that_cannot_be_read_does_not_stop_the_gateway(self):
+        with mock.patch.object(config, "load_key", side_effect=PermissionError("no")), self.assertLogs("gvs5h_router", "ERROR"):
+            await self.gateway()
+
+    async def test_presets_wait_for_the_first_look_at_the_machines(self):
+        app = web.Application()
+        in_gateway.attach(app, interval=3600)
+        started = time.monotonic()
+        with self.assertLogs("gvs5h_router", "INFO"):
+            await self.client(app)
+            self.assertEqual(app[REGISTRY].endpoints, {})
+            await in_gateway.ready(app)
+        self.assertEqual(len(in_gateway.catalog(app)["models"]), 3)
+        self.assertLess(time.monotonic() - started, 2)
+
+    async def test_they_do_not_wait_forever(self):
+        app = web.Application()
+        in_gateway.attach(app, interval=3600)
+        with mock.patch("gvs5h_router.registry.Registry.refresh", side_effect=lambda: asyncio.sleep(60)):
+            await self.client(app)
+            await asyncio.wait_for(in_gateway.ready(app, 0.05), 1)

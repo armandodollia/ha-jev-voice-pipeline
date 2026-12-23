@@ -13,7 +13,7 @@ MAX_PEERS = 3
 
 def _ordered(registry: Registry, mode: str, tools: bool = False) -> list[Endpoint]:
     try:
-        return rank(list(registry.endpoints.values()), Need(tools=tools), mode)[0]
+        return rank(list(registry.endpoints.values()), Need(tools=tools), mode, now=False)[0]
     except NoModel:
         return []
 

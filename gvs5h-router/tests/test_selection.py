@@ -2,17 +2,18 @@ import time
 import unittest
 
 from gvs5h_router.engines import ModelInfo
-from gvs5h_router.registry import Endpoint, public_name
+from gvs5h_router.registry import Endpoint, State, public_name
 from gvs5h_router.selection import AUTO, AUTO_FAST, Need, NoModel, need_of, rank, spread
 
 GB = 1024 ** 3
 
 
 def ep(name, node="a", url=None, **kw):
-    top = {k: kw.pop(k) for k in ("tier", "memory_gb", "inflight", "cool_until") if k in kw}
+    top = {k: kw.pop(k) for k in ("tier", "memory_gb", "engine_busy") if k in kw}
+    state = State(kw.pop("inflight", 0), kw.pop("cool_until", 0.0))
     kw.setdefault("loaded", True)
     kw.setdefault("context", 32768)
-    return Endpoint(f"{name}@{node}", name, node, "x", url or f"http://{node}/{name}", ModelInfo(name, **kw), **top)
+    return Endpoint(f"{name}@{node}", name, node, "x", url or f"http://{node}/{name}", ModelInfo(name, **kw), state=state, **top)
 
 
 def first(endpoints, need=None, mode=AUTO):
@@ -37,12 +38,26 @@ class RankTest(unittest.TestCase):
         busy = ep("tiny", url="http://gpu", params_b=1, busy=1)
         cold = ep("huge", url="http://gpu", params_b=70, loaded=False)
         self.assertEqual(first([busy, cold]), "tiny")
-        busy.model.busy, busy.inflight = 0, 1
+        busy.model.busy, busy.state.inflight = 0, 1
         self.assertEqual(first([busy, cold]), "tiny")
 
     def test_skips_models_too_big_for_the_machine(self):
         self.assertEqual(first([ep("huge", params_b=70, loaded=False, size_bytes=40 * GB, memory_gb=16),
                                 ep("ok", params_b=8, loaded=False, size_bytes=5 * GB, memory_gb=16)]), "ok")
+
+    def test_a_model_in_use_is_not_pushed_out_even_when_nothing_else_fits(self):
+        busy = ep("tiny", url="http://gpu", tools=False, busy=1)
+        cold = ep("huge", url="http://gpu", tools=True, loaded=False)
+        with self.assertRaisesRegex(NoModel, "in use"):
+            rank([busy, cold], Need(tools=True))
+        with self.assertRaisesRegex(NoModel, "in use"):
+            rank([ep("cold", loaded=False, engine_busy=True)], Need())
+        self.assertEqual(rank([busy, cold], Need(tools=True), now=False)[0], [cold], "presets are for later, too")
+
+    def test_a_model_too_big_for_the_machine_is_only_used_by_name(self):
+        for now in (True, False):
+            with self.assertRaisesRegex(NoModel, "memory.*huge@a"):
+                rank([ep("huge", loaded=False, size_bytes=40 * GB, memory_gb=16)], Need(), now=now)
 
     def test_context_filter_and_message(self):
         pool = [ep("short", params_b=70, context=4096), ep("long", params_b=8, context=131072)]

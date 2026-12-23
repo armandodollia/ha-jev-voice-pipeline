@@ -1,4 +1,5 @@
 import unittest
+from unittest import mock
 
 import aiohttp
 
@@ -94,6 +95,60 @@ class EngineTest(unittest.IsolatedAsyncioTestCase):
                         {"/api/version": {"version": "1"}, "/api/tags": {"models": [None, {}, {"name": "x"}]}},
                         {"/v1/models": {"data": "nope"}}):
             await self.identify(fakes.Fake(replies))
+
+    async def test_no_field_of_any_engine_can_break_the_reading(self):
+        """Every value in every reply is replaced by values of another kind, one at a time."""
+        def variants(value):
+            for wrong in (None, "x", -5, True, [], {}, [1], [[]], {"a": 1}, float("inf")):
+                yield wrong
+            for key in value if isinstance(value, dict) else range(len(value)) if isinstance(value, list) else ():
+                for v in variants(value[key]):
+                    yield {**value, key: v} if isinstance(value, dict) else [*value[:key], v, *value[key + 1:]]
+
+        class Replies:
+            def __init__(self, replies):
+                self.url, self.replies = "http://x", replies
+
+            async def get(self, path):
+                value = self.replies.get(path)
+                status, data = value if isinstance(value, tuple) else (200 if path in self.replies else 404, value)
+                return engines.Reply(status, data)
+
+            async def post(self, path, body):
+                return await self.get(f"{path}:{body['model']}")
+
+        kinds = {"backend_id": str, "kind": str, "loaded": (bool, type(None)), "context": (int, type(None)), "context_max": (int, type(None)),
+                 "slots": (int, type(None)), "busy": int, "modalities": list, "tools": (bool, type(None)), "params_b": (int, float, type(None)),
+                 "size_bytes": (int, type(None)), "quant": str, "family": str}
+        tried = 0
+        for make in (lambda: fakes.ollama({"a:8b": {}}, {"a:8b": 4096}), fakes.lmstudio, fakes.llamacpp, fakes.llama_router, fakes.basalt,
+                     fakes.strata, fakes.splash, lambda: fakes.openai_like("vllm", "org/m-7B", extra={"max_model_len": 65536})):
+            replies = make().replies
+            for path, value in replies.items():
+                for v in variants(value):
+                    for detect in engines.DETECTORS:
+                        found = await detect(Replies({**replies, path: v}))
+                        for m in found.models if found else ():
+                            for name, kind in kinds.items():
+                                self.assertIsInstance(getattr(m, name), kind, (detect.__name__, path, v, name))
+                            self.assertTrue(all(isinstance(x, str) for x in m.modalities))
+                    tried += 1
+        self.assertGreater(tried, 2000)
+
+    async def test_a_broken_check_does_not_keep_the_others_from_looking(self):
+        def broken(_probe):
+            raise RuntimeError("odd")
+        with mock.patch.object(engines, "DETECTORS", (broken, *engines.DETECTORS)):
+            self.assertEqual((await self.identify(fakes.strata())).engine, "strata")
+        self.assertIsNone(await engines.identify(self.session, "http://127.0.0.1:9", api_key="two\nlines", timeout=1))
+
+    def test_an_agents_list_is_read_with_care(self):
+        info = engines.EngineInfo.from_dict({"engine": 5, "models": [{"backend_id": "a", "context": "x", "slots": 0, "busy": None, "modalities": "image",
+                                                                     "loaded": "yes", "tools": 1, "params_b": "7B", "size_bytes": 1.5e9, "kind": None},
+                                                                    {"backend_id": 5}, "x"]}, "http://a/engine/1")
+        self.assertEqual(info.models, [engines.ModelInfo("a", size_bytes=1500000000)])
+        whole = engines.ModelInfo("b", "embedding", False, 1, 2, 3, 4, ["text", "image"], True, 0.5, 6, "q", "f")
+        self.assertEqual(engines.EngineInfo.from_dict({"models": [vars(whole)]}, "u").models, [whole])
 
     async def test_long_lists_are_read_to_the_end(self):
         rows = [{"id": f"m{i}", "object": "model", "note": "x" * 1000} for i in range(1000)]

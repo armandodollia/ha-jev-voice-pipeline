@@ -6,6 +6,7 @@ import unittest
 from unittest import mock
 
 import aiohttp
+from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 from gvs5h_router import cli, config
@@ -93,6 +94,27 @@ class RouterTest(Base):
         self.assertEqual(r.status, 502)
         self.assertIn("not reachable", (await r.json())["error"]["message"])
 
+    async def test_a_machine_that_was_removed_meanwhile_is_not_asked(self):
+        bad, good = await self.fake(fakes.llamacpp("Big-70B.gguf", params=70 * 10**9)), await self.fake(fakes.llamacpp())
+        c = await self.router(nodes={"a": {"host": "127.0.0.1", "agent_port": 9, "ports": [bad.port]},
+                                     "b": {"host": "127.0.0.1", "agent_port": 9, "ports": [good.port]}})
+        reg = c.server.app[REGISTRY]
+
+        async def fails(_request):
+            reg.configure({**reg.cfg, "nodes": {"a": reg.cfg["nodes"]["a"]}})
+            return web.json_response({"error": "no"}, status=503)
+        bad.infer = fails
+        r = await self.chat(c)
+        self.assertEqual((r.status, good.seen), (502, []))
+
+    async def test_one_odd_machine_does_not_hide_the_others(self):
+        good = await self.fake(fakes.llamacpp())
+        odd = await self.fake(fakes.Fake({"/health": {"service": "gvs5h-agent"}, "/agent/v1/inventory": {
+            "protocol": 1, "node": ["x"], "engines": [{"id": "not-a-port", "models": [{"backend_id": "m"}]}]}}))
+        nodes = {"odd": {"host": "127.0.0.1", "agent_port": odd.port, "ports": [9]}, "good": {"host": "127.0.0.1", "agent_port": 9, "ports": [good.port]}}
+        reg = (await self.router(nodes=nodes)).server.app[REGISTRY]
+        self.assertIn("Tiny-1.7B-Q4_0@good", reg.endpoints)
+
     async def test_dying_mid_stream_ends_with_an_error_event(self):
         f = await self.fake(fakes.llamacpp())
         f.die_mid_stream = True
@@ -104,7 +126,7 @@ class RouterTest(Base):
         agent = await self.agent(b)
         c = await self.router(a, nodes={"pc": {"host": "127.0.0.1", "agent_port": agent.port, "ports": [9]}})
         reg = c.server.app[REGISTRY]
-        reg.endpoints["Tiny-1.7B-Q4_0@me"].inflight = 1
+        reg.endpoints["Tiny-1.7B-Q4_0@me"].state.inflight = 1
         self.assertEqual((await self.chat(c, "Tiny-1.7B-Q4_0")).headers["X-GVS5H-Served-Node"], "pc")
 
     async def test_max_tokens_is_cut_to_the_room_left(self):
@@ -298,6 +320,28 @@ class CliTest(Home, unittest.TestCase):
         config.config_path().write_text("{nope")
         self.assertEqual(cli.main(["models"]), 1)
         self.assertIn("not valid JSON", self.printed())
+
+    def test_settings_of_the_wrong_kind_are_explained(self):
+        for bad in ({"scan_local": "no"}, {"name": 5}, {"local": []}, {"ports": ["x"]}, {"ports": [70000]}, {"never": [1]}, {"nodes": {"a": "host"}},
+                    {"nodes": {"a": {"host": 5}}}, {"nodes": {"a": {"host": "a", "ports": 80}}}, {"nodes": {"a": {"host": "a", "agent_port": "x"}}},
+                    {"nodes": {"a": {"engines": {}}}}, {"nodes": {"a": {"engines": ["http://a"]}}}, {"nodes": {"a": {"engines": [{"url": 5}]}}},
+                    {"nodes": {"a": {"engines": [{"url": "a:80"}]}}}, {"nodes": {"a": {"engines": [{"url": "http://a:port"}]}}},
+                    {"nodes": {"a": {"engines": [{"url": "http://a", "api_key_file": 5}]}}}, {"nodes": {"a": {"host": "a", "memory_gb": "64"}}},
+                    {"local": {"ports": [True]}}, {"models": {"m": "best"}}, {"models": {"m": {"tier": "high"}}}, {"models": {"m": {"context": -1}}},
+                    {"models": {"m": {"slots": 1.5}}}, {"models": {"m": {"tools": "yes"}}}, {"models": {"m": {"modalities": "image"}}},
+                    {"models": {"m": {"hidden": 1}}}, {"models": {"m": {"alias": {"a": 1}}}}, {"models": {"m": {"drop_params": [5]}}}):
+            config.save(bad)
+            with self.subTest(bad), self.assertRaises(ConfigError):
+                config.load()
+
+    def test_every_setting_that_makes_sense_is_taken(self):
+        good = {"scan_local": False, "name": "me", "ports": [8080, "8081"], "never": ["x"], "local": {"ports": [1], "memory_gb": 64},
+                "nodes": {"a": {"host": "a", "ports": [1], "agent_port": 5, "memory_gb": 15.5, "note": "mine",
+                                "engines": [{"url": "https://a:8443/v1", "api_key_file": "~/k"}, {"url": "http://[::1]:80"}]}, "b": {}},
+                "models": {"m": {"tier": 5, "context": 10, "slots": 1, "tools": False, "modalities": ["text"], "hidden": True, "alias": "x",
+                                 "drop_params": ["a"]}, "n": {"alias": ["a", "b"], "tier": None, "unknown": 1}}}
+        config.save(good)
+        self.assertEqual(config.load(), good)
 
     def test_service_text_for_each_system(self):
         for platform, want in {"darwin": "LaunchAgents", "linux": "systemctl --user", "win32": "Register-ScheduledTask"}.items():

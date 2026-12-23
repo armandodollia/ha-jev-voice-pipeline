@@ -8,11 +8,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
 import aiohttp
+
+log = logging.getLogger("gvs5h_router")
 
 AGENT_SERVICE = "gvs5h-agent"
 PROTOCOL = 1
@@ -38,6 +41,16 @@ class ModelInfo:
     quant: str = ""
     family: str = ""
 
+    @classmethod
+    def from_dict(cls, m: dict[str, Any]) -> "ModelInfo":
+        """What an agent says about a model. Values that make no sense count as not reported."""
+        params = m.get("params_b")
+        return cls(m["backend_id"], m["kind"] if m.get("kind") in ("chat", "embedding", "decision") else "chat", _bool(m.get("loaded")),
+                   as_int(m.get("context")), as_int(m.get("context_max")), as_int(m.get("slots")), as_int(m.get("busy")) or 0,
+                   _modalities(m.get("modalities")), _bool(m.get("tools")),
+                   params if isinstance(params, (int, float)) and not isinstance(params, bool) else None,
+                   as_int(m.get("size_bytes")), str(m.get("quant") or ""), str(m.get("family") or ""))
+
 
 @dataclass
 class EngineInfo:
@@ -53,12 +66,7 @@ class EngineInfo:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any], url: str) -> "EngineInfo":
-        known = ModelInfo.__dataclass_fields__
-        models = [
-            ModelInfo(**{k: v for k, v in m.items() if k in known})
-            for m in data.get("models") or []
-            if isinstance(m, dict) and m.get("backend_id")
-        ]
+        models = [ModelInfo.from_dict(m) for m in _dicts(data.get("models")) if m.get("backend_id") and isinstance(m["backend_id"], str)]
         return cls(str(data.get("engine") or "openai"), url, str(data.get("version") or ""),
                    str(data.get("state") or "ready"), models, str(data.get("note") or ""))
 
@@ -104,16 +112,37 @@ class Probe:
                 except ValueError:
                     data = None
                 return Reply(r.status, data, r.headers.get("Server", ""))
-        except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError):     # ValueError: a key with a line break
             return Reply()
 
 
 def as_int(value: Any) -> int | None:
     try:
         n = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return n if n > 0 else None
+
+
+# Engines change what they send between versions, so nothing is taken to be of the expected kind.
+def _dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _list(value: Any) -> list[Any]:
+    return value if isinstance(value, list) else []
+
+
+def _dicts(value: Any) -> list[dict[str, Any]]:
+    return [v for v in _list(value) if isinstance(v, dict)]
+
+
+def _bool(value: Any) -> bool | None:
+    return value if isinstance(value, bool) else None
+
+
+def _modalities(value: Any) -> list[str]:
+    return list(dict.fromkeys(["text", *(v for v in _list(value) if v and isinstance(v, str))]))
 
 
 def params_from(text: str) -> float | None:
@@ -125,16 +154,15 @@ def params_from(text: str) -> float | None:
     return n / 1000 if m.group(2).lower() == "m" else n
 
 
-def _kind(name: str, output_modalities: list[Any] | None = None) -> str:
-    out = output_modalities or []
+def _kind(name: str, item: dict[str, Any] | None = None) -> str:
+    out = _list(_dict((item or {}).get("architecture")).get("output_modalities"))
     if "decisions" in out and "text" not in out:
         return "decision"
     return "embedding" if _EMBED_RE.search(name) else "chat"
 
 
 def _openai_items(reply: Reply) -> list[dict[str, Any]]:
-    data = reply.obj().get("data")
-    return [m for m in data if isinstance(m, dict) and m.get("id")] if isinstance(data, list) else []
+    return [m for m in _dicts(reply.obj().get("data")) if m.get("id")]
 
 
 def _owned_by(items: list[dict[str, Any]], owner: str) -> bool:
@@ -142,9 +170,7 @@ def _owned_by(items: list[dict[str, Any]], owner: str) -> bool:
 
 
 def _input_modalities(item: dict[str, Any]) -> list[str]:
-    arch = item.get("architecture") if isinstance(item.get("architecture"), dict) else {}
-    mods = [str(m) for m in arch.get("input_modalities") or [] if m]
-    return list(dict.fromkeys(["text", *mods]))
+    return _modalities(_dict(item.get("architecture")).get("input_modalities"))
 
 
 async def _detect_ollama(p: Probe) -> EngineInfo | None:
@@ -152,16 +178,16 @@ async def _detect_ollama(p: Probe) -> EngineInfo | None:
     listed = tags.obj().get("models")
     if not version.obj().get("version") or not isinstance(listed, list):
         return None
-    running = {m.get("name"): m for m in (await p.get("/api/ps")).obj().get("models") or [] if isinstance(m, dict)}
+    running = {str(m.get("name")): m for m in _dicts((await p.get("/api/ps")).obj().get("models"))}
     # Models with a remote_host run in Ollama's cloud: a prompt sent to them would leave the machine.
-    local = [m for m in listed if isinstance(m, dict) and m.get("name") and not m.get("remote_host")]
+    local = [m for m in _dicts(listed) if m.get("name") and not m.get("remote_host")]
     shown = await asyncio.gather(*(p.post("/api/show", {"model": m["name"]}) for m in local))
     models = []
     for m, show in zip(local, shown):
         name = str(m["name"])
-        info, details = show.obj(), m.get("details") or {}
+        info, details = show.obj(), _dict(m.get("details"))
         caps = info.get("capabilities")
-        meta = info.get("model_info") or {}
+        meta = _dict(info.get("model_info"))
         num_ctx = re.search(r"^num_ctx\s+(\d+)", str(info.get("parameters") or ""), re.M)
         live = running.get(name)
         chat = not isinstance(caps, list) or "completion" in caps
@@ -189,8 +215,8 @@ async def _detect_lmstudio(p: Probe) -> EngineInfo | None:
     if isinstance(listed, list) and all(isinstance(m, dict) and m.get("key") for m in listed):
         models = []
         for m in listed:
-            running = [i.get("config") or {} for i in m.get("loaded_instances") or [] if isinstance(i, dict)]
-            caps = m.get("capabilities") if isinstance(m.get("capabilities"), dict) else {}
+            running = [_dict(i.get("config")) for i in _dicts(m.get("loaded_instances"))]
+            caps = _dict(m.get("capabilities"))
             kind = {"embedding": "embedding", "decision": "decision"}.get(str(m.get("type")), "chat")
             models.append(ModelInfo(
                 backend_id=str(m["key"]), kind=kind, loaded=bool(running),
@@ -198,10 +224,10 @@ async def _detect_lmstudio(p: Probe) -> EngineInfo | None:
                 context_max=as_int(m.get("max_context_length")),
                 slots=as_int(running[0].get("parallel")) if running else None,
                 modalities=["text", "image"] if caps.get("vision") else ["text"],
-                tools=caps.get("trained_for_tool_use") if isinstance(caps.get("trained_for_tool_use"), bool) else None,
+                tools=_bool(caps.get("trained_for_tool_use")),
                 params_b=params_from(str(m.get("params_string") or "")) or params_from(str(m["key"])),
                 size_bytes=as_int(m.get("size_bytes")),
-                quant=str((m.get("quantization") or {}).get("name") or ""),
+                quant=str(_dict(m.get("quantization")).get("name") or ""),
                 family=str(m.get("architecture") or ""),
             ))
         return EngineInfo("lmstudio", p.url, models=models)
@@ -215,14 +241,13 @@ async def _detect_lmstudio(p: Probe) -> EngineInfo | None:
         context=as_int(m.get("loaded_context_length")),
         context_max=as_int(m.get("max_context_length")),
         modalities=["text", "image"] if m.get("type") == "vlm" else ["text"],
-        tools=True if "tool_use" in (m.get("capabilities") or []) else None,
+        tools=True if "tool_use" in _list(m.get("capabilities")) else None,
         params_b=params_from(str(m["id"])), quant=str(m.get("quantization") or ""), family=str(m.get("arch") or ""),
     ) for m in old])
 
 
 def _busy(slots: Reply) -> int:
-    rows = slots.data if slots.status == 200 and isinstance(slots.data, list) else []
-    return sum(1 for s in rows if isinstance(s, dict) and s.get("is_processing"))
+    return sum(1 for s in _dicts(slots.data) if s.get("is_processing")) if slots.status == 200 else 0
 
 
 async def _detect_basalt(p: Probe) -> EngineInfo | None:
@@ -234,15 +259,15 @@ async def _detect_basalt(p: Probe) -> EngineInfo | None:
     metrics, slots = await asyncio.gather(p.get("/metrics"), p.get("/slots"))
     models = []
     for m in items:
-        own = m.get("basalt") if isinstance(m.get("basalt"), dict) else {}
-        loaded = (m.get("status") or {}).get("value") == "loaded" or (is_loaded and m["id"] == current)
+        own = _dict(m.get("basalt"))
+        loaded = _dict(m.get("status")).get("value") == "loaded" or (is_loaded and m["id"] == current)
         models.append(ModelInfo(
             backend_id=str(m["id"]), kind=_kind(str(m["id"])), loaded=loaded,
-            context=as_int(m.get("context_length")) or as_int((m.get("meta") or {}).get("n_ctx")),
+            context=as_int(m.get("context_length")) or as_int(_dict(m.get("meta")).get("n_ctx")),
             slots=as_int(own.get("slots")), busy=_busy(slots) if loaded else 0,
             modalities=_input_modalities(m), params_b=params_from(str(m["id"])),
         ))
-    version = str((metrics.obj().get("engine") or {}).get("version") or "")
+    version = str(_dict(metrics.obj().get("engine")).get("version") or "")
     return EngineInfo("basalt", p.url, version, models=models)
 
 
@@ -250,7 +275,7 @@ async def _detect_strata(p: Probe) -> EngineInfo | None:
     st = (await p.get("/v1/status")).obj()
     if st.get("service") != "strata":
         return None
-    conc, ctx = st.get("concurrency") or {}, st.get("context") or {}
+    conc, ctx = _dict(st.get("concurrency")), _dict(st.get("context"))
     vision = st.get("vision")
     sees = vision.get("available") if isinstance(vision, dict) else vision
     names = [str(st["model"])] if st.get("model") else [str(m["id"]) for m in _openai_items(await p.get("/v1/models"))]
@@ -266,15 +291,15 @@ async def _detect_splash(p: Probe) -> EngineInfo | None:
     st = (await p.get("/status")).obj()
     if not isinstance(st.get("scheduler"), dict) or not ("memory_plan" in st or "memory_governor" in st):
         return None
-    budget = (st.get("memory_plan") or {}).get("budget") or {}
+    budget = _dict(_dict(st.get("memory_plan")).get("budget"))
     sched = st["scheduler"]
     names = [str(m["id"]) for m in _openai_items(await p.get("/v1/models"))] or [
-        str((st.get("instance") or {}).get("model") or "splash")]
+        str(_dict(st.get("instance")).get("model") or "splash")]
     return EngineInfo("splash", p.url, str(st.get("version") or ""), models=[ModelInfo(
         backend_id=n, kind=_kind(n), loaded=bool(st.get("ready")),
-        context=as_int(st.get("maximum_context_tokens")) or as_int((st.get("capabilities") or {}).get("max_context_tokens")),
+        context=as_int(st.get("maximum_context_tokens")) or as_int(_dict(st.get("capabilities")).get("max_context_tokens")),
         slots=as_int(budget.get("concurrent_requests")) or as_int(budget.get("maximum_batch_width")),
-        busy=int(sched.get("prefilling") or 0) + int(sched.get("decoding") or 0),
+        busy=(as_int(sched.get("prefilling")) or 0) + (as_int(sched.get("decoding")) or 0),
         modalities=["text", "image"] if st.get("vision") is True else ["text"], params_b=params_from(n),
     ) for n in names])
 
@@ -292,23 +317,23 @@ async def _detect_llamacpp(p: Probe) -> EngineInfo | None:
     if cfg.get("role") == "router" or any("status" in m for m in items):
         return EngineInfo("llama.cpp", p.url, version, models=[_llama_router_model(m) for m in items])
     slots = await p.get("/slots")
-    template = cfg.get("chat_template_caps") if isinstance(cfg.get("chat_template_caps"), dict) else {}
+    template = _dict(cfg.get("chat_template_caps"))
     inputs = [name for flag, name in (("vision", "image"), ("video", "video"), ("audio", "audio"))
-              if (cfg.get("modalities") or {}).get(flag)]
+              if _dict(cfg.get("modalities")).get(flag)]
     models = []
     for m in items:
-        meta = m.get("meta") if isinstance(m.get("meta"), dict) else {}
+        meta = _dict(m.get("meta"))
         weights = as_int(meta.get("n_params"))
         models.append(ModelInfo(
             backend_id=str(m["id"]),
-            kind=_kind(str(m["id"]), (m.get("architecture") or {}).get("output_modalities")),
+            kind=_kind(str(m["id"]), m),
             loaded=not cfg.get("is_sleeping", False),
             # n_ctx in /props is already the share of one slot, not the whole --ctx-size.
-            context=as_int((cfg.get("default_generation_settings") or {}).get("n_ctx")) or as_int(meta.get("n_ctx")),
+            context=as_int(_dict(cfg.get("default_generation_settings")).get("n_ctx")) or as_int(meta.get("n_ctx")),
             context_max=as_int(meta.get("n_ctx_train")),
             slots=as_int(cfg.get("total_slots")), busy=_busy(slots),
             modalities=["text", *inputs],
-            tools=template.get("supports_tools") if isinstance(template.get("supports_tools"), bool) else None,
+            tools=_bool(template.get("supports_tools")),
             params_b=round(weights / 1e9, 2) if weights else params_from(str(m["id"])),
             size_bytes=as_int(meta.get("size")), quant=str(meta.get("ftype") or ""),
         ))
@@ -316,12 +341,12 @@ async def _detect_llamacpp(p: Probe) -> EngineInfo | None:
 
 
 def _llama_router_model(m: dict[str, Any]) -> ModelInfo:
-    meta = m.get("meta") if isinstance(m.get("meta"), dict) else {}
+    meta = _dict(m.get("meta"))
     weights = as_int(meta.get("n_params"))
     return ModelInfo(
         backend_id=str(m["id"]),
-        kind=_kind(str(m["id"]), (m.get("architecture") or {}).get("output_modalities")),
-        loaded=(m.get("status") or {}).get("value") in ("loaded", "sleeping"),
+        kind=_kind(str(m["id"]), m),
+        loaded=_dict(m.get("status")).get("value") in ("loaded", "sleeping"),
         context=as_int(m.get("context_length")) or as_int(meta.get("n_ctx")),
         context_max=as_int(meta.get("n_ctx_train")),
         modalities=_input_modalities(m),
@@ -364,7 +389,11 @@ async def identify(session: aiohttp.ClientSession, url: str, api_key: str = "", 
     if health.obj().get("service") == AGENT_SERVICE:
         return None
     for detect in DETECTORS:
-        found = await detect(p)
+        try:
+            found = await detect(p)
+        except Exception:                     # one odd reply must not hide the other engines and machines
+            log.exception("%s: %s failed", p.url, detect.__name__)
+            continue
         if found is not None:
             return found
     models = await p.get("/v1/models")

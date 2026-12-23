@@ -86,6 +86,8 @@ def keep_fresh(app: web.Application, cfg: dict[str, Any], interval: float, *,
                             registry.configure(await asyncio.to_thread(load))
                     except ConfigError as e:
                         log.error("the settings were not read again: %s", e)
+                    except Exception:
+                        log.exception("the settings were not read again")
                     try:
                         await registry.refresh()
                     except Exception:
@@ -195,11 +197,15 @@ async def infer(request: web.Request) -> web.StreamResponse:
         return error(404 if "unknown model" in str(e) else 503, str(e), "model_unavailable")
     prompt_tokens = need_of(body, kind).prompt_tokens
     problem = ""
-    for i, ep in enumerate(choices):
+    for i, chosen in enumerate(choices):
+        ep = registry.current(chosen)         # the machine may have been removed or changed while another one was tried
+        if ep is None:
+            problem = problem or f"{chosen.id} was removed"
+            continue
         if PICKED in request:
             request[PICKED](ep)
         headers = {"X-GVS5H-Served-Model": ep.id, "X-GVS5H-Served-Node": ep.node, **({"X-GVS5H-Warning": warning} if warning else {})}
-        ep.inflight += 1
+        ep.state.inflight += 1
         started = time.monotonic()
         try:
             send, outgoing_body = _sender(registry, ep, request.path), _backend_body(body, ep, prompt_tokens)
@@ -213,11 +219,11 @@ async def infer(request: web.Request) -> web.StreamResponse:
                 # A plain reply that is read as a stream only shows its status at the end, and nothing was sent on yet.
                 if result is up or guard and not guard.streams and result.status in RETRY_STATUS and not last:
                     problem = f"{ep.id} answered {result.status}"
-                    ep.cool_until = time.monotonic() + COOL_DOWN_S
+                    ep.state.cool_until = time.monotonic() + COOL_DOWN_S
                     log.warning("%s, trying the next one", problem)
                     continue
                 if result.status < 400:
-                    ep.cool_until = 0.0
+                    ep.state.cool_until = 0.0
                 log.info("%s %s -> %s %d %.1fs", request.method, body.get("model"), ep.id, result.status,
                          time.monotonic() - started)
                 return result
@@ -225,12 +231,10 @@ async def infer(request: web.Request) -> web.StreamResponse:
             if request.transport is None or request.transport.is_closing():
                 raise                     # our client left, the backend is fine
             problem = f"{ep.id} is not reachable ({type(e).__name__})"
-            ep.cool_until = time.monotonic() + COOL_DOWN_S
+            ep.state.cool_until = time.monotonic() + COOL_DOWN_S
             log.warning("%s", problem)
         finally:
-            # A refresh may have replaced the endpoint object while this request ran.
-            for current in {id(x): x for x in (ep, registry.current(ep)) if x}.values():
-                current.inflight = max(0, current.inflight - 1)
+            ep.state.inflight -= 1
     return error(502, problem or "no model server could take the request", "upstream_error")
 
 
