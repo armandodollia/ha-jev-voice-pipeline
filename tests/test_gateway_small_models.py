@@ -29,10 +29,10 @@ class Small:
     asks_about_loops = staticmethod(lambda request: "new_info" in request["schema"])
 
     def can_answer(self, request):
-        return self.asks_about_loops(request) or request["schema"].keys() == {"hard_coding"}
+        return self.asks_about_loops(request) or "hard_coding" in request["schema"]
 
     async def answer(self, request):
-        return {"model": "small-models", "results": []}
+        return {"model": "small-models", "results": [{"fields": {"hard_coding": {"value": True, "probability": 0.9}}}]}
 
 
 @unittest.skipIf(gateway is None, SKIP)
@@ -83,6 +83,12 @@ class SmallModelsInGateway(unittest.IsolatedAsyncioTestCase):
                 client = await self.start(small=Small(), machine_status=status)
                 self.assertEqual(await self.ask(client, TASK), (200, "small-models"))
                 self.assertEqual((await self.ask(client, OTHER))[0], status or 500)
+
+    async def test_routing_uses_the_small_model_when_the_machine_is_away(self):
+        for small, source, hard in ((Small(), "small-models", True), (None, "fallback", False)):
+            client = await self.start(small=small, machine_status=None)
+            found = await gateway._ps5_classify_unified(client.server.app, "Write a compiler")
+            self.assertEqual((found["source"], found["hard_coding"], found["ui_visual"]), (source, hard, False))
 
     async def test_a_refusal_of_the_machine_is_passed_on(self):
         client = await self.start(small=Small(), machine_status=400)

@@ -4,12 +4,13 @@ import math
 
 class TaskClassifier:
     """`heads` in model.json maps each question to its answers, in the order of the model's output. A yes/no question
-    says yes from its `cutoff` on. Only the questions in `use` are answered, because not every one is good enough."""
+    says yes from its `cutoff` on. Only the questions in `use` get an answer, because not every one is good enough. Those
+    who ask have rules of their own for the others."""
 
     def __init__(self, encoder):
         self._encoder = encoder
         self._settings = encoder.settings
-        self.questions = frozenset(self._settings["use"])
+        self.questions = frozenset(self._settings["heads"])
 
     def _clip(self, text):
         """The start and the end, so that a question after a long paste is not lost."""
@@ -28,6 +29,6 @@ class TaskClassifier:
             best = max(range(len(choices)), key=shares.__getitem__)
             if choices == ["no", "yes"]:
                 best = int(shares[1] >= self._settings["cutoff"].get(question, 0.5))
-            if question in self.questions:
+            if question in self._settings["use"]:
                 out[question] = (choices[best], shares[best])
         return out

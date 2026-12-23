@@ -2602,21 +2602,14 @@ async def _ps5_classify_unified(app, user_text):
         "contexts": [user_text[:2500]],
     }
     try:
-        async with app["session"].post(
-            f"{DECISION}/v1/decision",
-            json=payload,
-            headers={"X-Gateway-Forwarded": "1"},
-            timeout=ClientTimeout(total=3.0),
-        ) as r:
-            if r.status != 200:
-                return {
-                    "is_trivial": False, "hard_coding": False, "hard_prob": 0.0,
-                    "multi_file": False, "ui_visual": False, "difficulty": "standard",
-                    "source": f"http_{r.status}",
-                }
-            out = await r.json(content_type=None)
-        if hasattr(app, "get") and app.get("ha_payload"):
-            schedule_rewarm(app)
+        status, reply = await ask_decision_model(app, payload, timeout=ClientTimeout(total=3.0))
+        if status != 200:
+            return {
+                "is_trivial": False, "hard_coding": False, "hard_prob": 0.0,
+                "multi_file": False, "ui_visual": False, "difficulty": "standard",
+                "source": f"http_{status}",
+            }
+        out = json.loads(reply)
         fields = ((out.get("results") or [{}])[0]).get("fields") or {}
         def _bf(k):
             f = fields.get(k) or {}
@@ -2640,7 +2633,7 @@ async def _ps5_classify_unified(app, user_text):
             "multi_file": mf_val,
             "ui_visual": ui_visual,
             "difficulty": diff,
-            "source": "ps5",
+            "source": "small-models" if out.get("model") == "small-models" else "ps5",
         }
     except Exception:
         return {

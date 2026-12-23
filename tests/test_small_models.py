@@ -70,6 +70,12 @@ class SmallModelsTest(unittest.TestCase):
         self.assertEqual(first["fields"]["work_type"]["value"], "research")
         self.assertEqual(self.ask(models, nested)[0]["fields"].keys(), {"work_type"})
 
+    def test_a_question_the_model_is_not_good_at_is_left_open(self):
+        models = self.models(tasks=TASKS)
+        FakeEncoder.outputs = {"tasks": [0.0] * 7}
+        fields = self.ask(models, {"schema": {"work_type": {"choices": ["research"]}, "ui_visual": {}}, "contexts": ["a"]})[0]["fields"]
+        self.assertEqual(fields.keys(), {"work_type"})
+
     def test_a_long_prompt_keeps_its_start_and_end(self):
         models = self.models(tasks=TASKS)
         FakeEncoder.outputs = {"tasks": [0.0] * 7}
@@ -79,7 +85,7 @@ class SmallModelsTest(unittest.TestCase):
     def test_everything_else_is_left_to_the_decision_model(self):
         both, no_loops = self.models(loops=LOOPS, tasks=TASKS), self.models(tasks=TASKS)
         self.assertFalse(no_loops.can_answer(loop_guard.question("x")))
-        for schema in (None, {}, [], {"answer": {"type": "boolean"}}, {"work_type": {}, "room": {}}, {"ui_visual": {}},
+        for schema in (None, {}, [], {"answer": {"type": "boolean"}}, {"work_type": {}, "room": {}},
                        {"type": "object", "properties": {}}, {"new_info": {}, "state": {"choices": ["on", "off"]}}):
             self.assertFalse(both.can_answer({"schema": schema, "contexts": ["x"]}), schema)
 
