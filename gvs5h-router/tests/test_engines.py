@@ -1,3 +1,4 @@
+import time
 import unittest
 from unittest import mock
 
@@ -16,7 +17,7 @@ class EngineTest(unittest.IsolatedAsyncioTestCase):
     async def identify(self, fake, key=""):
         await fake.start()
         self.addAsyncCleanup(fake.server.close)
-        return await engines.identify(self.session, fake.url, key)
+        return (await engines.look(self.session, fake.url, key))[0]
 
     async def test_every_engine_is_recognised(self):
         cases = {
@@ -140,7 +141,7 @@ class EngineTest(unittest.IsolatedAsyncioTestCase):
             raise RuntimeError("odd")
         with mock.patch.object(engines, "DETECTORS", (broken, *engines.DETECTORS)):
             self.assertEqual((await self.identify(fakes.strata())).engine, "strata")
-        self.assertIsNone(await engines.identify(self.session, "http://127.0.0.1:9", api_key="two\nlines", timeout=1))
+        self.assertIsNone((await engines.look(self.session, "http://127.0.0.1:9", api_key="two\nlines", timeout=1))[0])
 
     def test_an_agents_list_is_read_with_care(self):
         info = engines.EngineInfo.from_dict({"engine": 5, "models": [{"backend_id": "a", "context": "x", "slots": 0, "busy": None, "modalities": "image",
@@ -156,7 +157,15 @@ class EngineTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(found.models), 1000)
 
     async def test_nothing_listening(self):
-        self.assertIsNone(await engines.identify(self.session, "http://127.0.0.1:9", timeout=1))
+        self.assertIsNone((await engines.look(self.session, "http://127.0.0.1:9", timeout=1))[0])
+
+    async def test_a_server_that_answers_next_to_nothing_is_given_up_on(self):
+        fake = await fakes.Fake({"/health": {"status": "ok"}}).start()
+        self.addAsyncCleanup(fake.server.close)
+        fake.hangs = fakes.ALL_BUT_HEALTH
+        started = time.monotonic()
+        self.assertEqual(await engines.look(self.session, fake.url, timeout=0.2), (None, True))
+        self.assertLess(time.monotonic() - started, 0.8)
 
     def test_params_from(self):
         for text, want in {"8.0B": 8.0, "137M": 0.137, "Qwen4-35B-A3B": 35.0, "gemma4": None, "llama3.1:8b": 8.0,

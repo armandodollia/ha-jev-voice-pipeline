@@ -10,6 +10,7 @@ import asyncio
 import json
 import logging
 import re
+import time
 from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
@@ -86,7 +87,7 @@ class Probe:
 
     def __init__(self, session: aiohttp.ClientSession, url: str, api_key: str = "", timeout: float = 5.0) -> None:
         self.session, self.url, self.api_key = session, url.rstrip("/"), api_key
-        self.timeout = aiohttp.ClientTimeout(total=timeout)
+        self.timeout, self.give_up_at = timeout, time.monotonic() + 3 * timeout      # for one request, and for all of them
         self.timed_out = False
         self._cache: dict[str, asyncio.Task[Reply]] = {}
 
@@ -100,9 +101,12 @@ class Probe:
 
     async def _request(self, method: str, path: str, body: dict[str, Any] | None = None) -> Reply:
         headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
+        left = min(self.timeout, self.give_up_at - time.monotonic())
         try:
+            if left <= 0:
+                raise asyncio.TimeoutError
             async with self.session.request(method, self.url + path, json=body, headers=headers,
-                                            timeout=self.timeout, allow_redirects=False) as r:
+                                            timeout=aiohttp.ClientTimeout(total=left), allow_redirects=False) as r:
                 raw = b""
                 async for chunk in r.content.iter_chunked(65536):     # read() returns after the first piece
                     raw += chunk
@@ -385,14 +389,9 @@ DETECTORS = (_detect_basalt, _detect_ollama, _detect_strata, _detect_splash, _de
              _detect_lmstudio, _detect_openai)
 
 
-async def identify(session: aiohttp.ClientSession, url: str, api_key: str = "", timeout: float = 5.0) -> EngineInfo | None:
-    """What is running at `url`? None when it is not a model server (or is one of our own services)."""
-    return (await look(session, url, api_key, timeout))[0]
-
-
 async def look(session: aiohttp.ClientSession, url: str, api_key: str = "", timeout: float = 5.0) -> tuple[EngineInfo | None, bool]:
-    """What `identify` says, and whether something took too long to answer. Then parts may be missing. Some engines answer
-    little else while they generate."""
+    """What is running at `url`, or None when it is not a model server (or is one of our own services). And whether something
+    took too long to answer. Then parts may be missing. Some engines answer little else while they generate."""
     p = Probe(session, url, api_key, timeout)
     return await _identify(p), p.timed_out
 

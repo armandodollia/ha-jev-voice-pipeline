@@ -1102,11 +1102,7 @@ def gateway_chat(
                         raise _RequestCancelled()
                     break
                 line = raw_line.decode("utf-8", errors="replace").strip()
-                if not line:
-                    continue
-                if line.startswith(":"):
-                    continue
-                if not line.startswith("data:"):
+                if not line or line.startswith(":") or not line.startswith("data:"):
                     continue
                 payload = line[5:].strip()
                 if payload == "[DONE]":
@@ -1516,11 +1512,7 @@ def gateway_chat_stream(
                     if not raw_line:
                         break
                     line = raw_line.decode("utf-8", errors="replace").strip()
-                    if not line:
-                        continue
-                    if line.startswith(":"):
-                        continue
-                    if not line.startswith("data:"):
+                    if not line or line.startswith(":") or not line.startswith("data:"):
                         continue
                     payload = line[5:].strip()
                     if payload == "[DONE]":

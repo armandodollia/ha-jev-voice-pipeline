@@ -36,7 +36,17 @@ def router_app(cfg: dict[str, Any], key: str, interval: float = REFRESH_S) -> we
     return app
 
 
-ALL = object()
+class _Everything:
+    """Every path there is, except those in `but`."""
+
+    def __init__(self, *but: str) -> None:
+        self.but = but
+
+    def __contains__(self, path: str) -> bool:
+        return path not in self.but
+
+
+ALL, ALL_BUT_HEALTH = _Everything(), _Everything("/health")
 
 
 class Fake:
@@ -68,7 +78,7 @@ class Fake:
 
     async def handle(self, request: web.Request) -> web.StreamResponse:
         self.paths.append(request.path)
-        if self.hangs is ALL or request.path in self.hangs:
+        if request.path in self.hangs:
             await asyncio.sleep(60)
         if self.key and request.path != "/health" and request.headers.get("Authorization") != f"Bearer {self.key}":
             return web.json_response({"error": {"message": "bad key"}}, status=401)
