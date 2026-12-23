@@ -118,7 +118,7 @@ def rank(endpoints: list[Endpoint], need: Need, mode: str = AUTO, now: bool = Tr
         raise NoModel(f"what fits this request may be too big for the memory of its machine. Ask for {fitting[0].id} by name to try it")
     if now:
         busy_urls = {e.url for e in endpoints if e.inflight or e.model.busy or e.engine_busy}
-        free = [e for e in usable if e.model.loaded is not False or e.url not in busy_urls]
+        free = [e for e in usable if e.model.loaded is not False or e.inflight or e.url not in busy_urls]
         if not free:
             raise NoModel(f"{usable[0].id} fits, but loading it could push out a model that is in use. Try again in a moment")
         usable = free

@@ -393,6 +393,16 @@ class AgentTest(Base):
                 r = await self.chat(c)
                 self.assertEqual((r.status, engine.seen), (503, []), (status, cfg))
 
+    async def test_a_second_request_can_use_the_model_that_the_first_is_loading(self):
+        engine = await self.fake(fakes.ollama({"a:8b": {}, "b:1b": {}}))
+        for running in ({"models": []}, (401, {}), (503, {})):
+            engine.replies["/api/ps"] = running
+            c = await self.router(engine)
+            c.server.app[REGISTRY].endpoints["a:8b@me"].state.inflight = 1
+            engine.seen.clear()
+            r = await self.chat(c)
+            self.assertEqual((r.status, [body["model"] for body in engine.seen]), (200, ["a:8b"]), running)
+
     async def test_what_a_slow_engine_does_say_counts(self):
         engine = await self.fake(fakes.ollama({"a:8b": {}, "b:8b": {}}, running={"a:8b": 4096}))
         cloud = fakes.ollama({"big:cloud": {"remote": "https://ollama.com"}}).replies
