@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 
 import aiohttp
 
-from . import discovery, engines, pairing, untrusted
+from . import discovery, engines
 from .config import AGENT_PORT, DEFAULT_PORTS, engine_key, local_node_name, slug
 from .engines import EngineInfo, ModelInfo
 
@@ -38,8 +38,6 @@ class Endpoint:
     aliases: list[str] = field(default_factory=list)
     drop_params: list[str] = field(default_factory=list)
     memory_gb: float | None = None
-    friend: bool = False                  # on somebody else's machine
-    pairing: str = ""                     # which key opens it, friends only
     inflight: int = 0
     cool_until: float = 0.0
 
@@ -69,15 +67,6 @@ class Node:
     engines: list[EngineInfo] = field(default_factory=list)
     error: str = ""
 
-    @property
-    def friend(self) -> bool:
-        """Anything other than a missing owner or "own" counts as somebody else's machine."""
-        return self.config.get("owner", "own") != "own"
-
-    @property
-    def pairing(self) -> str:
-        return str(self.config.get("pairing") or "") if self.friend else ""
-
 
 def public_name(backend_id: str) -> str:
     """Short model name without the publisher or any local path."""
@@ -85,24 +74,14 @@ def public_name(backend_id: str) -> str:
     return re.sub(r"(-\d{5}-of-\d{5})?\.gguf$", "", name, flags=re.I) or "model"
 
 
-def friend_session() -> aiohttp.ClientSession:
-    """Connections to friends' machines: apart from our own, with no cookies and no unpacking of compressed replies."""
-    return aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=0), cookie_jar=aiohttp.DummyCookieJar(),
-                                 auto_decompress=False, headers={"User-Agent": "gvs5h-router", "Accept-Encoding": "identity"})
-
-
 class Registry:
-    """`endpoints` holds models on the user's own machines only. Friends' models are kept apart in `friends`,
-    so code that does not know about sharing never sees them."""
-
     def __init__(self, cfg: dict[str, Any], key: str, session: aiohttp.ClientSession,
-                 to_friends: aiohttp.ClientSession, skip: frozenset[tuple[str, int]] = frozenset()) -> None:
-        self.key, self.session, self.to_friends = key, session, to_friends
+                 skip: frozenset[tuple[str, int]] = frozenset()) -> None:
+        self.key, self.session = key, session
         self.skip = skip                          # (host, port) of model servers that something else takes care of
         self.cfg: dict[str, Any] = {}
         self.nodes: dict[str, Node] = {}
         self.endpoints: dict[str, Endpoint] = {}
-        self.friends: dict[str, Endpoint] = {}     # by lower-case full id
         self._names: dict[str, list[Endpoint]] = {}
         self._memory = discovery.PortMemory()
         self.configure(cfg)
@@ -135,9 +114,6 @@ class Registry:
         self._rebuild()
 
     async def _refresh_node(self, node: Node) -> None:
-        if node.friend:
-            await self._refresh_friend(node)
-            return
         cfg = node.config
         ports = [int(p) for p in cfg.get("ports") or [*DEFAULT_PORTS, *(self.cfg.get("ports") or [])]]
         if node.local:
@@ -177,57 +153,10 @@ class Registry:
     def _skipped(self, eng: EngineInfo) -> bool:
         return (urlsplit(eng.url).hostname, int(self._engine_label(eng))) in self.skip
 
-    async def _refresh_friend(self, node: Node) -> None:
-        """Ask a friend's agent what it shares. Nothing else on that machine is contacted, and only their own key is used."""
-        key = pairing.load_key(node.pairing)
-        if not key:
-            node.online, node.engines, node.error = False, [], "the pairing was removed"
-            return
-        node.error = ""
-        url = friend_url(node.host, int(node.config.get("agent_port") or AGENT_PORT))
-        try:
-            found, unusable = await fetch_friend(self.to_friends, url, key)
-        except untrusted.BadReply as e:
-            node.online, node.engines, node.error = False, [], f"the agent {e}"
-        except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError):
-            node.misses += 1
-            if node.misses >= MISSES_BEFORE_OFFLINE or not node.engines:
-                node.online, node.engines = False, []
-        else:
-            node.online, node.misses, node.engines = True, 0, [found]
-            if unusable:
-                log.debug("%s: %d entries of its model list were not usable", node.name, unusable)
-
     def _rebuild(self) -> None:
-        self._rebuild_own()
-        self._rebuild_friends()
-
-    def _rebuild_friends(self) -> None:
-        old, new = self.friends, {}
-        # Only settings under the full id apply. A bare name in the settings means the user's own model.
-        overrides = {str(k).lower(): v for k, v in (self.cfg.get("models") or {}).items() if isinstance(v, dict)}
-        for node in self.nodes.values():
-            for eng in node.engines if node.friend else []:
-                for info in eng.models:
-                    ep_id = f"{info.backend_id}@{node.name}"
-                    o = overrides.get(ep_id.lower(), {})
-                    if o.get("hidden"):
-                        continue
-                    if o.get("alias"):
-                        log.warning("%s: aliases are for your own models, ignored", ep_id)
-                    ep = Endpoint(ep_id, info.backend_id, node.name, eng.engine, eng.url, _with_overrides(info, o),
-                                  tier=o.get("tier"), drop_params=_as_list(o.get("drop_params")),
-                                  friend=True, pairing=node.pairing)
-                    _carry_over(old.get(ep_id.lower()), ep)
-                    new[ep_id.lower()] = ep
-        self.friends = new
-
-    def _rebuild_own(self) -> None:
         old, new = self.endpoints, {}
         overrides = {str(k).lower(): v for k, v in (self.cfg.get("models") or {}).items() if isinstance(v, dict)}
         for node in self.nodes.values():
-            if node.friend:
-                continue
             keys = {str(e["url"]).rstrip("/"): engine_key(e) for e in node.config.get("engines") or []
                     if isinstance(e, dict) and e.get("url")}
             for eng in node.engines:
@@ -259,45 +188,16 @@ class Registry:
         return eng.url.rsplit("/", 1)[-1] if "/engine/" in eng.url else str(discovery.engine_port(eng.url))
 
     def resolve(self, requested: str) -> list[Endpoint]:
-        """The user's own endpoints for a full id, a bare model name (any machine), or an alias. Never a friend's."""
+        """The user's own endpoints for a full id, a bare model name (any machine), or an alias."""
         want = requested.strip().lower()
         if want in self._names:
             return self._names[want]
         # Clients such as OpenCode send "provider/model".
         return self._names.get(want.split("/", 1)[1], []) if "/" in want else []
 
-    def resolve_friend(self, requested: str) -> Endpoint | None:
-        """A friend's endpoint, by its full `model@friend` id only."""
-        return self.friends.get(_without_provider(requested))
-
-    def friend_named(self, requested: str) -> Node | None:
-        """The friend a full id points at, also while that machine is offline. None when the user's own model has that name."""
-        name, at, machine = _without_provider(requested).rpartition("@")
-        node = self.nodes.get(machine) if name and at else None
-        return node if node and node.friend and not self.resolve(requested) else None
-
     def current(self, ep: Endpoint) -> Endpoint | None:
         """The endpoint that replaced `ep` in a refresh, if it is still there."""
-        return self.friends.get(ep.id.lower()) if ep.friend else self.endpoints.get(ep.id)
-
-
-def friend_url(host: str, port: int) -> str:
-    return discovery.base_url(host, port) + "/friend"
-
-
-async def fetch_friend(session: aiohttp.ClientSession, url: str, key: str) -> tuple[EngineInfo, int]:
-    async with session.get(url + "/v1/models", headers={"Authorization": f"Bearer {key}"}, allow_redirects=False,
-                           timeout=aiohttp.ClientTimeout(total=10)) as r:
-        if r.status in (401, 403):
-            raise untrusted.BadReply("no longer accepts our key, so the pairing was removed there")
-        if r.status != 200:
-            raise untrusted.BadReply(f"answered {r.status}")
-        return untrusted.listing(url, await untrusted.read_json(r.content, untrusted.MAX_LISTING))
-
-
-def _without_provider(requested: str) -> str:
-    want = requested.strip().lower()
-    return want.split("/", 1)[1] if "/" in want else want
+        return self.endpoints.get(ep.id)
 
 
 def _carry_over(old: Endpoint | None, new: Endpoint) -> None:

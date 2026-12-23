@@ -1,11 +1,10 @@
-"""Command line: set up, find machines, share this one, and run an agent."""
+"""Command line: set up, find machines, and run an agent."""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
 import logging
-import re
 import shutil
 import sys
 import time
@@ -14,10 +13,9 @@ from typing import Any
 
 import aiohttp
 
-from . import __version__, config, discovery, engines, pairing, tailscale, untrusted
+from . import __version__, config, discovery, engines, tailscale
 from .config import AGENT_PORT, ConfigError
-from .pairing import JoinCode
-from .registry import Endpoint, Registry, fetch_friend, friend_session, friend_url
+from .registry import Registry
 from .server import agent_app, serve
 
 
@@ -28,8 +26,8 @@ def _table(rows: list[tuple[str, ...]]) -> None:
 
 
 async def _registry(cfg: dict[str, Any]) -> Registry:
-    async with aiohttp.ClientSession() as session, friend_session() as to_friends:
-        registry = Registry(cfg, config.load_key(), session, to_friends)
+    async with aiohttp.ClientSession() as session:
+        registry = Registry(cfg, config.load_key(), session)
         await registry.refresh()
         return registry
 
@@ -37,18 +35,17 @@ async def _registry(cfg: dict[str, Any]) -> Registry:
 def _print_models(registry: Registry) -> None:
     for node in registry.nodes.values():
         state = "online" if node.online else "offline"
-        print(f"\n{node.name}{' (friend)' if node.friend else ''}: {node.error or state}")
+        print(f"\n{node.name}: {node.error or state}")
         for eng in node.engines:
             extra = f" ({eng.note})" if eng.note else ""
             print(f"  {eng.engine} {eng.version}".rstrip() + (f", {eng.state}" if eng.state != "ready" else "") + extra)
-    everything = [*registry.endpoints.values(), *registry.friends.values()]
-    if not everything:
+    if not registry.endpoints:
         print("\nNo models found. Start a model server, or add a machine with `gvs5h-router nodes add`.")
         return
     print()
     rows = [("MODEL", "KIND", "CONTEXT", "SLOTS", "LOADED", "TOOLS", "TIER")]
     words = {True: "yes", False: "no", None: "?"}
-    for e in sorted(everything, key=lambda e: (e.friend, e.id)):
+    for e in sorted(registry.endpoints.values(), key=lambda e: e.id):
         rows.append((e.id, e.model.kind, str(e.model.context or f"? (using {e.context})"), str(e.model.slots or "?"),
                      words[e.model.loaded], words[e.model.tools], str(e.tier or "-")))
     _table(rows)
@@ -149,73 +146,32 @@ def _find_machine(target: str) -> tuple[tailscale.Peer | None, str]:
     return peer, f"{peer.name} belongs to somebody else."
 
 
-PAIR_INSTEAD = ("It was not contacted. For a friend's machine, ask them to run `gvs5h-router share new` there "
-                "and use the join code they get:\n  gvs5h-router nodes add <join code>")
+NOT_YOURS = "It was not contacted. Only add machines of your own, because they get the cluster key."
 
 
 def _own_only(cfg: dict[str, Any]) -> dict[str, Any]:
     """Leave out machines listed as own that Tailscale says belong to somebody else: they would get the cluster key."""
     foreign = tailscale.foreign(cfg["nodes"])
     for name in foreign:
-        print(f"{name} belongs to somebody else, so it is not used. Remove it and pair with it instead:\n"
+        print(f"{name} belongs to somebody else, so it is not used. Remove it:\n"
               f"  gvs5h-router nodes remove {name}", file=sys.stderr)
     return {**cfg, "nodes": {n: e for n, e in cfg["nodes"].items() if n not in foreign}}
 
 
-def _confirm(question: str) -> bool:
-    try:
-        return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
-    except EOFError:
-        return False
-
-
 def _list_nodes(cfg: dict[str, Any]) -> int:
-    _table([("NAME", "HOST", "OWNER"), *((n, str(e.get("host", "")), str(e.get("owner", "own")))
-                                         for n, e in cfg["nodes"].items())])
+    _table([("NAME", "HOST"), *((n, str(e.get("host", ""))) for n, e in cfg["nodes"].items())])
     if cfg["never"]:
         print("\nNever contacted: " + ", ".join(cfg["never"]))
     return 0
-
-
-def _forget(cfg: dict[str, Any], name: str) -> dict[str, Any]:
-    """Drop a machine from the settings, and a friend's key with it. A running router stops using the key at once."""
-    entry = cfg["nodes"].pop(name)
-    pairing.forget_key(str(entry.get("pairing") or "") if isinstance(entry, dict) else "")
-    return entry
-
-
-async def _friend_call(method: str, url: str, **kw: Any) -> dict[str, Any]:
-    async with friend_session() as session, session.request(
-            method, url, allow_redirects=False, timeout=aiohttp.ClientTimeout(total=15), **kw) as r:
-        if r.status == 401 and method == "DELETE":
-            return {}                     # already removed on the other side
-        if r.status != 200:
-            raise untrusted.BadReply({403: "refused the join code. It is wrong, expired or already used, so ask for a "
-                                      "new one"}.get(r.status, f"answered {r.status}"))
-        return await untrusted.read_json(r.content, untrusted.MAX_LISTING)
-
-
-def _unpair(url: str, key: str) -> bool:
-    """Tell a friend's agent that the pairing is over. False when it could not be told."""
-    try:
-        asyncio.run(_friend_call("DELETE", url + "/v1/pairing", headers={"Authorization": f"Bearer {key}"}))
-    except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError, untrusted.BadReply):
-        return False
-    return True
 
 
 def _remove_node(cfg: dict[str, Any], name: str) -> int:
     if name not in cfg["nodes"]:
         print(f"No machine called {name}.", file=sys.stderr)
         return 1
-    entry = cfg["nodes"][name]
-    key = pairing.load_key(str(entry.get("pairing") or ""))
-    _forget(cfg, name)
+    del cfg["nodes"][name]
     config.save(cfg)
     print(f"Removed {name}.")
-    if key and not _unpair(friend_url(str(entry["host"]), int(entry.get("agent_port") or AGENT_PORT)), key):
-        print("Its agent could not be told. The key is deleted here, so nothing is sent there any more. "
-              "Your friend can clean up with `gvs5h-router share remove`.")
     return 0
 
 
@@ -226,7 +182,7 @@ def _never_contact(cfg: dict[str, Any], target: str) -> int:
         cfg["never"].append(name)
     for n in [n for n, e in cfg["nodes"].items()
               if n == name or (peer and str(e.get("host")) in (peer.host, *peer.ips))]:
-        _forget(cfg, n)
+        del cfg["nodes"][n]
     config.save(cfg)
     print(f"{name} will never be contacted.")
     return 0
@@ -239,21 +195,18 @@ def _blocked(cfg: dict[str, Any], target: str, peer: tailscale.Peer | None) -> b
     return True
 
 
-def _add_own(args: argparse.Namespace, cfg: dict[str, Any], target: str) -> int:
+def _add_node(args: argparse.Namespace, cfg: dict[str, Any], target: str) -> int:
     peer, foreign = _find_machine(target)
     if _blocked(cfg, target, peer):
         return 1
     if foreign:
-        print(f"{foreign} {PAIR_INSTEAD}", file=sys.stderr)
+        print(f"{foreign} {NOT_YOURS}", file=sys.stderr)
         return 1
     if args.key_file and not config.load_key():
         config.ensure_key(Path(args.key_file).expanduser().read_text(encoding="utf-8"))
     host = peer.host if peer else target
     name = config.slug(args.name or (peer.name if peer else (target if target[0].isdigit() else target.split(".")[0])))
     before = cfg["nodes"].get(name, {})
-    if before.get("owner", "own") != "own":
-        print(f"{name} is a friend's machine. Remove it first, or pick another --name.", file=sys.stderr)
-        return 1
     facts, found, problem = asyncio.run(_look(host, cfg, config.load_key(), args.agent_port))
     if problem:
         print(f"{name}: {problem}. Copy {config.key_path()} from this machine to that one.", file=sys.stderr)
@@ -272,207 +225,19 @@ def _add_own(args: argparse.Namespace, cfg: dict[str, Any], target: str) -> int:
     return 0
 
 
-def _friend_host(cfg: dict[str, Any], code: JoinCode, outside_tailscale: bool) -> list[str]:
-    """Every address of the machine in a join code, the one to use first. Empty after saying why it cannot be used.
-
-    A friend wrote the code, so its address only counts when Tailscale lists it.
-    """
-    data = tailscale.status()
-    peer = tailscale.find_peer(tailscale.peers(data), code.host)
-    ips: list[str] = []
-    if peer is None and outside_tailscale:
-        peer, ips = _find_peer(code.host)
-    if _blocked(cfg, code.host, peer):
-        return []
-    if peer:
-        return [peer.host, *peer.ips]
-    if outside_tailscale:
-        return [code.host, *ips]
-    if data is None:
-        print("Tailscale is not running on this machine.", file=sys.stderr)
-    elif tailscale.is_tagged(data):
-        print("This machine is tagged in Tailscale, and tagged machines cannot reach shared ones. Run the gateway on a "
-              "machine you are signed in to as yourself.", file=sys.stderr)
-    else:
-        print(f"Tailscale does not list {code.host} here. Accept your friend's share link first, then try again. "
-              "The join code was not used.", file=sys.stderr)
-    return []
-
-
-def _add_friend(args: argparse.Namespace, cfg: dict[str, Any], text: str) -> int:
-    code = JoinCode.decode(text)
-    addresses = _friend_host(cfg, code, args.outside_tailscale)
-    if not addresses:
-        return 1
-    host = addresses[0]
-    name = config.slug(args.name or (host if host[0].isdigit() else host.split(".")[0]))
-    taken = {config.slug(n) for n in cfg["nodes"]} | {config.slug(str(cfg.get("name") or config.local_node_name()))}
-    if name in taken:
-        print(f"You already have a machine called {name}. Pick another name with --name. The join code was not used.",
-              file=sys.stderr)
-        return 1
-    had_cluster_key = [n for n, e in cfg["nodes"].items()
-                       if e.get("owner", "own") == "own" and str(e.get("host") or "").lower() in map(str.lower, addresses)]
-    if had_cluster_key:
-        print(f"{host} is already added as your own machine {had_cluster_key[0]}, so it has seen your cluster key. "
-              f"Remove it first, then delete {config.key_path()} and run `gvs5h-router init` for a new key. "
-              "The join code was not used.", file=sys.stderr)
-        return 1
-    url = friend_url(host, code.port)
-    key, approved = "", False
-    try:
-        reply = asyncio.run(_friend_call("POST", url + "/v1/pair", json={"id": code.id, "secret": code.secret}))
-        key = reply.get("key") if pairing.valid_secret(reply.get("key")) else ""
-        if not key:
-            raise untrusted.BadReply("sent a malformed key")
-        found, unusable = asyncio.run(_friend_listing(url, key))
-        print(f"{name} ({host}) shares:")
-        for m in found.models:
-            print(f"  {m.backend_id}  {m.kind}, context {m.context or '?'}")
-        if not found.models:
-            print("  nothing right now")
-        if unusable:
-            print(f"  and {unusable} that cannot be used")
-        print("\nTheir owner can read everything you send there. Requests stay on your own machines unless you mark them.")
-        approved = args.yes or _confirm("Add this machine?")
-    except untrusted.BadReply as e:
-        print(f"{name}: the agent {e}.", file=sys.stderr)
-        return 1
-    except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as e:
-        print(f"{name}: not reachable ({type(e).__name__}). Is `gvs5h-router agent` running there?", file=sys.stderr)
-        return 1
-    finally:
-        if key and not approved:
-            _unpair(url, key)
-    if not approved:
-        print("Not added. The pairing was ended, so a new try needs a new join code.")
-        return 1
-    entry = {"owner": "friend", "host": host, "pairing": pairing.save_key(key)}
-    if code.port != AGENT_PORT:
-        entry["agent_port"] = code.port
-    cfg["nodes"][name] = entry
-    config.save(cfg)
-    print(f"Added {name}. A running gateway picks it up within about 30 seconds.")
-    return 0
-
-
-async def _friend_listing(url: str, key: str) -> tuple[engines.EngineInfo, int]:
-    async with friend_session() as session:
-        return await fetch_friend(session, url, key)
-
-
 def cmd_nodes(args: argparse.Namespace) -> int:
     cfg = config.load()
     if args.action == "list":
         return _list_nodes(cfg)
     target = str(args.target or "").strip()
     if not target:
-        print("Give a machine name, an address or a join code.", file=sys.stderr)
+        print("Give a machine name or an address.", file=sys.stderr)
         return 2
     if args.action == "remove":
         return _remove_node(cfg, config.slug(target))
     if args.action == "never":
         return _never_contact(cfg, target)
-    return _add_friend(args, cfg, target) if target.startswith(pairing.CODE_PREFIX) else _add_own(args, cfg, target)
-
-
-# --- sharing this machine with a friend ----------------------------------------------------------
-
-
-def _pick_models(wanted: str | None) -> list[dict[str, str]]:
-    """Ask which local models to share. Returns the name a friend sees and what it stands for."""
-    registry = asyncio.run(_registry({**config.load(), "nodes": {}, "scan_local": True}))
-    offered = sorted((e for e in registry.endpoints.values() if e.model.kind in ("chat", "embedding")), key=lambda e: e.id)
-    if not offered:
-        raise ConfigError("no models found on this machine. Start a model server first")
-    if wanted is None:
-        _table([("", "MODEL", "KIND", "SERVER"),
-                *((str(i), e.name, e.model.kind, e.engine) for i, e in enumerate(offered, 1))])
-        try:
-            wanted = input("\nNumbers of the models to share, for example 1,3: ")
-        except EOFError:
-            wanted = ""
-    chosen: dict[str, Endpoint] = {}
-    for word in filter(None, (w.strip() for w in wanted.split(","))):
-        matches = [offered[int(word) - 1]] if word.isdecimal() and 0 < int(word) <= len(offered) else [
-            e for e in offered if word.lower() in (e.id.lower(), e.name.lower())]
-        if len(matches) != 1:
-            raise ConfigError(f"'{word}' matches {len(matches)} models. Use a number from the list" if matches
-                              else f"there is no model '{word}' here")
-        chosen[matches[0].id] = matches[0]
-    if not chosen:
-        raise ConfigError("no models picked, so nothing is shared")
-    out: dict[str, dict[str, str]] = {}
-    for ep in chosen.values():
-        base = untrusted.safe_id(re.sub(r"[^A-Za-z0-9._:+-]+", "-", ep.name).strip("-._:+")[:90]) or "model"
-        name, n = base, 2
-        while name.lower() in out:
-            name, n = f"{base}-{n}", n + 1
-        out[name.lower()] = {"id": name, "url": ep.url, "backend_id": ep.model.backend_id}
-    return list(out.values())
-
-
-def _share_new(args: argparse.Namespace) -> int:
-    data = tailscale.status()
-    host = (args.host or tailscale.own_name(data)).lower()
-    if not host:
-        print("Tailscale is not running on this machine. Start it first.", file=sys.stderr)
-        return 1
-    models = _pick_models(args.models)
-    code = pairing.create_code(host, args.port or AGENT_PORT, args.name or args.target or "friend", models)
-    JoinCode.decode(code.encode())        # a host we would refuse ourselves is an error here, not at the friend's
-    print("\nThis code shares: " + ", ".join(m["id"] for m in models) + f"""
-
-1. Keep the agent running here:  gvs5h-router agent
-2. Share this machine in Tailscale: https://login.tailscale.com/admin/machines
-   Open the menu of {host.split('.')[0]}, pick Share, and send the link to your friend.
-3. Send your friend this join code. It works once and expires in 24 hours. Treat it like a password:
-
-{code.encode()}
-""")
-    return 0
-
-
-def _share_list() -> int:
-    limits = pairing.limits()
-    print(f"Sharing is {'paused' if limits.paused else 'on'}, at most {limits.max_requests} request(s) at once.")
-    rows = [(str(r["id"]), str(r.get("name") or ""), state, ", ".join(m["id"] for m in pairing.shared_models(r)))
-            for state, records in (("paired", pairing.pairings()), ("code not used yet", pairing.open_codes())) for r in records]
-    if rows:
-        print()
-        _table([("ID", "NAME", "STATE", "MODELS"), *rows])
-    else:
-        print("Nobody is paired with this machine. Make a join code: gvs5h-router share new")
-    return 0
-
-
-def cmd_share(args: argparse.Namespace) -> int:
-    if args.action == "new":
-        return _share_new(args)
-    if args.action == "list":
-        return _share_list()
-    limits = pairing.limits()
-    if args.action in ("pause", "resume"):
-        pairing.set_limits(pairing.Limits(limits.max_requests, args.action == "pause"))
-        print("Paused. Running requests finish, new ones are refused." if args.action == "pause" else "Sharing is on.")
-        return 0
-    target = str(args.target or "").strip()
-    if args.action == "limit":
-        if not target.isdecimal() or int(target) < 1:
-            print("Give the number of requests friends may run at once, 1 or more.", file=sys.stderr)
-            return 2
-        pairing.set_limits(pairing.Limits(int(target), limits.paused))
-        print(f"Friends can run {int(target)} request(s) at once.")
-        return 0
-    if not target:
-        print("Give the id or name from `gvs5h-router share list`.", file=sys.stderr)
-        return 2
-    changed = pairing.end(target) if args.action == "remove" else pairing.update_models(target, _pick_models(args.models))
-    if not changed:
-        print(f"No pairing called {target}.", file=sys.stderr)
-        return 1
-    print("Removed. The key no longer works." if args.action == "remove" else "Changed what they can use.")
-    return 0
+    return _add_node(args, cfg, target)
 
 
 def _wait_for_tailscale(seconds: float = 60.0) -> str | None:
@@ -558,23 +323,12 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(run=cmd_scan)
     s = sub.add_parser("nodes", help="add or remove machines")
     s.add_argument("action", choices=["list", "add", "remove", "never"])
-    s.add_argument("target", nargs="?", help="Tailscale name, address, or a friend's join code")
+    s.add_argument("target", nargs="?", help="Tailscale name or address")
     s.add_argument("--name", help="short name used in model ids")
     s.add_argument("--agent-port", type=int, default=AGENT_PORT)
     s.add_argument("--key-file", help="cluster key, if this machine has none yet")
-    s.add_argument("--yes", action="store_true", help="join code: add it without asking")
-    s.add_argument("--outside-tailscale", action="store_true",
-                   help="join code: accept an address that is not on Tailscale. Traffic to it is not encrypted")
     s.add_argument("--force", action="store_true", help="add it even if nothing answers")
     s.set_defaults(run=cmd_nodes)
-    s = sub.add_parser("share", help="let a friend's gateway use models on this machine")
-    s.add_argument("action", choices=["new", "list", "models", "limit", "pause", "resume", "remove"])
-    s.add_argument("target", nargs="?", help="id or name of a pairing, or the number for `limit`")
-    s.add_argument("--name", help="who the join code is for")
-    s.add_argument("--models", help="models to share, separated by commas, instead of asking")
-    s.add_argument("--host", help="address your friend reaches this machine at, if not its Tailscale name")
-    s.add_argument("--port", type=int, help="port of the agent")
-    s.set_defaults(run=cmd_share)
     s = sub.add_parser("agent", help="let your gateway use this machine's model servers")
     s.add_argument("--host", help="address to listen on, or 'tailscale'")
     s.add_argument("--port", type=int)

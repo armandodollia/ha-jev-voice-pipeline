@@ -57,16 +57,6 @@ def own_ip(data: dict[str, Any] | None) -> str | None:
     return next((ip for ip in ips if "." in ip), None)
 
 
-def own_name(data: dict[str, Any] | None) -> str:
-    """This machine's full Tailscale name, or its address when MagicDNS is off."""
-    name = str(((data or {}).get("Self") or {}).get("DNSName") or "").rstrip(".").lower()
-    return name or own_ip(data) or ""
-
-
-def is_tagged(data: dict[str, Any] | None) -> bool:
-    return bool(((data or {}).get("Self") or {}).get("Tags"))
-
-
 def peers(data: dict[str, Any] | None) -> list[Peer]:
     data = data or {}
     me = (data.get("Self") or {}).get("UserID")
@@ -119,8 +109,8 @@ def scannable(all_peers: list[Peer], never: list[str]) -> list[Peer]:
 
 
 def foreign(nodes: dict[str, Any]) -> list[str]:
-    """Names of machines that are set up as the user's own, but that Tailscale says belong to somebody else."""
-    own = {n: e for n, e in nodes.items() if isinstance(e, dict) and e.get("owner", "own") == "own"}
+    """Names of machines in the settings that Tailscale says belong to somebody else."""
+    own = {n: e for n, e in nodes.items() if isinstance(e, dict)}
     known = peers(status()) if own else []
     found = {n: find_peer(known, str(e.get("host") or "")) for n, e in own.items()}
     return [n for n, p in found.items() if p and not p.same_user and not p.tagged]

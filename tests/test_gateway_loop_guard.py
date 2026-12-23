@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import random
 import sys
+import time
 import unittest
 from unittest import mock
 
@@ -31,7 +32,7 @@ async def _idle(_app):
 class LoopGuardInGateway(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.seen, self.loops, self.left, self.reply = [], 0, 0, {"content": "fine", "reasoning_content": "hm"}
-        self.hang = self.fails = False
+        self.hang, self.fails, self.code = False, False, 500
         self.crashes = self.circles = 0
         engine = web.Application()
         engine.router.add_get("/v1/models", lambda _: web.json_response({"data": []}))
@@ -44,7 +45,7 @@ class LoopGuardInGateway(unittest.IsolatedAsyncioTestCase):
         self.coordinator = mock.Mock(acquire=mock.AsyncMock(return_value="r"), release=mock.AsyncMock())
         self.up = mock.AsyncMock(return_value=True)
         for name, value in {"load_keys": lambda: {"k": "desktop"}, "log": mock.Mock(), "desktop_status_loop": _idle, "ha_payload_loop": _idle,
-                            "added_machines": None, "STRATA": url, "DECISION": url, "STRATA_3080": url, "M5_SPLASH": url, "_read_m5_use": _idle,
+                            "added_machines": None, "STRATA": url, "DECISION": url, "STRATA_3080": url, "M5_SPLASH": url,
                             "SplashM5Coordinator": lambda: self.coordinator, "Strata3080Coordinator": lambda: self.coordinator,
                             "_build_gateway_models": lambda cat, build=gateway._build_gateway_models: {
                                 k: {**m, "backend_key_file": None} for k, m in build(cat).items()},
@@ -71,8 +72,9 @@ class LoopGuardInGateway(unittest.IsolatedAsyncioTestCase):
         body = await request.json()
         self.seen.append(body)
         looping = len(self.seen) <= self.loops
-        if self.fails and body.get("stream"):
-            return web.Response(body=b'data: {"error": {"message": "out of memory", "code": 500}}\n\n', content_type="text/event-stream")
+        if self.fails:
+            error = json.dumps({"error": {"message": "out of memory", "code": self.code}})
+            return web.Response(text=f"data: {error}\n\n", content_type="text/event-stream") if body.get("stream") else web.Response(text=error, status=self.code)
         head = {"id": "x", "created": 5, "model": body["model"]}
         tail = {"usage": {"prompt_tokens": 3, "completion_tokens": 7, "total_tokens": 10}, "timings": {"predicted_per_second": 50.0}}
         finish = "tool_calls" if self.reply.get("tool_calls") else "stop"
@@ -197,6 +199,14 @@ class LoopGuardInGateway(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((r.status, (await r.json())["error"]["message"]), (500, "out of memory"))
         self.assertEqual(len(self.app["gw_breaker"][gateway.QWEN4_3080_MODEL]), 1)
 
+    async def test_a_refusal_does_not_clear_the_failures_before_it(self):
+        self.fails, self.code = True, 400
+        for on in (True, False):
+            self.app["gw_breaker"] = {gateway.QWEN4_3080_MODEL: [time.monotonic()]}
+            with mock.patch.object(gateway, "LOOP_GUARD", on):
+                self.assertEqual((await self.ask(gateway.QWEN4_3080_MODEL)).status, 400)
+            self.assertEqual(len(self.app["gw_breaker"][gateway.QWEN4_3080_MODEL]), 1)
+
     async def test_a_request_that_waited_for_the_4090_is_guarded_too(self):
         for stream in (False, True):
             self.up.side_effect = [False, False, True, True]
@@ -230,23 +240,20 @@ class LoopGuardInGateway(unittest.IsolatedAsyncioTestCase):
 
     async def test_circling_thoughts_are_shown_to_the_decision_model(self):
         fields = {"new_info": {"value": False, "probability": 0.97}, "state": {"value": "going in circles", "probability": 0.95}}
-        for case, on, client, status, answer, tries in (
-                ("yes", True, "desktop", 200, {"results": [{"fields": fields}]}, 2), ("fails", True, "desktop", 500, {"results": [{"fields": fields}]}, 1),
-                ("not json", True, "desktop", 200, None, 1), ("off", False, "desktop", 200, {"results": [{"fields": fields}]}, 1),
-                ("friend", True, "friend-erin", 200, {"results": [{"fields": fields}]}, 1)):
+        for case, on, status, answer, tries in (
+                ("yes", True, 200, {"results": [{"fields": fields}]}, 2), ("fails", True, 500, {"results": [{"fields": fields}]}, 1),
+                ("not json", True, 200, None, 1), ("off", False, 200, {"results": [{"fields": fields}]}, 1)):
             for stream in (False, True):
                 self.seen.clear()
                 self.asked = []
                 self.circles, self.verdict = 1, (status, answer)
-                with mock.patch.multiple(gateway, LOOP_JUDGE=on, load_keys=lambda c=client: {"k": c}, schedule_rewarm=mock.Mock()), \
-                     mock.patch.object(gateway.FRIENDS, "started", -9999.0), mock.patch.object(gateway.FRIENDS, "last_used", {}), \
-                     mock.patch.object(gateway.FRIENDS, "in_use", return_value=False):
+                with mock.patch.multiple(gateway, LOOP_JUDGE=on, schedule_rewarm=mock.Mock()):
                     r = await self.ask(gateway.QWEN4_3080_MODEL, stream=stream)
                     text = await r.text()
                     warmed = gateway.schedule_rewarm.call_count
                 with self.subTest(case, stream=stream):
                     self.assertEqual((r.status, len(self.seen), "fine" in text), (200, tries, True))
-                    self.assertEqual(bool(self.asked), case not in ("off", "friend"))
+                    self.assertEqual(bool(self.asked), case != "off")
                     self.assertEqual(warmed, len(self.asked))
 
     def test_the_decision_model_is_only_asked_when_the_config_says_so(self):

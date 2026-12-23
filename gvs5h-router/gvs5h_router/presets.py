@@ -27,7 +27,6 @@ def _one_per_engine(endpoints: list[Endpoint]) -> list[Endpoint]:
 
 
 def build_presets(registry: Registry) -> dict[str, Any]:
-    """Own machines only. `registry.endpoints` never holds a friend's model, so none can join a solver run."""
     ranked = _ordered(registry, AUTO)
     lead_first = _ordered(registry, AUTO, tools=True) or ranked
     chat = [e for e in registry.endpoints.values() if e.model.kind == "chat"]
@@ -75,14 +74,14 @@ def build_catalog(registry: Registry) -> dict[str, Any]:
             "backend_model": e.name, "profile": e.id, "family": e.model.family or e.name,
             "tier": f"tier{e.tier}" if e.tier else "unrated", "rank": quality(e), "ctx": e.context,
             "ctx_reported": e.model.context is not None, "hard_max_tokens": max(256, e.context // 2),
-            "slots": e.slots, "modalities": e.model.modalities, "supports_tools": bool(e.model.tools),
+            "slots": e.slots, "modalities": e.model.modalities, "supports_tools": e.model.tools is not False,
             "auto_selectable": e.model.kind == "chat", "allow_auto_reuse": True, "loaded": e.model.loaded,
             "roles": [e.model.kind], "aliases": e.aliases, "name": f"{e.name} on {e.node} ({e.engine})",
         }
     return {
         "catalog_version": 2,
         "nodes": {n.name: {"label": n.name, "online": n.online, "os": n.facts.get("os"),
-                           "ram_gib": n.facts.get("memory_gb")} for n in registry.nodes.values() if not n.friend},
+                           "ram_gib": n.facts.get("memory_gb")} for n in registry.nodes.values()},
         "tier_ranks": {f"tier{i}": i for i in range(1, 6)},
         "models": models,
     }

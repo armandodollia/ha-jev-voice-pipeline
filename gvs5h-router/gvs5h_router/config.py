@@ -5,7 +5,6 @@ Everything here lives in the user's config directory, never in the repo.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
@@ -109,17 +108,3 @@ def engine_key(entry: dict[str, Any]) -> str:
         return Path(path).expanduser().read_text(encoding="utf-8").strip()
     except OSError:
         return ""
-
-
-def digest(secret: str) -> str:
-    """How secrets of others are stored. They are long and random, so a plain hash is enough."""
-    return hashlib.sha256(secret.encode("utf-8", "surrogateescape")).hexdigest()
-
-
-def read_object(path: Path) -> dict[str, Any] | None:
-    """A JSON object from a private file, or None when it is missing or damaged."""
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    return data if isinstance(data, dict) else None

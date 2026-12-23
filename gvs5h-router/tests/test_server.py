@@ -236,6 +236,13 @@ class SolverFeedTest(Base):
         self.assertEqual(data["catalog"]["models"]["Coder-32B@me"]["node"], "me")
         self.assertIn(data["auto_presets"]["task"], presets)
 
+    async def test_an_engine_that_does_not_say_whether_it_takes_tools_gets_them(self):
+        tools = {"yes": ["completion", "tools"], "no": ["completion"]}
+        c = await self.router(await self.fake(fakes.ollama({name: {"caps": caps} for name, caps in tools.items()})),
+                              await self.fake(fakes.openai_like(None, "plain")))
+        models = (await (await c.get("/v1/gvs5h/catalog")).json())["models"]
+        self.assertEqual({m["name"].split()[0]: m["supports_tools"] for m in models.values()}, {"yes": True, "no": False, "plain": True})
+
     async def test_no_models_gives_no_presets(self):
         data = await (await (await self.router()).get("/v1/gvs5h/presets")).json()
         self.assertEqual(data["presets"], {})
@@ -278,7 +285,7 @@ class CliTest(Home, unittest.TestCase):
         with mock.patch.object(cli, "_look", side_effect=AssertionError("contacted a machine")):
             self.assertEqual(cli.main(["nodes", "never", "work-laptop"]), 0)
             self.assertEqual(cli.main(["nodes", "add", "100.64.0.7"]), 1)
-            self.assertEqual(cli.main(["nodes", "add", "friend-pc"]), 1)
+            self.assertEqual(cli.main(["nodes", "add", "someones-pc"]), 1)
 
     def test_add_and_remove_by_address(self):
         self.assertEqual(cli.main(["nodes", "add", "127.0.0.1", "--name", "Box", "--agent-port", "9", "--force"]), 0)

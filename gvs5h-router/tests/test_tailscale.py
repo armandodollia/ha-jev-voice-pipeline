@@ -11,7 +11,7 @@ def peer(name, os="linux", user=1, online=True, tags=None, ip="100.64.0.2", **kw
 STATUS = {"BackendState": "Running", "Self": {"UserID": 1, "TailscaleIPs": ["fd7a::9", "100.64.0.1"]}, "Peer": {
     str(i): p for i, p in enumerate([
         peer("gaming-pc", "windows"), peer("mac", "macOS"), peer("phone", "iOS"), peer("nas", tags=["tag:media"]),
-        peer("asleep", online=False), peer("friend-pc", user=2), peer("work-laptop", "macOS", ip="100.64.0.7")])}}
+        peer("asleep", online=False), peer("someones-pc", user=2), peer("work-laptop", "macOS", ip="100.64.0.7")])}}
 
 
 class TailscaleTest(unittest.TestCase):

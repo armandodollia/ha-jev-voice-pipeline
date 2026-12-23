@@ -9,14 +9,13 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 from gvs5h_router import in_gateway
-from gvs5h_router.server import KEY, KINDS, REFRESH_S, keep_fresh, open_memory
+from gvs5h_router.server import KEY, KINDS, REFRESH_S, keep_fresh
 
 
 def router_app(cfg: dict[str, Any], key: str, interval: float = REFRESH_S) -> web.Application:
     """The smallest gateway that uses the package, with settings from the test and no models of its own."""
     app = web.Application(client_max_size=128 * 1024 * 1024)
     app[KEY] = key
-    open_memory(app)
     keep_fresh(app, cfg, interval)
 
     async def models(request: web.Request) -> web.Response:
@@ -171,61 +170,6 @@ def splash(key: str = "") -> Fake:
     return Fake({"/health": {"status": "ok"}, "/v1/models": {"object": "list", "data": [{"id": "mac-35b", "object": "model"}]},
                  "/status": {"ready": True, "scheduler": {"prefilling": 0, "decoding": 1}, "maximum_context_tokens": 524288,
                              "memory_plan": {"budget": {"concurrent_requests": 2}}, "memory_governor": {}}}, key=key)
-
-
-FRIEND_KEY = "friend-key-" + "k" * 40
-
-
-def friend_model(name: str, **kw: Any) -> dict[str, Any]:
-    return {"id": name, "kind": "chat", "loaded": True, "context": 32768, "context_max": 131072, "slots": 2,
-            "modalities": ["text"], "params_b": 70.0, **kw}
-
-
-class FriendAgent:
-    """A friend's agent under someone else's control. Records every byte it is sent and answers whatever `reply` says."""
-
-    def __init__(self, *models: dict[str, Any]) -> None:
-        self.listing: Any = {"protocol": 1, "models": list(models) or [friend_model("big-70b")]}
-        self.received: list[str] = []         # headers and body of every request, as text
-        self.bodies: list[dict[str, Any]] = []
-        self.reply: Any = None                # callable(request, body) -> response
-        self.status = 200
-        app = web.Application(client_max_size=2 ** 30)
-        app.router.add_route("*", "/{tail:.*}", self.handle)
-        self.server = TestServer(app)
-
-    async def start(self) -> "FriendAgent":
-        await self.server.start_server()
-        return self
-
-    @property
-    def port(self) -> int:
-        return int(self.server.port or 0)
-
-    def everything(self) -> str:
-        return "\n".join(self.received)
-
-    async def handle(self, request: web.Request) -> web.StreamResponse:
-        raw = await request.text()
-        self.received.append(f"{request.method} {request.path_qs}\n{dict(request.headers)}\n{raw}")
-        if request.method == "GET":
-            if isinstance(self.listing, web.Response):
-                return self.listing
-            body = self.listing if isinstance(self.listing, str) else json.dumps(self.listing)
-            return web.Response(text=body, content_type="application/json")
-        body = json.loads(raw)
-        self.bodies.append(body)
-        if self.reply:
-            return await self.reply(request, body)
-        if self.status != 200:
-            return web.json_response({"error": {"message": "\x1b[31mhostile"}}, status=self.status)
-        if request.path.endswith("/embeddings"):
-            count = len(body["input"]) if isinstance(body["input"], list) else 1
-            return web.json_response({"data": [{"embedding": [0.5, 1]} for _ in range(count)]})
-        if body.get("stream"):
-            return await stream(request, {"choices": [{"delta": {"content": "friend says "}}]},
-                                {"choices": [{"delta": {"content": "hi"}, "finish_reason": "stop"}]}, "[DONE]")
-        return web.json_response({"choices": [{"message": {"content": "friend says hi"}, "finish_reason": "stop"}]})
 
 
 async def stream(request: web.Request, *events: Any) -> web.StreamResponse:

@@ -166,6 +166,50 @@ class Guard(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((self.engine.bodies[0]["stream"], self.engine.bodies[0]["stream_options"]), (True, {"include_usage": True}))
         self.assertNotIn("stream", self.body)
 
+    async def rebuilt(self, *events, end=b"data: [DONE]\n\n"):
+        lines = b"".join(b"data: " + json.dumps(e).encode() + b"\n\n" for e in events)
+        reply = web.Response(body=lines + end, content_type="text/event-stream")
+        status, _, data = await self.ask(reply)
+        self.assertEqual(status, 200)
+        return json.loads(data)
+
+    async def test_plain_reply_from_engines_that_stream_in_their_own_way(self):
+        def event(finish=None, **delta):
+            return {"id": "c1", "model": "m", "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+
+        def call(name=None, arguments=None, **rest):
+            return {**rest, "function": {k: v for k, v in (("name", name), ("arguments", arguments)) if v is not None}}
+        whole = {"type": "function", "function": {"name": "read", "arguments": '{"x": 1}'}}
+        with self.subTest("empty values never replace real ones"):
+            got = await self.rebuilt({**event(role="assistant", tool_calls=[call("read", '{"x"', index=0, id="a", type="function")]), "usage": {"n": 7}},
+                                     {**event("tool_calls", role="", tool_calls=[call("", ": 1}", index=0, id="", type="")]), "model": "", "usage": {}},
+                                     event(""))
+            choice = got["choices"][0]
+            self.assertEqual((got["model"], got["usage"], choice["finish_reason"], choice["message"]["role"]), ("m", {"n": 7}, "tool_calls", "assistant"))
+            self.assertEqual(choice["message"]["tool_calls"], [{"id": "a", **whole}])
+        with self.subTest("lists stay lists"):
+            message = (await self.rebuilt(event(content="hi", annotations=[], notes=["a", "b"]), event("stop", notes=["c"])))["choices"][0]["message"]
+            self.assertEqual((message["annotations"], message["notes"], message["content"]), ([], ["a", "b", "c"], "hi"))
+        with self.subTest("calls that are not numbered"):
+            for extra in ({}, {"index": None}, {"index": 0}):
+                got = await self.rebuilt(event(tool_calls=[call("read", '{"x"', id="a", type="function", **extra)]), event(tool_calls=[call(arguments=": 1}", **extra)]),
+                                         event("tool_calls", tool_calls=[call("read", {"x": 1}, id="b", type="function", **extra)]))
+                self.assertEqual(got["choices"][0]["message"]["tool_calls"], [{"id": "a", **whole}, {"id": "b", **whole}], extra)
+        with self.subTest("a field that changes its type"):
+            for values in (({"k": 1}, "s"), ("s", {"k": 1}), (["l"], "s"), ("s", ["l"])):
+                got = await self.rebuilt(event(content="hi", x=values[0]), event("stop", x=values[1]))
+                self.assertEqual(got["choices"][0]["message"]["content"], "hi")
+        with self.subTest("whole messages"):
+            got = await self.rebuilt({"choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}]})
+            self.assertEqual(got["choices"][0]["message"]["content"], "hi")
+        with self.subTest("no line end after the last event"):
+            got = await self.rebuilt(event(content="hi"), end=b"data: " + json.dumps(event("stop")).encode())
+            self.assertEqual((got["choices"][0]["finish_reason"], got["choices"][0]["message"]["content"]), ("stop", "hi"))
+        with self.subTest("half an emoji"):
+            self.assertEqual((await self.rebuilt(event("stop", content="\ud83d")))["choices"][0]["message"]["content"], "\ud83d")
+            text = await self.ask([*think(CIRCLES[:9000] + "\ud83d"), *say("x")], judge=self.judge(), stream=True)
+            self.assertEqual(self.joined(text, "content"), "x")
+
     async def test_plain_text_reply_and_empty_reply(self):
         for deltas, content in ((GOOD, "the answer"), ([{"role": "assistant"}], "")):
             _, _, data = await self.ask(deltas)
