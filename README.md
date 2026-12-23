@@ -696,7 +696,7 @@ Games and streams hold back model loads (`noLoadsDuringActivity`) and trigger im
 | Strata/Basalt tier skips for 15 min | `HomeLLM Strata` needs an active logged-on user session plus healthy worker STT/decisions (`remoteStt`, `remoteDecision`). Check `logs\strata-serve.log` |
 | Basalt loads then immediately unloads | Supervisor is counting Basalt's VRAM as another app. Ensure `external.processMatch` matches your Basalt path and config filename |
 | Basalt returns "unknown model" | Apply `basalt\patches\0001-any-model-name.patch` (re-apply after `git pull`) or set `backendModel` in `gateway.models` |
-| Basalt 256K Swift slow on chat switch (~38 s) | Enable `conversation-cache-disk-direct: true` on the direct-parking build ([basalt-ada.md](docs/engines/basalt-ada.md#6-256k-swift-context-on-64-gb-ram-direct-nvme-parking)) |
+| Basalt 256K Swift slow on chat switch (~38 s) | Enable `conversation-cache-disk-direct: true` on the direct-parking build ([basalt-ada.md](docs/engines/basalt-ada.md#6-historical-note-256k-swift-context-on-64-gb-ram-direct-nvme-parking-pre-0100)) |
 | `qwen4-m5-pro` returns 503 or Host error | Check the MacBook is awake, `launchctl print gui/$(id -u)/com.user.splash-m5` is running, and `--allowed-host` matches the URL host in `config.json` |
 | Gateway answers 503 "isn't loaded" | `requireTier`/`requireModel`/`healthCheck` failed and `whenDown` is `"fail"`. Pick another model or enable `"hold"` |
 | Agent request hangs while gaming | Expected with `whenDown: "hold"` (`HOLD` in `logs\gateway.log`). Raise client timeout above `hold.maxHours` (`15300` s) |
