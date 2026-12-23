@@ -142,6 +142,7 @@ KINDS = (None, "", "chat.completion.chunk", "chat.completion")      # what `obje
 CHOICE = {"index", "delta", "finish_reason", "native_finish_reason", "stop_reason", "matched_stop"}
 PROBLEM = ("error", "message", "detail", "code")
 TEXTS = ("role", "content", *THOUGHTS)
+REFUSALS = (401, 403, 404, 429)      # these have nothing to do with streaming, so asking again would change nothing
 ENDS = ("stop", "length", "content_filter")            # how a reply of nothing but text can come to its end
 
 
@@ -372,8 +373,10 @@ class LoopGuard:
         if not self.rebuilds:
             return up.status, up.content_type, await up.read()
         if not self._readable(up):
-            if up.status == 200 and up.content_type == "application/json" and _is_reply(data := await up.read()):
-                return up.status, up.content_type, data
+            if up.content_type == "application/json" and (up.status in REFUSALS or up.status == 200):
+                data = await up.read()
+                if up.status in REFUSALS or _is_reply(data):
+                    return up.status, up.content_type, data
             up.close()
             return await self._as_written()
         reply = await self._collect(up, self.judge)

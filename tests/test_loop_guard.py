@@ -199,6 +199,11 @@ class Guard(unittest.IsolatedAsyncioTestCase):
             got = await self.ask(web.json_response({"error": "unsupported stream_options"}, status=status), web.json_response({"own": "reply"}))
             self.assertEqual((got[0], json.loads(got[2]), self.engine.bodies[1]), (200, {"own": "reply"}, self.body))
 
+    async def test_a_refusal_that_has_nothing_to_do_with_streaming_is_final(self):
+        for status in (401, 403, 404, 429):
+            got = await self.ask(web.json_response({"error": "no"}, status=status))
+            self.assertEqual((got[0], json.loads(got[2]), len(self.engine.bodies)), (status, {"error": "no"}, 1))
+
     async def rebuilt(self, *events, end=b"data: [DONE]\n\n"):
         lines = b"".join(b"data: " + json.dumps(e).encode() + b"\n\n" for e in events)
         reply = web.Response(body=lines + end, content_type="text/event-stream")

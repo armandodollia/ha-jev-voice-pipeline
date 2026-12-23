@@ -335,6 +335,20 @@ class TestLoopJudgeStreamingBehavior(unittest.TestCase):
             self.assertFalse(meta.get("loop_detected", False))
             self.assertTrue(out)
 
+    def test_the_try_after_a_yes_is_not_judged_even_with_another_one_left(self) -> None:
+        circling = _sse_deltas([*_think(CIRCLES), *_say("the answer")])
+        for ask in (gateway.gateway_chat, gateway.gateway_chat_stream):
+            judge, asked = self._make_judge(True, True, True, True)
+            with self.subTest(ask=ask.__name__), \
+                 mock.patch.object(gateway, "gateway_api_key", return_value="k"), \
+                 mock.patch.object(gateway, "_use_direct_local_splash", return_value=False), \
+                 mock.patch.object(gateway, "_has_local_splash", return_value=False), \
+                 mock.patch.object(gateway, "_sleep_cancellable", return_value=False), \
+                 mock.patch("urllib.request.urlopen", side_effect=[_SlowFakeSSEResponse(circling) for _ in range(3)]) as opened:
+                got = ask("mistral5-nano", [{"role": "user", "content": "solve"}], attempts=3, judge=judge)
+                self.assertEqual(got if isinstance(got, str) else got["content"], "the answer")
+                self.assertEqual((len(asked), opened.call_count), (2, 2))
+
     def test_the_last_attempt_is_not_judged(self) -> None:
         """There a yes would cost the answer."""
         reply = _sse_deltas([*_think(CIRCLES), *_say("the answer")])
