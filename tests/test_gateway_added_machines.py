@@ -93,6 +93,18 @@ class AddedMachines(GatewayCase):
             self.assertEqual((await self.ask(c, gateway.QWEN4_MODEL)).status, 200)
             self.assertEqual((await self.ask(c, "nope@dave")).status, 404)
 
+    async def test_new_kinds_of_requests_stay_unknown_without_added_machines(self):
+        async def answers():
+            c, out = await self.gateway(), []
+            for path in ("/v1/embeddings", "/v1/completions", "/v1/nothing"):
+                for method, body in (("POST", {"json": {"model": "x"}}), ("POST", {"data": "{"}), ("GET", {}), ("PUT", {}), ("HEAD", {}), ("OPTIONS", {})):
+                    r = await c.request(method, path, **body)
+                    out.append((path, method, r.status, r.headers["Content-Type"], r.headers.get("Allow"), await r.text()))
+            return out
+        with_package = await answers()
+        with mock.patch.object(gateway, "added_machines", None):
+            self.assertEqual(await answers(), with_package)
+
     async def test_own_added_machine(self):
         engine = await self.start(fakes.ollama({"gemma:27b": {"params": "27B"}}, {"gemma:27b": 8192}))
         self.save(attic={"host": "127.0.0.1", "ports": [engine.port], "agent_port": 9})
@@ -261,6 +273,34 @@ class OnlyAddedMachines(GatewayCase):
         self.assertEqual((presets["auto_presets"]["task"], presets["presets"]["solo"]["model"]), ("solo", "big:27b@attic"))
         self.assertEqual(sorted((await (await c.get("/v1/gvs5h/catalog")).json())["models"]), ["big:27b@attic", "small:4b@me"])
         self.assertEqual(presets["catalog"]["models"].keys(), {"big:27b@attic", "small:4b@me"})
+
+    async def test_route_says_what_auto_would_pick(self):
+        small = await self.start(fakes.ollama({"small:4b": {"params": "4B"}}, {"small:4b": 8192}))
+        big = await self.start(fakes.ollama({"big:27b": {"params": "27B"}}, {"big:27b": 8192}))
+        self.save(attic={"host": "127.0.0.1", "ports": [big.port], "agent_port": 9}, barn={"host": "127.0.0.1", "ports": [small.port], "agent_port": 9})
+        c = await self.gateway(2)
+        ask = {"messages": [{"role": "user", "content": "hi"}]}
+        with mock.patch.object(self.app["session"], "get", side_effect=AssertionError("contacted a default address")), \
+                mock.patch.object(self.app["session"], "post", side_effect=AssertionError("contacted a default address")):
+            got = await (await c.post("/v1/gvs5h/route", json=ask)).json()
+            self.assertEqual((got["model"], got["base_model"], got["profile"], got["node"], got["unavailable"], got["warnings"]),
+                             ("big:27b@attic", "big:27b@attic", "big:27b@attic", "attic", False, []))
+            self.assertEqual([(x["model"], x["node"]) for x in got["ranked_candidates"]], [("big:27b@attic", "attic"), ("small:4b@barn", "barn")])
+            self.assertEqual(got.keys(), {"model", "base_model", "reason", "node", "profile", "effort", "hard_coding", "unavailable", "warnings",
+                                          "ranked_candidates"})
+            got = await (await c.post("/v1/gvs5h/route", json={"messages": [{"role": "user", "content": "word " * 90000}]})).json()
+            self.assertEqual((got["model"], got["unavailable"], got["ranked_candidates"]), ("", True, []))
+            self.assertIn("largest context", got["reason"])
+            self.assertEqual((await c.post("/v1/gvs5h/route", data="[")).status, 400)
+            self.assertEqual((await c.post("/v1/gvs5h/route", json=["x"])).status, 400)
+
+    async def test_the_first_solver_does_not_hear_that_there_are_no_models(self):
+        engine = await self.start(fakes.ollama({"gemma:27b": {}}))
+        self.save(attic={"host": "127.0.0.1", "ports": [engine.port], "agent_port": 9})
+        for path in ("/v1/gvs5h/presets", "/v1/gvs5h/catalog"):
+            c = await self.gateway()
+            self.assertEqual(len(self.app[REGISTRY].endpoints), 0)
+            self.assertIn("gemma:27b@attic", await (await c.get(path)).text())
 
     async def test_nobody_is_told_where_a_model_file_is(self):
         engine = await self.start(fakes.llamacpp())

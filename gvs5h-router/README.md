@@ -33,13 +33,12 @@ git clone https://github.com/armandodollia/ha-jev-voice-pipeline && cd ha-jev-vo
 python3 -m venv .venv
 .venv/bin/pip install ./gvs5h-router
 .venv/bin/gvs5h-router init                 # makes the cluster key and lists the models on this machine
-mkdir -p scripts/secrets
-.venv/bin/python -c "import secrets; print(secrets.token_urlsafe(32))" > scripts/secrets/gateway-key.txt
-echo '{"only_added_machines": true}' > scripts/config.json
+mkdir scripts/secrets
+.venv/bin/python -c "import json, secrets, pathlib; p = pathlib.Path('scripts'); (p / 'secrets/gateway-key.txt').write_text(secrets.token_urlsafe(32)); (p / 'config.json').write_text(json.dumps(dict(only_added_machines=True)))"
 .venv/bin/python scripts/gateway.py         # http://<this machine>:8090/v1
 ```
 
-On Windows, use `.venv\Scripts\` instead of `.venv/bin/`.
+The long line writes the gateway's key and settings. On Windows, use `python` instead of `python3`, `.venv\Scripts\` instead of `.venv/bin/`, and run the lines of the first block one at a time.
 
 `only_added_machines` matters. Without it the gateway expects the exact machines and models of this repo's owner. With it, it only uses this machine and the ones you add.
 
@@ -90,7 +89,9 @@ Point any OpenAI-compatible client at `http://<gateway>:8090/v1`.
 | `qwen3:8b` | that model, on whichever machine is least busy |
 | `qwen3:8b@gaming-pc` | that model on that machine, never a substitute |
 
-`auto` checks context length, images and tools first. Then it prefers models you rated, models that are already loaded, and bigger ones. It won't unload a model that is in use. If a machine fails before the reply starts, the gateway tries another one. Once a reply has started it can't switch, so the stream ends with an error.
+When two servers on one machine have a model with the same name, the port is added, as in `qwen3:8b@gaming-pc:1234`. `gvs5h-router models` shows the names.
+
+`auto` checks context length, images and tools first. Then it prefers models you rated, models that are already loaded, and bigger ones. It won't unload a model that is in use, or load one that looks too big for its machine. If nothing else fits, you get an error that says so, and you can still ask for that model by name. If a machine fails before the reply starts, the gateway tries another one. Once a reply has started it can't switch, so the stream ends with an error.
 
 The `X-GVS5H-Served-Model` header tells you which model answered.
 
@@ -118,7 +119,7 @@ export GVS5H_GATEWAY_KEY_FILE=~/ha-jev-voice-pipeline/scripts/secrets/gateway-ke
 gvs5h-solve --preset auto ...
 ```
 
-With `only_added_machines`, the gateway builds three presets from your live models: `solo` (your best model), `batch` (every free slot) and `team` (your best model, with others checking its work).
+With `only_added_machines`, the gateway builds three presets from your live models: `solo` (your best model), `batch` (every slot) and `team` (your best model, with others checking its work).
 
 The solver and its tools run on the machine you start it on. The gateway only gets the model requests.
 

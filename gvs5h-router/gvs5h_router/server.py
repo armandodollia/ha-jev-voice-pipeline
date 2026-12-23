@@ -153,7 +153,7 @@ def _stopped_event() -> bytes:
 # --- for the gateway ------------------------------------------------------------------------------
 
 
-def _choose(registry: Registry, body: dict[str, Any], kind: str) -> tuple[list[Endpoint], str]:
+def choose(registry: Registry, body: dict[str, Any], kind: str) -> tuple[list[Endpoint], str]:
     """Endpoints to try, best first. A full `model@machine` id is never replaced by something else."""
     requested = str(body.get("model") or AUTO).strip()
     mode = requested.lower().rsplit("/", 1)[-1]
@@ -192,7 +192,7 @@ async def infer(request: web.Request) -> web.StreamResponse:
     if body is None:
         return error(400, "the body must be a JSON object", "invalid_request_error")
     try:
-        choices, warning = _choose(registry, body, kind)
+        choices, warning = choose(registry, body, kind)
     except NoModel as e:
         return error(404 if "unknown model" in str(e) else 503, str(e), "model_unavailable")
     prompt_tokens = need_of(body, kind).prompt_tokens

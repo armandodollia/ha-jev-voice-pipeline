@@ -667,6 +667,7 @@ GVS5H_PRESETS_SERVE = os.path.expanduser(
 async def gvs5h_presets(request):
     """Shared gvs5h-local presets + live merged catalog in one RTT for every client machine."""
     if ONLY_ADDED:
+        await added_machines.ready(request.app)
         return web.json_response(added_machines.presets(request.app), headers={"Cache-Control": "no-store"})
     try:
         with open(GVS5H_PRESETS_SERVE, encoding="utf-8") as f:
@@ -685,6 +686,7 @@ async def gvs5h_presets(request):
 async def gvs5h_catalog(request):
     """Live merged cluster capability catalog (base catalog + live Basalt/Strata/Splash overlays)."""
     if ONLY_ADDED:
+        await added_machines.ready(request.app)
         return web.json_response(added_machines.catalog(request.app), headers={"Cache-Control": "no-store"})
     cat = _get_live_catalog(request.app)
     return web.json_response(cat.to_dict(), headers={"Cache-Control": "no-store"})
@@ -874,6 +876,11 @@ async def gvs5h_route_explain(request):
         body = await request.json()
     except Exception:
         return err(400, "body must be JSON", "invalid_request_error")
+    if ONLY_ADDED:
+        if not isinstance(body, dict):
+            return err(400, "body must be a JSON object", "invalid_request_error")
+        await added_machines.ready(request.app)
+        return web.json_response(added_machines.explain(request.app, body))
     allow_apex = bool(body.get("allow_apex", True))
     resolved_mid, reason, decision = await resolve_gvs5h_auto_detailed(
         request.app, body, allow_apex=allow_apex, request=request, persist_affinity=False
@@ -3048,7 +3055,9 @@ def added_model(request, model):
 
 
 async def added_only(request):
-    """Kinds of requests that the gateway's own models do not take."""
+    """Kinds of requests that the gateway's own models do not take. Without added machines there is no such address."""
+    if request.method != "POST" or not (ONLY_ADDED or added_machines.rows(request.app, kind=None)):
+        raise web.HTTPNotFound()
     try:
         body = await request.json()
         found = added_model(request, body.get("model"))
@@ -4112,7 +4121,7 @@ def main():
     app.on_cleanup.append(on_cleanup)
     if added_machines:
         for path in ("/v1/embeddings", "/v1/completions"):
-            app.router.add_post(path, added_only)
+            app.router.add_route("*", path, added_only)
         own = () if ONLY_ADDED else (STRATA, STRATA_3080, PS5, DECISION, STT_HTTP, M5_SPLASH)
         added_machines.attach(app, served=own, scan_local=ONLY_ADDED)
     host, port = str(_CONF.get("host", "0.0.0.0")), int(_CONF.get("port", 8090))

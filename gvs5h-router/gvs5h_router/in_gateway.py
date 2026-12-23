@@ -22,12 +22,12 @@ from aiohttp import web
 from . import config, discovery, tailscale
 from .presets import build_catalog, build_presets
 from .registry import Endpoint
-from .selection import AUTO, AUTO_FAST
-from .server import GUARD, KEY, PICKED, REFRESH_S, REGISTRY, TAP, infer as serve, keep_fresh
+from .selection import AUTO, AUTO_FAST, NoModel
+from .server import GUARD, KEY, PICKED, REFRESH_S, REGISTRY, TAP, choose, infer as serve, keep_fresh
 
 log = logging.getLogger("gvs5h_router")
 
-__all__ = ["GUARD", "PICKED", "TAP", "attach", "catalog", "find", "picks", "presets", "ready", "rows", "serve"]
+__all__ = ["GUARD", "PICKED", "TAP", "attach", "catalog", "explain", "find", "picks", "presets", "ready", "rows", "serve"]
 
 
 def _load(scan_local: bool = False) -> dict[str, Any]:
@@ -81,8 +81,24 @@ def catalog(app: web.Application) -> dict[str, Any]:
     return build_catalog(app[REGISTRY])
 
 
-def rows(app: web.Application) -> list[dict[str, Any]]:
-    """The added models for GET /v1/models, by full `model@machine` id."""
+def explain(app: web.Application, body: dict[str, Any]) -> dict[str, Any]:
+    """Which model a chat request would get, in the form of the gateway's own /v1/gvs5h/route."""
+    try:
+        ranked, warning = choose(app[REGISTRY], body, "chat")
+    except NoModel as e:
+        return {**_route(None, str(e)), "unavailable": True}
+    return {**_route(ranked[0], "the best model that fits"), "warnings": [warning] if warning else [],
+            "ranked_candidates": [{"model": e.id, "node": e.node, "profile": e.id, "loaded": e.model.loaded, "ctx": e.context} for e in ranked]}
+
+
+def _route(ep: Endpoint | None, reason: str) -> dict[str, Any]:
+    name = ep.id if ep else ""
+    return {"model": name, "base_model": name, "reason": reason, "node": ep.node if ep else "", "profile": name, "effort": "",
+            "hard_coding": False, "unavailable": False, "warnings": [], "ranked_candidates": []}
+
+
+def rows(app: web.Application, kind: str | None = "chat") -> list[dict[str, Any]]:
+    """The added models for GET /v1/models, by full `model@machine` id. All kinds with `kind=None`."""
     registry = app.get(REGISTRY)
     if registry is None:
         return []
@@ -90,4 +106,4 @@ def rows(app: web.Application) -> list[dict[str, Any]]:
     return [{"id": ep.id, "object": "model", "created": now, "owned_by": "home",
              "name": f"{ep.name} ({ep.node})", "context_length": ep.context}
             for ep in sorted(registry.endpoints.values(), key=lambda e: e.id)
-            if ep.model.kind == "chat"]
+            if kind in (None, ep.model.kind)]
