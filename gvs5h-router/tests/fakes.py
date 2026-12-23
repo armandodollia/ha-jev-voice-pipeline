@@ -123,7 +123,7 @@ class Fake:
 def ollama(models: dict[str, dict[str, Any]], running: dict[str, int] | None = None) -> Fake:
     tags, replies = [], {}
     for name, m in models.items():
-        tags.append({"name": name, "model": name, "size": m.get("size", 5 * 10**9),
+        tags.append({"name": name, "model": name, "digest": "9f86d081884c", "size": m.get("size", 5 * 10**9),
                      "details": {"family": "fam", "parameter_size": m.get("params", "8.0B"), "quantization_level": "Q4_K_M"},
                      **({"remote_host": m["remote"]} if m.get("remote") else {})})
         replies[f"/api/show:{name}"] = {"capabilities": m.get("caps", ["completion"]), "parameters": m.get("parameters", ""),

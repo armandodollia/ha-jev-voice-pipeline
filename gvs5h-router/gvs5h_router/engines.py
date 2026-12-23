@@ -23,6 +23,7 @@ PROTOCOL = 1
 MAX_METADATA = 8 * 1024 * 1024
 
 _PARAMS_RE = re.compile(r"(?<![a-z0-9.])(\d+(?:\.\d+)?)\s?([bm])(?![a-z0-9])", re.I)
+_CLOUD_RE = re.compile(r":(?:.*-)?cloud$")      # how Ollama names what runs in its cloud
 _EMBED_RE = re.compile(r"embed|(?:^|[/_-])(?:bge|e5|gte)-|rerank", re.I)
 
 
@@ -41,7 +42,7 @@ class ModelInfo:
     size_bytes: int | None = None
     quant: str = ""
     family: str = ""
-    unsaid: tuple[str, ...] = ()          # the fields above that are only a guess, because a part of the answer is missing
+    unsaid: tuple[str, ...] = ()          # the fields above that may be wrong, because a part of the answer is missing
 
     @classmethod
     def from_dict(cls, m: dict[str, Any]) -> "ModelInfo":
@@ -124,7 +125,10 @@ class Probe:
                 except ValueError:
                     data = None
                 self.answered = True
-                return Reply(r.status, data, r.headers.get("Server", ""))
+                reply = Reply(r.status, data, r.headers.get("Server", ""))
+                if _silent(reply):
+                    self.unanswered.add(path)
+                return reply
         except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError) as e:     # ValueError: a key with a line break
             self.unanswered.add(path)
             self.slow = self.slow or isinstance(e, asyncio.TimeoutError)
@@ -132,8 +136,8 @@ class Probe:
 
 
 def _silent(reply: Reply) -> bool:
-    """Whether the server did not say what it was asked. With a 501 it says that it never will."""
-    return not reply.status or reply.status >= 500 and reply.status != 501
+    """Whether the server did not say what it was asked. With a 404 or 501 it says that there is no such thing."""
+    return reply.status in (0, 401, 403, 408, 429) or reply.status >= 500 and reply.status != 501
 
 
 def _lacks(reply: Reply, *fields: str) -> tuple[str, ...]:
@@ -205,10 +209,10 @@ def _state(listing: Reply) -> str:
 
 async def _detect_ollama(p: Probe) -> EngineInfo | None:
     version, tags = await asyncio.gather(p.get("/api/version"), p.get("/api/tags"))
-    listed = tags.obj().get("models")
-    if not version.obj().get("version") or not isinstance(listed, list):
-        # Not a server that only looks like Ollama, but one that has a problem.
-        return EngineInfo("ollama", p.url, state="unclear") if version.obj().get("version") and _silent(tags) else None
+    number, listed = version.obj().get("version"), tags.obj().get("models")
+    # llama.cpp has such a list too, but without digests.
+    if not isinstance(listed, list) or not number and not (_silent(version) and all(m.get("digest") for m in _dicts(listed))):
+        return EngineInfo("ollama", p.url, state="unclear") if number and _silent(tags) else None
     ps = await p.get("/api/ps")
     running = {str(m.get("name")): m for m in _dicts(ps.obj().get("models"))}
     # Models with a remote_host run in Ollama's cloud: a prompt sent to them would leave the machine.
@@ -236,10 +240,10 @@ async def _detect_ollama(p: Probe) -> EngineInfo | None:
             size_bytes=as_int(m.get("size")),
             quant=str(details.get("quantization_level") or ""),
             family=str(details.get("family") or ""),
-            unsaid=(*_lacks(ps, "loaded", "context"), *_lacks(show, "kind", "context_max", "modalities", "tools", *(() if context else ("context",)))),
+            unsaid=(*_lacks(ps, "loaded", "context"), *_lacks(show, "kind", "context_max", "modalities", "tools", *([] if context else ["context"]))),
         ))
     hidden = len(listed) - len(local)
-    return EngineInfo("ollama", p.url, str(version.obj()["version"]), models=models,
+    return EngineInfo("ollama", p.url, str(number or ""), models=models,
                       note=f"{hidden} cloud model(s) hidden" if hidden else "")
 
 
@@ -300,7 +304,7 @@ async def _detect_basalt(p: Probe) -> EngineInfo | None:
             context=as_int(m.get("context_length")) or as_int(_dict(m.get("meta")).get("n_ctx")),
             slots=as_int(own.get("slots")), busy=_busy(slots) if loaded else 0,
             modalities=_input_modalities(m), params_b=params_from(str(m["id"])),
-            unsaid=(*_lacks(slots, "busy"), *(() if status else _lacks(health, "loaded", "busy"))),
+            unsaid=() if status and not loaded else (*_lacks(slots, "busy"), *(() if status else _lacks(health, "loaded", "busy"))),
         ))
     version = str(_dict(metrics.obj().get("engine")).get("version") or "")
     return EngineInfo("basalt", p.url, version, _state(listing), models)
@@ -357,6 +361,7 @@ async def _detect_llamacpp(p: Probe) -> EngineInfo | None:
     template = _dict(cfg.get("chat_template_caps"))
     inputs = [name for flag, name in (("vision", "image"), ("video", "video"), ("audio", "audio"))
               if _dict(cfg.get("modalities")).get(flag)]
+    awake = not cfg.get("is_sleeping", False)
     models = []
     for m in items:
         meta = _dict(m.get("meta"))
@@ -364,16 +369,17 @@ async def _detect_llamacpp(p: Probe) -> EngineInfo | None:
         models.append(ModelInfo(
             backend_id=str(m["id"]),
             kind=_kind(str(m["id"]), m),
-            loaded=not cfg.get("is_sleeping", False),
+            loaded=awake,
             # n_ctx in /props is already the share of one slot, not the whole --ctx-size.
             context=as_int(_dict(cfg.get("default_generation_settings")).get("n_ctx")) or as_int(meta.get("n_ctx")),
             context_max=as_int(meta.get("n_ctx_train")),
-            slots=as_int(cfg.get("total_slots")), busy=_busy(slots),
+            slots=as_int(cfg.get("total_slots")) or len(_dicts(slots.data)) or None, busy=_busy(slots),
             modalities=["text", *inputs],
             tools=_bool(template.get("supports_tools")),
             params_b=round(weights / 1e9, 2) if weights else params_from(str(m["id"])),
             size_bytes=as_int(meta.get("size")), quant=str(meta.get("ftype") or ""),
-            unsaid=(*_lacks(props, "loaded", "context", "slots", "modalities", "tools"), *_lacks(slots, "busy")),
+            unsaid=(*_lacks(props, "loaded", "modalities", "tools", *([] if meta.get("n_ctx") else ["context"])),
+                    *(_lacks(slots, "busy", *_lacks(props, "slots")) if awake else ())),
         ))
     return EngineInfo("llama.cpp", p.url, version, _state(listing), models)
 
@@ -396,7 +402,7 @@ def _llama_router_model(m: dict[str, Any]) -> ModelInfo:
 async def _detect_openai(p: Probe) -> EngineInfo | None:
     """vLLM, SGLang, mlx_lm.server and any other server with a /v1/models list."""
     reply = await p.get("/v1/models")
-    items = _openai_items(reply)
+    items = [m for m in _openai_items(reply) if not _CLOUD_RE.search(str(m["id"]))]
     if not items and not isinstance(reply.obj().get("data"), list):
         return None
     engine, version = "openai", ""
@@ -436,7 +442,14 @@ def with_details(new: EngineInfo, old: EngineInfo) -> EngineInfo:
         return new
     before = {m.backend_id: m for m in old.models}
     return replace(new, version=new.version or old.version, models=[
-        replace(m, **{k: getattr(before[m.backend_id], k) for k in m.unsaid}) if m.backend_id in before else m for m in new.models])
+        _filled(m, before[m.backend_id]) if m.backend_id in before else m for m in new.models])
+
+
+def _filled(new: ModelInfo, old: ModelInfo) -> ModelInfo:
+    known = {k: v for k in new.unsaid if (v := getattr(old, k)) is not None}
+    if new.context and known.get("context"):
+        known["context"] = min(new.context, known["context"])      # what it is set to, and what it had when it was running
+    return replace(new, **known)
 
 
 async def _identify(p: Probe) -> EngineInfo | None:
