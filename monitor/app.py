@@ -290,7 +290,7 @@ class UsageStore:
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
-        self._old_text_in_files = False
+        self._old_text_in_files = True  # The last run may have stopped before its checkpoint.
         self._init_schema()
         self._forget_before(time.time() - KEEP_S)
 
@@ -438,7 +438,13 @@ class UsageStore:
             self._old_text_in_files |= bool(alerts.rowcount or requests.rowcount)
             if self._old_text_in_files:
                 # Until a checkpoint, the old text is still in the database file or its log.
-                busy = self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
+                # Don't wait for another reader, the next sample tries again.
+                timeout_ms = self._conn.execute("PRAGMA busy_timeout").fetchone()[0]
+                self._conn.execute("PRAGMA busy_timeout = 0")
+                try:
+                    busy = self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
+                finally:
+                    self._conn.execute(f"PRAGMA busy_timeout = {timeout_ms}")
                 self._old_text_in_files = bool(busy)
 
     def record_requests(self, items: list[dict[str, Any]]) -> None:
@@ -679,7 +685,7 @@ class UsageStore:
             ).fetchall()
             return [dict(r) for r in rows]
 
-    def get_recent_error_summary(self, window_s: float = 300.0) -> tuple[int, str, str]:
+    def get_recent_error_summary(self, window_s: float = 300.0) -> tuple[int, str, int]:
         cutoff = time.time() - window_s
         with self._lock:
             row = self._conn.execute(
@@ -688,16 +694,14 @@ class UsageStore:
             ).fetchone()
             cnt = int(row["cnt"] or 0) if row else 0
             if cnt == 0:
-                return 0, "", ""
+                return 0, "", 0
             latest = self._conn.execute(
-                "SELECT model, error, status_code FROM requests WHERE ts >= ? AND ok = 0 ORDER BY ts DESC LIMIT 1",
+                "SELECT model, status_code FROM requests WHERE ts >= ? AND ok = 0 ORDER BY ts DESC LIMIT 1",
                 (cutoff,),
             ).fetchone()
             if not latest:
-                return cnt, "", ""
-            model = str(latest["model"] or "unknown")
-            err = str(latest["error"] or f"HTTP {latest['status_code']}" or "error")
-            return cnt, model, err[:100]
+                return cnt, "", 0
+            return cnt, str(latest["model"] or "unknown"), int(latest["status_code"] or 0)
 
 
 class PushManager:
@@ -1038,7 +1042,7 @@ class AlertEngine:
                     now_mono=now_mono,
                 )
 
-            err_cnt, err_model, err_msg = self.store.get_recent_error_summary(300.0)
+            err_cnt, err_model, err_status = self.store.get_recent_error_summary(300.0)
             self._eval_rule(
                 "error_burst",
                 breached=err_cnt >= 3,
@@ -1048,7 +1052,8 @@ class AlertEngine:
                 cooldown_s=900.0,
                 severity="warn",
                 title=f"LLM Request Errors ({err_cnt} in 5m)",
-                body=f"Latest failure on {err_model}: {err_msg}",
+                # Alerts outlive the request, so they don't quote its error message.
+                body=f"Latest failure on {err_model}: HTTP {err_status}. The monitor shows the message.",
                 recover_title="LLM Request Errors Cleared",
                 recover_body="No failed requests in the last 5 minutes.",
                 now_mono=now_mono,

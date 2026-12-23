@@ -3,6 +3,7 @@ from pathlib import Path
 import sqlite3
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -17,7 +18,7 @@ GONE = dict.fromkeys(TEXT, "")
 
 
 def request(req_id, finished_at, **text):
-    return {"id": req_id, "finished_at": finished_at, "ok": False, "status_code": 400,
+    return {"id": req_id, "finished_at": finished_at, "model": "home", "ok": False, "status_code": 400,
             "prompt_tokens": 12, "completion_tokens": 34, **(text or TEXT)}
 
 
@@ -85,23 +86,52 @@ class OldText(MonitorTest):
         self.store.record_sample({"ts": NOW})
         self.assertFalse(b"private" in self.files(), "text still in the files")
 
-    def test_is_gone_from_the_files_once_another_reader_is_done(self):
-        self.store._conn.execute("PRAGMA busy_timeout = 0")
+    def read_while_text_expires(self):
         self.store.record_requests([request("old", LIMIT - 1)])
         reader = sqlite3.connect(self.path)
         self.addCleanup(reader.close)
         reader.execute("BEGIN")
         reader.execute("SELECT * FROM requests").fetchall()
+        started = time.monotonic()
         self.store.record_sample({"ts": NOW})
+        self.assertLess(time.monotonic() - started, 1, "the dashboard waited for the other reader")
         self.assertTrue(b"what I asked" in self.files())
         reader.rollback()
+
+    def test_is_gone_from_the_files_once_another_reader_is_done(self):
+        self.read_while_text_expires()
         self.store.record_sample({"ts": NOW + 10})
         self.assertFalse(b"what I asked" in self.files(), "text still in the files")
+
+    def test_is_gone_from_the_files_after_a_restart(self):
+        self.read_while_text_expires()
+        self.open()
+        self.assertFalse(b"what I asked" in self.files(), "text still in the files")
+
+    def test_other_writes_still_wait_for_each_other(self):
+        self.store.record_sample({"ts": NOW})
+        self.assertGreaterEqual(self.store._conn.execute("PRAGMA busy_timeout").fetchone()[0], 5000)
+
+
+class ErrorAlert(MonitorTest):
+    def test_names_the_failure_without_quoting_it(self):
+        self.store.record_requests([request(f"failed-{n}", NOW) for n in range(3)])
+        sent = []
+        alerts = app.AlertEngine(self.store, mock.Mock(send_async=lambda title, body, **_: sent.append(body)))
+        for now in (1_000, 1_010):
+            with mock.patch.object(app.time, "monotonic", return_value=alerts._started_at + now):
+                alerts.evaluate({"telemetry_mode": "full"})
+        bodies = [body for body in sent if "Latest failure" in body]
+        self.assertEqual(bodies, ["Latest failure on home: HTTP 400. The monitor shows the message."])
+        shown = str(alerts.active_alerts()) + str(self.store.get_recent_alerts())
+        self.assertIn(bodies[0], shown)
+        self.assertNotIn("what I asked", shown)
 
 
 class GatewaySendsItAgain(MonitorTest):
     def poll(self, *requests):
         hub = app.MonitorHub(self.store)
+        hub._last_sample_ts = NOW  # Most polls come between two samples, so no cleanup follows them.
         state = {"ts": NOW, "nodes": {"m5pro": {"ok": True}, "ps5": {"ok": True}}, "recent": list(requests)}
         with mock.patch.object(app, "http_get_json", return_value=(200, state, None)):
             hub.poll_once()
@@ -112,7 +142,7 @@ class GatewaySendsItAgain(MonitorTest):
         self.assertEqual(self.text("old"), GONE)
         self.assertEqual(self.text("recent"), TEXT)
         for listed in (shown["recent"], shown["usage"]["recent"]):
-            self.assertEqual({r["id"]: r["prompt_preview"] for r in listed}, {"old": "", "recent": "what I asked"})
+            self.assertEqual({r["id"]: {column: r[column] for column in TEXT} for r in listed}, {"old": GONE, "recent": TEXT})
 
     def test_the_same_request_is_written_once(self):
         # Every rewrite could leave a copy of the text in the file.
