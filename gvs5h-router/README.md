@@ -196,8 +196,9 @@ The gateway and agent forward tool calls. The client decides whether to run them
 - Rate a model with `tier` from 1 to 5. Higher is better.
 - Set `context` to the server's actual token limit if discovery misses it. The gateway otherwise assumes up to 4,096 tokens. For Ollama, set `OLLAMA_CONTEXT_LENGTH` on the server too.
 - Fill in missing `tools`, `slots` or `modalities` under `models`. Use `drop_params` to omit fields a server rejects, e.g. `["reasoning_effort"]`.
+- `gvs5h-router setup --server <port or address>` adds a server on this machine to `local.engines` for you.
 - Add extra ports under `ports`. A nonempty `local.ports` list replaces the defaults on this machine.
-- For a server that needs a key, set `local.engines` on the machine running it. Use the base URL without `/v1` and supply the key file path.
+- For a server that needs a key, add `--server-key-file <file>` to that command. On a machine that runs the agent, set `local.engines` yourself, with the base URL without `/v1` and the key file path.
 
 ## Limits
 
