@@ -153,7 +153,14 @@ A loop judge can catch a model that keeps making the same point in different wor
 
 By default the gateway enables the judge only if it loads a local loop model. Set `"loop_judge": false` to disable it or `true` to use a decision server when there's no local loop model. Set `decision_url` to the server's base URL. The gateway appends `/v1/decision`. That endpoint must understand the [loop question](../scripts/loop_guard.py). Without a local model, the judge checks highly compressible thinking or starts checking after 50,000 characters, then waits 25,000 characters after each negative result.
 
-Neither small model has published weights. This repo includes only the code to run them. To use your own, set `"small_models": "/path/to/weights"` in `scripts/config.json` and restart the gateway. Either subfolder can be omitted.
+The task model is [published on Hugging Face](https://huggingface.co/mandododo/gvs5h-task-classifier). It says whether a prompt is trivial, which kind of tools it needs and whether a solver can start on it right away. Download it in the cloned repo.
+
+```bash
+pip install -r scripts/small_models/requirements.txt huggingface_hub
+hf download mandododo/gvs5h-task-classifier --include "tasks/*" --local-dir weights
+```
+
+Then set `"small_models"` in `scripts/config.json` to the full path of the `weights` folder and restart the gateway. The loop model isn't published. You can use your own weights for either model, and either subfolder can be missing.
 
 ```text
 weights/
@@ -164,7 +171,7 @@ weights/
 ```
 
 - [loops](../scripts/small_models/loops.py) runs on the CPU every 6,000 characters with no extra packages. Its JSON contains `window`, `bias`, `cutoff` and `weights`. Each row in `weights` is `[name, weight, mean, scale]`. Use the [feature names](../scripts/small_models/features.py) the detector computes.
-- [tasks](../scripts/small_models/tasks.py) answers supported questions about a prompt, such as whether it asks for a difficult coding task. The gateway uses it directly with `only_added_machines`. Otherwise it steps in if the decision server fails to connect, returns a 5xx error or takes more than two seconds. Install its dependencies with `pip install -r scripts/small_models/requirements.txt`. Its JSON sets the question and answer order (`heads`), which answers to return (`use`), `temperature`, `cutoff` and the [encoder](../scripts/small_models/encoder.py) limits (`chars_from_start`, `chars_from_end`, `max_tokens`, `tokens_from_start`).
+- [tasks](../scripts/small_models/tasks.py) answers the questions about a prompt that its JSON lists. The gateway uses it directly with `only_added_machines`. Otherwise it steps in if the decision server fails to connect, returns a 5xx error or takes more than two seconds. Its JSON sets the question and answer order (`heads`), which answers to return (`use`), `temperature`, `cutoff` and the [encoder](../scripts/small_models/encoder.py) limits (`chars_from_start`, `chars_from_end`, `max_tokens`, `tokens_from_start`).
 
 If either model fails to load, the gateway logs the error and runs without both.
 

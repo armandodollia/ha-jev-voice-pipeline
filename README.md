@@ -518,10 +518,10 @@ The optional judge also catches thinking that repeats the same points in differe
 
 ### Small decision models
 
-Set `small_models` to the parent folder of either or both models. The gateway runs them on its CPU. The trained weights are unpublished and aren't in this repo. See the [folder layout and dependencies](gvs5h-router/README.md#optional-decision-models) to use your own.
+Set `small_models` to the parent folder of either or both models. The gateway runs them on its CPU. The task model is [on Hugging Face](https://huggingface.co/mandododo/gvs5h-task-classifier), the loop model isn't published. See [how to download it or use your own](gvs5h-router/README.md#optional-decision-models).
 
 - `loops/` checks thinking every 6,000 characters, with a follow-up after 3,000 more if it suspects a loop. It needs no extra packages.
-- `tasks/` answers supported questions about prompts, such as whether a request involves difficult coding. It takes over if the decision server is unreachable, returns a 5xx error or hasn't answered in two seconds. With `only_added_machines`, supported decision requests go straight to the local model.
+- `tasks/` answers supported questions about prompts, such as whether a request is trivial. It takes over if the decision server is unreachable, returns a 5xx error or hasn't answered in two seconds. With `only_added_machines`, supported decision requests go straight to the local model.
 
 ### Current Gateway Model Aliases
 
@@ -722,7 +722,7 @@ scripts/
   gateway.py                      authenticated gateway (gvs5h-auto, gvs5h-daily, /v1/gvs5h/{catalog,route,lease,presets}, 3080/M5 coordinators, /monitor/state, /v1/audio/*)
   gvs5h_routing.py                shared pure-Python capability catalog & unified routing core (mirrored with gvs5h-local)
   loop_guard.py                   checks for repeated text and can retry a chat request once
-  small_models/                   CPU inference for optional loop and task models (weights not included)
+  small_models/                   CPU inference for optional loop and task models (weights are downloaded separately)
   ha_payload.py                   rebuilds live HA decision payload (gateway re-warm and eval)
   strata-serve.ps1                launches local Basalt or Strata external tier
   install-worker.ps1              worker PC installer

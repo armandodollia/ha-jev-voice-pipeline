@@ -24,3 +24,6 @@ gateway.log
 
 # Keys of remote backends (gateway backendKeyFile)
 backend-keys/
+
+# Downloaded weights of the small decision models
+/weights/
