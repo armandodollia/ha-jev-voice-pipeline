@@ -8,7 +8,7 @@ import shlex
 from chats import text_of
 
 SHOWS_A_PART = re.compile(
-    r"(tail|head)( +([-+]\d+|-[qv]*[nc] *[-+]?\d\w*|-[qv]+|--(lines|bytes)[= ] *[-+]?\d\w*|--(quiet|silent|verbose)))*")
+    r"(tail|head)( +([-+]\d+|-[qv]*[nc] *[-+]?\d\w*|-[qv]+|--(lines|bytes)(=| +)[-+]?\d\w*|--(quiet|silent|verbose)))*")
 EXIT_CODE = re.compile(r"^(?:(?:command|process) )?exit(?:ed with)? (?:code|status):? (-?\d{1,9})\b", re.I | re.M)
 SAYS_FAILED = re.compile(
     r"\b[1-9]\d* (failed|failures?|errors?)\b|^(FAILED|--- FAIL:)|^Traceback \(most recent call last\)"
