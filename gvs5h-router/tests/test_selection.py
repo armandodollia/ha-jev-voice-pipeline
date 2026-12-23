@@ -35,10 +35,10 @@ class RankTest(unittest.TestCase):
         self.assertEqual(first([ep("unknown", params_b=120), ep("rated", tier=2)]), "rated")
 
     def test_never_swaps_out_a_model_in_use(self):
-        busy = ep("tiny", url="http://gpu", params_b=1, busy=1)
-        cold = ep("huge", url="http://gpu", params_b=70, loaded=False)
+        busy = ep("tiny", url="http://gpu", params_b=1, engine_busy=1)
+        cold = ep("huge", url="http://gpu", params_b=70, loaded=False, engine_busy=1)
         self.assertEqual(first([busy, cold]), "tiny")
-        busy.model.busy, busy.state.inflight = 0, 1
+        busy.engine_busy, cold.engine_busy, busy.state.inflight = 0, 0, 1
         self.assertEqual(first([busy, cold]), "tiny")
 
     def test_skips_models_too_big_for_the_machine(self):
@@ -46,12 +46,14 @@ class RankTest(unittest.TestCase):
                                 ep("ok", params_b=8, loaded=False, size_bytes=5 * GB, memory_gb=16)]), "ok")
 
     def test_a_model_in_use_is_not_pushed_out_even_when_nothing_else_fits(self):
-        busy = ep("tiny", url="http://gpu", tools=False, busy=1)
+        busy = ep("tiny", url="http://gpu", tools=False, inflight=1)
         cold = ep("huge", url="http://gpu", tools=True, loaded=False)
         with self.assertRaisesRegex(NoModel, "in use"):
             rank([busy, cold], Need(tools=True))
         with self.assertRaisesRegex(NoModel, "in use"):
-            rank([ep("cold", loaded=False, engine_busy=True)], Need())
+            rank([ep("cold", loaded=False, engine_busy=1)], Need())
+        asked = ep("cold", url="http://gpu", tier=5, loaded=False, inflight=1, engine_busy=1)
+        self.assertEqual(first([ep("tiny", url="http://gpu", engine_busy=1), asked]), "tiny", "a request for it doesn't mean that it gets loaded")
         self.assertEqual(rank([busy, cold], Need(tools=True), now=False)[0], [cold], "presets are for later, too")
 
     def test_a_model_too_big_for_the_machine_is_only_used_by_name(self):

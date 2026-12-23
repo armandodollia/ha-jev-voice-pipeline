@@ -15,9 +15,9 @@ def registry(*engines, node="pc", **cfg):
     return reg
 
 
-def show(reg, *engines, node="pc"):
+def show(reg, *engines, node="pc", busy=0):
     reg.nodes[node].engines = [
-        settled(EngineInfo("x", f"http://10.0.0.1:{port}", models=[m if isinstance(m, ModelInfo) else ModelInfo(m) for m in models]), None)
+        settled(EngineInfo("x", f"http://10.0.0.1:{port}", models=[m if isinstance(m, ModelInfo) else ModelInfo(m) for m in models], busy=busy), None)
         for port, models in engines]
     reg._rebuild()
 
@@ -84,5 +84,6 @@ class StateOfModels(unittest.TestCase):
         self.assertEqual(reg._states, {})
 
     def test_a_hidden_model_still_keeps_its_engine_busy(self):
-        reg = registry((1, [ModelInfo("secret", busy=1), "other"]), models={"secret": {"hidden": True}})
-        self.assertEqual([(e.id, e.engine_busy) for e in reg.endpoints.values()], [("other@pc", True)])
+        reg = registry(models={"secret": {"hidden": True}})
+        show(reg, (1, ["secret", "other"]), busy=1)
+        self.assertEqual([(e.id, e.engine_busy) for e in reg.endpoints.values()], [("other@pc", 1)])

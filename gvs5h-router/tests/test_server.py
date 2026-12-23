@@ -282,9 +282,9 @@ class AgentTest(Base):
                      fakes.llamacpp(n_ctx=2048, busy=1, vision=True), fakes.openai_like("vllm", "org/m-7B", extra={"max_model_len": 65536})):
             engine = await self.fake(fake)
             reg = (await self.router(engine)).server.app[REGISTRY]
-            seen = lambda: [(e.engine, e.version, e.models) for e in reg.nodes["me"].engines]
+            seen = lambda: [(e.engine, e.version, e.busy, e.models) for e in reg.nodes["me"].engines]
             before = seen()
-            self.assertTrue(before[0][2])
+            self.assertTrue(before[0][3])
             with mock.patch.object(engines.look, "__defaults__", ("", 0.2)):
                 own = engine.replies
                 for path, how in itertools.product(sorted(set(engine.paths)), ("hangs", "breaks", 500, 503, 429)):
@@ -343,7 +343,9 @@ class AgentTest(Base):
             with mock.patch.object(engines.look, "__defaults__", ("", 0.2)):
                 for _ in range(2):
                     await reg.refresh()
-                    self.assertEqual({k: getattr(reg.endpoints[name].model, k) for k in want}, want, (path, name))
+                    ep = reg.endpoints[name]
+                    now = {**vars(ep.model), "busy": ep.engine_busy}
+                    self.assertEqual({k: now[k] for k in want}, want, (path, name))
 
     async def test_limits_of_a_model_go_when_it_is_unloaded(self):
         """Also when something else is hidden at that moment."""
@@ -392,6 +394,25 @@ class AgentTest(Base):
                 c = await self.router(*cfg.get("local", ()), nodes=cfg.get("nodes"), models={"home": {"hidden": True}})
                 r = await self.chat(c)
                 self.assertEqual((r.status, engine.seen), (503, []), (status, cfg))
+                now = engine.replies
+                for slots, want in ((429, {}), 503), ((503, {}), 503), ([{"id": 0, "is_processing": False}], 200):
+                    engine.replies = {**now, "/slots": slots}
+                    await agent.server.app[REGISTRY].refresh()
+                    await c.server.app[REGISTRY].refresh()
+                    self.assertEqual((await self.chat(c)).status, want, (status, cfg, slots))
+                engine.replies = now
+                engine.seen.clear()
+
+    async def test_a_configured_context_goes_when_it_is_unset(self):
+        """Also while the engine hides what runs. A limit it was seen to run with stays."""
+        for status, (running, want) in itertools.product((403, 503), (({}, None), ({"a:8b": 2048}, 2048))):
+            engine = await self.fake(fakes.ollama({"a:8b": {"parameters": "num_ctx 2048"}}, running))
+            reg = (await self.router(engine)).server.app[REGISTRY]
+            engine.replies["/api/show:a:8b"]["parameters"] = "num_ctx 0"
+            engine.replies["/api/ps"] = (status, {})
+            for _ in range(2):
+                await reg.refresh()
+                self.assertEqual(reg.endpoints["a:8b@me"].model.context, want, (status, running))
 
     async def test_a_second_request_can_use_the_model_that_the_first_is_loading(self):
         engine = await self.fake(fakes.ollama({"a:8b": {}, "b:1b": {}}))

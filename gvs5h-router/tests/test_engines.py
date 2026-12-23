@@ -64,7 +64,7 @@ class EngineTest(unittest.IsolatedAsyncioTestCase):
     async def test_llamacpp_context_is_per_slot(self):
         found = await self.identify(fakes.llamacpp(n_ctx=2048, slots=2, busy=1))
         m = found.models[0]
-        self.assertEqual((m.context, m.context_max, m.slots, m.busy, m.tools, m.params_b), (2048, 40960, 2, 1, True, 1.72))
+        self.assertEqual((m.context, m.context_max, m.slots, found.busy, m.tools, m.params_b), (2048, 40960, 2, 1, True, 1.72))
 
     async def test_llamacpp_router_mode(self):
         found = await self.identify(fakes.llama_router())
@@ -77,9 +77,10 @@ class EngineTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((found.engine, found.state), ("llama.cpp", "loading"))
 
     async def test_basalt_reports_slots_and_which_model_is_loaded(self):
-        home, batch = (await self.identify(fakes.basalt())).models
-        self.assertEqual((home.loaded, home.slots, home.busy, "video" in home.modalities), (True, 22, 1, True))
-        self.assertEqual((batch.loaded, batch.slots, batch.busy), (False, 32, 0))
+        found = await self.identify(fakes.basalt())
+        home, batch = found.models
+        self.assertEqual((home.loaded, home.slots, "video" in home.modalities), (True, 22, True))
+        self.assertEqual((batch.loaded, batch.slots, found.busy), (False, 32, 1))
 
     async def test_key_protected_server_is_reported_not_hidden(self):
         self.assertEqual((await self.identify(fakes.splash(key="k"))).state, "needs_key")
@@ -120,7 +121,7 @@ class EngineTest(unittest.IsolatedAsyncioTestCase):
                 return await self.get(f"{path}:{body['model']}")
 
         kinds = {"backend_id": str, "kind": str, "loaded": (bool, type(None)), "context": (int, type(None)), "context_max": (int, type(None)),
-                 "slots": (int, type(None)), "busy": int, "modalities": list, "tools": (bool, type(None)), "params_b": (int, float, type(None)),
+                 "slots": (int, type(None)), "modalities": list, "tools": (bool, type(None)), "params_b": (int, float, type(None)),
                  "size_bytes": (int, type(None)), "quant": str, "family": str}
         tried = 0
         for make in (lambda: fakes.ollama({"a:8b": {}}, {"a:8b": 4096}), fakes.lmstudio, fakes.llamacpp, fakes.llama_router, fakes.basalt,
@@ -130,7 +131,9 @@ class EngineTest(unittest.IsolatedAsyncioTestCase):
                 for v in variants(value):
                     for detect in engines.DETECTORS:
                         found = await detect(Replies({**replies, path: v}))
-                        for m in engines.settled(found, None).models if found else ():
+                        found = found and engines.settled(found, None)
+                        self.assertIsInstance(found.busy if found else 0, int)
+                        for m in found.models if found else ():
                             for name, kind in kinds.items():
                                 self.assertIsInstance(getattr(m, name), kind, (detect.__name__, path, v, name))
                             self.assertTrue(all(isinstance(x, str) for x in m.modalities))
@@ -145,11 +148,11 @@ class EngineTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone((await engines.look(self.session, "http://127.0.0.1:9", api_key="two\nlines", timeout=1))[0])
 
     def test_an_agents_list_is_read_with_care(self):
-        info = engines.EngineInfo.from_dict({"engine": 5, "models": [{"backend_id": "a", "context": "x", "slots": 0, "busy": None, "modalities": "image",
+        info = engines.EngineInfo.from_dict({"engine": 5, "busy": "x", "models": [{"backend_id": "a", "context": "x", "slots": 0, "modalities": "image",
                                                                      "loaded": "yes", "tools": 1, "params_b": "7B", "size_bytes": 1.5e9, "kind": None},
                                                                     {"backend_id": 5}, "x"]}, "http://a/engine/1")
-        self.assertEqual(info.models, [engines.ModelInfo("a", size_bytes=1500000000)])
-        whole = engines.ModelInfo("b", "embedding", False, 1, 2, 3, 4, ["text", "image"], True, 0.5, 6, "q", "f")
+        self.assertEqual((info.busy, info.models), (0, [engines.ModelInfo("a", size_bytes=1500000000)]))
+        whole = engines.ModelInfo("b", "embedding", False, 1, 2, 3, ["text", "image"], True, 0.5, 6, "q", "f")
         self.assertEqual(engines.EngineInfo.from_dict({"models": [vars(whole)]}, "u").models, [whole])
 
     async def test_long_lists_are_read_to_the_end(self):

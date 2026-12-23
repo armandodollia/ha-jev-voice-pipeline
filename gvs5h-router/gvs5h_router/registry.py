@@ -47,7 +47,7 @@ class Endpoint:
     aliases: list[str] = field(default_factory=list)
     drop_params: list[str] = field(default_factory=list)
     memory_gb: float | None = None
-    engine_busy: bool = False                 # with a request the router did not send, to whichever model
+    engine_busy: int = 0                      # requests its engine reports, for whichever model
     state: State = field(default_factory=State)
 
     @property
@@ -58,6 +58,11 @@ class Endpoint:
     @property
     def inflight(self) -> int:
         return self.state.inflight
+
+    @property
+    def busy(self) -> int:
+        """Requests it may be working on, also when they didn't come from the router."""
+        return max(self.inflight, 0 if self.model.loaded is False else self.engine_busy)
 
     @property
     def context(self) -> int:

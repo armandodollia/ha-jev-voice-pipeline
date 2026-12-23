@@ -112,13 +112,14 @@ def rank(endpoints: list[Endpoint], need: Need, mode: str = AUTO, now: bool = Tr
             raise NoModel(f"the request needs about {room} tokens, but the largest context available is "
                           f"{best.context} ({best.id})")
         warning = "the engine did not report its context size, so a long prompt may be cut"
-    # Loading a model can push out the one in use, so never do it on an engine that is busy.
+    # Loading a model can push out the one in use, so never do it on an engine that is busy with another one.
     usable = [e for e in fitting if not _too_big(e)]
     if not usable:
         raise NoModel(f"what fits this request may be too big for the memory of its machine. Ask for {fitting[0].id} by name to try it")
     if now:
-        busy_urls = {e.url for e in endpoints if e.inflight or e.model.busy or e.engine_busy}
-        free = [e for e in usable if e.model.loaded is not False or e.inflight or e.url not in busy_urls]
+        asked = {e.key for e in endpoints if e.inflight}
+        free = [e for e in usable if e.model.loaded is not False or
+                not e.engine_busy and all(key == e.key or key[0] != e.url for key in asked)]
         if not free:
             raise NoModel(f"{usable[0].id} fits, but loading it could push out a model that is in use. Try again in a moment")
         usable = free
@@ -127,7 +128,7 @@ def rank(endpoints: list[Endpoint], need: Need, mode: str = AUTO, now: bool = Tr
         s = quality(e) * (10 if mode == AUTO else -10)
         s += {True: 12, None: 6, False: 0}[e.model.loaded]
         s += 3 if need.prompt_tokens + need.output_tokens + MARGIN <= e.context else 0
-        s -= 8 * (max(e.inflight, e.model.busy) >= e.slots) + e.inflight / e.slots
+        s -= 8 * (e.busy >= e.slots) + e.inflight / e.slots
         if e.model.loaded is False and not e.memory_gb and (e.model.size_bytes or 0) > 20 * 1024 ** 3:
             s -= 15                       # may not fit, and we cannot tell
         return s
@@ -138,4 +139,4 @@ def rank(endpoints: list[Endpoint], need: Need, mode: str = AUTO, now: bool = Tr
 def spread(endpoints: list[Endpoint]) -> list[Endpoint]:
     """Order copies of one model on several machines: healthy, loaded and least busy first."""
     return sorted(endpoints, key=lambda e: (e.cooling, e.model.loaded is False,
-                                            max(e.inflight, e.model.busy) / e.slots, e.id))
+                                            e.busy / e.slots, e.id))

@@ -28,7 +28,7 @@ _EMBED_RE = re.compile(r"embed|(?:^|[/_-])(?:bge|e5|gte)-|rerank", re.I)
 
 @dataclass
 class ModelInfo:
-    """A detector sets None where the server hides the answer. `settled` fills that in."""
+    """A detector sets None where the server hides the answer. `settled` says what to go by then."""
 
     backend_id: str
     kind: str | None = "chat"             # chat | embedding | decision
@@ -36,7 +36,6 @@ class ModelInfo:
     context: int | None = None            # what one request can use right now
     context_max: int | None = None        # what the model was trained for
     slots: int | None = None
-    busy: int | None = 0
     modalities: list[str] | None = field(default_factory=lambda: ["text"])
     tools: bool | None = None
     params_b: float | None = None
@@ -50,7 +49,7 @@ class ModelInfo:
         """What an agent says about a model. Values that make no sense count as not reported."""
         params = m.get("params_b")
         return cls(m["backend_id"], m["kind"] if m.get("kind") in ("chat", "embedding", "decision") else "chat", _bool(m.get("loaded")),
-                   as_int(m.get("context")), as_int(m.get("context_max")), as_int(m.get("slots")), as_int(m.get("busy")) or 0,
+                   as_int(m.get("context")), as_int(m.get("context_max")), as_int(m.get("slots")),
                    _modalities(m.get("modalities")), _bool(m.get("tools")),
                    params if isinstance(params, (int, float)) and not isinstance(params, bool) else None,
                    as_int(m.get("size_bytes")), str(m.get("quant") or ""), str(m.get("family") or ""))
@@ -65,16 +64,17 @@ class EngineInfo:
     models: list[ModelInfo] = field(default_factory=list)
     note: str = ""
     partial: bool = False                 # whether the server hid something
-    busy: bool = False                    # with any model, also when it doesn't say which one is loaded
+    busy: int | None = 0                  # requests it is working on, with whichever model
+    told: list[ModelInfo] = field(default_factory=list)      # what it last said about its models, nothing derived from it
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        return {k: v for k, v in asdict(self).items() if k != "told"}
 
     @classmethod
     def from_dict(cls, data: dict[str, Any], url: str) -> "EngineInfo":
         models = [ModelInfo.from_dict(m) for m in _dicts(data.get("models")) if m.get("backend_id") and isinstance(m["backend_id"], str)]
         return cls(str(data.get("engine") or "openai"), url, str(data.get("version") or ""),
-                   str(data.get("state") or "ready"), models, str(data.get("note") or ""), busy=data.get("busy") is True)
+                   str(data.get("state") or "ready"), models, str(data.get("note") or ""), busy=as_int(data.get("busy")) or 0)
 
 
 @dataclass
@@ -225,7 +225,7 @@ async def _detect_ollama(p: Probe) -> EngineInfo | None:
             backend_id=name,
             kind=("chat" if "completion" in caps else "embedding") if isinstance(caps, list) else None,
             loaded=None if _hidden(ps) else live is not None,
-            context=as_int((live or {}).get("context_length")) or (None if _silent(ps) else context_set) or None,
+            context=as_int((live or {}).get("context_length")) or None,
             context_max=next((as_int(v) for k, v in meta.items() if k.endswith(".context_length")), None),
             modalities=(["text", "image"] if "vision" in caps else ["text"]) if isinstance(caps, list) else None,
             tools=("tools" in caps) if isinstance(caps, list) else None,
@@ -297,11 +297,11 @@ async def _detect_basalt(p: Probe) -> EngineInfo | None:
         models.append(ModelInfo(
             backend_id=str(m["id"]), kind=_kind(str(m["id"])), loaded=loaded or (False if status or not _hidden(health) else None),
             context=as_int(m.get("context_length")) or as_int(_dict(m.get("meta")).get("n_ctx")),
-            slots=as_int(own.get("slots")), busy=_busy(slots),
+            slots=as_int(own.get("slots")),
             modalities=_input_modalities(m), params_b=params_from(str(m["id"])),
         ))
     version = str(_dict(metrics.obj().get("engine")).get("version") or "")
-    return EngineInfo("basalt", p.url, version, _state(listing), models)
+    return EngineInfo("basalt", p.url, version, _state(listing), models, busy=_busy(slots))
 
 
 async def _detect_strata(p: Probe) -> EngineInfo | None:
@@ -334,9 +334,8 @@ async def _detect_splash(p: Probe) -> EngineInfo | None:
         backend_id=n, kind=_kind(n), loaded=bool(st.get("ready")),
         context=as_int(st.get("maximum_context_tokens")) or as_int(_dict(st.get("capabilities")).get("max_context_tokens")),
         slots=as_int(budget.get("concurrent_requests")) or as_int(budget.get("maximum_batch_width")),
-        busy=(as_int(sched.get("prefilling")) or 0) + (as_int(sched.get("decoding")) or 0),
         modalities=["text", "image"] if st.get("vision") is True else ["text"], params_b=params_from(n),
-    ) for n in names])
+    ) for n in names], busy=(as_int(sched.get("prefilling")) or 0) + (as_int(sched.get("decoding")) or 0))
 
 
 async def _detect_llamacpp(p: Probe) -> EngineInfo | None:
@@ -366,13 +365,13 @@ async def _detect_llamacpp(p: Probe) -> EngineInfo | None:
             # n_ctx in /props is already the share of one slot, not the whole --ctx-size.
             context=as_int(_dict(cfg.get("default_generation_settings")).get("n_ctx")) or as_int(meta.get("n_ctx")),
             context_max=as_int(meta.get("n_ctx_train")),
-            slots=as_int(cfg.get("total_slots")) or slots.status == 200 and len(_dicts(slots.data)) or None, busy=_busy(slots),
+            slots=as_int(cfg.get("total_slots")) or slots.status == 200 and len(_dicts(slots.data)) or None,
             modalities=None if _hidden(props) else ["text", *inputs],
             tools=_bool(template.get("supports_tools")),
             params_b=round(weights / 1e9, 2) if weights else params_from(str(m["id"])),
             size_bytes=as_int(meta.get("size")), quant=str(meta.get("ftype") or ""),
         ))
-    return EngineInfo("llama.cpp", p.url, version, _state(listing), models)
+    return EngineInfo("llama.cpp", p.url, version, _state(listing), models, busy=_busy(slots))
 
 
 def _llama_router_model(m: dict[str, Any]) -> ModelInfo:
@@ -442,23 +441,29 @@ USUALLY_LOADED = {"ollama": False, "basalt": False, "llama.cpp": True}
 
 
 def settled(new: EngineInfo, old: EngineInfo | None) -> EngineInfo:
-    """`new` with what the server hid taken from `old`, the look before. Where that doesn't know it either, from what is usual."""
+    """`new` with what the server hid taken from what it told before (`old`), or from what is usual when it never did."""
     same = old if old and old.engine == new.engine and new.partial else new
-    before = {m.backend_id: m for m in same.models}
-    models = [_settled(m, before.get(m.backend_id, m), USUALLY_LOADED.get(new.engine)) for m in new.models]
-    return replace(new, version=new.version or same.version, models=models, busy=new.busy or any(m.busy for m in (*new.models, *models)))
+    before = {m.backend_id: m for m in same.told}
+    told = [_remembered(m, before.get(m.backend_id, m)) for m in new.models]
+    # Requests from before may still run when a model that could have been working on them can still be loaded.
+    may_run = any(m.loaded is not False and m.backend_id in before and before[m.backend_id].loaded is not False for m in told)
+    busy = (same.busy if may_run else 0) if new.busy is None else new.busy
+    return replace(new, version=new.version or same.version, busy=busy or 0, told=told,
+                   models=[_usable(m, USUALLY_LOADED.get(new.engine)) for m in told])
 
 
-def _settled(new: ModelInfo, old: ModelInfo, usually_loaded: bool | None) -> ModelInfo:
+def _remembered(new: ModelInfo, old: ModelInfo) -> ModelInfo:
     m = ModelInfo(**{k: getattr(old, k) if v is None else v for k, v in vars(new).items()})
     if new.loaded is False:                   # the limits it had while it was loaded are gone
         m.context, m.slots = new.context, new.slots
-    if new.context is None and m.context_set:
-        m.context = min(m.context_set, m.context or m.context_set)
-    m.loaded = usually_loaded if m.loaded is None else m.loaded
-    m.kind, m.modalities = m.kind or _kind(m.backend_id), m.modalities or ["text"]
-    m.busy = 0 if m.loaded is False else m.busy or 0
     return m
+
+
+def _usable(told: ModelInfo, usually_loaded: bool | None) -> ModelInfo:
+    return replace(told, kind=told.kind or _kind(told.backend_id), modalities=told.modalities or ["text"],
+                   loaded=usually_loaded if told.loaded is None else told.loaded,
+                   # Ollama loads a model again when it runs with another context than the configured one.
+                   context=min(told.context_set, told.context or told.context_set) if told.context_set else told.context)
 
 
 async def _identify(p: Probe) -> EngineInfo | None:
