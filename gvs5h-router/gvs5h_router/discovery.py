@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import math
 import os
 import platform
 import sys
@@ -79,7 +81,10 @@ async def read_agent(session: aiohttp.ClientSession, url: str, key: str) -> tupl
         raise AgentError(f"the agent speaks protocol {data.get('protocol')}, this router needs {engines.PROTOCOL}: update both")
     found = [EngineInfo.from_dict(e, f"{url}/engine/{e['id']}") for e in data.get("engines") or []
              if isinstance(e, dict) and e.get("id")]
-    return data.get("node") or {}, found
+    facts = data.get("node") or {}
+    memory = facts.get("memory_gb")
+    known = isinstance(memory, (int, float)) and not isinstance(memory, bool) and 0 < memory < math.inf
+    return {**facts, "memory_gb": memory if known else None}, found
 
 
 async def scan_node(session: aiohttp.ClientSession, host: str, ports: list[int], key: str, *,
@@ -93,7 +98,7 @@ async def scan_node(session: aiohttp.ClientSession, host: str, ports: list[int],
         if got:
             facts, via_agent = got
             facts["agent"] = True
-    covered = {int(e.url.rsplit("/", 1)[-1]) for e in via_agent}
+    covered = {int(engine_label(e.url).split("-")[0]) for e in via_agent}
     direct = await scan_ports(session, host, [p for p in ports if p not in covered and p != agent_port], memory=memory)
     return facts, via_agent + direct
 
@@ -101,6 +106,21 @@ async def scan_node(session: aiohttp.ClientSession, host: str, ports: list[int],
 def engine_port(url: str) -> int:
     parts = urlsplit(url)
     return parts.port or (443 if parts.scheme == "https" else 80)
+
+
+def engine_label(url: str) -> str:
+    """How an engine is told apart from the others of its machine: by its port, or the name its agent has for it."""
+    return url.rsplit("/", 1)[-1] if "/engine/" in url else str(engine_port(url))
+
+
+def agent_names(urls: list[str]) -> dict[str, str]:
+    """What an agent calls its engines: by port, plus a mark for those that share one under different paths."""
+    ports = [engine_port(url) for url in urls]
+    return {str(port) if ports.count(port) == 1 else f"{port}-{mark(url)}": url for port, url in zip(ports, urls)}
+
+
+def mark(text: str) -> str:
+    return hashlib.sha256(text.encode(errors="replace")).hexdigest()[:8]
 
 
 def local_facts() -> dict[str, Any]:

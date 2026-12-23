@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import logging
 import re
 import time
@@ -95,16 +94,16 @@ def public_name(backend_id: str) -> str:
 
 
 def _ids(node: str, models: list[tuple[str, str]]) -> list[str]:
-    """An id for each (engine label, backend id) of a machine. It only depends on which models there are, not on the
+    """An id for each (engine url, backend id) of a machine. It only depends on which models there are, not on the
     order they were found in, and never shows a local path."""
-    def candidates(label: str, backend_id: str) -> tuple[str, ...]:
-        name = public_name(backend_id)
+    def candidates(url: str, backend_id: str) -> tuple[str, ...]:
+        name, label = public_name(backend_id), discovery.engine_label(url)
         full = backend_id.replace("/", "--") if re.fullmatch(r"[\w.-]+/[^/\\]+", backend_id) else name
         return (f"{name}@{node}", f"{name}@{node}:{label}", f"{full}@{node}:{label}",
-                f"{name}-{hashlib.sha256(backend_id.encode(errors='replace')).hexdigest()[:8]}@{node}:{label}")
+                f"{name}-{discovery.mark(backend_id)}@{node}:{label}", f"{name}-{discovery.mark(f'{url} {backend_id}')}@{node}:{label}")
 
     options = [candidates(*m) for m in models]
-    taken = [Counter(o[i].lower() for o in options) for i in range(4)]
+    taken = [Counter(o[i].lower() for o in options) for i in range(len(options[0]) if options else 0)]
     return [next((c for c, count in zip(o, taken) if count[c.lower()] == 1), o[-1]) for o in options]
 
 
@@ -198,7 +197,7 @@ class Registry:
         return facts, found
 
     def _skipped(self, eng: EngineInfo) -> bool:
-        return (urlsplit(eng.url).hostname, int(self._engine_label(eng))) in self.skip
+        return (urlsplit(eng.url).hostname, int(discovery.engine_label(eng.url).split("-")[0])) in self.skip
 
     def _rebuild(self) -> None:
         overrides = {str(k).lower(): v for k, v in (self.cfg.get("models") or {}).items()}
@@ -218,7 +217,7 @@ class Registry:
         """Each model with the short `name@machine`, or "" when that would mean different models."""
         keys = {str(e["url"]).rstrip("/"): engine_key(e) for e in node.config.get("engines") or [] if e.get("url")}
         found = {(eng.url, m.backend_id): (eng, m) for eng in reversed(node.engines) for m in reversed(eng.models)}      # each once
-        ids = _ids(node.name, [(self._engine_label(eng), m.backend_id) for eng, m in found.values()])
+        ids = _ids(node.name, list(found))
         same_name: dict[str, set[str]] = {}
         for _, info in found.values():
             same_name.setdefault(public_name(info.backend_id).lower(), set()).add(info.backend_id)
@@ -235,10 +234,6 @@ class Registry:
                 memory_gb=node.facts.get("memory_gb"), engine_busy=any(m.busy for m in eng.models),
                 state=self._states.setdefault((eng.url, info.backend_id), State()))
 
-    @staticmethod
-    def _engine_label(eng: EngineInfo) -> str:
-        return eng.url.rsplit("/", 1)[-1] if "/engine/" in eng.url else str(discovery.engine_port(eng.url))
-
     def resolve(self, requested: str) -> list[Endpoint]:
         """The user's own endpoints for a full id, a bare model name (any machine), or an alias."""
         want = requested.strip().lower()
@@ -249,10 +244,6 @@ class Registry:
             if name in self._names:
                 return self._names[name]
         return []
-
-    def current(self, ep: Endpoint) -> Endpoint | None:
-        """The same model as it is now, or None when it is gone."""
-        return self._by_key.get(ep.key)
 
 
 def _as_list(value: Any) -> list[str]:

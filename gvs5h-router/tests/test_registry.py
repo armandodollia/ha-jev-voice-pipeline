@@ -42,6 +42,15 @@ class Names(unittest.TestCase):
         self.assertEqual(sorted(e.id for e in same.resolve("tool@pc")), ["tool@pc:1", "tool@pc:2"])
         self.assertEqual(registry((1, ["org1/tool"]), (2, ["org2/tool"])).resolve("tool@pc"), [])
 
+    def test_two_engines_behind_one_port_stay_apart(self):
+        """A proxy can serve them under different paths."""
+        engines = [("8000/base", ["org/tool"]), ("8000/lora", ["org/tool"]), (1, ["tool"])]
+        first = {ep_id: ep.url for ep_id, ep in registry(*engines).endpoints.items()}
+        self.assertEqual(len(first), 3)
+        self.assertNotIn("lora", "".join(first))
+        for order in itertools.permutations(engines):
+            self.assertEqual({ep_id: ep.url for ep_id, ep in registry(*order).endpoints.items()}, first)
+
     def test_a_model_listed_twice_by_one_engine_is_one_model(self):
         self.assertEqual(list(registry((1, ["tool", "tool"])).endpoints), ["tool@pc"])
 
@@ -61,10 +70,10 @@ class StateOfModels(unittest.TestCase):
         before = reg.endpoints["tool@pc"]
         before.state.inflight, before.state.cool_until = 1, time.monotonic() + 60
         show(reg)                                          # gone for a moment
-        self.assertIsNone(reg.current(before))
+        self.assertEqual(reg.endpoints, {})
         show(reg, (2, ["tool"]), (1, ["tool"]))            # and back under a longer name
-        now = reg.current(before)
-        self.assertEqual((now.id, now.inflight, now.cooling), ("tool@pc:1", 1, True))
+        now = reg.endpoints["tool@pc:1"]
+        self.assertEqual((now.inflight, now.cooling), (1, True))
         self.assertEqual(reg.endpoints["tool@pc:2"].inflight, 0)
         before.state.inflight -= 1
         self.assertEqual(now.inflight, 0)

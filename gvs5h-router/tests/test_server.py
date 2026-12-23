@@ -105,7 +105,23 @@ class RouterTest(Base):
             return web.json_response({"error": "no"}, status=503)
         bad.infer = fails
         r = await self.chat(c)
-        self.assertEqual((r.status, good.seen), (502, []))
+        self.assertEqual((r.status, good.seen), (503, []))
+
+    async def test_the_next_choice_is_made_when_it_is_needed(self):
+        """A machine that was free at first may be busy by then, and loading another model there would push out the one in use."""
+        first = await self.fake(fakes.llamacpp("Big-70B.gguf", params=70 * 10**9))
+        other = await self.fake(fakes.ollama({"cold:30b": {"params": "30B"}, "warm:8b": {"params": "8B"}}, {"warm:8b": 8192}))
+        c = await self.router(first, other)
+        reg = c.server.app[REGISTRY]
+        for in_use, then in ((0, "cold:30b"), (1, "warm:8b")):
+            async def fails(_request):
+                reg.endpoints["warm:8b@me"].state.inflight = in_use
+                return web.json_response({"error": "no"}, status=503)
+            first.infer = fails
+            for ep in reg.endpoints.values():
+                ep.state.cool_until = 0
+            r = await self.chat(c)
+            self.assertEqual((r.status, other.seen[-1]["model"]), (200, then))
 
     async def test_one_odd_machine_does_not_hide_the_others(self):
         good = await self.fake(fakes.llamacpp())
@@ -220,12 +236,33 @@ class AgentTest(Base):
         await reg.refresh()
         self.assertEqual(list(reg.endpoints), [])
 
+    async def test_facts_that_make_no_sense_are_left_out(self):
+        for said, taken in ((64, 64), (15.5, 15.5), ("32", None), (-1, None), (True, None), (float("nan"), None), ([], None)):
+            f = await self.fake(fakes.ollama({"cold:8b": {"params": "8B", "size": 5 * 1024**3}}))
+            a = await self.agent(f)
+            with mock.patch("gvs5h_router.discovery.local_facts", return_value={"os": "linux", "memory_gb": said}):
+                c = await self.router(nodes={"pc": {"host": "127.0.0.1", "agent_port": a.port, "ports": [9]}})
+                await c.server.app[REGISTRY].refresh()
+                self.assertEqual(c.server.app[REGISTRY].endpoints["cold:8b@pc"].memory_gb, taken, said)
+                self.assertEqual((await self.chat(c)).status, 200)
+
     async def test_wrong_key(self):
         agent = await self.agent(await self.fake(fakes.ollama({"a:8b": {}})), key="other")
         c = await self.router(nodes={"pc": {"host": "127.0.0.1", "agent_port": agent.port, "ports": [9]}})
         node = c.server.app[REGISTRY].nodes["pc"]
         self.assertIn("different cluster key", node.error)
         self.assertFalse(node.online)
+
+    async def test_an_agent_keeps_two_engines_behind_one_port_apart(self):
+        replies = {}
+        for path in ("base", "lora"):
+            replies |= {f"/{path}/v1/models": {"data": [{"id": "org/tool"}]}, f"/{path}/v1/chat/completions": {"from": path}}
+        proxy = await self.fake(fakes.Fake(replies))
+        a = await self.client(agent_app({"local": {"ports": [9], "engines": [{"url": f"{proxy.url}/{p}"} for p in ("base", "lora")]}}, KEY, 3600))
+        c = await self.router(nodes={"pc": {"host": "127.0.0.1", "agent_port": a.port, "ports": [9]}})
+        ids = [m["id"] for m in (await (await c.get("/v1/models")).json())["data"] if "tool" in m["id"]]
+        self.assertEqual(len(ids), 2)
+        self.assertEqual({(await (await self.chat(c, model)).json())["from"] for model in ids}, {"base", "lora"})
 
     async def test_agent_is_not_an_open_proxy(self):
         engine = await self.fake(fakes.ollama({"a:8b": {}}))

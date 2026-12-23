@@ -196,12 +196,26 @@ async def infer(request: web.Request) -> web.StreamResponse:
     except NoModel as e:
         return error(404 if "unknown model" in str(e) else 503, str(e), "model_unavailable")
     prompt_tokens = need_of(body, kind).prompt_tokens
-    problem = ""
-    for i, chosen in enumerate(choices):
-        ep = registry.current(chosen)         # the machine may have been removed or changed while another one was tried
-        if ep is None:
-            problem = problem or f"{chosen.id} was removed"
-            continue
+    problem, tried = "", []
+
+    def others() -> tuple[list[Endpoint], str]:
+        """What is left to try as things are now: machines go away, and get busy, while another one is asked."""
+        try:
+            found, note = choose(registry, body, kind) if len(tried) < MAX_ATTEMPTS else ([], "")
+        except NoModel:
+            return [], ""
+        return [e for e in found if e.key not in tried], note
+
+    def is_last() -> bool:
+        ep.state.inflight -= 1                # its engine is not busy with this request any more
+        try:
+            return not others()[0]
+        finally:
+            ep.state.inflight += 1
+
+    while choices:
+        ep = choices[0]
+        tried.append(ep.key)
         if PICKED in request:
             request[PICKED](ep)
         headers = {"X-GVS5H-Served-Model": ep.id, "X-GVS5H-Served-Node": ep.node, **({"X-GVS5H-Warning": warning} if warning else {})}
@@ -211,22 +225,20 @@ async def infer(request: web.Request) -> web.StreamResponse:
             send, outgoing_body = _sender(registry, ep, request.path), _backend_body(body, ep, prompt_tokens)
             guard = request[GUARD](outgoing_body, send) if GUARD in request and request.path == "/v1/chat/completions" else None
             async with send(guard.body if guard else outgoing_body) as up:
-                last = i == len(choices) - 1
-                if up.status in RETRY_STATUS and (not last or up.status in (401, 403)):
+                if up.status in RETRY_STATUS and (up.status in (401, 403) or not is_last()):
                     result = up
                 else:
                     result = await _relay(request, up, headers, guard)
                 # A plain reply that is read as a stream only shows its status at the end, and nothing was sent on yet.
-                if result is up or guard and not guard.streams and result.status in RETRY_STATUS and not last:
-                    problem = f"{ep.id} answered {result.status}"
-                    ep.state.cool_until = time.monotonic() + COOL_DOWN_S
-                    log.warning("%s, trying the next one", problem)
-                    continue
-                if result.status < 400:
-                    ep.state.cool_until = 0.0
-                log.info("%s %s -> %s %d %.1fs", request.method, body.get("model"), ep.id, result.status,
-                         time.monotonic() - started)
-                return result
+                if not (result is up or guard and not guard.streams and result.status in RETRY_STATUS and not is_last()):
+                    if result.status < 400:
+                        ep.state.cool_until = 0.0
+                    log.info("%s %s -> %s %d %.1fs", request.method, body.get("model"), ep.id, result.status,
+                             time.monotonic() - started)
+                    return result
+                problem = f"{ep.id} answered {result.status}"
+                ep.state.cool_until = time.monotonic() + COOL_DOWN_S
+                log.warning("%s, trying the next one", problem)
         except (aiohttp.ClientError, asyncio.TimeoutError) as e:
             if request.transport is None or request.transport.is_closing():
                 raise                     # our client left, the backend is fine
@@ -235,6 +247,7 @@ async def infer(request: web.Request) -> web.StreamResponse:
             log.warning("%s", problem)
         finally:
             ep.state.inflight -= 1
+        choices, warning = others()
     return error(502, problem or "no model server could take the request", "upstream_error")
 
 
@@ -249,7 +262,8 @@ def _sender(registry: Registry, ep: Endpoint, path: str) -> Callable[[dict[str, 
 
 
 def _agent_engines(registry: Registry) -> dict[str, engines.EngineInfo]:
-    return {str(discovery.engine_port(e.url)): e for n in registry.nodes.values() for e in n.engines}
+    found = {e.url: e for n in registry.nodes.values() for e in n.engines}
+    return {name: found[url] for name, url in discovery.agent_names(list(found)).items()}
 
 
 async def inventory(request: web.Request) -> web.Response:
