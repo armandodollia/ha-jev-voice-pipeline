@@ -40,6 +40,10 @@ class Small:
 
 @unittest.skipIf(gateway is None, SKIP)
 class SmallModelsInGateway(unittest.IsolatedAsyncioTestCase):
+    def patch(self, patcher):
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     async def start(self, *, small, machine_status=200):
         self.asked, self.takes, self.answered, self.cut_off = [], 0, 0, 0
 
@@ -97,7 +101,7 @@ class SmallModelsInGateway(unittest.IsolatedAsyncioTestCase):
     async def test_nobody_waits_long_for_a_silent_machine_when_the_small_model_can_answer(self):
         """The solver gives a decision 5 seconds. The machine still gets to finish."""
         self.assertLessEqual(gateway.SMALL_STEPS_IN, 3)
-        self.enterContext(mock.patch.object(gateway, "SMALL_STEPS_IN", 0.05))
+        self.patch(mock.patch.object(gateway, "SMALL_STEPS_IN", 0.05))
         client = await self.start(small=Small())
         self.takes = 0.3
         self.assertEqual(await self.ask(client, TASK), (200, "small-models"))
@@ -112,7 +116,7 @@ class SmallModelsInGateway(unittest.IsolatedAsyncioTestCase):
             with self.subTest(path):
                 client = await self.start(small=None)
                 self.takes = 0.2
-                with self.assertRaises(TimeoutError):
+                with self.assertRaises(asyncio.TimeoutError):
                     await asyncio.wait_for(client.post(path, json=payload), 0.1)
                 await asyncio.sleep(0.3)
                 self.assertEqual((len(self.asked), self.answered, self.rewarm.call_count), (1, 1, 1))
@@ -128,10 +132,10 @@ class SmallModelsInGateway(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((self.answered, self.cut_off, self.rewarm.call_count), (1, 0, 1))
 
     async def test_a_machine_that_never_answers_does_not_keep_questions_open_for_good(self):
-        self.enterContext(mock.patch.object(loop_guard, "LET_FINISH", 0.1))
+        self.patch(mock.patch.object(loop_guard, "LET_FINISH", 0.1))
         client = await self.start(small=None)
         self.takes = 60
-        with self.assertRaises(TimeoutError):
+        with self.assertRaises(asyncio.TimeoutError):
             await asyncio.wait_for(self.ask(client, OTHER), 0.1)
         await asyncio.sleep(0.3)
         self.assertEqual(self.cut_off, 1)
@@ -148,7 +152,7 @@ class SmallModelsInGateway(unittest.IsolatedAsyncioTestCase):
 
     async def test_with_only_added_machines_no_other_machine_is_asked(self):
         client = await self.start(small=Small())
-        self.enterContext(mock.patch.object(gateway, "ONLY_ADDED", True))
+        self.patch(mock.patch.object(gateway, "ONLY_ADDED", True))
         self.assertEqual(await self.ask(client, TASK), (200, "small-models"))
         self.assertEqual(self.asked, [])
 
@@ -182,7 +186,7 @@ class SmallModelsInGateway(unittest.IsolatedAsyncioTestCase):
         small = Small()
         small.loops = SimpleNamespace(look_every=6000)
         presets = Path(__file__).resolve().parents[1] / "gvs5h-local" / "presets.json"
-        self.enterContext(mock.patch.object(gateway, "GVS5H_PRESETS_SERVE", str(presets)))
+        self.patch(mock.patch.object(gateway, "GVS5H_PRESETS_SERVE", str(presets)))
         for found, expected in ((small, True), (None, None)):
             client = await self.start(small=found)
             async with client.get("/v1/gvs5h/presets") as r:

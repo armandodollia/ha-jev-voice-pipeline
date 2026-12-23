@@ -10,7 +10,7 @@ import asyncio
 import json
 import logging
 import re
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
 import aiohttp
@@ -295,8 +295,9 @@ async def _detect_splash(p: Probe) -> EngineInfo | None:
         return None
     budget = _dict(_dict(st.get("memory_plan")).get("budget"))
     sched = st["scheduler"]
-    names = [str(m["id"]) for m in _openai_items(await p.get("/v1/models"))] or [
-        str(_dict(st.get("instance")).get("model") or "splash")]
+    listing = await p.get("/v1/models")
+    names = [str(m["id"]) for m in _openai_items(listing)] or [
+        str(_dict(st.get("instance")).get("model") or "splash")] * bool(listing.status)      # without an answer there may be more
     return EngineInfo("splash", p.url, str(st.get("version") or ""), models=[ModelInfo(
         backend_id=n, kind=_kind(n), loaded=bool(st.get("ready")),
         context=as_int(st.get("maximum_context_tokens")) or as_int(_dict(st.get("capabilities")).get("max_context_tokens")),
@@ -394,6 +395,16 @@ async def look(session: aiohttp.ClientSession, url: str, api_key: str = "", time
     little else while they generate."""
     p = Probe(session, url, api_key, timeout)
     return await _identify(p), p.timed_out
+
+
+def with_details(new: EngineInfo, old: EngineInfo) -> EngineInfo:
+    """`new` as an engine showed itself that was too slow to tell everything. What it left out is taken from `old`."""
+    before = {m.backend_id: m for m in old.models}
+    if new.engine != old.engine:              # it was only recognized by what did answer
+        return old if before.keys() == {m.backend_id for m in new.models} else new
+    return replace(new, version=new.version or old.version, models=[
+        replace(m, **{k: v for k, v in vars(before[m.backend_id]).items() if getattr(m, k) in (None, "", ["text"])})
+        if m.backend_id in before else m for m in new.models])
 
 
 async def _identify(p: Probe) -> EngineInfo | None:

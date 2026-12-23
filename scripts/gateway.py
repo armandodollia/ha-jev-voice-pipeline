@@ -979,7 +979,7 @@ async def ask_decision_model(app, payload, seconds=None):
     if small and (not asked.done() or asked.exception() or asked.result()[0] >= 500):
         return 200, json.dumps(await small.answer(payload)).encode()
     if not asked.done():
-        raise TimeoutError
+        raise asyncio.TimeoutError
     return asked.result()
 
 

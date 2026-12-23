@@ -29,16 +29,23 @@ jobs:
       - run: gvs5h-router service agent
 
   gateway:
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.12"]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
-      - run: pip install aiohttp==3.14.5 ./gvs5h-local
+          python-version: ${{ matrix.python }}
+      - run: pip install aiohttp==3.14.5
+      - run: pip install ./gvs5h-local
+        if: matrix.python != '3.10'      # the solver needs 3.11
       # One process per file, because each test file changes the settings of the gateway module.
       - run: for t in tests/test_*.py; do echo "$t"; python -m unittest -b "$t" || failed=1; done; exit ${failed:-0}
-      - run: python -m unittest -b tests.test_served_auto_presets tests.test_served_only tests.test_loop_judge
+      - if: matrix.python != '3.10'
+        run: python -m unittest -b tests.test_served_auto_presets tests.test_served_only tests.test_loop_judge
         working-directory: gvs5h-local
 
   private-data:

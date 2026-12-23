@@ -32,6 +32,7 @@ MAX_PERIOD = 2000
 MIN_COPIES = 4
 CHECK_EVERY = 256
 STREAM = "text/event-stream"
+BROKEN = (ClientError, OSError, asyncio.TimeoutError)
 TRYING_AGAIN = b"\n: the model was repeating itself, trying again\n\n"       # ends an event that was cut in half, too
 
 
@@ -152,6 +153,13 @@ ENDS = ("stop", "length", "content_filter", "eos", "eos_token", "stop_sequence")
 CALLS = ("tool_calls", "function_call")
 
 
+def _json(data):
+    try:
+        return json.loads(data)
+    except ValueError:
+        return None
+
+
 def _is_done(line):
     name, _, value = line.partition(b":")
     return name == b"data" and value.strip() == b"[DONE]"
@@ -190,6 +198,7 @@ class _Reply:
 
     def __init__(self, rebuild=False):
         self.rebuild, self.rest = rebuild, b""
+        self.data = b""                               # what there is of an event whose data goes over several lines
         self.tails = {THINKING: "", ANSWER: ""}
         self.unchecked = self.thought = 0
         self.answering, self.kept, self.loop = False, True, ""
@@ -200,7 +209,7 @@ class _Reply:
         """Returns the lines that are complete now."""
         lines, newline, self.rest = (self.rest + chunk).rpartition(b"\n")
         limit = None
-        for line in lines.split(b"\n"):
+        for line in lines.split(b"\n") if newline else ():
             limit = self._line(line.strip()) or limit
         self.answering = self.answering or self.odd
         if limit and not self.ended and self.unchecked >= CHECK_EVERY:
@@ -219,17 +228,25 @@ class _Reply:
             return None
         name, _, value = line.partition(b":")
         value = value.strip()
-        if name != b"data":
+        if not line:
+            self.odd = self.odd or bool(self.data)    # the event is over, and its data never made sense
+            self.data = b""
+        elif name != b"data":
             if not (name in (b"", b"id", b"retry") or name == b"event" and value in (b"", b"message")):
                 self._fail()
         elif value == b"[DONE]":
             self.done = True
-        else:
-            try:
-                return self._event(json.loads(value))
-            except ValueError:
-                self.odd = True
-                self.failed = self.failed or not value.startswith(b"{")       # words, not a broken piece of the reply
+        elif value:
+            event = _json(self.data + value)
+            if event is None and self.data and (event := _json(value)) is not None:
+                self.odd = True                       # this one is fine, but the one before never made sense
+            if event is not None:
+                self.data = b""
+                return self._event(event)
+            self.data += value
+            if not self.data.startswith(b"{"):
+                self.data = b""
+                self._fail()                          # words, not a piece of the reply
         return None
 
     def _fail(self):
@@ -239,6 +256,8 @@ class _Reply:
         choices = event.get("choices") or [] if isinstance(event, dict) else None
         if not isinstance(choices, list) or event.get("object") not in KINDS or _has_problem(event):
             self._fail()
+            if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+                _keep(self.choice, {"finish_reason": choices[0].get("finish_reason")})
             return None
         _keep(self.top, {k: v for k, v in event.items() if k != "choices" and not (k in ("id", "created") and self.top.get(k))})
         if not choices:
@@ -296,60 +315,56 @@ END_OF_EVENT = 2       # seconds to wait for the rest of an event
 
 
 def _is_cut(line):
-    """Whether a line without a line end is only the start of one, as far as that can be told."""
+    """Whether a line without a line end is only the start of one that says nothing yet."""
     name, colon, value = (part.strip() for part in line.partition(b":"))
-    if name == b"data":
-        return b"[DONE]".startswith(value) or value.startswith(b"{") and not _is_json(value)
-    return not colon or name == b"event" and b"message".startswith(value)
+    return not colon or name == b"data" and b"[DONE]".startswith(value) or name == b"event" and b"message".startswith(value)
 
 
-def _is_json(data):
-    try:
-        json.loads(data)
-        return True
-    except ValueError:
-        return False
+def _says_something(line):
+    """Comments don't, or a server that sends them to keep the connection open would never end an event."""
+    return bool(line.strip()) and not line.startswith(b":")
 
 
-def _next_event(text, last=False):
-    """(where the first event in `text` ends, its lines without comments, with the data in one line). The end is 0 while it
-    can still go on. It counts as complete with its data, because some servers leave out the empty line. `last` says that
-    nothing more will come."""
-    end, fields, data = 0, [], b""
+def _event_end(text):
+    """Where the first event in `text` ends, or 0 when it can still go on."""
+    end, begun = 0, False
     for line in text.splitlines(keepends=True):
-        if not line.endswith(b"\n") and not (last and not _is_cut(line)):
+        if not line.endswith(b"\n"):
             break
         end += len(line)
-        name, _, value = line.strip().partition(b":")
-        if name == b"data":
-            data += value.strip()
-            if _is_json(data) or not data.startswith(b"{"):
-                return end, [*fields, b"data: " + data]
-        elif name:
-            fields.append(line.strip())
-        elif not line.strip() and (fields or data):
-            last = True
-            break
-    return end if last else 0, [*fields, b"data: " + data] if data else fields
+        begun = begun or _says_something(line)
+        if begun and not line.strip():
+            return end
+    return 0
 
 
-async def _late_error(chunks, lines, rest):
-    """What follows `lines` of the event in which a loop was seen, if the engine says there that it failed. `rest` was read
-    already. Comments are no part of an event, or a server that sends them to keep the connection open never ends one."""
-    begun = b""                                       # what `lines` has of that event, such as its name
+def _begun(lines):
+    """The start of an event at the end of `lines`."""
+    event = b""
     for line in lines.splitlines(keepends=True):
-        begun = b"" if not line.strip() or _next_event(begun + line)[0] else begun + line
+        event = b"" if _event_end(event + line) else event + line
+    return event
+
+
+async def _late_error(chunks, begun, rest):
+    """What follows of the event that `begun`, if the engine says in it that it failed. `rest` was read already."""
     text = begun + rest
+
+    async def read_on():
+        nonlocal text
+        while not _event_end(text) and any(map(_says_something, text.splitlines())):
+            text += await anext(chunks)
     try:
-        async with asyncio.timeout(END_OF_EVENT):
-            while not _next_event(text)[0] and any(line.strip() and not line.startswith(b":") for line in text.splitlines()):
-                text += await anext(chunks)
-    except (StopAsyncIteration, ClientError, OSError, TimeoutError):
+        await asyncio.wait_for(read_on(), END_OF_EVENT)
+    except (StopAsyncIteration, *BROKEN):
         pass                                          # that was all of it
-    end, fields = _next_event(text, last=True)
+    end = _event_end(text)
+    if not end:
+        start, newline, last = text.rpartition(b"\n")
+        end = len(start + newline) if _is_cut(last) else len(text)
     event = _Reply()
-    event.feed(b"\n".join([*fields, b""]))
-    return text[len(begun):end] if event.failed else b""
+    event.feed(text[:end] + b"\n\n")
+    return _before_done(text[len(begun):end]) if event.failed else b""
 
 
 class LoopGuard:
@@ -380,7 +395,7 @@ class LoopGuard:
         """The reply to the second try, or None when the engine does not take it."""
         try:
             up = await self.send(self.retry(self.body))
-        except (ClientError, OSError, TimeoutError):
+        except BROKEN:
             return None
         if self._readable(up):
             return up
@@ -408,7 +423,7 @@ class LoopGuard:
                             yield _before_done(lines)     # `ending` may have to say something before that
                             if reply.done:
                                 break
-                except (ClientError, OSError, TimeoutError):
+                except BROKEN:
                     pass                              # ended below
                 finally:
                     again.close()
@@ -428,14 +443,22 @@ class LoopGuard:
                 lines = reply.feed(chunk)
                 if not reply.loop and not reply.ended and watch.stuck(reply):
                     reply.loop = "thinking, the same points in other words"
-                if reply.loop and (error := await _late_error(chunks, lines, reply.rest)):
-                    reply.rest = b""
-                    lines += reply.feed(error + b"\n")
+                if reply.loop:
+                    lines = await self._whole_events(chunks, lines, reply)
                 yield lines
                 if reply.loop:
                     return
         finally:
             watch.close()
+
+    @staticmethod
+    async def _whole_events(chunks, lines, reply):
+        """`lines` of a reply that is stopped here, with an error that was still on its way and without half an event."""
+        begun = _begun(lines)
+        if error := await _late_error(chunks, begun, reply.rest):
+            reply.rest = b""
+            return lines + reply.feed(error + b"\n\n")
+        return lines[:len(lines) - len(begun)] if reply.data else lines
 
     async def _lines(self, up, reply, judge=None, last=False):
         """The lines for a streaming client. Those in which a loop is seen are held back when the model can be asked again."""
@@ -472,7 +495,7 @@ class LoopGuard:
         if reply.loop and (again := await self._ask_again()) is not None:
             try:
                 second = await self._collect(again)
-            except (ClientError, OSError, TimeoutError):
+            except BROKEN:
                 second = reply
             finally:
                 again.close()
@@ -494,7 +517,7 @@ class LoopGuard:
         except ClientPayloadError as e:
             raise ServerDisconnectedError() from e
         if not reply.loop:
-            reply.feed(b"\n")                         # the last event may come without a line end
+            reply.feed(b"\n\n")                       # the last event may come without a line end
         reply.odd = reply.odd or not (reply.loop or reply.choice.get("finish_reason"))
         if reply.odd:
             up.close()                                # some engines only take one request at a time

@@ -174,7 +174,7 @@ class Guard(unittest.IsolatedAsyncioTestCase):
                     b'data: {"choices": [{"index": 1, "delta": {"content": "second"}}]}\n\n',
                     b'data: {"choices": [{"index": 0, "delta": {"content": "a"}}, {"index": 1, "delta": {"content": "b"}}]}\n\n',
                     b'data: {"choices": [{"index": 0, "delta": {"content": "a"}, "logprobs": {"content": [{"token": "a"}]}}]}\n\n',
-                    b'data: {"choices": [{"index": 0,\ndata: "delta": {"content": "on two lines"}}]}\n\n', b'data: {"choices": [{"in\n\n',
+                    b'data: {"choices": [{"in\n\n', b'data: {"choices": [{"in\ndata: {"choices": []}\n\n',
                     b'data: ["x"]\n\n', b'data: {"choices": ["x"]}\n\n', b'data: {"choices": [{"delta": "x"}]}\n\n', b'data: {"choices": "x"}\n\n',
                     b'event: error\ndata: {"message": "too long"}\n\n', b'{"error": "no event at all"}\n',
                     b'data: {"object": "error", "type": "BadRequestError", "message": "too long", "code": 400}\n\n',
@@ -185,6 +185,11 @@ class Guard(unittest.IsolatedAsyncioTestCase):
                 got = await self.ask([*think("a"), odd], web.json_response({"own": "reply"}, status=status))
                 self.assertEqual((got[0], got[1], json.loads(got[2])), (status, "application/json", {"own": "reply"}), odd)
                 self.assertEqual(self.engine.bodies[1], self.body)
+
+    async def test_data_may_be_spread_over_several_lines(self):
+        for event in (b'data: {"choices": [{"index": 0,\ndata: "delta": {"content": "on two lines"}}]}\n\n', b'data:\ndata: {"choices": [{"delta": {"content": "on two lines"}}]}\n\n'):
+            got = await self.ask([event])
+            self.assertEqual((len(self.engine.bodies), json.loads(got[2])["choices"][0]["message"]["content"]), (1, "on two lines"))
 
     async def test_a_stream_that_never_says_how_it_ended_is_not_trusted(self):
         half = b'data: {"choices": [{"index": 0, "delta": {"content": "half"}}]}\n\n'
@@ -348,16 +353,25 @@ class Guard(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual((status, json.loads(reply)), (503, plain))
 
     async def test_an_error_spread_over_several_lines_stays_whole(self):
-        event = b'data: {"error":\ndata: {"message": "out of memory"}}\n\n'
-        for at in range(1, len(event) - 1, 4):
-            text = await self.ask(Raw([self.LOOPING + event[:at], event[at:]]), stream=True)
-            self.assertIn(event.decode().strip(), text)
-            self.assertEqual(len(self.engine.bodies), 1)
+        for event, finish in ((b'data: {"error":\ndata: {"message": "out of memory"}}\n\n', "length"), (b"data: out of\ndata: memory\n\n", "length"),
+                              (b'data: {"error": "x",\ndata: "choices": [{"delta": {}, "finish_reason": "error"}]}\n\n', "error")):
+            for at in range(1, len(event.rstrip()) + 1, 4):
+                for rest in (event[at:], event[at:].rstrip()):
+                    text = await self.ask(Raw([self.LOOPING + event[:at], rest]), stream=True)
+                    self.assertIn(event.decode().strip(), text)
+                    self.assertEqual((len(self.engine.bodies), text.count('"finish_reason": "'), text.count(f'"finish_reason": "{finish}"')), (1, 1, 1), text[-200:])
+
+    async def test_a_named_end_behind_a_loop_is_given_once(self):
+        event = b"event: done\ndata: [DONE]\n\n"
+        for at in range(1, len(event) - 1):
+            text = await self.ask(Raw([self.LOOPING + event[:at], event[at:]]), GOOD, stream=True)
+            self.assertEqual((text.count("[DONE]"), len(self.finish(text))), (1, 1))
 
     async def test_anything_else_that_is_half_there_when_a_loop_is_seen_changes_nothing(self):
         late = b"data: " + json.dumps({"choices": [{"index": 0, "delta": {"reasoning_content": "late"}}]}).encode() + b"\n\n"
         call = b"data: " + json.dumps({"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "a"}]}}]}).encode() + b"\n\n"
-        for event in (b"id: 7\n" + late, b"event: message\n" + late, b": ping\n\n", b"data: [DONE]\n\n", call):
+        lines = b'data: {"choices": [],\ndata: "usage": {"completion_tokens": 7}}\n\n'
+        for event in (b"id: 7\n" + late, b"event: message\n" + late, b": ping\n\n", b"data: [DONE]\n\n", call, lines):
             for at in range(1, event.rindex(b"\n") - 1, 5):
                 for pieces in ([event[:at], event[at:]], [event[:at], event[at:] + late[:20]], [event[:at]]):
                     for stream in (False, True):
@@ -604,8 +618,7 @@ class Guard(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(self.asked), 2)
 
     async def test_the_reply_does_not_wait_for_the_judge(self):
-        async with asyncio.timeout(10):
-            text = await self.ask([*think(CIRCLES), *say("late answer")], judge=self.judge(True, True, wait=60), stream=True)
+        text = await asyncio.wait_for(self.ask([*think(CIRCLES), *say("late answer")], judge=self.judge(True, True, wait=60), stream=True), 10)
         self.assertEqual((self.joined(text, "content"), len(self.asked)), ("late answer", 1))
 
     async def test_a_question_that_nobody_waits_for_is_not_cancelled(self):
@@ -629,7 +642,9 @@ class Guard(unittest.IsolatedAsyncioTestCase):
 
     async def test_only_so_many_questions_are_left_open(self):
         """They hold connections that others need."""
-        self.enterContext(mock.patch.multiple(loop_guard, MOST_UNHEARD=2, _UNHEARD=set()))
+        patcher = mock.patch.multiple(loop_guard, MOST_UNHEARD=2, _UNHEARD=set())
+        patcher.start()
+        self.addCleanup(patcher.stop)
         tasks = [asyncio.create_task(asyncio.sleep(0.05)) for _ in range(3)]
         for task in tasks:
             loop_guard.let_finish(task)

@@ -16,7 +16,7 @@ import aiohttp
 
 from . import discovery
 from .config import AGENT_PORT, DEFAULT_PORTS, engine_key, local_node_name, slug
-from .engines import EngineInfo, ModelInfo
+from .engines import EngineInfo, ModelInfo, with_details
 
 log = logging.getLogger("gvs5h_router")
 
@@ -154,6 +154,8 @@ class Registry:
         found: list[EngineInfo] = []
         facts: dict[str, Any] = {}
         node.error = ""
+        before = {e.url: e for e in node.engines}
+        self._memory.slow -= before.keys()
         try:
             facts, found = await self._look_at(node)
         except discovery.AgentError as e:
@@ -161,10 +163,13 @@ class Registry:
         except Exception:                         # whatever one machine sends, the others go on
             log.exception("%s could not be read", node.name)
         awake = bool(found or node.local or facts)
-        # One lost poll is not an outage, neither for a machine nor for one of its engines that is too busy to answer.
-        kept = [] if node.error else [e for e in node.engines if e.url not in node.missed and (e.url in self._memory.slow or not awake)]
+        slow = self._memory.slow
+        # One lost poll is not an outage, neither for a machine nor for one of its engines that is too busy to list its models.
+        gone = before.keys() - {e.url for e in found if e.models} - node.missed
+        kept = [] if node.error else [before[url] for url in before if url in gone and (url in slow or not awake)]
         node.missed = {e.url for e in kept}
-        node.engines = kept + [e for e in found if e.url not in node.missed and not self._skipped(e)]
+        node.engines = kept + [with_details(e, before[e.url]) if e.url in slow and e.url in before else e
+                               for e in found if e.url not in node.missed and not self._skipped(e)]
         node.online = awake or bool(kept)
         if awake:
             node.facts = {**facts, **({"memory_gb": node.config["memory_gb"]} if node.config.get("memory_gb") else {})}

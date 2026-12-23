@@ -247,9 +247,8 @@ class LoopGuardInGateway(unittest.IsolatedAsyncioTestCase):
     async def test_a_client_that_leaves_during_the_second_try_stops_the_engine(self):
         self.loops, self.hang = 1, True
         r = await self.ask(gateway.QWEN4_MODEL, stream=True)
-        async with asyncio.timeout(5):
-            while len(self.seen) < 2 and await r.content.readany():
-                pass
+        while len(self.seen) < 2 and await asyncio.wait_for(r.content.readany(), 5):
+            pass
         self.assertEqual(len(self.seen), 2)
         before = self.left
         r.close()

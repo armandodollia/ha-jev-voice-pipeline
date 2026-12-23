@@ -272,6 +272,31 @@ class AgentTest(Base):
                 await reg.refresh()
             self.assertEqual(sorted(reg.endpoints), before, make.__name__)
 
+    async def test_an_engine_that_is_slow_in_another_way_every_time_is_never_lost(self):
+        engine = await self.fake(fakes.llamacpp(n_ctx=2048))
+        for settings in ({"ports": [engine.port]}, {"ports": [9], "engines": [{"url": engine.url}]}):
+            engine.hangs = ()
+            c = await self.router(nodes={"pc": {"host": "127.0.0.1", "agent_port": 9, **settings}})
+            reg = c.server.app[REGISTRY]
+            before = {k: ep.model.context for k, ep in reg.endpoints.items()}
+            with mock.patch.object(engines.look, "__defaults__", ("", 0.2)):
+                for path in ("/health", "/v1/models", "/props", "/v1/models", "/slots", "/health", "/v1/models"):
+                    engine.hangs = (path,)
+                    await reg.refresh()
+                    self.assertEqual({k: ep.model.context for k, ep in reg.endpoints.items()}, before, path)
+
+    async def test_an_agent_that_takes_over_a_slow_engine_lists_it_once(self):
+        engine = await self.fake(fakes.ollama({"a:8b": {}}))
+        engine.hangs = ("/health",)
+        with mock.patch.object(engines.look, "__defaults__", ("", 0.2)):
+            c = await self.router(nodes={"pc": {"host": "127.0.0.1", "agent_port": 9, "ports": [engine.port]}})
+            engine.hangs = ()
+            agent = await self.agent(engine)
+            reg = c.server.app[REGISTRY]
+            reg.nodes["pc"].config["agent_port"] = agent.port
+            await reg.refresh()
+        self.assertEqual(list(reg.endpoints), ["a:8b@pc"])
+
     async def test_a_slow_health_check_hides_nothing(self):
         engine = await self.fake(fakes.llamacpp())
         engine.hangs = ("/health",)

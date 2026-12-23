@@ -44,7 +44,9 @@ class FakeEncoder:
 
 class SmallModelsTest(unittest.TestCase):
     def models(self, **settings):
-        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        folder = Path(temporary.name)
         for name, values in settings.items():
             (folder / name).mkdir()
             (folder / name / "model.json").write_text(json.dumps(values))
