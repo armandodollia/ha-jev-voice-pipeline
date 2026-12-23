@@ -32,27 +32,60 @@ URL = BASE + (f"/p/{PROFILE}" if PROFILE else "")
 KEY_FILE = os.path.expanduser(_arg("--key-file", os.environ.get(
     "HERMES_KEY_FILE", f"~/.config/hermes-remote/{PROFILE}.key" if PROFILE else "~/.config/hermes-remote/key")))
 LABEL = f"Hermes {PROFILE.capitalize()}" if PROFILE else "Hermes"
-# First entry is the default: the local model. ChatGPT only when picked explicitly.
-MODELS = [("custom:home-4090:gvs5h-auto", f"{LABEL} · GVS5H Auto (PS5 smart cluster: 4090 / M5 Pro / 3080)"),
-          ("custom:home-4090:gvs5h-daily", f"{LABEL} · GVS5H Daily (zero 125B swap, warm-reuse + overflow/offload)"),
-          ("custom:home-4090:qwen4-35b-a3b", f"{LABEL} · ThinkingCap Qwen4 35B-A3B (Basalt, 4090)"),
-          ("custom:home-4090:qwen4-35b-a3b-swarm", f"{LABEL} · ThinkingCap Qwen4 35B-A3B Swarm (Basalt, 4090, 6x)"),
-          ("custom:home-4090:qwen4-m5-pro", f"{LABEL} · ThinkingCap Qwen4 35B-A3B IQ3_XXS (Splash, M5 Pro)"),
-          ("custom:home-4090:qwen4-35b-a3b-uncensored", f"{LABEL} · ThinkingCap Qwen4 35B-A3B Uncensored (4090 cvec)"),
-          ("custom:home-4090:qwen3.8-flash-next-uncensored", f"{LABEL} · Swift IQ3_S Uncensored (4090 cvec)"),
-          ("custom:home-4090:swift-1.5-125b-strata", f"{LABEL} · Local Swift 1.5 125B (Basalt, 4090)"),
-          ("openai-codex:gpt-6.1-sol", f"{LABEL} · GPT-6.1 Sol (ChatGPT, cloud)")]
+# Dynamic model list fetched from the gateway /v1/models on startup (zero stale entries);
+# fallback list only used if gateway is unreachable at startup.
+GATEWAY_URL = os.environ.get("HERMES_GATEWAY_URL", "https://llm-api.your-tailnet.ts.net").rstrip("/")
+GATEWAY_KEY_FILE = os.path.expanduser(os.environ.get("HERMES_GATEWAY_KEY_FILE", "~/.config/gvs5h-local/gateway-key.txt"))
+FALLBACK_MODELS = [
+    ("custom:home-4090:gvs5h-auto", f"{LABEL} · GVS5H Auto (self-adapting cluster router)"),
+    ("custom:home-4090:gvs5h-daily", f"{LABEL} · GVS5H Daily (zero heavy swap, warm reuse)"),
+    ("custom:home-4090:qwen4-35b-a3b", f"{LABEL} · CodeAgent-v3 Qwen4 35B-A3B (Basalt, 4090)"),
+    ("custom:home-4090:qwen4-35b-a3b-batch", f"{LABEL} · CodeAgent-v3 Qwen4 35B-A3B Batch (Basalt, 4090, 32x)"),
+    ("custom:home-4090:muse-glimmer-1.5", f"{LABEL} · Muse Glimmer 1.5 30B (Basalt, 4090, 8x)"),
+    ("custom:home-4090:mistral5-nano", f"{LABEL} · Mistral 5 Nano 95B (Basalt, 4090)"),
+    ("custom:home-4090:deepseek-v4.1-flash", f"{LABEL} · DeepSeek V4.1 Flash (Basalt, 4090, overnight)"),
+    ("custom:home-4090:mistral5-3080", f"{LABEL} · Mistral 5 Nano 95B (Strata, 3080)"),
+    ("custom:home-4090:qwen4-m5-pro", f"{LABEL} · CodeAgent-v3 Qwen4 35B-A3B (Splash, M5 Pro)"),
+    ("openai-codex:gpt-6.1-sol", f"{LABEL} · GPT-6.1 Sol (ChatGPT, cloud)"),
+]
+
+
+def _load_models():
+    """Fetch live model inventory from the gateway /v1/models when reachable."""
+    try:
+        if os.path.isfile(GATEWAY_KEY_FILE):
+            gkey = open(GATEWAY_KEY_FILE, encoding="utf-8").read().strip()
+            req = urllib.request.Request(
+                f"{GATEWAY_URL}/v1/models",
+                headers={"Authorization": f"Bearer {gkey}", "Accept": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=3) as r:
+                data = json.load(r).get("data") or []
+            fetched = []
+            for item in data:
+                mid = str(item.get("id") or "").strip()
+                if not mid or mid == "jev-decision":
+                    continue
+                name = str(item.get("name") or mid)
+                fetched.append((f"custom:home-4090:{mid}", f"{LABEL} · {name}"))
+            if fetched:
+                fetched.append(("openai-codex:gpt-6.1-sol", f"{LABEL} · GPT-6.1 Sol (ChatGPT, cloud)"))
+                return fetched
+    except Exception:
+        pass
+    return list(FALLBACK_MODELS)
+
+
+MODELS = _load_models()
 DEFAULT_MODEL = os.environ.get("HERMES_MODEL", "custom:home-4090:gvs5h-auto")
 
 
 def default_effort(model_spec):
     model_id = (model_spec or "").rsplit(":", 1)[-1]
-    if model_id in ("qwen4-35b-a3b", "qwen4-35b-a3b-uncensored"):
+    if model_id in ("gvs5h-auto", "gvs5h-daily"):
+        return None
+    if model_id.startswith("qwen4-"):
         return "high"
-    if model_id == "qwen4-m5-pro":
-        return "high"
-    if model_id == "swift-1.5-125b-strata":
-        return "low"
     return None
 HOST = socket.gethostname()
 SYSTEM = (f"This conversation comes from T3 Code on client machine '{HOST}' through a remote bridge. "

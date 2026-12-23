@@ -31,11 +31,11 @@ providers:
       qwen4-35b-a3b-uncensored:
         context_length: 1048576
       qwen4-m5-pro:
-        context_length: 262144
+        context_length: 1048576
       qwen4-m5-pro-swarm:
         context_length: 32768
       qwen4-3080:
-        context_length: 65536
+        context_length: 1048576
       qwen4-3080-swarm:
         context_length: 32768
       qwen4-3080-micro:
@@ -43,7 +43,7 @@ providers:
       qwen4-3080-256k:
         context_length: 262144
       mistral5-3080:
-        context_length: 262144
+        context_length: 1048576
       mistral5-nano:
         context_length: 1048576
       mistral5-nano-1m:

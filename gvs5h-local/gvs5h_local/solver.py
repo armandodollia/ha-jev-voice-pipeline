@@ -13,27 +13,40 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from pathlib import Path
 from typing import Any, Callable
 
 from .board import SwarmBoard, evaluate_smolswarm_trajectory, write_trajectories_jsonl
 from .gateway import (
+    GatewayLeaseConflictError,
+    LeaseKeeper,
+    acquire_gateway_lease,
     check_mac_resources,
     est_prompt_tokens,
+    fetch_cluster_availability,
     fetch_monitor_state,
     gateway_chat,
     gateway_decision,
     parse_cluster_availability,
+    release_gateway_lease,
 )
 from .presets import (
     build_heterogeneous_routes,
     build_multiagent_routes,
     build_role_route,
+    get_catalog,
     get_preset,
     load_config,
 )
 from .router import (
+    _estimate_item_prompt_chars,
+    _is_3080_unknown_or_busy_legacy,
+    _is_4090_blocked_for_auto,
+    _is_m5_usable,
+    _node_lease_blocks_model,
+    _preset_uses_4090,
     classify_work_ps5,
     is_3080_model,
     is_4090_model,
@@ -42,13 +55,26 @@ from .router import (
     resolve_task_preset,
     resolve_worker_tool_mode,
 )
+from .routing_core import (
+    classify_failure_kind,
+    classify_repro_outcome,
+    expand_parametric_pool,
+    inspect_request_media_and_tokens,
+    next_escalation_model,
+    pick_cross_family_auditor,
+    plan_phase_topology,
+)
+from .telemetry import compute_dynamic_tail_cutoff, get_telemetry_store
 from .tooling import build_tooling_guidance
 from .proc_guard import cleanup_orphaned_sandbox_processes, run_guarded_command
-from .worker_agent import WorkerSandbox, run_tool_worker
+from .worker_agent import PYTHON_WORKER_TOOL_SPECS, WorkerSandbox, run_tool_worker
 
 
 def _worker_tool_mode(ws: "LedgerWorkspace | None" = None, *, model: str | None = None) -> str:
     """Return active worker tool mode: 'off', 'standard', or 'python'."""
+    # Opus #2: Never attach tools to models whose catalog marks supports_tools=False (e.g. DeepSeek UD-IQ1_M)
+    if model and not get_catalog().supports_tools(model):
+        return "off"
     # Preserve backwards compatibility with existing unit tests that mock solver.gateway_chat
     if getattr(gateway_chat, "__module__", "") != "gvs5h_local.gateway":
         return "off"
@@ -61,6 +87,253 @@ def _worker_tool_mode(ws: "LedgerWorkspace | None" = None, *, model: str | None 
 def _worker_tools_enabled(ws: "LedgerWorkspace | None" = None, *, model: str | None = None) -> bool:
     """Enable full tool-calling workers unless PS5/env selects 'none'/'off' or tests mock gateway_chat."""
     return _worker_tool_mode(ws, model=model) != "off"
+
+
+def _is_4090_busy_or_protected(
+    cluster: dict[str, Any] | None,
+    cat: Any,
+    *,
+    target_family: str | None = None,
+    target_profile: str | None = None,
+) -> bool:
+    """Return True if RTX 4090 is offline, leased, holding an overnight/unknown model, or actively busy on another profile/family."""
+    from .routing_core import _active_lease_for_node
+
+    r4 = (cluster.get("rtx4090") or {}) if isinstance(cluster, dict) else {}
+    if not r4.get("available", True):
+        return True
+    if r4.get("leased") or _active_lease_for_node(cluster.get("leases") if isinstance(cluster, dict) else None, "rtx4090", cluster):
+        return True
+    act = str(r4.get("active_model") or "")
+    if act and (cat.is_overnight_only(act) or cat.get(act) is None or (cat.get(act) or {}).get("unknown_live", False)):
+        return True
+    if int(r4.get("slots_active") or 0) > 0 and (act or r4.get("profile")):
+        if target_profile is not None:
+            act_prof = str(cat.profile_of(act) or r4.get("profile") or "").strip().lower()
+            if act_prof and act_prof != str(target_profile).strip().lower():
+                return True
+        elif not act or target_family is None or cat.family_of(act) != target_family:
+            return True
+    return False
+
+
+def _file_digest_fast(path: Path) -> str | None:
+    """SHA-256 for files <=4MB, stat(size, mtime_ns) for >4MB so large projects stay fast and low-RAM."""
+    try:
+        if not path.is_file():
+            return None
+        st = path.stat()
+        if st.st_size > 4 * 1024 * 1024:
+            return f"stat:{st.st_size}:{st.st_mtime_ns}"
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def _file_digest_matches(path: Path, expected: str | None) -> bool:
+    if expected is None:
+        return not path.exists()
+    if expected.startswith("stat:"):
+        try:
+            if not path.is_file():
+                return False
+            st = path.stat()
+            return f"stat:{st.st_size}:{st.st_mtime_ns}" == expected
+        except OSError:
+            return False
+    return _file_sha256(path) == expected
+
+
+def _path_state_digest(workdir: str, rel: str) -> str | None:
+    """Digest of `rel` inside `workdir`, encoding symlink target identity (even for missing targets!)."""
+    norm_rel = normalize_rel_path(rel)
+    wd_real = os.path.realpath(workdir)
+    target_p = validate_target_path(workdir, norm_rel)
+    target_d = _file_digest_fast(target_p)
+    target_rel = os.path.relpath(str(target_p), wd_real).replace(os.sep, "/")
+    if target_rel != norm_rel:
+        if target_d is None:
+            return f"link:{target_rel}|__MISSING__"
+        return f"link:{target_rel}|{target_d}"
+    return target_d
+
+
+def _content_state_digest(workdir: str, rel: str, content: str) -> str:
+    """Compute exact baseline digest from just-published `content` without re-reading disk after callbacks."""
+    norm_rel = normalize_rel_path(rel)
+    wd_real = os.path.realpath(workdir)
+    target_p = validate_target_path(workdir, norm_rel)
+    target_rel = os.path.relpath(str(target_p), wd_real).replace(os.sep, "/")
+    raw = content.encode("utf-8")
+    if len(raw) > 4 * 1024 * 1024:
+        d = _file_digest_fast(target_p) or hashlib.sha256(raw).hexdigest()
+    else:
+        d = hashlib.sha256(raw).hexdigest()
+    if target_rel != norm_rel:
+        return f"link:{target_rel}|{d}"
+    return d
+
+
+def _path_digest_matches(workdir: str, rel: str, expected: str | None) -> bool:
+    """Verify `rel` inside `workdir` still matches baseline (catching content edits, symlink retargeting & new symlinks)."""
+    if expected == "__CONFLICT__":
+        return False
+    norm_rel = normalize_rel_path(rel)
+    wd_real = os.path.realpath(workdir)
+    target_p = validate_target_path(workdir, norm_rel)
+    cur_target_rel = os.path.relpath(str(target_p), wd_real).replace(os.sep, "/")
+    if expected is None:
+        raw_p = Path(wd_real) / norm_rel
+        return cur_target_rel == norm_rel and not raw_p.is_symlink() and not target_p.exists()
+    if expected.startswith("link:"):
+        rest = expected[len("link:"):]
+        exp_target_rel, _, exp_digest = rest.partition("|")
+        if cur_target_rel != exp_target_rel:
+            return False
+        if exp_digest == "__MISSING__":
+            return not target_p.exists()
+        return _file_digest_matches(target_p, exp_digest)
+    if cur_target_rel != norm_rel:
+        return False
+    return _file_digest_matches(target_p, expected)
+
+
+def _lookup_baseline_digest(
+    originals_digest: dict[str, str | None],
+    workdir: str,
+    rel: str,
+    *,
+    _seen: set[str] | None = None,
+) -> str | None:
+    """Look up baseline digest by logical path, resolving nested dir/file symlinks against the ORIGINAL snapshot."""
+    norm_rel = normalize_rel_path(rel)
+    if _seen is None:
+        _seen = set()
+    if norm_rel in _seen:
+        return "__CONFLICT__"
+    _seen.add(norm_rel)
+    if norm_rel in originals_digest:
+        return originals_digest[norm_rel]
+    if rel in originals_digest:
+        return originals_digest[rel]
+    # Check whether `rel` traverses a recorded directory symlink (verifying ancestor link target AND resolving
+    # nested children strictly from the original snapshot without following any post-snapshot retargeted child links!)
+    parts = norm_rel.split("/")
+    wd_real = os.path.realpath(workdir)
+    for i in range(1, len(parts)):
+        anc = "/".join(parts[:i])
+        dl_key = f"__dirlink__:{anc}"
+        if dl_key in originals_digest:
+            exp_anc_target = originals_digest[dl_key]
+            try:
+                cur_anc_real = os.path.realpath(str(Path(wd_real) / anc))
+                cur_anc_rel = os.path.relpath(cur_anc_real, wd_real).replace(os.sep, "/")
+            except OSError:
+                return "__CONFLICT__"
+            if cur_anc_rel != exp_anc_target:
+                return "__CONFLICT__"
+            rem = "/".join(parts[i:])
+            mapped_rel = normalize_rel_path(f"{exp_anc_target}/{rem}") if exp_anc_target and exp_anc_target != "." else rem
+            sub = _lookup_baseline_digest(originals_digest, workdir, mapped_rel, _seen=_seen)
+            if sub == "__CONFLICT__":
+                return "__CONFLICT__"
+            if sub is None:
+                return f"link:{mapped_rel}|__MISSING__"
+            if sub.startswith("link:"):
+                return sub
+            return f"link:{mapped_rel}|{sub}"
+    return None
+
+
+def _snapshot_workspace_digests(workdir: str) -> dict[str, str | None]:
+    """Capture baseline digests for files AND symlink identities in workdir (skipping venvs & using stat for >4MB)."""
+    from .worker_agent import _is_venv_dir
+
+    out: dict[str, str | None] = {}
+    wd = Path(os.path.realpath(workdir))
+    wd_s = str(wd)
+    skip_dirs = {".git", "__pycache__", ".venv", "venv", "node_modules", ".mypy_cache", ".pytest_cache"}
+    if not wd.is_dir():
+        return out
+    try:
+        for dp, dnames, fnames in os.walk(wd, followlinks=False):
+            keep_d: list[str] = []
+            for d in dnames:
+                if d in skip_dirs:
+                    continue
+                dp_sub = Path(dp) / d
+                if dp_sub.is_symlink():
+                    try:
+                        real_sub = os.path.realpath(str(dp_sub))
+                        if os.path.isdir(real_sub) and (real_sub == wd_s or real_sub.startswith(wd_s + os.sep)):
+                            rel_d = os.path.relpath(str(dp_sub), wd_s).replace(os.sep, "/")
+                            rel_t = os.path.relpath(real_sub, wd_s).replace(os.sep, "/")
+                            out[f"__dirlink__:{rel_d}"] = rel_t
+                    except OSError:
+                        pass
+                    continue
+                if _is_venv_dir(dp_sub):
+                    continue
+                keep_d.append(d)
+            dnames[:] = keep_d
+            for fn in fnames:
+                fp = Path(dp) / fn
+                rel = os.path.relpath(str(fp), wd_s).replace(os.sep, "/")
+                if fp.is_symlink():
+                    try:
+                        sd = _path_state_digest(workdir, rel)
+                        if sd is not None:
+                            out[rel] = sd
+                    except Exception:
+                        pass
+                    continue
+                if not fp.is_file():
+                    continue
+                out[rel] = _file_digest_fast(fp)
+    except OSError:
+        pass
+    return out
+
+
+def _live_ctx_for_model(model: str, cluster: dict[str, Any] | None, cat: Any | None = None) -> int | None:
+    """Return the live active node context limit for `model` when reported by `cluster`, else None."""
+    if not cluster or not model:
+        return None
+    cat = cat or get_catalog()
+    node = cat.node_of(model)
+    info = cluster.get(node) if isinstance(cluster.get(node), dict) else None
+    if not info:
+        return None
+    raw_ctx = info.get("n_ctx") or info.get("ctx")
+    if not raw_ctx:
+        return None
+    try:
+        live_c = int(raw_ctx)
+    except (TypeError, ValueError):
+        return None
+    if live_c <= 0:
+        return None
+    # Match when the node is currently serving this model/profile (or is the active profile on that node)
+    m_prof = cat.profile_of(model)
+    act_prof = str(info.get("profile") or "").strip()
+    act_model = str(info.get("active_model") or info.get("model") or "").strip()
+    if (
+        (act_model and cat.resolve_id(act_model) == cat.resolve_id(model))
+        or (act_prof and m_prof and act_prof == m_prof)
+    ):
+        return live_c
+    return None
+
+
+def _effective_model_ctx(model: str, cluster: dict[str, Any] | None, cfg: dict[str, Any] | None = None, cat: Any | None = None) -> int:
+    """Return the tightest positive context limit across catalog, static config, and live node telemetry."""
+    cat = cat or get_catalog()
+    cfg = cfg if cfg is not None else load_config()
+    cat_c = cat.ctx_of(model, 0) if cat.get(model) else 0
+    static_c = int((cfg.get("model_ctx") or {}).get(model) or 0)
+    live_c = _live_ctx_for_model(model, cluster, cat) or 0
+    cands = [c for c in (cat_c, static_c, live_c) if c and c > 0]
+    return min(cands) if cands else 131072
 
 
 def _execute_tool_worker_attempt(
@@ -91,6 +364,8 @@ def _execute_tool_worker_attempt(
     prior_messages: list[dict[str, Any]] | None = None,
     pinned_system_prompt: str | None = None,
     pinned_session_id: str | None = None,
+    total_token_budget: int | None = None,
+    live_ctx: int | None = None,
 ) -> dict[str, Any]:
     """Run a full tool-calling worker inside an isolated copy-on-write sandbox and verify its result."""
     eff_cancel = cancel_event if cancel_event is not None else ws.cancel_event
@@ -217,6 +492,7 @@ def _execute_tool_worker_attempt(
 
         session_id = pinned_session_id or (f"gvs5h-{ws.task_id}-{session_suffix}" if session_suffix else f"gvs5h-{ws.task_id}")
         flow_id = f"{session_id}:live" if pinned_session_id else f"{session_id}:{role}"
+        eff_live_ctx = live_ctx if (live_ctx and int(live_ctx) > 0) else _live_ctx_for_model(model, getattr(ws, "cluster", None))
         res = run_tool_worker(
             sbx=sbx,
             model=model,
@@ -242,11 +518,17 @@ def _execute_tool_worker_attempt(
             max_wakes=max_wakes,
             capture_messages=capture_messages,
             prior_messages=prior_messages,
+            run_id=getattr(ws, "run_lease_id", ws.task_id),
+            total_token_budget=total_token_budget,
+            live_ctx=eff_live_ctx,
         )
         ws.record_call({
             "t": round(time.time(), 3),
             "role": role,
             "model": model,
+            "served_model": res.get("served_model") or model,
+            "served_profile": res.get("served_profile") or "",
+            "served_model_mismatch": bool(res.get("served_model_mismatch", False)),
             "seat": seat,
             "session_id": session_id,
             "tool_mode": res.get("tool_mode", tool_mode),
@@ -256,6 +538,7 @@ def _execute_tool_worker_attempt(
             "prompt_tokens": res.get("prompt_tokens"),
             "peak_prompt_tokens": res.get("peak_prompt_tokens"),
             "completion_tokens": res.get("completion_tokens"),
+            "decode_tps": res.get("decode_tps"),
             "elapsed_s": res.get("elapsed_s"),
             "rounds_ran": res.get("rounds_ran", 0),
             "tool_calls_ran": res.get("tool_calls_ran", 0),
@@ -290,9 +573,11 @@ def _execute_tool_worker_attempt(
                     except Exception:
                         pass
 
-        # Authoritative verification inside the isolated sandbox
+        # Authoritative verification on EXACTLY the publishable files (Astra #2: undeclared helper files
+        # in the sandbox must NOT let a candidate pass verification if those files won't be published!).
         if output_files:
-            missing = [normalize_rel_path(p) for p in output_files if normalize_rel_path(p) not in files]
+            norm_req = [normalize_rel_path(p) for p in output_files]
+            missing = [p for p in norm_req if p not in files]
             if missing:
                 ver: dict[str, Any] = {
                     "ran": True,
@@ -301,14 +586,19 @@ def _execute_tool_worker_attempt(
                     "elapsed_s": 0.0,
                     "output": f"Worker omitted required output_files: {', '.join(missing)}",
                 }
-            elif verify_cmd:
-                sbx._had_subprocesses = True
-                ver = run_verify_cmd(str(sbx.root), verify_cmd, timeout_s=timeout_s, cancel_event=eff_cancel)
             else:
-                ver = {"ran": False, "passed": bool(files), "returncode": 0, "elapsed_s": 0.0, "output": ""}
+                publishable = {p: files[p] for p in norm_req}
+                files = publishable
+                if verify_cmd:
+                    sbx._had_subprocesses = True
+                    with tempfile.TemporaryDirectory(prefix="gvs5h_ver_pub_") as vtd:
+                        _materialize_isolated_snapshot(workdir, publishable, vtd)
+                        ver = run_verify_cmd(vtd, verify_cmd, timeout_s=timeout_s, cancel_event=eff_cancel, host_workdir=workdir)
+                else:
+                    ver = {"ran": False, "passed": bool(files), "returncode": 0, "elapsed_s": 0.0, "output": ""}
         elif verify_cmd:
             sbx._had_subprocesses = True
-            ver = run_verify_cmd(str(sbx.root), verify_cmd, timeout_s=timeout_s, cancel_event=eff_cancel)
+            ver = run_verify_cmd(str(sbx.root), verify_cmd, timeout_s=timeout_s, cancel_event=eff_cancel, host_workdir=workdir)
         else:
             ver = {"ran": False, "passed": bool(files or reply_text.strip()), "returncode": 0, "elapsed_s": 0.0, "output": ""}
 
@@ -329,6 +619,9 @@ def _execute_tool_worker_attempt(
             "cancelled": False,
             "finish_reason": res.get("finish_reason"),
             "tool_calls_ran": res.get("tool_calls_ran", 0),
+            "served_model": res.get("served_model") or model,
+            "served_model_mismatch": bool(res.get("served_model_mismatch", False)),
+            "decode_tps": res.get("decode_tps"),
             "verify": ver,
         }
         if capture_messages:
@@ -344,14 +637,16 @@ MAX_TASKS = 12
 MAX_PLAN_CHARS = 4000
 MAX_NOTES_CHARS = 12000
 LIVE_SOLVER_MAX_TOKENS = int(os.environ.get("GVS5H_LIVE_SOLVER_MAX_TOKENS", "750000"))
-LIVE_SOLVER_MODELS = frozenset({
-    "mistral5-nano",
-    "mistral5-nano-1m",
-    "mistral5-nano-vision",
-    "muse-glimmer-1.5",
-    "muse-glimmer-1.5-1m",
-    "deepseek-v4.1-flash",
-})
+
+
+def _is_live_solver_model(model: str | None) -> bool:
+    return bool(model and get_catalog().is_live_solver(model))
+
+
+# Dynamically populated from cluster_catalog.json (backwards-compatible export)
+LIVE_SOLVER_MODELS = frozenset(
+    mid for mid, rec in get_catalog().all_models().items() if rec.get("live_solver")
+)
 
 
 def _build_live_solver_system_prompt(ws: LedgerWorkspace, *, tool_mode: str) -> str:
@@ -833,17 +1128,28 @@ def run_verify_cmd(
     cancel_event: threading.Event | None = None,
     *,
     max_mem_mb: int | None = None,
+    host_workdir: str | None = None,
 ) -> dict[str, Any]:
     t0 = time.monotonic()
     env = dict(os.environ)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     if cancel_event is not None and cancel_event.is_set():
         return {"ran": False, "passed": False, "returncode": -1, "elapsed_s": 0.0, "output": "VERIFY CANCELLED"}
+    eff_cmd = verify_cmd
+    if host_workdir:
+        from .worker_agent import _rewrite_isolated_env_and_cmd
+        eff_cmd, env = _rewrite_isolated_env_and_cmd(
+            verify_cmd,
+            host_workdir=host_workdir,
+            isolated_root=workdir,
+            env=env,
+            logical_workdir=Path(os.path.abspath(host_workdir)),
+        )
     eff_timeout = max(1, int(timeout_s or 120))
     sbx_root = workdir if "gvs5h_sbx_" in str(workdir) else None
     try:
         res = run_guarded_command(
-            verify_cmd,
+            eff_cmd or verify_cmd,
             cwd=workdir,
             shell=True,
             env=env,
@@ -1028,25 +1334,50 @@ def _ws_chat(
     model = route["model"]
     session_id = f"gvs5h-{ws.task_id}" + (f"-{session_suffix}" if session_suffix else "")
     flow_id = f"{session_id}:{role}"
-    headers = {"x-session-id": session_id, "x-llm-flow-id": flow_id}
+    headers = {
+        "x-session-id": session_id,
+        "x-llm-flow-id": flow_id,
+        "X-GVS5H-Run-Id": getattr(ws, "run_lease_id", ws.task_id),
+    }
+
+    eff_messages = list(messages)
+    eff_max_tokens = route.get("max_tokens")
+    eff_live_ctx = _live_ctx_for_model(model, getattr(ws, "cluster", None))
+    if eff_live_ctx and eff_live_ctx > 0 and eff_messages:
+        from .worker_agent import _trim_worker_history
+        if eff_messages[0].get("role") == "system" and len(eff_messages) > 1:
+            eff_messages = [eff_messages[0]] + _trim_worker_history(
+                model,
+                eff_messages[0],
+                eff_messages[1:],
+                tool_specs=[],
+                max_tokens=int(eff_max_tokens or 4096),
+                live_ctx=eff_live_ctx,
+            )
+        est_p = est_prompt_tokens(eff_messages, tools=None)
+        avail_out = max(256, int(eff_live_ctx) - est_p - 1024)
+        eff_max_tokens = min(int(eff_max_tokens), avail_out) if eff_max_tokens else avail_out
 
     m = meta if meta is not None else {}
     call_kwargs: dict[str, Any] = {
         "temperature": temperature,
         "reasoning_effort": route.get("reasoning_effort"),
         "reasoning_budget_tokens": route.get("reasoning_budget_tokens"),
-        "max_tokens": route.get("max_tokens"),
+        "max_tokens": eff_max_tokens,
         "response_format": route.get("response_format"),
         "headers": headers,
         "meta": m,
     }
     if eff_cancel is not None:
         call_kwargs["cancel_event"] = eff_cancel
-    resp = gateway_chat(model, messages, **call_kwargs)
+    resp = gateway_chat(model, eff_messages, **call_kwargs)
     ws.record_call({
         "t": round(time.time(), 3),
         "role": role,
         "model": model,
+        "served_model": m.get("served_model") or m.get("model") or model,
+        "served_profile": m.get("served_profile") or "",
+        "served_model_mismatch": bool(m.get("served_model_mismatch", False)),
         "session_id": session_id,
         "reasoning_effort": route.get("reasoning_effort"),
         "reasoning_budget_tokens": route.get("reasoning_budget_tokens"),
@@ -1122,9 +1453,33 @@ def _write_files_to_workdir(workdir: str, files: dict[str, str]) -> list[str]:
     return written
 
 
-def _restore_originals(workdir: str, originals: dict[str, str | None]) -> None:
+def _file_sha256(path: Path) -> str | None:
+    if not path.exists() or not path.is_file():
+        return None
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def _restore_originals(
+    workdir: str,
+    originals: dict[str, str | None],
+    *,
+    originals_digest: dict[str, str | None] | None = None,
+    solver_written_digests: dict[str, set[str]] | None = None,
+) -> None:
     for rel, content in originals.items():
         p = validate_target_path(workdir, rel)
+        if originals_digest is not None:
+            orig_d = _lookup_baseline_digest(originals_digest, workdir, rel)
+            if _path_digest_matches(workdir, rel, orig_d):
+                continue
+            cur_d = _file_sha256(p)
+            written_ds = (solver_written_digests or {}).get(rel) or set()
+            # Never clobber concurrent external edits OR deliberate user deletions (cur_d is None)!
+            if cur_d not in written_ds:
+                continue
         if content is None:
             if p.exists():
                 p.unlink()
@@ -1168,7 +1523,14 @@ def _format_rule(first: str, *rest: str) -> str:
     )
 
 
-def _ledger_prompt(ws: LedgerWorkspace, full_problem: str, current_files: dict[str, str], last_verify: dict[str, Any] | None) -> str:
+def _ledger_prompt(
+    ws: LedgerWorkspace,
+    full_problem: str,
+    current_files: dict[str, str],
+    last_verify: dict[str, Any] | None,
+    *,
+    inline_file_cap: int = 24000,
+) -> str:
     parts = [f"PROBLEM & CONTEXT:\n{full_problem}"]
     plan = ws.read("plan.md").strip()
     if plan:
@@ -1181,11 +1543,12 @@ def _ledger_prompt(ws: LedgerWorkspace, full_problem: str, current_files: dict[s
         parts.append(f"TASKS:\n{tasks_raw}")
     if current_files:
         file_snips = []
+        cap = max(1000, int(inline_file_cap))
         for rel, body in current_files.items():
             snip = (
                 body
-                if len(body) <= 24000
-                else body[:24000] + "\n...[truncated in ledger — full file is seeded on disk in your sandbox; read/edit it directly]..."
+                if len(body) <= cap
+                else body[:cap] + "\n...[truncated in ledger — full file is seeded on disk in your sandbox; read/edit it directly]..."
             )
             file_snips.append(f"=== CURRENT CANDIDATE FILE: {rel} ===\n{snip}")
         parts.append("\n\n".join(file_snips))
@@ -1198,6 +1561,31 @@ def _ledger_prompt(ws: LedgerWorkspace, full_problem: str, current_files: dict[s
 # ---------------------------------------------------------------------------
 # Core solving loops
 # ---------------------------------------------------------------------------
+
+def _workspace_is_small(workdir: str, max_files: int = 500, max_bytes: int = 50 * 1024 * 1024) -> bool:
+    skip_names = {".git", "__pycache__", ".venv", "venv", "node_modules", ".mypy_cache", ".pytest_cache"}
+    n_files = 0
+    total_bytes = 0
+    try:
+        for dirpath, dirnames, filenames in os.walk(workdir, followlinks=False):
+            dirnames[:] = [d for d in dirnames if d not in skip_names]
+            for fn in filenames:
+                n_files += 1
+                if n_files > max_files:
+                    return False
+                fp = Path(dirpath) / fn
+                if fp.is_symlink():
+                    continue
+                try:
+                    total_bytes += fp.stat().st_size
+                except OSError:
+                    pass
+                if total_bytes > max_bytes:
+                    return False
+    except OSError:
+        return False
+    return True
+
 
 def _evaluate_candidate(
     workdir: str,
@@ -1223,16 +1611,16 @@ def _evaluate_candidate(
     if not verify_cmd:
         return {"ran": False, "passed": bool(files), "returncode": 0, "elapsed_s": 0.0, "output": ""}
 
-    def _do() -> dict[str, Any]:
-        if cancel_event is not None and cancel_event.is_set():
-            return {"ran": False, "passed": False, "returncode": -1, "elapsed_s": 0.0, "output": "CANCELLED"}
-        _write_files_to_workdir(workdir, files)
-        return run_verify_cmd(workdir, verify_cmd, timeout_s=timeout_s, cancel_event=cancel_event)
-
-    if lock is not None:
-        with lock:
-            return _do()
-    return _do()
+    # Stage ONLY publishable files privately in an isolated snapshot at EVERY workspace size (Astra #2:
+    # >500-file projects must NEVER be mutated during verification!).
+    pub_files = (
+        {normalize_rel_path(p): files[normalize_rel_path(p)] for p in expected_files if normalize_rel_path(p) in files}
+        if expected_files
+        else dict(files)
+    )
+    with tempfile.TemporaryDirectory(prefix="gvs5h_eval_") as td:
+        _materialize_isolated_snapshot(workdir, pub_files, td)
+        return run_verify_cmd(td, verify_cmd, timeout_s=timeout_s, cancel_event=cancel_event, host_workdir=workdir)
 
 
 TOKEN_LIMIT_PREFIX = "Model hit output token limit:"
@@ -1394,7 +1782,9 @@ def _run_single_retry(
             final_text = sec.get("ANSWER") or strip_think(reply)
             if not verify_cmd:
                 return bool(final_text.strip()), {}, final_text, None
-            last_verify = run_verify_cmd(workdir, verify_cmd, timeout_s=timeout_s)
+            last_verify = _evaluate_candidate(
+                workdir, {}, verify_cmd, timeout_s, [], verify_lock, cancel_event=ws.cancel_event
+            )
             _emit_progress(
                 on_progress,
                 f"[{ws.task_id}] single attempt {it} verify {'PASSED' if last_verify.get('passed') else 'FAILED'} "
@@ -1410,13 +1800,18 @@ def _run_single_retry(
 def _is_model_available(model: str | None, cluster: dict[str, Any] | None) -> bool:
     if not cluster or not model:
         return True
-    if is_4090_model(model):
-        return bool((cluster.get("rtx4090") or {}).get("available", True))
-    if is_3080_model(model):
-        return bool((cluster.get("rtx3080") or {}).get("available", True))
-    if is_m5_model(model):
-        return bool((cluster.get("m5_pro") or {}).get("available", True))
-    return True
+    cat = get_catalog()
+    node = cat.node_of(model)
+    if node in ("rtx4090", "rtx3080", "m5_pro", "ps5"):
+        if not bool((cluster.get(node) or {}).get("available", True)):
+            return False
+        if node in ("rtx4090", "rtx3080", "m5_pro") and _node_lease_blocks_model(cluster, node, model):
+            return False
+        if node == "rtx3080" and _is_3080_unknown_or_busy_legacy(cluster):
+            return False
+        return True
+    # Unknown model IDs are not fabricated as available when cluster state is known
+    return bool(cat.get(model))
 
 
 def _pick_live_model(
@@ -1426,9 +1821,26 @@ def _pick_live_model(
 ) -> str:
     if _is_model_available(preferred, cluster):
         return preferred
-    for m in list(candidates or []) + ["qwen4-m5-pro", "qwen4-3080", "qwen4-35b-a3b"]:
-        if m and _is_model_available(m, cluster):
-            return m
+    cat = get_catalog()
+    # Opus R17 B2: A leased 4090 frontier lead is only busy temporarily; LeaseKeeper waits for it, so never downgrade!
+    if (
+        cat.node_of(preferred) == "rtx4090"
+        and cat.is_preserve_warm(preferred)
+        and bool(((cluster or {}).get("rtx4090") or {}).get("available", True))
+    ):
+        return preferred
+    defaults = [
+        cat.default_model_for_node("m5_pro"),
+        cat.default_model_for_node("rtx3080"),
+        cat.default_model_for_node("rtx4090"),
+    ]
+    r4_blocked = _is_4090_blocked_for_auto(cluster) if cluster else False
+    for m in list(candidates or []) + [d for d in defaults if d]:
+        if not m or not _is_model_available(m, cluster):
+            continue
+        if r4_blocked and cat.node_of(m) == "rtx4090" and not cat.is_overnight_only(m):
+            continue
+        return m
     return preferred
 
 
@@ -1438,35 +1850,31 @@ def _filter_pool_for_prompt(
     mac_info: dict[str, Any],
     fallback_model: str,
     cluster: dict[str, Any] | None = None,
+    *,
+    allow_empty: bool = False,
+    min_headroom_tokens: int = 2048,
 ) -> list[str]:
+    """Filter candidate models by live node availability and catalog context capacity."""
     out: list[str] = []
     skip_m5 = bool(mac_info.get("m5_skipped_fallback_to_4090"))
-    # Keep slots safely under per-slot context limit (leaving room for reasoning + output):
-    # - 256K slots (qwen4-3080-256k): ~480K chars
-    # - 64K slots (qwen4-3080, qwen4-m5-pro-swarm): ~115K chars
-    # - 32K slots (qwen4-3080-swarm, qwen4-35b-a3b-swarm-32k, qwen4-m5-pro-micro): ~56K chars
-    # - 16K slots (qwen4-3080-micro, qwen4-35b-a3b-micro): ~26K chars
-    plen = len(prompt_text)
-    skip_256k = plen > 480000
-    skip_64k = plen > 115000
-    skip_32k = plen > 56000
-    skip_16k = plen > 26000
+    cat = get_catalog()
+    cfg = load_config()
+    est_toks = max(1, len(prompt_text) // 3)
     for m in models:
         if is_m5_model(m) and skip_m5:
             continue
         if cluster is not None and not _is_model_available(m, cluster):
             continue
-        if m in ("qwen4-3080-256k", "mistral5-3080") and skip_256k:
-            continue
-        if m in ("qwen4-3080", "qwen4-m5-pro-swarm", "muse-glimmer-1.5-swarm") and skip_64k:
-            continue
-        if m in ("qwen4-3080-swarm", "qwen4-35b-a3b-swarm-32k", "qwen4-m5-pro-micro") and skip_32k:
-            continue
-        if m in ("qwen4-3080-micro", "qwen4-35b-a3b-micro") and skip_16k:
+        ctx = _effective_model_ctx(m, cluster, cfg, cat)
+        # Leave comfortable room for reasoning + tool outputs (~42% reserve or min_headroom_tokens)
+        safe_prompt_toks = max(1024, min(int(ctx * 0.58), ctx - min_headroom_tokens))
+        if est_toks > safe_prompt_toks:
             continue
         out.append(m)
     out, _ = _cap_m5_lanes(out, mac_info)
-    return out or [_pick_live_model(fallback_model, cluster)]
+    if out or allow_empty:
+        return out
+    return [_pick_live_model(fallback_model, cluster)]
 
 
 def _cap_m5_lanes(pool: list[str], mac_info: dict[str, Any]) -> tuple[list[str], int | None]:
@@ -1571,6 +1979,9 @@ def _run_fast_race(
             return {
                 "branch": branch_idx,
                 "model": model_name,
+                "served_model": tr.get("served_model") or model_name,
+                "served_model_mismatch": bool(tr.get("served_model_mismatch", False)),
+                "decode_tps": tr.get("decode_tps"),
                 "files": tr["files"],
                 "answer": tr["answer"],
                 "notes": tr["notes"],
@@ -1608,11 +2019,18 @@ def _run_fast_race(
         ver = (
             _evaluate_candidate(workdir, cand, verify_cmd, timeout_s, output_files, lock=verify_lock, cancel_event=race_cancel)
             if output_files
-            else (run_verify_cmd(workdir, verify_cmd, timeout_s=timeout_s, cancel_event=race_cancel) if verify_cmd else {"ran": False, "passed": True, "output": ""})
+            else (
+                _evaluate_candidate(workdir, {}, verify_cmd, timeout_s, [], lock=verify_lock, cancel_event=race_cancel)
+                if verify_cmd
+                else {"ran": False, "passed": True, "output": ""}
+            )
         )
         return {
             "branch": branch_idx,
             "model": model_name,
+            "served_model": meta.get("served_model") or model_name,
+            "served_model_mismatch": bool(meta.get("served_model_mismatch", False)),
+            "decode_tps": meta.get("decode_tps"),
             "files": cand,
             "answer": sec.get("ANSWER") or (strip_think(reply) if not output_files else ""),
             "notes": (sec.get("NOTES") or "")[:2000],
@@ -1634,6 +2052,12 @@ def _run_fast_race(
                 results.append(r)
                 if r["verify"].get("passed") and (r["files"] or not output_files):
                     race_cancel.set()
+                    ws.winner_meta = {
+                        "model": r["model"],
+                        "served_model": r.get("served_model") or r["model"],
+                        "served_model_mismatch": bool(r.get("served_model_mismatch", False)),
+                        "decode_tps": r.get("decode_tps"),
+                    }
                     _emit_progress(
                         on_progress,
                         f"[{ws.task_id}] fast-race PASSED on {r['model']} (branch {r['branch']}/{n_branches}, "
@@ -1641,11 +2065,6 @@ def _run_fast_race(
                     )
                     if r["files"]:
                         ws.save_candidate(r["files"])
-                        if verify_lock is not None:
-                            with verify_lock:
-                                _write_files_to_workdir(workdir, r["files"])
-                        else:
-                            _write_files_to_workdir(workdir, r["files"])
                     if r["notes"]:
                         ws.append("notes.md", f"\n## fast-race ({r['model']} PASSED)\n{r['notes']}\n")
                     pool.shutdown(wait=False, cancel_futures=True)
@@ -1690,6 +2109,8 @@ def _run_parallel_race(
     verify_lock: threading.Lock | None = None,
     on_progress: Callable[[str], None] | None = None,
     worker_max_rounds: int | None = None,
+    shared_required_repros: dict[str, str] | None = None,
+    shared_unresolved_evidence: list[str] | None = None,
 ) -> tuple[bool, dict[str, str], str, dict[str, Any] | None]:
     """Managerless parallel race with guided + blind fresh-perspective retries (zero manager tax)."""
     sys_msg = (
@@ -1761,6 +2182,9 @@ def _run_parallel_race(
                 return {
                     "branch": branch_idx,
                     "model": model_name,
+                    "served_model": tr.get("served_model") or model_name,
+                    "served_model_mismatch": bool(tr.get("served_model_mismatch", False)),
+                    "decode_tps": tr.get("decode_tps"),
                     "files": tr["files"],
                     "answer": tr["answer"],
                     "notes": tr["notes"],
@@ -1794,11 +2218,14 @@ def _run_parallel_race(
             ver = (
                 _evaluate_candidate(workdir, cand, verify_cmd, timeout_s, output_files, lock=verify_lock, cancel_event=race_cancel)
                 if output_files
-                else run_verify_cmd(workdir, verify_cmd, timeout_s=timeout_s, cancel_event=race_cancel)
+                else _evaluate_candidate(workdir, {}, verify_cmd, timeout_s, [], lock=verify_lock, cancel_event=race_cancel)
             )
             return {
                 "branch": branch_idx,
                 "model": model_name,
+                "served_model": meta.get("served_model") or model_name,
+                "served_model_mismatch": bool(meta.get("served_model_mismatch", False)),
+                "decode_tps": meta.get("decode_tps"),
                 "files": cand,
                 "answer": sec.get("ANSWER") or (strip_think(reply) if not output_files else ""),
                 "notes": (sec.get("NOTES") or "")[:2000],
@@ -1828,6 +2255,12 @@ def _run_parallel_race(
                     results.append(r)
                     if r["verify"].get("passed") and (r["files"] or not output_files):
                         race_cancel.set()
+                        ws.winner_meta = {
+                            "model": r["model"],
+                            "served_model": r.get("served_model") or r["model"],
+                            "served_model_mismatch": bool(r.get("served_model_mismatch", False)),
+                            "decode_tps": r.get("decode_tps"),
+                        }
                         _emit_progress(
                             on_progress,
                             f"[{ws.task_id}] race round {it} PASSED on {r['model']} (branch {r['branch']}/{n_branches}, "
@@ -1836,11 +2269,6 @@ def _run_parallel_race(
                         if r["files"]:
                             best_files = r["files"]
                             ws.save_candidate(best_files)
-                            if verify_lock is not None:
-                                with verify_lock:
-                                    _write_files_to_workdir(workdir, best_files)
-                            else:
-                                _write_files_to_workdir(workdir, best_files)
                         if r["notes"]:
                             ws.append("notes.md", f"\n## race {it} ({r['model']} PASSED)\n{r['notes']}\n")
                         pool.shutdown(wait=False, cancel_futures=True)
@@ -2063,6 +2491,92 @@ def _discover_peer_test_scripts(
     return scripts
 
 
+def _materialize_isolated_snapshot(workdir: str, overlay_files: dict[str, str], dst_dir: str) -> None:
+    """Create a complete isolated copy of `workdir` in `dst_dir`, then apply `overlay_files`.
+
+    Preserves `.venv`, `venv`, `node_modules` (privately cloned via APFS COW on macOS) and in-tree
+    symlinks (rebased inside `dst_dir`) so project verifiers pass without exposing host files to writes.
+    """
+    from .worker_agent import _clone_tree_isolated, _copy_symlink_isolated, _is_venv_dir
+
+    wd_logical = Path(os.path.abspath(workdir))
+    wd_path = Path(workdir).resolve()
+    dst_path = Path(dst_dir).resolve()
+    skip_names = {".git", "__pycache__", ".mypy_cache", ".pytest_cache"}
+    runtime_env_names = {".venv", "venv", "node_modules"}
+    if wd_path.exists():
+        for root_str, dirnames, filenames in os.walk(wd_path, followlinks=False):
+            rel_root = Path(root_str).relative_to(wd_path)
+            out_dir = dst_path / rel_root
+            out_dir.mkdir(parents=True, exist_ok=True)
+            keep_dirs: list[str] = []
+            for d in list(dirnames):
+                src_d = Path(root_str) / d
+                dst_d = out_dir / d
+                if d in skip_names:
+                    continue
+                if src_d.is_symlink():
+                    _copy_symlink_isolated(src_d, dst_d, wd_path, dst_path)
+                    continue
+                if d in runtime_env_names or _is_venv_dir(src_d):
+                    _clone_tree_isolated(
+                        src_d, dst_d, real_workdir=wd_path, isolated_root=dst_path, logical_workdir=wd_logical
+                    )
+                    continue
+                keep_dirs.append(d)
+            dirnames[:] = keep_dirs
+            for fn in filenames:
+                src_f = Path(root_str) / fn
+                dst_f = out_dir / fn
+                if src_f.is_symlink():
+                    _copy_symlink_isolated(src_f, dst_f, wd_path, dst_path)
+                    continue
+                if not src_f.is_file():
+                    continue
+                try:
+                    shutil.copy2(src_f, dst_f)
+                except OSError:
+                    pass
+    if overlay_files:
+        _write_files_to_workdir(dst_dir, overlay_files)
+
+
+def _run_isolated_repro_script(
+    workdir: str,
+    candidate_files: dict[str, str],
+    script_name: str,
+    script_src: str,
+    *,
+    timeout_s: int = 60,
+    cancel_event: threading.Event | None = None,
+    is_existing_regression: bool = False,
+) -> tuple[str, dict[str, Any]]:
+    """Run a reproducer/oracle test script in a complete isolated snapshot and classify the outcome.
+
+    Returns (outcome, verify_dict) where outcome is one of:
+    'PASSED', 'PROVEN_ASSERTION_BUG', 'INVALID_TEST', 'INFRA_FAILURE'.
+    """
+    with tempfile.TemporaryDirectory(prefix="gvs5h_iso_") as td:
+        _materialize_isolated_snapshot(workdir, candidate_files, td)
+        s_path = Path(td) / script_name
+        s_path.parent.mkdir(parents=True, exist_ok=True)
+        s_path.write_text(script_src, encoding="utf-8")
+        rv = run_verify_cmd(
+            td,
+            f'PYTHONPATH=."${{PYTHONPATH:+:$PYTHONPATH}}" {sys.executable} {script_name}',
+            timeout_s=timeout_s,
+            cancel_event=cancel_event,
+            host_workdir=workdir,
+        )
+        outcome = classify_repro_outcome(
+            rv,
+            cancelled=bool(cancel_event and cancel_event.is_set()),
+            is_existing_regression=is_existing_regression,
+            repro_filename=os.path.basename(script_name),
+        )
+        return outcome, rv
+
+
 def _evaluate_peer_cross_tests(
     workdir: str,
     board: SwarmBoard,
@@ -2087,19 +2601,17 @@ def _evaluate_peer_cross_tests(
         files = r.get("files") or {}
         with tempfile.TemporaryDirectory(prefix=f"peer_xt_{seat}_") as td:
             td_path = Path(td)
-            # Symlink top-level read-only context from workdir (excluding files overwritten by candidate)
-            cand_top = {Path(normalize_rel_path(k)).parts[0] for k in files}
-            if wd_path.exists():
-                for child in wd_path.iterdir():
-                    if child.name == ".git" or child.name in cand_top:
-                        continue
-                    try:
-                        os.symlink(child, td_path / child.name)
-                    except OSError:
-                        pass
-            _write_files_to_workdir(td, files)
+            _materialize_isolated_snapshot(workdir, files, td)
+            from .worker_agent import _rewrite_isolated_env_and_cmd
             env = dict(os.environ)
             env["PYTHONPATH"] = td + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+            _, env = _rewrite_isolated_env_and_cmd(
+                None,
+                host_workdir=workdir,
+                isolated_root=td,
+                env=env,
+                logical_workdir=Path(os.path.abspath(workdir)),
+            )
             for ref, src in scripts:
                 tfile = td_path / "_peer_xtest.py"
                 tfile.write_text(src, encoding="utf-8")
@@ -2112,16 +2624,29 @@ def _evaluate_peer_cross_tests(
                         timeout_s=timeout_s,
                     )
                     if res["oom_killed"]:
-                        matrix[ref][seat] = ("fail", f"oom killed ({res['peak_mem_mb']:.0f}MB > {res['memory_limit_mb']}MB)")
+                        matrix[ref][seat] = ("invalid", f"oom killed ({res['peak_mem_mb']:.0f}MB > {res['memory_limit_mb']}MB)")
                     elif res["timed_out"]:
-                        matrix[ref][seat] = ("fail", f"timeout after {timeout_s}s")
+                        matrix[ref][seat] = ("invalid", f"timeout after {timeout_s}s")
                     else:
                         combined = ((res["stdout"] or "") + "\n" + (res["stderr"] or "")).strip()
                         if res["returncode"] == 0 and not _PEER_SOFT_FAIL_RE.search(combined):
                             matrix[ref][seat] = ("pass", "")
+                        elif res["returncode"] == 0 and _PEER_SOFT_FAIL_RE.search(combined):
+                            lines = [ln.strip() for ln in combined.splitlines() if ln.strip()]
+                            snip = " | ".join(lines[-3:])[:280] if lines else "soft fail"
+                            matrix[ref][seat] = ("fail", snip)
                         else:
-                            # Exclude peer tests that crash with missing third-party modules or syntax errors.
-                            if "SyntaxError:" in combined or "IndentationError:" in combined:
+                            # Use strict classify_repro_outcome so missing fixtures (FileNotFoundError/CSV),
+                            # SyntaxError, ImportError, or non-assertion crashes are marked invalid (Astra #1, Opus B5).
+                            rv_peer = {
+                                "ran": True,
+                                "passed": False,
+                                "returncode": res["returncode"],
+                                "timed_out": bool(res.get("timed_out")),
+                                "output": combined,
+                            }
+                            cls_peer = classify_repro_outcome(rv_peer, is_existing_regression=False)
+                            if cls_peer != "PROVEN_ASSERTION_BUG":
                                 matrix[ref][seat] = ("invalid", combined[-240:])
                             else:
                                 lines = [ln.strip() for ln in combined.splitlines() if ln.strip()]
@@ -2373,6 +2898,9 @@ def _run_swarm_board(
                     "seat": seat_name,
                     "branch": seat_idx,
                     "model": model_name,
+                    "served_model": tr.get("served_model") or model_name,
+                    "served_model_mismatch": bool(tr.get("served_model_mismatch", False)),
+                    "decode_tps": tr.get("decode_tps"),
                     "files": tr.get("files") or {},
                     "answer": tr.get("answer") or "",
                     "notes": tr.get("notes") or "",
@@ -2580,8 +3108,16 @@ def _run_swarm_board(
                     peer_cross_summary["valid_scripts"] = max(peer_cross_summary["valid_scripts"], valid_xt)
                     peer_cross_summary["best_peer_passed"] = int((chosen.get("peer_cross") or {}).get("passed") or 0)
                     peer_cross_summary["best_peer_total"] = valid_xt
+                    c_refs = list((chosen.get("peer_cross") or {}).get("failed_refs") or [])
+                    peer_cross_summary["distinct_rejecting_seats"] = len(
+                        {str(ref).split("/", 1)[0] for ref in c_refs if str(ref).strip()}
+                    )
+                    if c_refs:
+                        peer_cross_summary["advisory_failed_refs"] = c_refs
 
-                # Round 2 fix gate: if valid peer tests caught bugs in EVERY passing candidate, run Round 2 to fix them.
+                # Round 2 fix gate: if valid peer tests flagged issues, allow Round 2 to try fixing them,
+                # while keeping Round 1's verified passing candidate safe in best_overall (unconfirmed blind
+                # peer tests stay advisory if verify_cmd passes and NEVER roll back correct code!).
                 if (
                     require_peer_check
                     and valid_xt > 0
@@ -2615,18 +3151,35 @@ def _run_swarm_board(
                     continue
 
                 final_chosen = best_overall or chosen
+                final_pc = final_chosen.get("peer_cross") or {}
+                final_p_ok = int(final_pc.get("passed") or 0)
+                final_p_tot = int(final_pc.get("total") or 0)
+                final_refs = list(final_pc.get("failed_refs") or [])
+                peer_cross_summary["distinct_rejecting_seats"] = len(
+                    {str(ref).split("/", 1)[0] for ref in final_refs if str(ref).strip()}
+                )
+                # Opus N3 + Astra #1 + Gemini #2:
+                # Unconfirmed blind peer tests are ALWAYS advisory when verify_cmd passes (whatever the count),
+                # so false peer assertions never reject verified code or pollute solve_required_repros.
+                # Only spec-confirmed reproducers (confirmed_repro_scripts) may block PASS.
+                if final_p_tot > 0 and final_p_ok < final_p_tot:
+                    peer_cross_summary["advisory_failed_refs"] = final_refs
+                    peer_cross_summary["unresolved_evidence"] = [f"board_peer:{ref}" for ref in final_refs]
+
                 passed_any = True
                 winner_seat = final_chosen["seat"]
+                ws.winner_meta = {
+                    "seat": winner_seat,
+                    "model": final_chosen.get("model"),
+                    "served_model": final_chosen.get("served_model") or final_chosen.get("model"),
+                    "served_model_mismatch": bool(final_chosen.get("served_model_mismatch", False)),
+                    "decode_tps": final_chosen.get("decode_tps"),
+                }
                 best_files = dict(final_chosen["files"])
                 final_text = final_chosen["answer"] or final_chosen["notes"] or "Passed verification."
                 last_verify = final_chosen["verify"]
                 if best_files:
                     ws.save_candidate(best_files)
-                    if verify_lock is not None:
-                        with verify_lock:
-                            _write_files_to_workdir(workdir, best_files)
-                    else:
-                        _write_files_to_workdir(workdir, best_files)
                 break
 
             chosen_fail = next((r for r in results if r["files"]), results[0])
@@ -2659,20 +3212,28 @@ def _run_swarm_board(
         reason = "cancelled" if ws.is_cancelled() else ("solved" if passed_any else "finished")
         board.close(reason, winner=winner_seat)
 
-    # If Round 2 had 0 passes after a Round 1 pass triggered peer-test fixing, keep Round 1's best passing candidate.
-    if not passed_any and best_overall is not None:
+    # If Round 2 had 0 passes after a Round 1 pass triggered advisory peer-test fixing, keep Round 1's
+    # verified passing candidate unless spec-confirmed reproducers explicitly rejected it (Opus N3 + Astra #1 + Gemini #2)!
+    if not passed_any and best_overall is not None and not peer_cross_summary.get("confirmed_repro_scripts"):
+        bo_pc = best_overall.get("peer_cross") or {}
+        bo_refs = list(bo_pc.get("failed_refs") or [])
+        if bo_refs:
+            peer_cross_summary["advisory_failed_refs"] = bo_refs
+            peer_cross_summary["unresolved_evidence"] = [f"board_peer:{ref}" for ref in bo_refs]
         passed_any = True
         winner_seat = best_overall["seat"]
+        ws.winner_meta = {
+            "seat": winner_seat,
+            "model": best_overall.get("model"),
+            "served_model": best_overall.get("served_model") or best_overall.get("model"),
+            "served_model_mismatch": bool(best_overall.get("served_model_mismatch", False)),
+            "decode_tps": best_overall.get("decode_tps"),
+        }
         best_files = dict(best_overall["files"])
         final_text = best_overall["answer"] or best_overall["notes"] or "Passed verification."
         last_verify = best_overall["verify"]
         if best_files:
             ws.save_candidate(best_files)
-            if verify_lock is not None:
-                with verify_lock:
-                    _write_files_to_workdir(workdir, best_files)
-            else:
-                _write_files_to_workdir(workdir, best_files)
 
     if all_trajectories:
         write_trajectories_jsonl(trajectories_path, all_trajectories)
@@ -2742,8 +3303,8 @@ def _configure_test_board_with_decision(
         "required": ["fanout_tier", "focus_mode"],
     }
     instructions = (
-        "Choose how many parallel small-context adversarial test writers (3080 + M5) to run alongside a frontier 95B "
-        "Mistral 5 Nano lead implementer: 'compact_2' for simple/narrow tasks, 'wide_4' for complex multi-rule specs, "
+        "Choose how many parallel small-context adversarial test writers to run alongside the frontier "
+        "lead implementer: 'compact_2' for simple/narrow tasks, 'wide_4' for complex multi-rule specs, "
         "'full_pool' for dense RFC/grammar/parser/database specs with many interacting edge cases."
     )
     meta: dict[str, Any] = {}
@@ -2795,7 +3356,7 @@ def _triage_test_board_with_decision(
         "required": ["verdict"],
     }
     instructions = (
-        "Small-context peer test scripts ran against the frontier 95B Mistral 5 Nano lead's candidate solution. "
+        "Small-context peer test scripts ran against the frontier lead's candidate solution. "
         "Choose 'audit_with_lead' if failures show real assertion mismatches, ValueError/KeyError/TypeError bugs, "
         "or missing spec behavior that the frontier manager should inspect. "
         "Choose 'accept_done' ONLY if failures are clearly broken test-script bugs (like missing helper imports)."
@@ -2851,35 +3412,66 @@ def _run_multiagent(
     auditor_effort: str = "high",
     auditor_max_tokens: int = 32768,
     auditor_max_rounds: int = 0,
+    auditor_total_tokens: int = 32768,
+    skip_ideation: bool = False,
+    pinned_lead_kv: bool = False,
+    lead_r1_role: str = "none",
+    escalate_worker_to_lead_on_round: int = 0,
+    lead_only_winners: bool = False,
+    worker_effort_override: str | None = None,
     timeout_s: int = 120,
     verify_lock: threading.Lock | None = None,
     on_progress: Callable[[str], None] | None = None,
     worker_max_rounds: int | None = None,
+    shared_required_repros: dict[str, str] | None = None,
+    shared_unresolved_evidence: list[str] | None = None,
 ) -> tuple[bool, dict[str, str], str, dict[str, Any] | None]:
-    # 1. Primary plan
+    cat = get_catalog()
+    # 1. Primary plan (using constant pinned-prefix layout when pinned_lead_kv=True for ~99% KV cache hit!)
     if ws.is_cancelled():
         return False, dict(initial_files or {}), "", initial_verify
-    plan_model = _resolve_route("primary_plan", role_routes).get("model", "unknown")
+    plan_model = str(_resolve_route("primary_plan", role_routes).get("model", "unknown"))
     _emit_progress(on_progress, f"[{ws.task_id}] planning via {plan_model}")
-    plan_sys = (
-        "You are the PRIMARY manager of a team of fresh-context engineering workers. "
-        "Write a tight strategy and 3-5 concrete tasks."
+    lead_pinned_sys = (
+        "You are the LEAD ARCHITECT and MANAGER of a multi-model engineering team. "
+        "Follow the exact ROLE INSTRUCTION at the end of the conversation."
         + ws.tooling_suffix()
-        + "\n"
+    )
+    plan_role_instr = (
+        "ROLE: PRIMARY PLAN.\n"
+        "Write a tight strategy, key edge cases/pitfalls, and 3-5 concrete tasks.\n"
         "Respond with EXACTLY:\n"
-        "### PLAN\n<3-6 sentences>\n"
+        "### PLAN\n<3-6 sentences covering architecture and edge cases>\n"
         "### TASKS\n<3-5 bullet tasks>"
         + _format_rule("PLAN", "TASKS")
     )
-    mgr_suffix = "mgr" if pin_slot_sessions else ""
+    mgr_suffix = "lead_kv" if pinned_lead_kv else ("mgr" if pin_slot_sessions else "")
+    lead_history: list[dict[str, Any]] = []
+    if pinned_lead_kv:
+        lead_history = [{"role": "user", "content": f"PROBLEM & CONTEXT:\n{full_problem}\n\n{plan_role_instr}"}]
+        plan_msgs = [{"role": "system", "content": lead_pinned_sys}] + lead_history
+    else:
+        plan_sys = (
+            "You are the PRIMARY manager of a team of fresh-context engineering workers. "
+            "Write a tight strategy and 3-5 concrete tasks."
+            + ws.tooling_suffix()
+            + "\n"
+            "Respond with EXACTLY:\n"
+            "### PLAN\n<3-6 sentences>\n"
+            "### TASKS\n<3-5 bullet tasks>"
+            + _format_rule("PLAN", "TASKS")
+        )
+        plan_msgs = [{"role": "system", "content": plan_sys}, {"role": "user", "content": full_problem}]
     plan_reply = _ws_chat(
         ws,
         "primary_plan",
-        [{"role": "system", "content": plan_sys}, {"role": "user", "content": full_problem}],
+        plan_msgs,
         role_routes,
         temperature=0.3,
         session_suffix=mgr_suffix,
     )
+    if pinned_lead_kv:
+        lead_history.append({"role": "assistant", "content": strip_think(plan_reply)[:6000]})
     psec = parse_sections(plan_reply)
     if "PLAN" not in psec or "TASKS" not in psec:
         ws.note_fallback("primary_plan")
@@ -2889,41 +3481,116 @@ def _run_multiagent(
         tasks = [{"id": 1, "desc": "Implement and verify the complete solution", "status": "pending", "result": ""}]
     ws.write("tasks.json", json.dumps(tasks, indent=2))
 
-    # 2. Ideation (prose only, anti-anchoring)
-    if ws.is_cancelled():
-        return False, dict(initial_files or {}), "", initial_verify
-    ideate_model = _resolve_route("ideation", role_routes).get("model", "unknown")
-    _emit_progress(on_progress, f"[{ws.task_id}] ideation via {ideate_model}")
-    ideate_sys = (
-        "You are the FIRST WORKER (ideation only, NO code blocks). "
-        "Identify the core constraints, pitfalls, and 2-3 concrete implementation angles.\n"
-        "Respond with EXACTLY:\n"
-        "### NOTES\n<concise technical analysis, prose only>\n"
-        "### NEXT\n<bullet list of key checks or sub-steps>"
-        + _format_rule("NOTES", "NEXT")
-    )
-    ideate_reply = _ws_chat(
-        ws,
-        "ideation",
-        [
-            {"role": "system", "content": ideate_sys},
-            {"role": "user", "content": f"PROBLEM & CONTEXT:\n{full_problem}\n\nPLAN:\n{ws.read('plan.md')}"},
-        ],
-        role_routes,
-        temperature=0.4,
-    )
-    isec = parse_sections(ideate_reply)
-    if "NOTES" not in isec:
-        ws.note_fallback("ideation")
-    ws.append("notes.md", f"\n## ideation\n{strip_code(isec.get('NOTES') or strip_think(ideate_reply))[:6000]}\n")
+    # 2. Ideation (prose only, anti-anchoring; skipped when folded into plan for lead_fleet/heterogeneous)
+    if not skip_ideation:
+        if ws.is_cancelled():
+            return False, dict(initial_files or {}), "", initial_verify
+        ideate_model = _resolve_route("ideation", role_routes).get("model", "unknown")
+        _emit_progress(on_progress, f"[{ws.task_id}] ideation via {ideate_model}")
+        ideate_sys = (
+            "You are the FIRST WORKER (ideation only, NO code blocks). "
+            "Identify the core constraints, pitfalls, and 2-3 concrete implementation angles.\n"
+            "Respond with EXACTLY:\n"
+            "### NOTES\n<concise technical analysis, prose only>\n"
+            "### NEXT\n<bullet list of key checks or sub-steps>"
+            + _format_rule("NOTES", "NEXT")
+        )
+        ideate_reply = _ws_chat(
+            ws,
+            "ideation",
+            [
+                {"role": "system", "content": ideate_sys},
+                {"role": "user", "content": f"PROBLEM & CONTEXT:\n{full_problem}\n\nPLAN:\n{ws.read('plan.md')}"},
+            ],
+            role_routes,
+            temperature=0.4,
+        )
+        isec = parse_sections(ideate_reply)
+        if "NOTES" not in isec:
+            ws.note_fallback("ideation")
+        ws.append("notes.md", f"\n## ideation\n{strip_code(isec.get('NOTES') or strip_think(ideate_reply))[:6000]}\n")
 
     best_files: dict[str, str] = dict(initial_files or {})
     peer_audit_sandbox_files: dict[str, str] = {}
+    required_repro_checks: dict[str, str] = shared_required_repros if shared_required_repros is not None else {}
+    unresolved_evidence: list[str] = shared_unresolved_evidence if shared_unresolved_evidence is not None else []
+    confirmed_open_failures: set[str] = set(required_repro_checks.keys())
+    for rname, rsrc in required_repro_checks.items():
+        peer_audit_sandbox_files[f"_peer_audit/{rname.lstrip('_')}"] = rsrc
     final_text = ""
     last_verify: dict[str, Any] | None = initial_verify
     base_worker_route = _resolve_route("worker", role_routes)
     base_worker_model = str(base_worker_route.get("model") or "unknown")
     base_worker_max_tokens = int(base_worker_route.get("max_tokens") or 32768)
+    base_worker_effort = str(worker_effort_override or base_worker_route.get("reasoning_effort") or "medium")
+
+    def _check_required_repros(cand_files: dict[str, str]) -> tuple[bool, list[str]]:
+        """Run every confirmed reproducer/oracle script against `cand_files` in an isolated snapshot."""
+        if not required_repro_checks:
+            return True, []
+        failed_msgs: list[str] = []
+        for sname, ssrc in list(required_repro_checks.items()):
+            outcome, rv = _run_isolated_repro_script(
+                workdir,
+                cand_files,
+                sname,
+                ssrc,
+                timeout_s=min(60, timeout_s),
+                cancel_event=ws.cancel_event,
+                is_existing_regression=True,
+            )
+            if outcome == "PROVEN_ASSERTION_BUG":
+                out_snip = (rv.get("output") or "")[:500]
+                failed_msgs.append(f"{sname}: {out_snip}")
+            elif outcome == "INFRA_FAILURE":
+                failed_msgs.append(f"{sname}: infra_failure ({(rv.get('output') or '')[:200]})")
+            # INVALID_TEST is ignored as a broken test rather than blocking
+        return (len(failed_msgs) == 0), failed_msgs
+
+    def _run_lead_oracle_tests() -> None:
+        """Let the Lead reuse its pinned KV prefix to emit held-out invariant tests while helpers draft."""
+        if ws.is_cancelled() or not output_files:
+            return
+        oracle_instr = (
+            "ROLE: LEAD ORACLE TESTS.\n"
+            "Write ONE concise, strictly spec-compliant Python test script inside a ```python ... ``` block "
+            "that imports the target module(s) from the current working directory (`sys.path.insert(0, os.getcwd())`) "
+            "and tests 8-15 sharp edge-case invariants required by the spec (never assert unspecified behavior). "
+            "Exit 0 on pass and raise AssertionError on any violation."
+        )
+        try:
+            if pinned_lead_kv:
+                o_msgs = [{"role": "system", "content": lead_pinned_sys}] + lead_history + [{"role": "user", "content": oracle_instr}]
+            else:
+                o_msgs = [
+                    {"role": "system", "content": lead_pinned_sys},
+                    {"role": "user", "content": f"PROBLEM & CONTEXT:\n{full_problem}\n\n{oracle_instr}"},
+                ]
+            o_reply = _ws_chat(
+                ws,
+                "lead_oracle",
+                o_msgs,
+                role_routes,
+                temperature=0.2,
+                session_suffix=mgr_suffix,
+            )
+            txt = strip_think(o_reply)
+            m_code = re.search(r"```(?:python|py)?\s*\n(.*?)```", txt, re.DOTALL | re.IGNORECASE)
+            code = (m_code.group(1) if m_code else "").strip()
+            if code:
+                try:
+                    compile(code, "_lead_oracle_tests.py", "exec")
+                except SyntaxError:
+                    return
+                op = ws.dir / "peer_audit" / "lead_oracle_tests.py"
+                op.parent.mkdir(parents=True, exist_ok=True)
+                op.write_text(code, encoding="utf-8")
+                peer_audit_sandbox_files["_peer_audit/lead_oracle_tests.py"] = code
+                # Stage as advisory evidence for white-box auditor & Round 2 review (NEVER hard-block PASS on
+                # an unconfirmed blind LLM test — live testing showed blind tests can self-contradict!).
+                _emit_progress(on_progress, f"[{ws.task_id}] lead oracle suite ready (_peer_audit/lead_oracle_tests.py)")
+        except Exception as exc:
+            _emit_progress(on_progress, f"[{ws.task_id}] lead oracle skipped: {str(exc)[:140]}")
 
     def _run_one_worker(
         iter_idx: int,
@@ -2940,9 +3607,11 @@ def _run_multiagent(
         eff_model = branch_model or base_worker_model
         eff_routes = role_routes
         if branch_model and branch_model != base_worker_model:
-            helper_effort = "medium"
             eff_routes = dict(role_routes)
-            eff_routes["worker"] = build_role_route(branch_model, helper_effort, "worker", base_worker_max_tokens)
+            eff_routes["worker"] = build_role_route(branch_model, base_worker_effort, "worker", base_worker_max_tokens)
+
+        m_ctx = cat.ctx_of(eff_model, 131072)
+        inline_cap = 4000 if m_ctx <= 65536 else 24000
 
         w_sys = (
             "You are a FRESH-CONTEXT WORKER executing one focused task. "
@@ -2960,7 +3629,7 @@ def _run_multiagent(
             if last_verify and last_verify.get("ran") and not last_verify.get("passed"):
                 w_user += f"\n\nNOTE ON PREVIOUS VERIFY FAILURE:\n{last_verify.get('output', '')[:2000]}"
         else:
-            w_user = _ledger_prompt(ws, full_problem, best_files, last_verify) + f"\n\nASSIGNED TASK:\n{next_instr}"
+            w_user = _ledger_prompt(ws, full_problem, best_files, last_verify, inline_file_cap=inline_cap) + f"\n\nASSIGNED TASK:\n{next_instr}"
 
         if _worker_tools_enabled(ws, model=eff_model):
             w_route = _resolve_route("worker", eff_routes)
@@ -3011,7 +3680,7 @@ def _run_multiagent(
         sec = parse_sections(reply)
         cand = parse_file_blocks(reply, output_files) if output_files else {}
         if meta.get("finish_reason") == "length" and not cand and output_files:
-            cutoff_m = _resolve_route("cutoff_summary", eff_routes).get("model", "qwen4-3080")
+            cutoff_m = _resolve_route("cutoff_summary", eff_routes).get("model", cat.default_model_for_node("m5_pro"))
             _emit_progress(
                 on_progress,
                 f"[{ws.task_id}] round {iter_idx} branch {branch_idx} ({eff_model}) hit token limit -> cutoff summary via {cutoff_m}",
@@ -3031,7 +3700,11 @@ def _run_multiagent(
         ver = (
             _evaluate_candidate(workdir, cand, verify_cmd, timeout_s, output_files, lock=verify_lock, cancel_event=eff_cancel)
             if output_files
-            else (run_verify_cmd(workdir, verify_cmd, timeout_s=timeout_s, cancel_event=eff_cancel) if verify_cmd else {"ran": False, "passed": True, "output": ""})
+            else (
+                _evaluate_candidate(workdir, {}, verify_cmd, timeout_s, [], lock=verify_lock, cancel_event=eff_cancel)
+                if verify_cmd
+                else {"ran": False, "passed": True, "output": ""}
+            )
         )
         return {
             "branch": branch_idx,
@@ -3045,511 +3718,668 @@ def _run_multiagent(
             "verify": ver,
         }
 
-    # 2b. Optional parallel non-gating adversarial test board (runs alongside Round 1 lead coder)
+    # 2b. Optional parallel non-gating adversarial test board (wrapped in try/finally to guarantee zero leaked threads!)
     bg_test_board: SwarmBoard | None = None
     bg_test_cancel: threading.Event | None = None
     bg_test_stop_link: Callable[[], None] | None = None
     bg_test_pool: ThreadPoolExecutor | None = None
     bg_test_futs: set[Any] = set()
+    bg_oracle_fut: Any = None
+    bg_test_staged = False
     bg_test_evaluated = False
     auditor_ran = False
-    if test_board_pool and output_files:
-        tb_cfg = _configure_test_board_with_decision(
-            ws, full_problem, len(test_board_pool), gate_model=test_board_decision_model or ""
-        )
-        tb_models = list(test_board_pool)[: int(tb_cfg["active_peers"])]
-        tb_seats = [f"tester-{i + 1}" for i in range(len(tb_models))]
-        bg_test_board = SwarmBoard(
-            task_id=ws.task_id,
-            seats=tb_seats,
-            journal_path=ws.dir / "test_board_journal.jsonl",
-            max_posts_per_seat=3,
-            max_msg_len=500,
-        )
-        bg_test_cancel, bg_test_stop_link = _link_cancel_event(ws.cancel_event)
-        plan_snap = ws.read("plan.md")[:2500]
-        notes_snap = ws.read("notes.md")[:2500]
-        _emit_progress(
-            on_progress,
-            f"[{ws.task_id}] launching parallel test board ({len(tb_models)} peers, mode={tb_cfg['focus_mode']}): {_summarize_pool(tb_models)}",
-        )
 
-        def _run_bg_tester(idx: int, seat: str, tmodel: str) -> None:
-            is_apex_peer = str(tmodel).startswith(("mistral5-nano", "deepseek-v4.1-flash"))
-            if is_apex_peer:
-                slice_name = "deep_invariants"
-                slice_guide = (
-                    "You are the frontier deep-invariant adversarial spec auditor. Focus on subtle algorithmic "
-                    "invariants, multi-step state-machine / timing permutations, proof minimality, "
-                    "negative rejection checks, and worst-case performance traps strictly required by the spec. "
-                    "Do NOT implement a full reference module; write and publish `deep_invariants_tests.py` "
-                    "via `share_file` directly so the lead coder receives it on time."
-                )
-                t_route = build_role_route(tmodel, "high", "worker", max(24576, int(test_board_max_tokens)))
-                spec_cap = 24000
-                t_max_rounds = 0
-                t_timeout = min(90, timeout_s)
-            else:
-                slice_name, slice_guide = _TEST_BOARD_SLICES[idx % len(_TEST_BOARD_SLICES)]
-                t_route = build_role_route(tmodel, test_board_effort, "worker", test_board_max_tokens)
-                spec_cap = 5000
-                t_max_rounds = 0
-                t_timeout = min(45, timeout_s)
-            t_sys = (
-                f"You are adversarial test specialist `{seat}` on a parallel adversarial test board "
-                f"(focus slice: `{slice_name}`). Do NOT implement the target module. "
-                f"{slice_guide}\n"
-                f"Write ONE clean, self-contained Python test file named `{slice_name}_tests.py` importing "
-                f"the target module from current directory (`sys.path.insert(0, os.getcwd())`), testing 10-20 "
-                f"sharp, strictly-spec-compliant assertions (exit non-zero on any failure, never guess ambiguous "
-                f"behavior outside the spec), then publish it via `share_file('{slice_name}_tests.py', ...)` "
-                f"and post a 1-line summary on the board."
-            )
-            t_prompt = (
-                f"PROBLEM SPEC:\n{full_problem[:spec_cap]}\n\n"
-                f"LEAD PLAN:\n{plan_snap}\n\n"
-                f"IDEATION NOTES:\n{notes_snap}\n\n"
-                f"YOUR SLICE: `{slice_name}` — {slice_guide}\n"
-                f"Publish `{slice_name}_tests.py` via `share_file` quickly and concisely."
-            )
+    def _teardown_bg_test_board(reason: str) -> None:
+        if bg_test_cancel is not None:
+            bg_test_cancel.set()
+        if bg_test_stop_link is not None:
+            bg_test_stop_link()
+        if bg_test_pool is not None:
+            bg_test_pool.shutdown(wait=False, cancel_futures=True)
+        if bg_test_board is not None:
             try:
-                _execute_tool_worker_attempt(
-                    ws,
-                    role=f"test_board:{seat}",
-                    model=tmodel,
-                    route=t_route,
-                    workdir=workdir,
-                    output_files=[],
-                    verify_cmd=None,
-                    system_intro=t_sys,
-                    user_prompt=t_prompt,
-                    temperature=0.3,
-                    session_suffix=f"tb_{seat}",
-                    timeout_s=t_timeout,
-                    max_rounds=t_max_rounds,
-                    cancel_event=bg_test_cancel,
-                    on_progress=on_progress,
-                    board=bg_test_board,
-                    seat=seat,
-                    max_wakes=0,
-                )
-            except Exception as exc:
-                _emit_progress(on_progress, f"[{ws.task_id}] test_board {seat} error (non-blocking): {str(exc)[:140]}")
-
-        bg_test_pool = ThreadPoolExecutor(max_workers=len(tb_models))
-        bg_test_futs = {
-            bg_test_pool.submit(_run_bg_tester, i, tb_seats[i], tb_models[i])
-            for i in range(len(tb_models))
-        }
-
-    # 3. Manager <-> fresh worker loop
-    eff_worker_pool = list(worker_pool) if (worker_pool and len(worker_pool) > 1 and verify_cmd) else None
-    wrk_label = _summarize_pool(eff_worker_pool) if eff_worker_pool else base_worker_model
-    last_passed_candidate: tuple[dict[str, str], str, dict[str, Any]] | None = None
-    prev_next_instr: str | None = None
-    for it in range(1, max(1, max_iters) + 1):
-        if ws.is_cancelled():
-            return False, best_files, final_text, last_verify
-
-        mgr_route = _resolve_route("primary_manage", role_routes)
-        mgr_model = mgr_route.get("model", "unknown")
-        branch_count = len(eff_worker_pool) if eff_worker_pool else max(1, int(parallel_workers))
-        _emit_progress(
-            on_progress,
-            f"[{ws.task_id}] round {it}/{max(1, max_iters)}: manager ({mgr_model}) -> {branch_count} worker(s) ({wrk_label})",
-        )
-        review_rule = (
-            " Passing a smoke/sample verify command is necessary but NOT sufficient: once a candidate passes smoke, "
-            "audit CURRENT CANDIDATE FILE line-by-line against EVERY requirement and subtle edge case in PROBLEM & CONTEXT. "
-            "Only set status='done' after a fresh worker has written and run thorough edge-case tests and all spec traps "
-            "are verified; otherwise set status='continue' and dispatch a fresh worker to audit/test/fix specific edge cases."
-            if manager_decides_done
-            else ""
-        )
-        use_json = bool(mgr_route.get("response_format"))
-        if use_json:
-            mgr_sys = (
-                "You are the PRIMARY manager coordinating fresh-context workers. "
-                "Review the ledger and latest verification output. "
-                "Return JSON matching the schema: status='done' ONLY if the solution is complete and passed verification (or no verify_cmd exists and output is complete), "
-                "otherwise status='continue' with a sharp, concrete 'next' instruction for the next fresh worker."
-                + review_rule
-            )
-        else:
-            mgr_sys = (
-                "You are the PRIMARY manager coordinating fresh-context workers. "
-                "Review the ledger and latest verification output." + review_rule + " Respond with EXACTLY:\n"
-                "### STATUS\ndone | continue\n"
-                "### NEXT\n<concrete next instruction for a fresh worker>\n"
-                "### TASKS\n<updated bullet list with [done] or [todo]>"
-                + _format_rule("STATUS", "NEXT", "TASKS")
-            )
-        mgr_reply = _ws_chat(
-            ws,
-            "primary_manage",
-            [
-                {"role": "system", "content": mgr_sys},
-                {"role": "user", "content": _ledger_prompt(ws, full_problem, best_files, last_verify)},
-            ],
-            role_routes,
-            temperature=0.2,
-            session_suffix=mgr_suffix,
-        )
-
-        mgr_status = "continue"
-        next_instr = "Implement the complete solution and fix any verification failures."
-        parsed_ok = False
-        if use_json:
-            try:
-                j = json.loads(strip_think(mgr_reply))
-                mgr_status = str(j.get("status", "continue")).lower()
-                next_instr = str(j.get("next", next_instr)).strip() or next_instr
-                if isinstance(j.get("tasks"), list) and j["tasks"]:
-                    tasks = [
-                        {"id": i + 1, "desc": str(t.get("desc", "")), "status": str(t.get("status", "todo")), "result": ""}
-                        for i, t in enumerate(j["tasks"][:MAX_TASKS])
-                    ]
-                    ws.write("tasks.json", json.dumps(tasks, indent=2))
-                parsed_ok = True
+                bg_test_board.close(reason)
             except Exception:
                 pass
-        if not parsed_ok:
-            msec = parse_sections(mgr_reply)
-            if "STATUS" not in msec and "NEXT" not in msec:
-                ws.note_fallback("primary_manage")
-            st_raw = (msec.get("STATUS") or "").strip().lower()
-            mgr_status = "done" if st_raw.startswith("done") else "continue"
-            if msec.get("NEXT"):
-                next_instr = msec["NEXT"].strip()
-            if msec.get("TASKS"):
-                tasks = parse_tasks(msec["TASKS"])
-                ws.write("tasks.json", json.dumps(tasks, indent=2))
 
-        if mgr_status == "done" and (
-            (last_verify and last_verify.get("passed"))
-            or (not verify_cmd and (best_files or final_text.strip()))
-        ):
-            if bg_test_cancel is not None:
-                bg_test_cancel.set()
-            if bg_test_stop_link is not None:
-                bg_test_stop_link()
-            if bg_test_pool is not None:
-                bg_test_pool.shutdown(wait=False, cancel_futures=True)
-            if bg_test_board is not None:
-                bg_test_board.close("solved")
-            if last_passed_candidate is not None and not (last_verify and last_verify.get("passed")):
-                return True, last_passed_candidate[0], last_passed_candidate[1], last_passed_candidate[2]
-            return True, best_files, final_text or ws.read("notes.md")[-2000:], last_verify
+    def _harvest_bg_test_board(cand_files: dict[str, str], winner_model: str, *, evaluate_against_cand: bool = True) -> tuple[int, int]:
+        """Harvest parallel test board scripts (works after BOTH passing and failing Round 1!)."""
+        nonlocal bg_test_staged, bg_test_evaluated
+        if bg_test_board is None or bg_test_evaluated:
+            return 0, 0
+        if not evaluate_against_cand and bg_test_staged:
+            return 0, 0
+        if not bg_test_staged:
+            if bg_test_futs:
+                wait(bg_test_futs, timeout=max(1.0, float(test_board_grace_s)))
+            _teardown_bg_test_board("harvested")
+            bg_test_staged = True
+        discovered = _discover_peer_test_scripts(bg_test_board, output_files)
+        if not discovered:
+            if evaluate_against_cand:
+                bg_test_evaluated = True
+            return 0, 0
+        if not evaluate_against_cand or not cand_files:
+            # Round 1 failed smoke: stage all valid peer tests so Round 2 has them immediately!
+            staged_names = []
+            for ref, src in discovered:
+                fname = ref.replace("/", "_")
+                audit_p = ws.dir / "peer_audit" / fname
+                audit_p.parent.mkdir(parents=True, exist_ok=True)
+                audit_p.write_text(src, encoding="utf-8")
+                sbx_rel = f"_peer_audit/{fname}"
+                peer_audit_sandbox_files[sbx_rel] = src
+                staged_names.append(sbx_rel)
+            if staged_names:
+                ws.append(
+                    "notes.md",
+                    "\n## parallel test board harvested after failed Round 1\n"
+                    + "\n".join(f"- Staged `{p}` in sandbox for Round 2" for p in staged_names)
+                    + "\n",
+                )
+            return 0, len(discovered)
 
-        if manager_decides_done and prev_next_instr is not None and next_instr.strip().lower() == prev_next_instr:
-            _emit_progress(on_progress, f"[{ws.task_id}] manager repeated identical task at round {it}; stopping")
-            break
-        prev_next_instr = next_instr.strip().lower()
+        bg_test_evaluated = True
+        lead_probe = [{"seat": "lead", "branch": 1, "model": winner_model, "files": cand_files}]
+        _evaluate_peer_cross_tests(workdir, bg_test_board, lead_probe, output_files)
+        pc = lead_probe[0].get("peer_cross") or {}
+        p_ok = int(pc.get("passed") or 0)
+        p_tot = int(pc.get("total") or 0)
+        fails = list(pc.get("fail_snippets") or [])
+        failed_refs = set(pc.get("failed_refs") or [])
+        _emit_progress(
+            on_progress,
+            f"[{ws.task_id}] parallel test board harvested: {p_ok}/{p_tot} peer test files passed against candidate",
+        )
+        if p_tot > 0:
+            verdict = _triage_test_board_with_decision(
+                ws, p_ok, p_tot, fails, gate_model=test_board_decision_model or ""
+            )
+            report_lines = [
+                f"\n## parallel test board report ({p_ok}/{p_tot} passed, ps5_triage={verdict})"
+            ]
+            for ref, _ in discovered:
+                src = bg_test_board.get_shared_file_content(ref) or ""
+                if ref in failed_refs:
+                    fname = ref.replace("/", "_")
+                    audit_p = ws.dir / "peer_audit" / fname
+                    audit_p.parent.mkdir(parents=True, exist_ok=True)
+                    audit_p.write_text(src, encoding="utf-8")
+                    sbx_rel = f"_peer_audit/{fname}"
+                    peer_audit_sandbox_files[sbx_rel] = src
+                    report_lines.append(f"- FAILED `{ref}` (available inside your sandbox at `{sbx_rel}`)")
+                    # Opus #1 / Gemini B1: Blind 35B peer tests are ADVISORY evidence only!
+                    # Never promote unconfirmed blind 35B peer tests into hard required_repro_checks;
+                    # only white-box auditor-proven repros (_auditor_repro.py) or unanimous consensus hard-gate PASS.
+                    if verdict == "audit_with_lead":
+                        ev_tag = f"peer_test:{ref}"
+                        if ev_tag not in unresolved_evidence:
+                            unresolved_evidence.append(ev_tag)
+            for sn in fails[:8]:
+                report_lines.append(f"  detail: {sn}")
+            report_lines.append(
+                "NOTE FOR LEAD MANAGER: Inspect these advisory peer-reported failures against the exact spec. "
+                "Fix real bugs; ignore any buggy/over-strict peer test assertion."
+            )
+            ws.append("notes.md", "\n".join(report_lines) + "\n")
+        return p_ok, p_tot
 
-        # Dispatch 1 or N parallel fresh-perspective workers (optionally across heterogeneous worker_pool)
-        n_branches = len(eff_worker_pool) if eff_worker_pool else max(1, int(parallel_workers))
-        results: list[dict[str, Any]] = []
-        winner: dict[str, Any] | None = None
-        if n_branches == 1:
-            r0 = _run_one_worker(it, 1, next_instr, fresh_blind=False, branch_model=eff_worker_pool[0] if eff_worker_pool else None)
+    try:
+        if test_board_pool and output_files:
+            tb_models: list[str] = []
+            if test_board_pool:
+                tb_cfg = _configure_test_board_with_decision(
+                    ws, full_problem, len(test_board_pool), gate_model=test_board_decision_model or ""
+                )
+                tb_models = list(test_board_pool)[: int(tb_cfg["active_peers"])]
+                tb_seats = [f"tester-{i + 1}" for i in range(len(tb_models))]
+                bg_test_board = SwarmBoard(
+                    task_id=ws.task_id,
+                    seats=tb_seats,
+                    journal_path=ws.dir / "test_board_journal.jsonl",
+                    max_posts_per_seat=3,
+                    max_msg_len=500,
+                )
+                bg_test_cancel, bg_test_stop_link = _link_cancel_event(ws.cancel_event)
+                plan_snap = ws.read("plan.md")[:2500]
+                notes_snap = ws.read("notes.md")[:2500]
+                _emit_progress(
+                    on_progress,
+                    f"[{ws.task_id}] launching parallel test board ({len(tb_models)} peers, mode={tb_cfg['focus_mode']}): {_summarize_pool(tb_models)}",
+                )
+
+                def _run_bg_tester(idx: int, seat: str, tmodel: str) -> None:
+                    is_frontier_peer = cat.rank_of(tmodel) >= 4
+                    peer_ctx = cat.ctx_of(tmodel, 65536)
+                    spec_cap = min(120000, max(6000, int(peer_ctx * 0.45)))
+                    if is_frontier_peer:
+                        slice_name = "deep_invariants"
+                        slice_guide = (
+                            "You are the frontier deep-invariant adversarial spec auditor. Focus on subtle algorithmic "
+                            "invariants, multi-step state-machine / timing permutations, proof minimality, "
+                            "negative rejection checks, and worst-case performance traps strictly required by the spec. "
+                            "Do NOT implement a full reference module; write and publish `deep_invariants_tests.py` "
+                            "via `share_file` directly so the lead receives it on time."
+                        )
+                        t_route = build_role_route(tmodel, "high", "worker", max(24576, int(test_board_max_tokens)))
+                        t_timeout = min(120, timeout_s)
+                    else:
+                        slice_name, slice_guide = _TEST_BOARD_SLICES[idx % len(_TEST_BOARD_SLICES)]
+                        t_route = build_role_route(tmodel, test_board_effort, "worker", test_board_max_tokens)
+                        t_timeout = min(60, timeout_s)
+                    t_sys = (
+                        f"You are adversarial test specialist `{seat}` on a parallel adversarial test board "
+                        f"(focus slice: `{slice_name}`). Do NOT implement the target module. "
+                        f"{slice_guide}\n"
+                        f"Write ONE clean, self-contained Python test file named `{slice_name}_tests.py` importing "
+                        f"the target module from current directory (`sys.path.insert(0, os.getcwd())`), testing 10-20 "
+                        f"sharp, strictly-spec-compliant assertions (exit non-zero on any failure, never guess ambiguous "
+                        f"behavior outside the spec), then publish it via `share_file('{slice_name}_tests.py', ...)` "
+                        f"and post a 1-line summary on the board."
+                    )
+                    t_prompt = (
+                        f"PROBLEM SPEC:\n{full_problem[:spec_cap]}\n\n"
+                        f"LEAD PLAN:\n{plan_snap}\n\n"
+                        f"IDEATION NOTES:\n{notes_snap}\n\n"
+                        f"YOUR SLICE: `{slice_name}` — {slice_guide}\n"
+                        f"Publish `{slice_name}_tests.py` via `share_file` quickly and concisely."
+                    )
+                    try:
+                        _execute_tool_worker_attempt(
+                            ws,
+                            role=f"test_board:{seat}",
+                            model=tmodel,
+                            route=t_route,
+                            workdir=workdir,
+                            output_files=[],
+                            verify_cmd=None,
+                            system_intro=t_sys,
+                            user_prompt=t_prompt,
+                            temperature=0.3,
+                            session_suffix=f"tb_{seat}",
+                            timeout_s=t_timeout,
+                            max_rounds=0,
+                            cancel_event=bg_test_cancel,
+                            on_progress=on_progress,
+                            board=bg_test_board,
+                            seat=seat,
+                            max_wakes=0,
+                        )
+                    except Exception as exc:
+                        _emit_progress(on_progress, f"[{ws.task_id}] test_board {seat} error (non-blocking): {str(exc)[:140]}")
+
+            n_bg_workers = len(tb_models)
+            if n_bg_workers > 0:
+                bg_test_pool = ThreadPoolExecutor(max_workers=n_bg_workers)
+                for i in range(len(tb_models)):
+                    bg_test_futs.add(bg_test_pool.submit(_run_bg_tester, i, f"tester-{i + 1}", tb_models[i]))
+
+        # 3. Manager <-> fresh worker loop
+        raw_pool_base = list(worker_pool) if worker_pool else None
+        last_passed_candidate: tuple[dict[str, str], str, dict[str, Any]] | None = None
+        prev_next_instr: str | None = None
+        lead_node = cat.node_of(plan_model)
+        eff_max_iters = max(1, int(max_iters))
+
+        for it in range(1, eff_max_iters + 1):
             if ws.is_cancelled():
                 return False, best_files, final_text, last_verify
 
-            results.append(r0)
-            if r0["verify"].get("passed") and (r0["files"] or not output_files):
-                winner = r0
-        else:
-            round_cancel, stop_link = _link_cancel_event(ws.cancel_event)
-            pool = ThreadPoolExecutor(max_workers=n_branches)
-            try:
-                pending = {
-                    pool.submit(
-                        _run_one_worker,
-                        it,
-                        b,
-                        next_instr,
-                        fresh_blind=(b > 1),
-                        branch_model=eff_worker_pool[b - 1] if eff_worker_pool else None,
-                        branch_cancel=round_cancel,
-                    )
-                    for b in range(1, n_branches + 1)
-                }
-                while pending:
-                    if ws.is_cancelled():
-                        round_cancel.set()
-                        pool.shutdown(wait=False, cancel_futures=True)
-                        return False, best_files, final_text, last_verify
+            # Per-round worker pool selection: escalate to Lead on Round >= escalate_worker_to_lead_on_round
+            # and filter out any worker whose context window cannot fit the current rendered ledger!
+            if escalate_worker_to_lead_on_round > 0 and it >= escalate_worker_to_lead_on_round:
+                round_worker_pool: list[str] | None = [plan_model]
+            elif raw_pool_base:
+                cur_ledger_preview = _ledger_prompt(ws, full_problem, best_files, last_verify, inline_file_cap=4000)
+                cur_toks = max(1, len(cur_ledger_preview) // 3)
+                fitting = [
+                    wm for wm in raw_pool_base
+                    if (cur_toks + max(4096, int(base_worker_max_tokens * 0.25))) <= cat.ctx_of(wm, 131072)
+                ]
+                round_worker_pool = fitting if fitting else [plan_model]
+            else:
+                round_worker_pool = None
 
-                    done_futs, pending = wait(pending, timeout=0.2, return_when=FIRST_COMPLETED)
-                    for f in done_futs:
-                        try:
-                            r = f.result()
-                        except Exception as exc:
-                            _emit_progress(on_progress, f"[{ws.task_id}] worker branch error (continuing): {str(exc)[:180]}")
-                            continue
-                        results.append(r)
-                        if r["verify"].get("passed") and (r["files"] or not output_files):
-                            winner = r
+            wrk_label = _summarize_pool(round_worker_pool) if round_worker_pool else base_worker_model
+            mgr_route = _resolve_route("primary_manage", role_routes)
+            mgr_model = str(mgr_route.get("model", "unknown"))
+            branch_count = len(round_worker_pool) if round_worker_pool else max(1, int(parallel_workers))
+            _emit_progress(
+                on_progress,
+                f"[{ws.task_id}] round {it}/{eff_max_iters}: manager ({mgr_model}) -> {branch_count} worker(s) ({wrk_label})",
+            )
+            review_rule = (
+                " Passing a smoke/sample verify command is necessary but NOT sufficient: once a candidate passes smoke, "
+                "audit CURRENT CANDIDATE FILE line-by-line against EVERY requirement and subtle edge case in PROBLEM & CONTEXT. "
+                "Only set status='done' after all confirmed tests/reproducers pass; otherwise set status='continue' and "
+                "dispatch a fresh worker to fix specific edge cases."
+                if manager_decides_done
+                else ""
+            )
+            use_json = bool(mgr_route.get("response_format"))
+            if use_json:
+                mgr_role_instr = (
+                    "You are the PRIMARY MANAGER coordinating fresh workers.\n"
+                    "Review the ledger and latest verification output. "
+                    "Return JSON matching the schema: status='done' ONLY if the solution is complete and passed ALL verification & reproducer checks, "
+                    "otherwise status='continue' with a sharp, concrete 'next' instruction for the next fresh worker."
+                    + review_rule
+                )
+            else:
+                mgr_role_instr = (
+                    "You are the PRIMARY MANAGER coordinating fresh workers.\n"
+                    "Review the ledger and latest verification output." + review_rule + " Respond with EXACTLY:\n"
+                    "### STATUS\ndone | continue\n"
+                    "### NEXT\n<concrete next instruction for a fresh worker>\n"
+                    "### TASKS\n<updated bullet list with [done] or [todo]>"
+                    + _format_rule("STATUS", "NEXT", "TASKS")
+                )
+            if pinned_lead_kv and mgr_model == plan_model and cat.slots_of(plan_model) == 1:
+                delta_ledger = _ledger_prompt(ws, "(see PROBLEM & CONTEXT above)", best_files, last_verify)
+                mgr_msgs = (
+                    [{"role": "system", "content": lead_pinned_sys}]
+                    + lead_history
+                    + [{"role": "user", "content": f"{delta_ledger}\n\n{mgr_role_instr}"}]
+                )
+            else:
+                mgr_msgs = [
+                    {"role": "system", "content": mgr_role_instr},
+                    {"role": "user", "content": _ledger_prompt(ws, full_problem, best_files, last_verify)},
+                ]
+            mgr_reply = _ws_chat(
+                ws,
+                "primary_manage",
+                mgr_msgs,
+                role_routes,
+                temperature=0.2,
+                session_suffix=mgr_suffix,
+            )
+
+            mgr_status = "continue"
+            next_instr = "Implement the complete solution and fix any verification failures."
+            parsed_ok = False
+            if use_json:
+                try:
+                    j = json.loads(strip_think(mgr_reply))
+                    mgr_status = str(j.get("status", "continue")).lower()
+                    next_instr = str(j.get("next", next_instr)).strip() or next_instr
+                    if isinstance(j.get("tasks"), list) and j["tasks"]:
+                        tasks = [
+                            {"id": i + 1, "desc": str(t.get("desc", "")), "status": str(t.get("status", "todo")), "result": ""}
+                            for i, t in enumerate(j["tasks"][:MAX_TASKS])
+                        ]
+                        ws.write("tasks.json", json.dumps(tasks, indent=2))
+                    parsed_ok = True
+                except Exception:
+                    pass
+            if not parsed_ok:
+                msec = parse_sections(mgr_reply)
+                if "STATUS" not in msec and "NEXT" not in msec:
+                    ws.note_fallback("primary_manage")
+                st_raw = (msec.get("STATUS") or "").strip().lower()
+                mgr_status = "done" if st_raw.startswith("done") else "continue"
+                if msec.get("NEXT"):
+                    next_instr = msec["NEXT"].strip()
+                if msec.get("TASKS"):
+                    tasks = parse_tasks(msec["TASKS"])
+                    ws.write("tasks.json", json.dumps(tasks, indent=2))
+
+            if mgr_status == "done" and not confirmed_open_failures and (
+                (last_verify and last_verify.get("passed"))
+                or (not verify_cmd and (best_files or final_text.strip()))
+            ):
+                # Re-verify required_repro_checks before accepting done!
+                repro_ok, repro_fails = _check_required_repros(best_files) if best_files else (True, [])
+                if repro_ok:
+                    _teardown_bg_test_board("solved")
+                    return True, best_files, final_text or ws.read("notes.md")[-2000:], last_verify
+                confirmed_open_failures.update(repro_fails)
+                ws.append("notes.md", "\n## blocked premature done (repro failed)\n" + "\n".join(repro_fails) + "\n")
+
+            if manager_decides_done and prev_next_instr is not None and next_instr.strip().lower() == prev_next_instr:
+                _emit_progress(on_progress, f"[{ws.task_id}] manager repeated identical task at round {it}; stopping")
+                break
+            prev_next_instr = next_instr.strip().lower()
+
+            # Dispatch 1 or N parallel fresh-perspective workers
+            n_branches = len(round_worker_pool) if round_worker_pool else max(1, int(parallel_workers))
+            has_lead_in_pool = bool(round_worker_pool and any(m == plan_model for m in round_worker_pool))
+            results: list[dict[str, Any]] = []
+            winner: dict[str, Any] | None = None
+            if n_branches == 1:
+                try:
+                    r0 = _run_one_worker(it, 1, next_instr, fresh_blind=False, branch_model=round_worker_pool[0] if round_worker_pool else None)
+                except Exception as exc:
+                    _emit_progress(on_progress, f"[{ws.task_id}] worker branch 1 raised: {str(exc)[:180]}")
+                    r0 = None
+                if ws.is_cancelled():
+                    return False, best_files, final_text, last_verify
+                if r0 is not None:
+                    results.append(r0)
+                    if r0["verify"].get("passed") and (r0["files"] or not output_files):
+                        winner = r0
+            else:
+                round_cancel, stop_link = _link_cancel_event(ws.cancel_event)
+                pool = ThreadPoolExecutor(max_workers=n_branches)
+                try:
+                    pending = {
+                        pool.submit(
+                            _run_one_worker,
+                            it,
+                            b,
+                            next_instr,
+                            fresh_blind=(b > 1),
+                            branch_model=round_worker_pool[b - 1] if round_worker_pool else None,
+                            branch_cancel=round_cancel,
+                        )
+                        for b in range(1, n_branches + 1)
+                    }
+                    while pending:
+                        if ws.is_cancelled():
                             round_cancel.set()
                             pool.shutdown(wait=False, cancel_futures=True)
-                            pending = set()
-                            break
-            finally:
-                round_cancel.set()
-                stop_link()
-                pool.shutdown(wait=False, cancel_futures=True)
-            if ws.is_cancelled() or not results:
-                return False, best_files, final_text, last_verify
+                            return False, best_files, final_text, last_verify
 
-            results.sort(key=lambda r: r["branch"])
+                        done_futs, pending = wait(pending, timeout=0.2, return_when=FIRST_COMPLETED)
+                        for f in done_futs:
+                            try:
+                                r = f.result()
+                            except Exception as exc:
+                                _emit_progress(on_progress, f"[{ws.task_id}] worker branch error (continuing): {str(exc)[:180]}")
+                                continue
+                            results.append(r)
+                            if r["verify"].get("passed") and (r["files"] or not output_files):
+                                # Never let a fast helper cancel/preempt the lead unless it passes confirmed tests (or lead_only_winners is False and no lead is racing)!
+                                is_lead_branch = (r.get("model") == plan_model)
+                                can_preempt = True
+                                if (lead_only_winners or has_lead_in_pool) and not is_lead_branch:
+                                    if bg_oracle_fut is not None and not bg_oracle_fut.done():
+                                        can_preempt = False
+                                    elif required_repro_checks:
+                                        ok_rep, _ = _check_required_repros(r["files"])
+                                        can_preempt = ok_rep
+                                    else:
+                                        # Let lead finish so weaker smoke pass can't beat the lead!
+                                        can_preempt = False
+                                if can_preempt:
+                                    winner = r
+                                    round_cancel.set()
+                                    pool.shutdown(wait=False, cancel_futures=True)
+                                    pending = set()
+                                    break
+                finally:
+                    round_cancel.set()
+                    stop_link()
+                    pool.shutdown(wait=False, cancel_futures=True)
+                if ws.is_cancelled():
+                    return False, best_files, final_text, last_verify
+                if not results:
+                    # All parallel helper branches raised (Opus B8): fall back to lead instead of failing!
+                    _emit_progress(on_progress, f"[{ws.task_id}] all parallel branches raised at round {it}; retrying on lead {plan_model}")
+                    ws.append("notes.md", f"\n## iter {it}\nAll parallel helper branches raised; escalating to lead {plan_model}.\n")
+                    if round_worker_pool != [plan_model]:
+                        raw_pool_base = [plan_model]
+                    continue
 
-        # Check if any branch passed verification immediately!
-        if winner is not None:
-            if winner["verify"].get("ran"):
-                _emit_progress(
-                    on_progress,
-                    f"[{ws.task_id}] round {it} branch {winner['branch']} ({winner.get('model', base_worker_model)}) "
-                    f"verify PASSED ({winner['verify'].get('elapsed_s', 0)}s)",
-                )
-            if winner["files"]:
-                best_files = winner["files"]
-                ws.save_candidate(best_files)
-                if verify_lock is not None:
-                    with verify_lock:
-                        _write_files_to_workdir(workdir, best_files)
-                else:
-                    _write_files_to_workdir(workdir, best_files)
-            if winner["notes"]:
-                ws.append("notes.md", f"\n## iter {it} (branch {winner['branch']} PASSED)\n{winner['notes']}\n")
-            final_text = winner["answer"] or winner["notes"] or "Passed verification."
-            last_verify = winner["verify"]
-            last_passed_candidate = (dict(best_files), final_text, last_verify)
-            if not manager_decides_done:
-                if bg_test_cancel is not None:
-                    bg_test_cancel.set()
-                if bg_test_stop_link is not None:
-                    bg_test_stop_link()
-                if bg_test_pool is not None:
-                    bg_test_pool.shutdown(wait=False, cancel_futures=True)
-                if bg_test_board is not None:
-                    bg_test_board.close("solved")
-                return True, best_files, final_text, winner["verify"]
+                results.sort(key=lambda r: r["branch"])
+                # Pick best passing candidate if no branch preempted early (prefer lead branch, then verified repro pass!)
+                if winner is None:
+                    passing_cands = [r for r in results if r["verify"].get("passed") and (r["files"] or not output_files)]
+                    if passing_cands:
+                        # Prefer lead branch first if lead passed
+                        lead_pass = [r for r in passing_cands if r.get("model") == plan_model]
+                        winner = lead_pass[0] if lead_pass else passing_cands[0]
 
-            # Harvest parallel test board scripts once after first passing candidate, run against lead, and triage with PS5!
-            if bg_test_board is not None and not bg_test_evaluated:
-                bg_test_evaluated = True
-                if bg_test_futs:
-                    _done, _still = wait(bg_test_futs, timeout=max(1.0, float(test_board_grace_s)))
-                if bg_test_cancel is not None:
-                    bg_test_cancel.set()
-                if bg_test_stop_link is not None:
-                    bg_test_stop_link()
-                if bg_test_pool is not None:
-                    bg_test_pool.shutdown(wait=False, cancel_futures=True)
-                lead_probe = [{"seat": "lead", "branch": 1, "model": winner.get("model", base_worker_model), "files": best_files}]
-                xt = _evaluate_peer_cross_tests(workdir, bg_test_board, lead_probe, output_files)
-                pc = lead_probe[0].get("peer_cross") or {}
-                p_ok = int(pc.get("passed") or 0)
-                p_tot = int(pc.get("total") or 0)
-                fails = list(pc.get("fail_snippets") or [])
-                bg_test_board.close("harvested")
-                _emit_progress(
-                    on_progress,
-                    f"[{ws.task_id}] parallel test board harvested: {p_ok}/{p_tot} peer test files passed against lead",
-                )
-                if p_tot > 0:
-                    verdict = _triage_test_board_with_decision(
-                        ws, p_ok, p_tot, fails, gate_model=test_board_decision_model or ""
-                    )
-                    report_lines = [
-                        f"\n## parallel test board report ({p_ok}/{p_tot} passed, ps5_triage={verdict})"
-                    ]
-                    for ref, _ in _discover_peer_test_scripts(bg_test_board, output_files):
-                        src = bg_test_board.get_shared_file_content(ref) or ""
-                        if ref in (pc.get("failed_refs") or []):
-                            # Save failing peer test into artifact ledger AND stage read-only into Round 2+ sandboxes
-                            fname = ref.replace("/", "_")
-                            audit_p = ws.dir / "peer_audit" / fname
-                            audit_p.parent.mkdir(parents=True, exist_ok=True)
-                            audit_p.write_text(src, encoding="utf-8")
-                            sbx_rel = f"_peer_audit/{fname}"
-                            peer_audit_sandbox_files[sbx_rel] = src
-                            report_lines.append(f"- FAILED `{ref}` (available inside your sandbox at `{sbx_rel}`)")
-                    for sn in fails[:8]:
-                        report_lines.append(f"  detail: {sn}")
-                    report_lines.append(
-                        "NOTE FOR FRONTIER MANAGER: Inspect these peer-reported failures against the exact spec. "
-                        "Fix real bugs; ignore any buggy/over-strict peer test assertion."
-                    )
-                    ws.append("notes.md", "\n".join(report_lines) + "\n")
-                    if verdict == "accept_done" and p_ok == p_tot:
-                        _emit_progress(
-                            on_progress,
-                            f"[{ws.task_id}] all {p_tot} parallel peer test scripts passed -> handing to manager for quick done check",
-                        )
-
-            # Optional white-box adversarial code audit (e.g. Mistral 5 Nano audits Round 1) once after Round 1 passes smoke
-            if auditor_model and not auditor_ran and it < max(1, max_iters) and best_files and not ws.is_cancelled():
-                auditor_ran = True
-                _emit_progress(
-                    on_progress,
-                    f"[{ws.task_id}] launching white-box adversarial code audit via {auditor_model} (effort={auditor_effort})",
-                )
-                aud_route = build_role_route(auditor_model, auditor_effort, "worker", int(auditor_max_tokens))
-                aud_ro_files = dict(best_files)
-                aud_ro_files.update(peer_audit_sandbox_files)
-                peer_list_note = (
-                    "Failing peer test files staged read-only in your sandbox:\n"
-                    + "\n".join(f"- {k}" for k in sorted(peer_audit_sandbox_files.keys()))
-                    if peer_audit_sandbox_files
-                    else "No failing peer test files were staged."
-                )
-                aud_sys = (
-                    "You are an independent WHITE-BOX ADVERSARIAL CODE AUDITOR (frontier peer reviewer). "
-                    "Do NOT edit or rewrite the target implementation file(s). Your job is twofold:\n"
-                    "1. Audit the Round 1 implementation line-by-line against EVERY invariant, edge case, "
-                    "timing/ordering rule, algorithmic complexity requirement, and negative rejection case in the spec.\n"
-                    "2. Audit any failing peer test files under `_peer_audit/`: verify each failure against the EXACT spec. "
-                    "If a 35B peer test asserts behavior that contradicts the spec or is overly strict, explicitly list it as "
-                    "`INVALID_PEER_TEST: <path> — <exact reason>` so Round 2 does NOT break working code for a buggy peer test.\n"
-                    "3. For EVERY genuine spec violation you find (either confirmed from peer tests or newly discovered by your "
-                    "white-box code audit), write ONE self-contained Python reproducer file `_auditor_repro.py` (using `write_file`) "
-                    "that imports the target module from current directory and FAILS (raises AssertionError / exits non-zero) on the "
-                    "current Round 1 implementation. Run `python3 _auditor_repro.py` via `run_python` to prove it actually fails.\n"
-                    "4. If the Round 1 implementation has ZERO genuine spec bugs, write `VERDICT: ALL_CLEAR` and do not write `_auditor_repro.py`."
-                )
-                aud_prompt = (
-                    f"PROBLEM & SPEC:\n{full_problem}\n\n"
-                    f"TARGET FILES STAGED IN SANDBOX (read-only audit, do NOT edit them):\n"
-                    + "\n".join(f"- {k}" for k in sorted(best_files.keys()))
-                    + f"\n\n{peer_list_note}\n\n"
-                    f"LATEST LEDGER NOTES:\n{ws.read('notes.md')[-4000:]}\n\n"
-                    "Inspect the implementation carefully, triage any `_peer_audit/` failures, and if you find any real spec bugs, "
-                    "write & verify `_auditor_repro.py` and summarize each proven bug with exact line numbers and root cause."
-                )
+            # Wait briefly for lead oracle tests before grading Round 1 winner!
+            if bg_oracle_fut is not None:
                 try:
-                    aud_res = _execute_tool_worker_attempt(
-                        ws,
-                        role="adversarial_auditor",
-                        model=auditor_model,
-                        route=aud_route,
-                        workdir=workdir,
-                        output_files=[],
-                        verify_cmd=None,
-                        system_intro=aud_sys,
-                        user_prompt=aud_prompt,
-                        temperature=0.25,
-                        session_suffix="auditor",
-                        timeout_s=min(120, timeout_s),
-                        max_rounds=int(auditor_max_rounds),
-                        cancel_event=ws.cancel_event,
-                        on_progress=on_progress,
-                        force_tool_mode="python",
-                        readonly_seed_files=aud_ro_files,
+                    bg_oracle_fut.result(timeout=min(45.0, float(timeout_s)))
+                except Exception:
+                    pass
+                bg_oracle_fut = None
+
+            # Check if any branch passed verification!
+            if winner is not None:
+                if winner["verify"].get("ran"):
+                    _emit_progress(
+                        on_progress,
+                        f"[{ws.task_id}] round {it} branch {winner['branch']} ({winner.get('model', base_worker_model)}) "
+                        f"verify PASSED ({winner['verify'].get('elapsed_s', 0)}s)",
                     )
-                    aud_summary = (aud_res.get("answer") or aud_res.get("notes") or "").strip()
-                    repro_src = (aud_res.get("files") or {}).get("_auditor_repro.py")
-                    repro_verified_fail = False
-                    repro_out = ""
-                    if repro_src and repro_src.strip():
-                        with tempfile.TemporaryDirectory(prefix=f"gvs5h_aud_{ws.task_id}_") as aud_td:
-                            _write_files_to_workdir(aud_td, best_files)
-                            (Path(aud_td) / "_auditor_repro.py").write_text(repro_src, encoding="utf-8")
-                            rv = run_verify_cmd(
-                                aud_td,
-                                f"PYTHONPATH=. {sys.executable} _auditor_repro.py",
+                cand_files = dict(winner["files"] or {})
+                # Mandatory check against all confirmed reproducers/oracle tests (Opus B3, Astra B2, Gemini B9)!
+                repro_ok, repro_fails = _check_required_repros(cand_files) if cand_files else (True, [])
+                if not repro_ok:
+                    confirmed_open_failures.update(repro_fails)
+                    _emit_progress(
+                        on_progress,
+                        f"[{ws.task_id}] round {it} passed smoke but FAILED {len(repro_fails)} confirmed reproducer(s) -> rejecting PASS",
+                    )
+                    ws.append(
+                        "notes.md",
+                        f"\n## iter {it} REJECTED (failed confirmed reproducers)\n" + "\n".join(f"- {m}" for m in repro_fails) + "\n",
+                    )
+                    if cand_files:
+                        best_files = cand_files
+                        ws.save_candidate(best_files)
+                    last_verify = {
+                        "ran": True,
+                        "passed": False,
+                        "returncode": 1,
+                        "output": "Passed verify_cmd but failed confirmed reproducers:\n" + "\n".join(repro_fails),
+                    }
+                    continue
+
+                # Candidate passed verify_cmd AND all existing confirmed reproducers!
+                confirmed_open_failures.clear()
+                if cand_files:
+                    best_files = cand_files
+                    ws.save_candidate(best_files)
+                if winner["notes"]:
+                    ws.append("notes.md", f"\n## iter {it} (branch {winner['branch']} PASSED)\n{winner['notes']}\n")
+                final_text = winner["answer"] or winner["notes"] or "Passed verification."
+                last_verify = winner["verify"]
+                last_passed_candidate = (dict(best_files), final_text, last_verify)
+                if not manager_decides_done:
+                    _teardown_bg_test_board("solved")
+                    return True, best_files, final_text, winner["verify"]
+
+                # Harvest parallel test board scripts once after first passing candidate (advisory evidence only!)
+                _harvest_bg_test_board(best_files, str(winner.get("model", base_worker_model)), evaluate_against_cand=True)
+
+                # Optional white-box adversarial code audit (isolated snapshot + total token cap + ALL_CLEAR parsing!)
+                auditor_all_clear = False
+                if auditor_model and not auditor_ran and it < eff_max_iters and best_files and not ws.is_cancelled():
+                    auditor_ran = True
+                    eff_aud_max = min(int(auditor_max_tokens), max(4096, int(auditor_total_tokens)))
+                    _emit_progress(
+                        on_progress,
+                        f"[{ws.task_id}] launching white-box adversarial code audit via {auditor_model} (effort={auditor_effort}, cap={eff_aud_max})",
+                    )
+                    aud_route = build_role_route(auditor_model, auditor_effort, "worker", eff_aud_max)
+                    aud_ro_files = dict(best_files)
+                    aud_ro_files.update(peer_audit_sandbox_files)
+                    peer_list_note = (
+                        "Failing peer test files staged read-only in your sandbox:\n"
+                        + "\n".join(f"- {k}" for k in sorted(peer_audit_sandbox_files.keys()))
+                        if peer_audit_sandbox_files
+                        else "No failing peer test files were staged."
+                    )
+                    aud_sys = (
+                        "You are an independent WHITE-BOX ADVERSARIAL CODE AUDITOR (frontier peer reviewer). "
+                        "Do NOT edit or rewrite the target implementation file(s). Your job:\n"
+                        "1. Audit the Round 1 implementation line-by-line against EVERY invariant, edge case, "
+                        "timing/ordering rule, algorithmic complexity requirement, and negative rejection case in the spec.\n"
+                        "2. Audit any failing peer test files under `_peer_audit/`: if a peer test contradicts the spec, "
+                        "explicitly list `INVALID_PEER_TEST: <path> — <exact reason>`.\n"
+                        "3. For EVERY genuine spec violation, write ONE self-contained Python reproducer `_auditor_repro.py` "
+                        "that imports the target module and FAILS with AssertionError on the current implementation.\n"
+                        "4. If the implementation has ZERO genuine spec bugs, write `VERDICT: ALL_CLEAR` and do not write `_auditor_repro.py`."
+                    )
+                    aud_prompt = (
+                        f"PROBLEM & SPEC:\n{full_problem}\n\n"
+                        f"TARGET FILES STAGED IN SANDBOX (read-only audit, do NOT edit them):\n"
+                        + "\n".join(f"- {k}" for k in sorted(best_files.keys()))
+                        + f"\n\n{peer_list_note}\n\n"
+                        f"LATEST LEDGER NOTES:\n{ws.read('notes.md')[-4000:]}\n\n"
+                        "Inspect the implementation carefully, triage any `_peer_audit/` failures, and if you find any real spec bugs, "
+                        "write & verify `_auditor_repro.py` and summarize each proven bug."
+                    )
+                    try:
+                        # Bound rounds AND cumulative completion tokens across rounds (Astra #5)
+                        eff_aud_rounds = int(auditor_max_rounds) if int(auditor_max_rounds) > 0 else 6
+                        aud_res = _execute_tool_worker_attempt(
+                            ws,
+                            role="adversarial_auditor",
+                            model=auditor_model,
+                            route=aud_route,
+                            workdir=workdir,
+                            output_files=[],
+                            verify_cmd=None,
+                            system_intro=aud_sys,
+                            user_prompt=aud_prompt,
+                            temperature=0.25,
+                            session_suffix="auditor",
+                            timeout_s=min(120, timeout_s),
+                            max_rounds=eff_aud_rounds,
+                            cancel_event=ws.cancel_event,
+                            on_progress=on_progress,
+                            force_tool_mode="python",
+                            readonly_seed_files=aud_ro_files,
+                            total_token_budget=int(auditor_total_tokens),
+                        )
+                        aud_summary = (aud_res.get("answer") or aud_res.get("notes") or "").strip()
+                        aud_files = aud_res.get("files") or {}
+                        repro_src = aud_files.get("_auditor_repro.py") or aud_files.get("_audit_repro.py")
+                        if not repro_src:
+                            for afn, asrc in aud_files.items():
+                                if afn.endswith(".py") and asrc and asrc.strip():
+                                    repro_src = asrc
+                                    break
+                        repro_outcome = "NO_REPRO"
+                        repro_out = ""
+                        if repro_src and repro_src.strip():
+                            repro_outcome, rv = _run_isolated_repro_script(
+                                workdir,
+                                best_files,
+                                "_auditor_repro.py",
+                                repro_src,
                                 timeout_s=min(60, timeout_s),
                                 cancel_event=ws.cancel_event,
                             )
-                            repro_verified_fail = not rv.get("passed", False)
                             repro_out = (rv.get("output") or "")[:2000]
-                        if repro_verified_fail:
-                            aud_p = ws.dir / "peer_audit" / "auditor_repro.py"
-                            aud_p.parent.mkdir(parents=True, exist_ok=True)
-                            aud_p.write_text(repro_src, encoding="utf-8")
-                            peer_audit_sandbox_files["_peer_audit/auditor_repro.py"] = repro_src
-                            _emit_progress(
-                                on_progress,
-                                f"[{ws.task_id}] frontier white-box auditor PROVED bug(s) -> staged _peer_audit/auditor_repro.py",
-                            )
+                            if repro_outcome == "PROVEN_ASSERTION_BUG":
+                                aud_p = ws.dir / "peer_audit" / "auditor_repro.py"
+                                aud_p.parent.mkdir(parents=True, exist_ok=True)
+                                aud_p.write_text(repro_src, encoding="utf-8")
+                                peer_audit_sandbox_files["_peer_audit/auditor_repro.py"] = repro_src
+                                required_repro_checks["_auditor_repro.py"] = repro_src
+                                confirmed_open_failures.add("_auditor_repro.py")
+                                _emit_progress(
+                                    on_progress,
+                                    f"[{ws.task_id}] frontier white-box auditor PROVED assertion bug -> staged _peer_audit/auditor_repro.py",
+                                )
+                            else:
+                                _emit_progress(
+                                    on_progress,
+                                    f"[{ws.task_id}] frontier white-box auditor repro classified as {repro_outcome} (not a proven bug)",
+                                )
                         else:
+                            if re.search(r"VERDICT\s*:\s*ALL_CLEAR", aud_summary, re.IGNORECASE):
+                                auditor_all_clear = True
+                                confirmed_open_failures.clear()
+                                unresolved_evidence.clear()
                             _emit_progress(
                                 on_progress,
-                                f"[{ws.task_id}] frontier white-box auditor repro passed (no failing reproducer)",
+                                f"[{ws.task_id}] frontier white-box auditor finished ({'ALL_CLEAR' if auditor_all_clear else 'no reproducer'})",
                             )
-                    else:
-                        _emit_progress(
-                            on_progress,
-                            f"[{ws.task_id}] frontier white-box auditor finished (no reproducer file)",
-                        )
-                    aud_lines = [
-                        f"\n## Frontier White-Box Adversarial Audit ({'PROVEN BUGS' if repro_verified_fail else 'REVIEW NOTES'})"
-                    ]
-                    if repro_verified_fail:
-                        aud_lines.append(
-                            "- VERIFIED FAILING REPRODUCER staged in your sandbox at `_peer_audit/auditor_repro.py` "
-                            "(run `PYTHONPATH=. python3 _peer_audit/auditor_repro.py` and fix every real spec violation)."
-                        )
-                        if repro_out:
-                            aud_lines.append(f"  repro failure:\n{repro_out}")
-                    if aud_summary:
-                        aud_lines.append(aud_summary[:3500])
-                    ws.append("notes.md", "\n".join(aud_lines) + "\n")
-                except Exception as exc:
-                    _emit_progress(on_progress, f"[{ws.task_id}] frontier white-box auditor error (non-blocking): {str(exc)[:140]}")
+                        aud_lines = [
+                            f"\n## Frontier White-Box Adversarial Audit ({'PROVEN BUGS' if repro_outcome == 'PROVEN_ASSERTION_BUG' else repro_outcome})"
+                        ]
+                        if repro_outcome == "PROVEN_ASSERTION_BUG":
+                            aud_lines.append(
+                                "- VERIFIED FAILING REPRODUCER staged in your sandbox at `_peer_audit/auditor_repro.py` "
+                                "(run `PYTHONPATH=.:$PYTHONPATH python3 _peer_audit/auditor_repro.py` and fix every real spec violation)."
+                            )
+                            if repro_out:
+                                aud_lines.append(f"  repro failure:\n{repro_out}")
+                        if aud_summary:
+                            aud_lines.append(aud_summary[:3500])
+                        ws.append("notes.md", "\n".join(aud_lines) + "\n")
+                    except Exception as exc:
+                        _emit_progress(on_progress, f"[{ws.task_id}] frontier white-box auditor error (non-blocking): {str(exc)[:140]}")
 
-            if it < max(1, max_iters):
+                if auditor_all_clear and not confirmed_open_failures:
+                    _teardown_bg_test_board("solved")
+                    return True, best_files, final_text, winner["verify"]
+
+                if it < eff_max_iters:
+                    _emit_progress(
+                        on_progress,
+                        f"[{ws.task_id}] round {it} passed verify; handing back to GVS5H manager for audit/done decision",
+                    )
+                    continue
+
+                # Final iteration: NEVER return PASS if confirmed failures remain open! (Opus B1, Astra B2)
+                if confirmed_open_failures:
+                    _emit_progress(
+                        on_progress,
+                        f"[{ws.task_id}] final round {it} blocked PASS due to {len(confirmed_open_failures)} unresolved failure(s)",
+                    )
+                    last_verify = {
+                        "ran": True,
+                        "passed": False,
+                        "returncode": 1,
+                        "output": f"Blocked PASS on final round due to unresolved failures: {sorted(confirmed_open_failures)}",
+                    }
+                    break
+                return True, best_files, final_text, winner["verify"]
+
+            # Round failed verify_cmd -> harvest peer tests now so Round 2 has them! (Opus B2)
+            if bg_test_board is not None and not bg_test_evaluated:
+                _harvest_bg_test_board({}, base_worker_model, evaluate_against_cand=False)
+
+            # Guard empty results when single-branch helper raised (Astra #6 IndexError fix!)
+            if not results:
+                _emit_progress(on_progress, f"[{ws.task_id}] round {it} produced no worker results; retrying on lead {plan_model}")
+                ws.append("notes.md", f"\n## iter {it}\nWorker raised before producing output; escalating to lead {plan_model}.\n")
+                if round_worker_pool != [plan_model]:
+                    raw_pool_base = [plan_model]
+                continue
+
+            # Record feedback from best non-passing attempt for next fresh worker
+            chosen = next((r for r in results if r["files"]), results[0])
+            if chosen["files"]:
+                best_files = chosen["files"]
+                ws.save_candidate(best_files)
+            if chosen["answer"]:
+                final_text = chosen["answer"]
+            last_verify = chosen["verify"]
+            if last_verify and last_verify.get("ran"):
                 _emit_progress(
                     on_progress,
-                    f"[{ws.task_id}] round {it} passed verify; handing back to GVS5H manager for audit/done decision",
+                    f"[{ws.task_id}] round {it} verify FAILED (rc={last_verify.get('returncode')}, {last_verify.get('elapsed_s', 0)}s)",
                 )
-                continue
-            return True, best_files, final_text, winner["verify"]
 
-        # Record feedback from best non-passing attempt for next fresh worker
-        chosen = next((r for r in results if r["files"]), results[0])
-        if chosen["files"]:
-            best_files = chosen["files"]
-            ws.save_candidate(best_files)
-        if chosen["answer"]:
-            final_text = chosen["answer"]
-        last_verify = chosen["verify"]
-        if last_verify and last_verify.get("ran"):
-            _emit_progress(
-                on_progress,
-                f"[{ws.task_id}] round {it} verify FAILED (rc={last_verify.get('returncode')}, {last_verify.get('elapsed_s', 0)}s)",
-            )
+            for r in results:
+                tag = f"iter {it} branch {r['branch']}"
+                note_body = r["notes"] or "(no notes)"
+                ver_out = (r["verify"].get("output") or "")[:1500]
+                ws.append("notes.md", f"\n## {tag}\n{note_body}\nVERIFY: {ver_out}\n")
 
-        for r in results:
-            tag = f"iter {it} branch {r['branch']}"
-            note_body = r["notes"] or "(no notes)"
-            ver_out = (r["verify"].get("output") or "")[:1500]
-            ws.append("notes.md", f"\n## {tag}\n{note_body}\nVERIFY: {ver_out}\n")
+            if not verify_cmd and (best_files or final_text.strip()) and chosen.get("status") == "solved":
+                return True, best_files, final_text, last_verify
+    finally:
+        _teardown_bg_test_board("finished")
 
-        if not verify_cmd and (best_files or final_text.strip()) and chosen.get("status") == "solved":
-            return True, best_files, final_text, last_verify
-
-    # Ensure any background parallel test board is torn down cleanly before returning/finalizing
-    if bg_test_cancel is not None:
-        bg_test_cancel.set()
-    if bg_test_stop_link is not None:
-        bg_test_stop_link()
-    if bg_test_pool is not None:
-        bg_test_pool.shutdown(wait=False, cancel_futures=True)
-    if bg_test_board is not None:
-        bg_test_board.close("finished")
-
-    # If manager_decides_done ran out of rounds after a passing candidate, return the latest passing candidate cleanly.
-    if last_passed_candidate is not None:
+    # Only return last_passed_candidate if ZERO confirmed failures remain open (fixes Astra B2 false success!)
+    if last_passed_candidate is not None and not confirmed_open_failures:
         p_files, p_text, p_ver = last_passed_candidate
-        if p_files:
-            ws.save_candidate(p_files)
-            if verify_lock is not None:
-                with verify_lock:
-                    _write_files_to_workdir(workdir, p_files)
-            else:
-                _write_files_to_workdir(workdir, p_files)
-        return True, p_files, p_text, p_ver
+        repro_ok, _ = _check_required_repros(p_files) if p_files else (True, [])
+        if repro_ok:
+            if p_files:
+                ws.save_candidate(p_files)
+            return True, p_files, p_text, p_ver
 
     # 4. Finalize pass if still unpassed and we have notes
     if ws.is_cancelled():
@@ -3589,7 +4419,21 @@ def _run_multiagent(
                 f"(rc={last_verify.get('returncode')}, tools={tr.get('tool_calls_ran', 0)})",
             )
         if last_verify and last_verify.get("passed"):
-            return True, best_files, tr["answer"] or tr["notes"] or "Passed in finalize.", last_verify
+            if bg_test_board is not None and not bg_test_evaluated and best_files:
+                _harvest_bg_test_board(best_files, str(fin_model), evaluate_against_cand=True)
+            rep_ok, rep_fails = _check_required_repros(best_files) if best_files else (True, [])
+            # Gemini B1 / Astra #1: Recompute open failures from actual repro replay on the repaired candidate!
+            if rep_ok:
+                confirmed_open_failures.clear()
+                return True, best_files, tr["answer"] or tr["notes"] or "Passed in finalize.", last_verify
+            confirmed_open_failures.clear()
+            confirmed_open_failures.update(rep_fails)
+            last_verify = {
+                "ran": True,
+                "passed": False,
+                "returncode": 1,
+                "output": "Finalize passed verify_cmd but failed confirmed reproducers:\n" + "\n".join(rep_fails),
+            }
         if not verify_cmd and (best_files or tr["answer"].strip()):
             return True, best_files, tr["answer"], last_verify
         return False, best_files, final_text, last_verify
@@ -3623,7 +4467,20 @@ def _run_multiagent(
                     f"(rc={last_verify.get('returncode')})",
                 )
             if last_verify.get("passed"):
-                return True, cand, parse_sections(fin_reply).get("NOTES") or "Passed in finalize.", last_verify
+                if bg_test_board is not None and not bg_test_evaluated:
+                    _harvest_bg_test_board(cand, str(fin_model), evaluate_against_cand=True)
+                rep_ok, rep_fails = _check_required_repros(cand)
+                if rep_ok:
+                    confirmed_open_failures.clear()
+                    return True, cand, parse_sections(fin_reply).get("NOTES") or "Passed in finalize.", last_verify
+                confirmed_open_failures.clear()
+                confirmed_open_failures.update(rep_fails)
+                last_verify = {
+                    "ran": True,
+                    "passed": False,
+                    "returncode": 1,
+                    "output": "Finalize passed verify_cmd but failed confirmed reproducers:\n" + "\n".join(rep_fails),
+                }
     else:
         fsec = parse_sections(fin_reply)
         final_text = fsec.get("ANSWER") or strip_think(fin_reply)
@@ -3698,12 +4555,421 @@ def _triage_complexity(ws: LedgerWorkspace, problem_text: str, gate_model: str =
 # Public API: solve_task & solve_batch
 # ---------------------------------------------------------------------------
 
+def validate_task_graph(
+    subtasks: list[dict[str, Any]],
+    all_output_files: list[str] | None = None,
+) -> tuple[bool, list[list[dict[str, Any]]], str]:
+    """Validate a Lead-planned multi-file task DAG: reject overlapping owns_files and cycles.
+
+    Returns (ok, topological_waves, error_reason).
+    """
+    if not isinstance(subtasks, list) or not subtasks:
+        return False, [], "empty_task_graph"
+    by_id: dict[str, dict[str, Any]] = {}
+    owned_by: dict[str, str] = {}
+    allowed = {normalize_rel_path(p) for p in (all_output_files or []) if p and p.strip()}
+    for idx, raw in enumerate(subtasks):
+        if not isinstance(raw, dict):
+            return False, [], f"subtask_{idx}_not_dict"
+        sid = str(raw.get("id") or f"t{idx + 1}").strip()
+        if not sid or sid in by_id:
+            return False, [], f"duplicate_or_empty_id:{sid}"
+        owns = [normalize_rel_path(p) for p in (raw.get("owns_files") or []) if str(p).strip()]
+        if not owns:
+            return False, [], f"subtask_{sid}_empty_owns_files"
+        for f in owns:
+            if allowed and f not in allowed:
+                return False, [], f"subtask_{sid}_unapproved_file:{f}"
+            if f in owned_by:
+                return False, [], f"overlapping_ownership:{f}({owned_by[f]},{sid})"
+            owned_by[f] = sid
+        deps = [str(d).strip() for d in (raw.get("depends_on") or []) if str(d).strip()]
+        by_id[sid] = {
+            "id": sid,
+            "desc": str(raw.get("desc") or raw.get("task") or "").strip(),
+            "owns_files": owns,
+            "interfaces": str(raw.get("interfaces") or "").strip(),
+            "depends_on": deps,
+            "acceptance_cmd": raw.get("acceptance_cmd"),
+        }
+
+    for sid, st in by_id.items():
+        for dep in st["depends_on"]:
+            if dep not in by_id or dep == sid:
+                return False, [], f"invalid_dependency:{sid}->{dep}"
+
+    # Kahn topological layering into parallel waves
+    remaining = set(by_id.keys())
+    done: set[str] = set()
+    waves: list[list[dict[str, Any]]] = []
+    while remaining:
+        ready = sorted(sid for sid in remaining if all(d in done for d in by_id[sid]["depends_on"]))
+        if not ready:
+            return False, [], "cycle_detected"
+        waves.append([by_id[sid] for sid in ready])
+        for sid in ready:
+            remaining.remove(sid)
+            done.add(sid)
+    return True, waves, ""
+
+
+def solve_plan_fanout(
+    *,
+    task: str,
+    workdir: str,
+    output_files: list[str],
+    context_files: list[str] | None = None,
+    verify_cmd: str | None = None,
+    lead_model: str | None = None,
+    cluster_override: dict[str, Any] | None = None,
+    timeout_s: int = 120,
+    cancel_event: threading.Event | None = None,
+    on_progress: Callable[[str], None] | None = None,
+    burst_threshold_tasks: int = 6,
+    subtasks_override: list[dict[str, Any]] | None = None,
+    wave0_contracts: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """DeepSeek-led Plan-Then-Fanout engine for multi-file tasks:
+    Phase 1: Lead produces validated disjoint-file DAG + optional Wave 0 contracts.
+    Phase 2: Partial-file workers execute ready waves (0-swap non-4090 pool for small N,
+             single 4090 Glimmer/Batch burst for large N >= burst_threshold_tasks).
+    Phase 3: Merge disjoint owned files into isolated snapshot, run global verify_cmd;
+             reload Lead AT MOST ONCE if any subtask or integration fails.
+    """
+    t0 = time.monotonic()
+    cat = get_catalog()
+    cluster = cluster_override if cluster_override is not None else fetch_cluster_availability()
+    eff_lead = lead_model or cat.model_for_4090_tier("deepseek")
+    if not _is_model_available(eff_lead, cluster):
+        eff_lead = _pick_live_model(eff_lead, cluster)
+
+    norm_outputs = [normalize_rel_path(p) for p in (output_files or []) if p and p.strip()]
+    originals = _snapshot_originals(workdir, norm_outputs) if norm_outputs else {}
+    # Astra #2: Capture original digests BEFORE Phase 1 planning (including when output_files is omitted!)
+    if norm_outputs:
+        originals_digest_pf = {rel: _path_state_digest(workdir, rel) for rel in norm_outputs}
+    else:
+        originals_digest_pf = _snapshot_workspace_digests(workdir)
+    merged_files: dict[str, str] = {}
+    lead_reloads = 0
+    burst_used = False
+    burst_model: str | None = None
+
+    # Astra #2: Honour cancellation immediately before touching any workspace or calling any model!
+    if cancel_event is not None and cancel_event.is_set():
+        return {
+            "passed": False,
+            "cancelled": True,
+            "engine": "plan_fanout",
+            "lead_model": eff_lead,
+            "burst_used": False,
+            "burst_model": None,
+            "lead_reloads": 0,
+            "waves": 0,
+            "subtasks": 0,
+            "failed_subtasks": [],
+            "files_written": [],
+            "verify": {"ran": False, "passed": False, "returncode": -1, "output": "CANCELLED"},
+            "elapsed_s": round(time.monotonic() - t0, 2),
+        }
+
+    # Phase 1: Obtain or validate task graph
+    subtasks = list(subtasks_override) if subtasks_override is not None else []
+    planner_supplied_graph = not bool(subtasks)
+    if not subtasks:
+        plan_prompt = (
+            f"TASK:\n{task}\n\n"
+            f"TARGET OUTPUT FILES: {json.dumps(norm_outputs)}\n\n"
+            "Decompose this multi-file task into a JSON object: "
+            '{"wave0_files": {"path": "content"}, "subtasks": [{"id": "t1", "owns_files": ["a.py"], '
+            '"interfaces": "exact signatures", "depends_on": [], "desc": "..."}]}. '
+            "Every output file must be owned by at most ONE subtask with NO cycles."
+        )
+        raw_plan = gateway_chat(
+            eff_lead,
+            [
+                {"role": "system", "content": "You are a Lead Architect emitting a strict JSON multi-file DAG. Output ONLY valid JSON."},
+                {"role": "user", "content": plan_prompt},
+            ],
+            temperature=0.2,
+            reasoning_effort="low",
+            reasoning_budget_tokens=4096,
+            max_tokens=16384,
+            response_format={"type": "json_object"},
+            cancel_event=cancel_event,
+        )
+        try:
+            txt = strip_think(raw_plan)
+            m_j = re.search(r"\{.*\}", txt, re.DOTALL)
+            parsed = json.loads(m_j.group(0) if m_j else txt)
+            if isinstance(parsed, dict):
+                if isinstance(parsed.get("wave0_files"), dict) and wave0_contracts is None:
+                    wave0_contracts = {
+                        normalize_rel_path(k): str(v) for k, v in parsed["wave0_files"].items() if str(k).strip()
+                    }
+                if isinstance(parsed.get("subtasks"), list):
+                    subtasks = parsed["subtasks"]
+        except Exception:
+            subtasks = []
+
+    dag_ok, waves, dag_err = validate_task_graph(subtasks, norm_outputs if norm_outputs else None)
+    # Astra #2: Validate wave0_contracts paths against declared output_files so undeclared files can NEVER be written!
+    safe_wave0: dict[str, str] = {}
+    if wave0_contracts:
+        allowed_set = set(norm_outputs) if norm_outputs else None
+        for rel, body in wave0_contracts.items():
+            nrel = normalize_rel_path(rel)
+            validate_target_path(workdir, nrel)
+            if allowed_set is not None and nrel not in allowed_set:
+                dag_ok = False
+                dag_err = f"wave0_files contains undeclared output path: {nrel}"
+                break
+            safe_wave0[nrel] = body
+
+    if not dag_ok:
+        _emit_progress(on_progress, f"[plan_fanout] invalid DAG ({dag_err}) -> falling back to single lead task")
+        res = solve_task(
+            task=task,
+            workdir=workdir,
+            preset="gvs5h-overnight" if cat.tier_4090_of(eff_lead) == "deepseek" else "nano-solo",
+            output_files=norm_outputs,
+            context_files=context_files,
+            verify_cmd=verify_cmd,
+            timeout_s=timeout_s,
+            cluster_override=cluster,
+            cancel_event=cancel_event,
+            on_progress=on_progress,
+            pre_captured_originals_digest=originals_digest_pf,
+        )
+        res["plan_fanout_fallback"] = dag_err
+        return res
+
+    # Stage EVERYTHING privately inside a temporary workspace until final verified publication! (Astra #2, Gemini B2)
+    from .worker_agent import _rewrite_isolated_paths_in_text, _staged_host_context
+    with tempfile.TemporaryDirectory(prefix="gvs5h_pf_stage_") as stage_dir, _staged_host_context(stage_dir, workdir):
+        _materialize_isolated_snapshot(workdir, safe_wave0, stage_dir)
+        for rel, body in safe_wave0.items():
+            merged_files[rel] = body
+
+        # Phase 2: Build worker pool with fast 4090 slots FIRST (Gemini B2!)
+        total_subtasks = sum(len(w) for w in waves)
+        non_4090_pool: list[str] = []
+        if (cluster.get("m5_pro") or {}).get("available"):
+            m5m = cat.default_model_for_node("m5_pro")
+            if m5m:
+                non_4090_pool.append(m5m)
+        if (cluster.get("rtx3080") or {}).get("available"):
+            r3_prof = (cluster.get("rtx3080") or {}).get("profile") or cat.profile_of(cat.default_model_for_node("rtx3080")) or "1m"
+            r3m = cat.normalize_backend_model("rtx3080", None, profile=r3_prof) or cat.default_model_for_node("rtx3080")
+            if r3m:
+                non_4090_pool.extend([r3m] * max(1, cat.slots_of(r3m)))
+
+        if total_subtasks >= burst_threshold_tasks and (cluster.get("rtx4090") or {}).get("available"):
+            burst_cands = [
+                m for m in cat.all_models().values()
+                if m.get("node") == "rtx4090" and "batch_burst" in (m.get("roles") or [])
+            ]
+            burst_cands.sort(key=lambda x: (-int(x.get("slots") or 1), float(x.get("cold_load_s") or 10.0)))
+            if burst_cands:
+                bm = str(burst_cands[0]["id"])
+                burst_used = True
+                burst_model = bm
+                wave_pool = [bm] * min(total_subtasks, int(burst_cands[0].get("slots") or 8)) + non_4090_pool
+            else:
+                wave_pool = ([eff_lead] if _is_model_available(eff_lead, cluster) else []) + non_4090_pool
+        else:
+            # Fast 4090 lead slot FIRST so small waves never idle the 4090!
+            wave_pool = ([eff_lead] if _is_model_available(eff_lead, cluster) else []) + non_4090_pool
+            if not wave_pool:
+                wave_pool = [eff_lead]
+
+        failed_subtasks: list[dict[str, Any]] = []
+        subtask_results: list[dict[str, Any]] = []
+
+        def _run_partial_subtask(st: dict[str, Any], slot_m: str) -> dict[str, Any]:
+            sub_prompt = (
+                f"OVERALL TASK:\n{task}\n\n"
+                f"YOUR OWNED FILES (write ONLY these files): {json.dumps(st['owns_files'])}\n"
+                f"INTERFACE CONTRACT:\n{st['interfaces']}\n\n"
+                f"SUBTASK INSTRUCTIONS:\n{st['desc']}"
+            )
+            # Astra #2: NEVER execute untrusted shell acceptance_cmd emitted by the LLM planner!
+            raw_trusted = None if planner_supplied_graph else st.get("acceptance_cmd")
+            trusted_cmd = (
+                _rewrite_isolated_paths_in_text(
+                    raw_trusted, Path(workdir), Path(stage_dir), logical_workdir=Path(os.path.abspath(workdir))
+                )
+                if raw_trusted
+                else raw_trusted
+            )
+            # Gemini B2: Use a lightweight zero-gate single-worker preset (never mbp-1m with PS5 gate + 32K cap)
+            leaf_preset = "nano-solo" if cat.node_of(slot_m) == "rtx4090" else "nano-3080-solo"
+            return solve_task(
+                task=sub_prompt,
+                workdir=stage_dir,
+                preset=leaf_preset,
+                output_files=st["owns_files"],
+                context_files=context_files,
+                verify_cmd=trusted_cmd,
+                max_iters=2,
+                timeout_s=timeout_s,
+                apply_on_pass_only=True,
+                task_id=f"pf_{st['id']}",
+                slot_model_override=slot_m,
+                cluster_override=cluster,
+                cancel_event=cancel_event,
+                on_progress=on_progress,
+                allow_mode_reroute=False,
+                in_batch_worker=True,
+            )
+
+        for w_idx, wave in enumerate(waves, start=1):
+            if cancel_event is not None and cancel_event.is_set():
+                break
+            _emit_progress(on_progress, f"[plan_fanout] wave {w_idx}/{len(waves)}: {len(wave)} subtask(s) on {len(wave_pool)} slot(s)")
+            with ThreadPoolExecutor(max_workers=max(1, min(len(wave), len(wave_pool)))) as ex:
+                fut_map = {
+                    ex.submit(_run_partial_subtask, st, wave_pool[i % len(wave_pool)]): st
+                    for i, st in enumerate(wave)
+                }
+                for fut in as_completed(fut_map):
+                    st = fut_map[fut]
+                    try:
+                        sr = fut.result()
+                    except Exception as exc:
+                        sr = {"task_id": st["id"], "passed": False, "error": str(exc)[:200]}
+                    subtask_results.append(sr)
+                    if sr.get("passed"):
+                        for rel in st["owns_files"]:
+                            p = Path(stage_dir) / rel
+                            if p.is_file():
+                                merged_files[rel] = p.read_text(encoding="utf-8", errors="replace")
+                    else:
+                        failed_subtasks.append(st)
+
+        # Phase 3: Global integration verification on privately staged merged files
+        integ_verify: dict[str, Any] | None = None
+        missing_declared = [rel for rel in norm_outputs if rel not in merged_files]
+        passed = (not failed_subtasks) and (not missing_declared) and not (cancel_event and cancel_event.is_set())
+        if missing_declared and not failed_subtasks:
+            integ_verify = {
+                "ran": True,
+                "passed": False,
+                "returncode": 2,
+                "output": f"Plan fanout omitted required output_files: {', '.join(missing_declared)}",
+            }
+        if passed and verify_cmd:
+            with tempfile.TemporaryDirectory(prefix="gvs5h_pf_integ_") as itd:
+                _materialize_isolated_snapshot(stage_dir, merged_files, itd)
+                integ_verify = run_verify_cmd(
+                    itd, verify_cmd, timeout_s=timeout_s, cancel_event=cancel_event, host_workdir=workdir
+                )
+                passed = bool(integ_verify.get("passed"))
+
+        # At-most-once Lead reload/repair inside private staging dir if any subtask/integration failed!
+        if not passed and not (cancel_event and cancel_event.is_set()):
+            lead_reloads = 1
+            _emit_progress(on_progress, f"[plan_fanout] reloading lead {eff_lead} once to rescue {len(failed_subtasks)} failed subtask(s) + integration")
+            from .worker_agent import _rewrite_isolated_paths_in_text
+            staged_verify_cmd = (
+                _rewrite_isolated_paths_in_text(
+                    verify_cmd, Path(workdir), Path(stage_dir), logical_workdir=Path(os.path.abspath(workdir))
+                )
+                if verify_cmd
+                else verify_cmd
+            )
+            rescue_prompt = (
+                f"{task}\n\n"
+                f"FAILED SUBTASKS: {json.dumps([s['id'] for s in failed_subtasks])}\n"
+                f"INTEGRATION VERIFY: {(integ_verify or {}).get('output', '')[:2500]}\n"
+                "Fix all remaining issues and satisfy the global verification command."
+            )
+            rescue = solve_task(
+                task=rescue_prompt,
+                workdir=stage_dir,
+                preset="gvs5h-overnight" if cat.tier_4090_of(eff_lead) == "deepseek" else "nano-solo",
+                output_files=norm_outputs,
+                context_files=context_files,
+                verify_cmd=staged_verify_cmd,
+                max_iters=2,
+                timeout_s=timeout_s,
+                apply_on_pass_only=True,
+                slot_model_override=eff_lead,
+                cluster_override=cluster,
+                cancel_event=cancel_event,
+                on_progress=on_progress,
+                allow_mode_reroute=False,
+                in_batch_worker=True,
+            )
+            passed = bool(rescue.get("passed"))
+            integ_verify = rescue.get("verify")
+            if passed:
+                rescue_rels = list(dict.fromkeys(list(norm_outputs) + list(rescue.get("files_written") or [])))
+                for rel in rescue_rels:
+                    p = Path(stage_dir) / rel
+                    if p.is_file():
+                        merged_files[rel] = p.read_text(encoding="utf-8", errors="replace")
+
+    # Single atomic publication decision — check cancellation, completeness, & concurrent edits before touching workdir!
+    cancelled_now = bool(cancel_event is not None and cancel_event.is_set())
+    if cancelled_now:
+        passed = False
+    if passed and norm_outputs:
+        missing_final = [rel for rel in norm_outputs if rel not in merged_files]
+        if missing_final:
+            passed = False
+    pf_conflict = False
+    if passed and merged_files:
+        for rel in list(merged_files.keys()):
+            exp_pf = _lookup_baseline_digest(originals_digest_pf, workdir, rel)
+            if not _path_digest_matches(workdir, rel, exp_pf):
+                passed = False
+                pf_conflict = True
+                break
+    did_publish_pf = False
+    if passed and merged_files:
+        _write_files_to_workdir(workdir, merged_files)
+        did_publish_pf = True
+
+    return {
+        "passed": passed,
+        "cancelled": cancelled_now,
+        "concurrent_edit_conflict": pf_conflict,
+        "conflict_reason": "Concurrent external edit detected before publication" if pf_conflict else None,
+        "engine": "plan_fanout",
+        "lead_model": eff_lead,
+        "burst_used": burst_used,
+        "burst_model": burst_model,
+        "lead_reloads": lead_reloads,
+        "waves": len(waves),
+        "subtasks": len(subtasks),
+        "failed_subtasks": [s["id"] for s in failed_subtasks],
+        "files_written": sorted(merged_files.keys()) if did_publish_pf else [],
+        "verify": integ_verify,
+        "elapsed_s": round(time.monotonic() - t0, 2),
+    }
+
+
 _M5_REPROBE_INTERVAL_S = 30.0
 
 
 def _cluster_availability(min_mac_free_pct: int | None = None) -> dict[str, Any]:
+    """Unified offline-aware availability probe (uses local fetch_monitor_state + check_mac_resources)."""
+    from . import gateway as _gw
+
     mac_ok, mac_info = check_mac_resources(min_mac_free_pct)
+    if _gw.direct_splash_forced():
+        _gw._HOME_GATEWAY_OFFLINE_UNTIL = time.monotonic() + 30.0
+        return parse_cluster_availability(None, mac_ok, mac_info, gateway_offline=True)
     mon = fetch_monitor_state(timeout=3)
+    if mon is not None:
+        _gw._HOME_GATEWAY_OFFLINE_UNTIL = 0.0
+        return parse_cluster_availability(mon, mac_ok, mac_info)
+    if mac_ok and (mac_info.get("splash_ready") or _gw._local_splash_reachable()):
+        gw = _gw.check_gateway_health(timeout=2)
+        if not gw.get("healthy"):
+            _gw._HOME_GATEWAY_OFFLINE_UNTIL = time.monotonic() + 15.0
+            return parse_cluster_availability(None, mac_ok, mac_info, gateway_offline=True)
     return parse_cluster_availability(mon, mac_ok, mac_info)
 
 
@@ -3712,39 +4978,54 @@ def _effective_pool(
     min_mac_free_pct: int | None = None,
     cluster: dict[str, Any] | None = None,
 ) -> tuple[list[str], dict[str, Any]]:
-    pool = list(preset_cfg.get("pool_models") or [])
+    cat = get_catalog()
+    pool = expand_parametric_pool(list(preset_cfg.get("pool_models") or []), cat, cluster)
     eff_cluster = cluster
     mac_info: dict[str, Any] = {}
     if eff_cluster is not None:
         m5 = eff_cluster.get("m5_pro") or {}
         mac_info = {k: v for k, v in m5.items() if k not in ("available", "state")}
-        if preset_cfg.get("uses_m5") and not m5.get("available", True):
-            non_m5 = [m for m in pool if not is_m5_model(m)]
-            if non_m5:
-                pool = non_m5
-                mac_info["m5_skipped_fallback_to_4090"] = True
+        if (preset_cfg.get("uses_m5") or any(is_m5_model(m) for m in pool)) and not _is_m5_usable(eff_cluster):
+            pool = [m for m in pool if not is_m5_model(m)]
+            mac_info["m5_skipped_fallback_to_4090"] = True
         if not (eff_cluster.get("rtx4090") or {}).get("available", True):
-            non_4090 = [m for m in pool if not is_4090_model(m)]
-            if non_4090:
-                pool = non_4090
+            pool = [m for m in pool if not is_4090_model(m)]
             mac_info["skipped_4090"] = (eff_cluster.get("rtx4090") or {}).get("state", "unavailable")
-        if not (eff_cluster.get("rtx3080") or {}).get("available", True):
-            non_3080 = [m for m in pool if not is_3080_model(m)]
-            if non_3080:
-                pool = non_3080
+        else:
+            pool = [m for m in pool if not (is_4090_model(m) and _node_lease_blocks_model(eff_cluster, "rtx4090", m))]
+        if not (eff_cluster.get("rtx3080") or {}).get("available", True) or _is_3080_unknown_or_busy_legacy(eff_cluster):
+            pool = [m for m in pool if not is_3080_model(m)]
             mac_info["skipped_3080"] = (eff_cluster.get("rtx3080") or {}).get("state", "unavailable")
+        else:
+            pool = [m for m in pool if not (is_3080_model(m) and _node_lease_blocks_model(eff_cluster, "rtx3080", m))]
     elif preset_cfg.get("uses_m5"):
         ok, mac_info = check_mac_resources(min_mac_free_pct)
         if not ok:
-            non_m5 = [m for m in pool if not is_m5_model(m)]
-            if non_m5:
-                pool = non_m5
-                mac_info["m5_skipped_fallback_to_4090"] = True
+            pool = [m for m in pool if not is_m5_model(m)]
+            mac_info["m5_skipped_fallback_to_4090"] = True
 
     pool, capped = _cap_m5_lanes(pool, mac_info)
     if capped is not None:
         mac_info["m5_capped_lanes"] = capped
     return pool, mac_info
+
+
+def _zero_4090_preset_unavailable(
+    preset_name: str,
+    pcfg: dict[str, Any],
+    pool_models: list[str],
+    cluster: dict[str, Any] | None,
+    slot_model_override: str | None = None,
+) -> bool:
+    """True when a zero-4090 preset has NO eligible non-4090 model available (never spill onto 4090 or leased helper!)."""
+    if slot_model_override or _preset_uses_4090(preset_name):
+        return False
+    if pcfg.get("pool_models"):
+        return not pool_models
+    primary_cfg = pcfg.get("model") or pcfg.get("heavy_model") or pcfg.get("plan_model")
+    if primary_cfg:
+        return not _is_model_available(str(primary_cfg), cluster)
+    return False
 
 
 def solve_task(
@@ -3773,12 +5054,19 @@ def solve_task(
     board_escalate_preset: str | None = None,
     shared_shelf_dir: str | None = None,
     live_solver_state: dict[str, Any] | None = None,
+    allow_mode_reroute: bool = True,
+    in_batch_worker: bool = False,
+    allow_extreme_escalation: bool = False,
+    pre_captured_originals_digest: dict[str, str | None] | None = None,
+    max_context_chars_override: int | None = None,
+    run_lease_id_override: str | None = None,
+    shared_lease_keeper: LeaseKeeper | None = None,
 ) -> dict[str, Any]:
     """Solve one task using a named GVS5H local preset (or 'auto' / 'daily' smart router).
 
-    cascade_pool batches use defer_escalation on 3080/M5 slots: when the fast attempt fails, the
-    result comes back with deferred_escalation=True instead of running the 4090 escalation in the
-    slow slot's thread, and solve_batch hands the task to a 4090 slot with skip_fast=True.
+    One outer invocation exclusively owns workspace snapshots and final file publication:
+    fallbacks and cross-family escalations execute as internal attempts so repaired files
+    are never rolled back by an outer finally block.
     """
     if os.environ.get("GVS5H_IN_WORKER_SANDBOX") == "1":
         raise RuntimeError(
@@ -3786,26 +5074,40 @@ def solve_task(
             "Edit files directly with write_file/edit_file and run verify_cmd instead."
         )
     t_start = time.monotonic()
+    cat = get_catalog()
     cluster = cluster_override if cluster_override is not None else _cluster_availability(min_mac_free_pct)
     requested_preset = (preset or "auto").strip()
     route_info: dict[str, Any] | None = None
-    if requested_preset in ("auto", "daily"):
+    workdir = os.path.abspath(os.path.expanduser(workdir))
+    if not os.path.isdir(workdir):
+        raise ValueError(f"workdir does not exist: {workdir}")
+    if allow_mode_reroute and requested_preset in ("auto", "daily"):
+        est_prompt_chars = _estimate_item_prompt_chars(
+            {"task": task, "context_files": context_files, "workdir": workdir},
+            default_workdir=workdir,
+        )
         resolved_preset, route_info = resolve_task_preset(
             requested_preset,
             task_text=task,
             has_verify_cmd=bool(verify_cmd),
-            prompt_chars=len(task or ""),
+            prompt_chars=est_prompt_chars,
             cluster=cluster,
             sticky_4090_tier=sticky_4090_tier,
         )
         if route_info and route_info.get("summary"):
             _emit_progress(on_progress, route_info["summary"])
         preset_name, pcfg = get_preset(resolved_preset)
+        # Preserve warm catalogued 3080 profile chosen by _offload_route (e.g. qwen4-3080-256k on 3080-only)
+        if (
+            not slot_model_override
+            and preset_name == "3080-only"
+            and route_info
+            and route_info.get("orchestrator_model")
+            and cat.node_of(str(route_info["orchestrator_model"])) == "rtx3080"
+        ):
+            slot_model_override = str(route_info["orchestrator_model"])
     else:
         preset_name, pcfg = get_preset(requested_preset)
-    workdir = os.path.abspath(os.path.expanduser(workdir))
-    if not os.path.isdir(workdir):
-        raise ValueError(f"workdir does not exist: {workdir}")
 
     norm_outputs = [normalize_rel_path(p) for p in (output_files or []) if p.strip()]
     for rel in norm_outputs:
@@ -3813,29 +5115,25 @@ def solve_task(
 
     eff_tooling_domain = tooling_domain or (route_info.get("tooling_domain") if route_info else None) or "none"
     eff_tool_mode = tool_mode or (route_info.get("tool_mode") if route_info else None)
+    slot4090_m = pcfg.get("slot_4090")
     if (
         not tool_mode
         and eff_tool_mode == "standard"
-        and (
-            len(norm_outputs) >= 2
-            or pcfg.get("slot_4090") in (
-                "mistral5-nano",
-                "mistral5-nano-1m",
-                "mistral5-nano-vision",
-                "muse-glimmer-1.5",
-                "muse-glimmer-1.5-1m",
-                "deepseek-v4.1-flash",
-            )
-        )
+        and (len(norm_outputs) >= 2 or (slot4090_m and _is_live_solver_model(str(slot4090_m))))
     ):
         eff_tool_mode = "python"
     eff_work_type = (route_info.get("work_type") if route_info else None) or ("bulk_batch" if slot_model_override else None)
     tooling_guidance = build_tooling_guidance(eff_tooling_domain, workdir=workdir)
 
     tid = task_id or hashlib.sha1(f"{time.time()}-{task[:200]}".encode("utf-8")).hexdigest()[:10]
-    tid_safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", tid)[:48]
+    tid_raw = str(tid)
+    tid_clean = re.sub(r"[^A-Za-z0-9_.-]+", "_", tid_raw)[:40]
+    if tid_clean != tid_raw:
+        tid_safe = f"{tid_clean}_{hashlib.sha1(tid_raw.encode('utf-8')).hexdigest()[:6]}"
+    else:
+        tid_safe = tid_clean[:48]
     run_stamp = time.strftime("%Y%m%d-%H%M%S")
-    artifact_dir = _artifact_root() / f"{run_stamp}_{tid_safe}"
+    artifact_dir = _artifact_root() / f"{run_stamp}_{tid_safe}_{uuid.uuid4().hex[:8]}"
     ws = LedgerWorkspace(
         artifact_dir,
         tid_safe,
@@ -3845,8 +5143,27 @@ def solve_task(
         work_type=eff_work_type,
         tooling_domain=eff_tooling_domain,
     )
+    ws.cluster = cluster
+    run_lease_id = run_lease_id_override or f"{tid_safe}-{uuid.uuid4().hex[:8]}"
+    ws.run_lease_id = run_lease_id
 
-    max_ctx_chars = int(pcfg.get("max_context_chars", 60000))
+    pool_models, mac_info = _effective_pool(pcfg, min_mac_free_pct, cluster=cluster)
+    raw_primary = (
+        slot_model_override
+        or pcfg.get("model")
+        or pcfg.get("heavy_model")
+        or pcfg.get("plan_model")
+        or (pool_models[0] if pool_models else cat.default_model_for_node("rtx4090"))
+    )
+    primary_model = _pick_live_model(str(raw_primary), cluster, pool_models)
+
+    # Dynamic context budget derived from primary model's catalog ctx (no silent 60K cap on 1M models!)
+    if max_context_chars_override is not None:
+        max_ctx_chars = int(max_context_chars_override)
+    elif pcfg.get("max_context_chars") is not None:
+        max_ctx_chars = int(pcfg["max_context_chars"])
+    else:
+        max_ctx_chars = min(900000, max(60000, int(cat.ctx_of(primary_model, 131072) * 2.4)))
     ctx_blob = pack_context_files(workdir, context_files, max_total_chars=max_ctx_chars)
     full_problem = task.strip()
     if ctx_blob:
@@ -3861,138 +5178,267 @@ def solve_task(
     ws.write("task.md", full_problem)
 
     originals = _snapshot_originals(workdir, norm_outputs) if norm_outputs else {}
-    engine = pcfg["engine"]
-    max_tokens = int(pcfg.get("max_tokens", 32768))
+    if isinstance(pre_captured_originals_digest, dict):
+        originals_digest = dict(pre_captured_originals_digest)
+        for rel in norm_outputs:
+            if rel not in originals_digest:
+                originals_digest[rel] = _path_state_digest(workdir, rel)
+    elif norm_outputs:
+        originals_digest = {
+            rel: _path_state_digest(workdir, rel)
+            for rel in norm_outputs
+        }
+    else:
+        # Astra #2: Capture baseline digests even when output_files is omitted so inferred outputs never clobber concurrent edits!
+        originals_digest = _snapshot_workspace_digests(workdir)
 
-    pool_models, mac_info = _effective_pool(pcfg, min_mac_free_pct, cluster=cluster)
-    raw_primary = (
-        slot_model_override
-        or pcfg.get("model")
-        or pcfg.get("heavy_model")
-        or pcfg.get("plan_model")
-        or (pool_models[0] if pool_models else "qwen4-35b-a3b-swarm")
-    )
-    primary_model = _pick_live_model(raw_primary, cluster, pool_models)
-    raw_cutoff = pcfg.get("cutoff_model", "qwen4-3080")
-    cutoff_model = _pick_live_model(raw_cutoff, cluster, ["qwen4-m5-pro", primary_model])
-    cutoff_route = {"model": cutoff_model, "reasoning_effort": "none", "max_tokens": 1024}
-
-    needs_lock = (
-        int(pcfg.get("parallel_workers", 1)) > 1
-        or len(pcfg.get("fast_pool") or []) > 1
-        or len(pcfg.get("worker_pool") or []) > 1
-        or engine == "swarm_board"
-        or not norm_outputs
-    )
-    verify_lock = _get_verify_lock(workdir) if needs_lock else None
+    # Astra B7 / #3 / #4 + Gemini #2A: If routing marked unavailable, ANY zero-4090 preset (pool_models or single-model)
+    # has no eligible non-4090 helper, OR EVERY cluster node is unavailable, return zero-call failure!
+    zero_4090_empty = _zero_4090_preset_unavailable(preset_name, pcfg, pool_models, cluster, slot_model_override)
+    if (route_info and route_info.get("unavailable")) or zero_4090_empty or (
+        isinstance(cluster, dict)
+        and all(
+            n in cluster and not bool((cluster.get(n) or {}).get("available", True))
+            for n in ("rtx4090", "rtx3080", "m5_pro")
+        )
+    ):
+        return {
+            "task_id": tid_raw,
+            "passed": False,
+            "verified": bool(verify_cmd),
+            "outcome": "unavailable",
+            "unavailable": True,
+            "cancelled": False,
+            "preset": preset_name,
+            "slot_4090": pcfg.get("slot_4090"),
+            "primary_model": primary_model,
+            "served_model": "",
+            "served_model_mismatch": False,
+            "elapsed_s": round(time.monotonic() - t_start, 2),
+            "calls": 0,
+            "files_written": [],
+            "verify": {"ran": False, "passed": False, "returncode": -1, "output": "No eligible cluster node available"},
+            "error": "No eligible cluster node available",
+            "artifact_dir": str(artifact_dir),
+        }
 
     passed = False
     deferred = False
     best_files: dict[str, str] = {}
     final_text = ""
-    last_verify: dict[str, Any] | None = None
+    last_verify: dict[str, Any] | None = prior_verify
     gate_tier: str | None = None
     board_summary: dict[str, Any] | None = None
     out_live_state: dict[str, Any] | None = None
+    final_preset_name = preset_name
+    final_primary_model = primary_model
+    escalated_chain: list[str] = []
+    active_leases: list[LeaseKeeper] = []
+    ever_lease_lost = False
+    ever_lease_conflict = False
+    # Astra #1: Persist confirmed reproducers & unresolved peer evidence across EVERY attempt/escalation!
+    solve_required_repros: dict[str, str] = {}
+    solve_unresolved_evidence: list[str] = []
 
-    _emit_progress(
-        on_progress,
-        f"[{tid_safe}] starting preset={preset_name} engine={engine} primary={primary_model}",
-    )
+    def _release_leases_for_profile_change(next_node: str = "", next_profile: str = "") -> None:
+        nonlocal ever_lease_lost, ever_lease_conflict
+        kept: list[LeaseKeeper] = []
+        for lk in active_leases:
+            if next_node and lk.node == next_node and lk.profile == next_profile:
+                kept.append(lk)
+            else:
+                # Astra #4: Stop/join heartbeat thread FIRST so any in-flight expiry/loss finishes before sampling!
+                lk.stop()
+                if getattr(lk, "lease_lost", False):
+                    ever_lease_lost = True
+                if getattr(lk, "lease_conflict", False):
+                    ever_lease_conflict = True
+        active_leases[:] = kept
 
-    try:
+    def _replay_solve_required_repros(cand_files: dict[str, str]) -> tuple[bool, list[str]]:
+        if not solve_required_repros or not cand_files:
+            return True, []
+        fails: list[str] = []
+        for sname, ssrc in list(solve_required_repros.items()):
+            outcome, rv = _run_isolated_repro_script(
+                workdir,
+                cand_files,
+                sname,
+                ssrc,
+                timeout_s=min(60, timeout_s),
+                cancel_event=ws.cancel_event,
+                is_existing_regression=True,
+            )
+            if outcome == "PROVEN_ASSERTION_BUG":
+                fails.append(f"{sname}: {(rv.get('output') or '')[:500]}")
+            elif outcome == "INFRA_FAILURE":
+                fails.append(f"{sname}: infra_failure ({(rv.get('output') or '')[:200]})")
+        return (len(fails) == 0), fails
+
+    def _run_preset_attempt(
+        cur_preset_name: str,
+        cur_pcfg: dict[str, Any],
+        cur_problem: str,
+        *,
+        attempt_slot_override: str | None = None,
+        attempt_live_state: dict[str, Any] | None = None,
+        attempt_initial_files: dict[str, str] | None = None,
+        attempt_initial_verify: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        nonlocal gate_tier, board_summary, out_live_state
+        eng = cur_pcfg["engine"]
+        m_tokens = int(cur_pcfg.get("max_tokens", 32768))
+        p_models, m_info = _effective_pool(cur_pcfg, min_mac_free_pct, cluster=cluster)
+        r_primary = (
+            attempt_slot_override
+            or cur_pcfg.get("model")
+            or cur_pcfg.get("heavy_model")
+            or cur_pcfg.get("plan_model")
+            or (p_models[0] if p_models else cat.default_model_for_node("rtx4090"))
+        )
+        p_model = _pick_live_model(str(r_primary), cluster, p_models)
+        r_cutoff = cur_pcfg.get("cutoff_model") or cat.default_model_for_node("m5_pro") or cat.default_model_for_node("rtx3080")
+        if attempt_slot_override and cat.node_of(str(attempt_slot_override)) == "rtx3080" and cat.node_of(str(r_cutoff)) == "rtx3080":
+            r_cutoff = str(attempt_slot_override)
+        c_model = _pick_live_model(str(r_cutoff), cluster, [cat.default_model_for_node("m5_pro"), p_model])
+        c_route = {"model": c_model, "reasoning_effort": "none", "max_tokens": 1024}
+
+        needs_lock = (
+            int(cur_pcfg.get("parallel_workers", 1)) > 1
+            or len(cur_pcfg.get("fast_pool") or []) > 1
+            or len(cur_pcfg.get("worker_pool") or []) > 1
+            or eng == "swarm_board"
+            or not norm_outputs
+        )
+        v_lock = _get_verify_lock(workdir) if needs_lock else None
+
+        a_passed = False
+        a_deferred = False
+        a_files: dict[str, str] = dict(attempt_initial_files or {})
+        a_text = ""
+        a_verify: dict[str, Any] | None = attempt_initial_verify
+
+        _emit_progress(
+            on_progress,
+            f"[{tid_safe}] starting preset={cur_preset_name} engine={eng} primary={p_model}",
+        )
+
+        # Acquire short-TTL heartbeat-renewed gateway lease for preserve_warm/overnight lead profiles
+        if cat.is_preserve_warm(p_model) and cat.node_of(p_model) == "rtx4090" and not in_batch_worker:
+            _release_leases_for_profile_change("rtx4090", cat.profile_of(p_model))
+            if not any(lk.node == "rtx4090" and lk.profile == cat.profile_of(p_model) for lk in active_leases):
+                lk = LeaseKeeper("rtx4090", cat.profile_of(p_model), run_id=run_lease_id, ttl_s=90.0, renew_every_s=30.0)
+                try:
+                    if lk.start(cancel_event=ws.cancel_event, on_progress=on_progress):
+                        active_leases.append(lk)
+                except GatewayLeaseConflictError as exc:
+                    return {
+                        "passed": False,
+                        "deferred": False,
+                        "files": {},
+                        "text": f"Lease conflict: {exc}",
+                        "verify": {"ran": False, "passed": False, "returncode": 409, "output": str(exc)},
+                        "primary_model": p_model,
+                        "preset": cur_preset_name,
+                        "lease_conflict": True,
+                    }
+
+        # Live solver ONLY runs for solo single_retry presets (NEVER bypass boards/swarms/auditors! Astra #6)
+        has_board_or_audit = bool(
+            cur_pcfg.get("test_board_pool")
+            or cur_pcfg.get("test_board_pool_by_size")
+            or cur_pcfg.get("auditor_model")
+            or cur_pcfg.get("auditor_policy")
+        )
         use_live_solver = (
-            live_solver_state is not None
-            and primary_model in LIVE_SOLVER_MODELS
-            and engine in ("single_retry", "multiagent", "multiagent_pool")
-            and _worker_tools_enabled(ws, model=primary_model)
+            attempt_live_state is not None
+            and _is_live_solver_model(p_model)
+            and eng == "single_retry"
+            and not has_board_or_audit
+            and _worker_tools_enabled(ws, model=p_model)
         )
         if use_live_solver:
-            live_effort = str(pcfg.get("wrk_effort") or "xhigh")
-            w_max_rounds = int(pcfg["worker_max_rounds"]) if pcfg.get("worker_max_rounds") is not None else None
-            live_route = build_role_route(primary_model, live_effort, "worker", max_tokens)
-            passed, best_files, final_text, last_verify, out_live_state = _run_live_solver_turn(
+            live_effort = str(cur_pcfg.get("wrk_effort") or "xhigh")
+            w_max_rounds = int(cur_pcfg["worker_max_rounds"]) if cur_pcfg.get("worker_max_rounds") is not None else None
+            live_route = build_role_route(p_model, live_effort, "worker", m_tokens)
+            a_passed, a_files, a_text, a_verify, out_live_state = _run_live_solver_turn(
                 ws,
-                full_problem,
+                cur_problem,
                 workdir,
                 norm_outputs,
                 verify_cmd,
                 live_route,
-                live_state=live_solver_state,
-                max_iters=max(1, min(3, int(pcfg.get("multi_max_iters") or max_iters))),
+                live_state=attempt_live_state,
+                max_iters=max(1, min(3, int(cur_pcfg.get("multi_max_iters") or max_iters))),
                 timeout_s=timeout_s,
                 on_progress=on_progress,
                 worker_max_rounds=w_max_rounds,
             )
-        else:
-            gate_model = pcfg.get("gate_model", "jev-decision")
-            if gate_model:
-                _emit_progress(on_progress, f"[{tid_safe}] triaging via {gate_model}")
-                gate_tier = _triage_complexity(ws, full_problem, gate_model)
-                _emit_progress(on_progress, f"[{tid_safe}] triage ({gate_model}) -> tier={gate_tier}")
+            return {"passed": a_passed, "deferred": a_deferred, "files": a_files, "text": a_text, "verify": a_verify, "primary_model": p_model, "preset": cur_preset_name}
 
-        if use_live_solver:
-            pass
-        elif engine == "single_retry":
-            base_effort = pcfg.get("wrk_effort", "high")
-            w_max_rounds = int(pcfg["worker_max_rounds"]) if pcfg.get("worker_max_rounds") is not None else None
-            if gate_tier == "fast_single" and base_effort == "high" and max_iters > 1 and verify_cmd:
-                fast_route = build_role_route(primary_model, "medium", "single", max_tokens)
-                passed, best_files, final_text, last_verify = _run_single_retry(
-                    ws, full_problem, workdir, norm_outputs, verify_cmd, fast_route, cutoff_route,
-                    max_iters=1, timeout_s=timeout_s, verify_lock=verify_lock,
+        ps5_confirmed_offline = bool(
+            isinstance(cluster, dict)
+            and (
+                cluster.get("direct_local_splash")
+                or (
+                    (cluster.get("monitor_ok") or cluster_override is not None)
+                    and "ps5" in cluster
+                    and not bool((cluster.get("ps5") or {}).get("available", True))
+                )
+            )
+        )
+
+        def _eff_ps5_decision(cfg: dict[str, Any], key: str, default_m: str = "jev-decision") -> Any:
+            m_use = cfg.get(key, default_m)
+            return None if (ps5_confirmed_offline and m_use == "jev-decision") else m_use
+
+        gate_model = _eff_ps5_decision(cur_pcfg, "gate_model")
+        cur_gate_tier = None
+        if gate_model:
+            _emit_progress(on_progress, f"[{tid_safe}] triaging via {gate_model}")
+            cur_gate_tier = _triage_complexity(ws, cur_problem, gate_model)
+            gate_tier = cur_gate_tier
+            _emit_progress(on_progress, f"[{tid_safe}] triage ({gate_model}) -> tier={cur_gate_tier}")
+
+        if eng == "single_retry":
+            base_effort = cur_pcfg.get("wrk_effort", "high")
+            w_max_rounds = int(cur_pcfg["worker_max_rounds"]) if cur_pcfg.get("worker_max_rounds") is not None else None
+            if cur_gate_tier == "fast_single" and base_effort == "high" and max_iters > 1 and verify_cmd:
+                fast_route = build_role_route(p_model, "medium", "single", m_tokens)
+                a_passed, a_files, a_text, a_verify = _run_single_retry(
+                    ws, cur_problem, workdir, norm_outputs, verify_cmd, fast_route, c_route,
+                    max_iters=1, timeout_s=timeout_s, verify_lock=v_lock,
                     on_progress=on_progress, worker_max_rounds=w_max_rounds,
                 )
-            if not passed:
-                route = build_role_route(primary_model, base_effort, "single", max_tokens)
-                passed, best_files, final_text, last_verify = _run_single_retry(
-                    ws, full_problem, workdir, norm_outputs, verify_cmd, route, cutoff_route,
-                    max_iters=max_iters, timeout_s=timeout_s, verify_lock=verify_lock,
+            if not a_passed:
+                route = build_role_route(p_model, base_effort, "single", m_tokens)
+                a_passed, a_files, a_text, a_verify = _run_single_retry(
+                    ws, cur_problem, workdir, norm_outputs, verify_cmd, route, c_route,
+                    max_iters=max_iters, timeout_s=timeout_s, verify_lock=v_lock,
                     on_progress=on_progress, worker_max_rounds=w_max_rounds,
                 )
-            if not passed and verify_cmd and pcfg.get("fallback_preset") and not ws.is_cancelled():
-                fb = str(pcfg["fallback_preset"])
-                if preset_name == "nano-solo" and fb == "gvs5h-nano-swarm32k" and len(full_problem) > 120000:
-                    fb = "gvs5h-nano-board"
-                _emit_progress(on_progress, f"[{tid_safe}] single_retry verify failed -> auto-escalating {preset_name} to {fb}")
-                return solve_task(
-                    task=task,
-                    workdir=workdir,
-                    preset=fb,
-                    output_files=output_files,
-                    context_files=context_files,
-                    verify_cmd=verify_cmd,
-                    max_iters=max_iters,
-                    timeout_s=timeout_s,
-                    apply_on_pass_only=apply_on_pass_only,
-                    task_id=tid_safe,
-                    slot_model_override=slot_model_override,
-                    min_mac_free_pct=min_mac_free_pct,
+        elif eng in ("multiagent", "multiagent_pool", "heterogeneous", "lead_fleet"):
+            is_het = eng in ("heterogeneous", "lead_fleet")
+            plan_m = _pick_live_model(str(cur_pcfg.get("plan_model") or p_model), cluster, p_models)
+            wrk_m = _pick_live_model(str(cur_pcfg.get("worker_model") or p_model), cluster, [plan_m] + p_models)
+            if is_m5_model(wrk_m) and m_info.get("m5_skipped_fallback_to_4090"):
+                wrk_m = plan_m
+            if cur_gate_tier == "fast_single" and verify_cmd and not is_het:
+                fast_route = build_role_route(wrk_m, cur_pcfg.get("wrk_effort", cur_pcfg.get("worker_effort", "medium")), "single", m_tokens)
+                _emit_progress(on_progress, f"[{tid_safe}] fast-first attempt on {wrk_m} (gated by {gate_model})")
+                a_passed, a_files, a_text, a_verify = _run_single_retry(
+                    ws, cur_problem, workdir, norm_outputs, verify_cmd, fast_route, c_route,
+                    max_iters=1, timeout_s=timeout_s, verify_lock=v_lock,
                     on_progress=on_progress,
                 )
-        elif engine in ("multiagent", "multiagent_pool"):
-            if gate_tier == "fast_single" and verify_cmd:
-                fast_route = build_role_route(primary_model, pcfg.get("wrk_effort", "medium"), "single", max_tokens)
-                _emit_progress(on_progress, f"[{tid_safe}] fast-first attempt on {primary_model} (gated by {gate_model})")
-                passed, best_files, final_text, last_verify = _run_single_retry(
-                    ws, full_problem, workdir, norm_outputs, verify_cmd, fast_route, cutoff_route,
-                    max_iters=1, timeout_s=timeout_s, verify_lock=verify_lock,
-                    on_progress=on_progress,
-                )
-                if passed:
-                    _emit_progress(on_progress, f"[{tid_safe}] fast-first PASSED on {primary_model}")
-            if not passed:
-                routes = build_multiagent_routes(
-                    primary_model,
-                    mgr_effort=pcfg.get("mgr_effort", "low"),
-                    wrk_effort=pcfg.get("wrk_effort", "medium"),
-                    max_tokens=max_tokens,
-                    use_json_mgr=bool(pcfg.get("use_json_mgr", True)),
-                    cutoff_model=cutoff_model,
-                )
-                tb_by_size = pcfg.get("test_board_pool_by_size")
+                if a_passed:
+                    _emit_progress(on_progress, f"[{tid_safe}] fast-first PASSED on {wrk_m}")
+            if not a_passed:
+                # Resolve test board & worker pools + auditor + cutoff through plan_phase_topology()
+                # Guarantees: single 3080 profile per phase, joint M5 lane cap, live cross-family auditor!
+                tb_by_size = cur_pcfg.get("test_board_pool_by_size")
                 if isinstance(tb_by_size, dict):
-                    p_len = len(full_problem)
+                    p_len = len(cur_problem)
                     if p_len <= 56000 and tb_by_size.get("compact_32k"):
                         tb_raw = list(tb_by_size["compact_32k"])
                     elif p_len <= 180000 and tb_by_size.get("mid_64k"):
@@ -4000,352 +5446,692 @@ def solve_task(
                     elif tb_by_size.get("large_256k"):
                         tb_raw = list(tb_by_size["large_256k"])
                     else:
-                        tb_raw = list(pcfg.get("test_board_pool") or [])
+                        tb_raw = list(cur_pcfg.get("test_board_pool") or [])
                 else:
-                    tb_raw = list(pcfg.get("test_board_pool") or [])
-                tb_live = (
-                    _filter_pool_for_prompt(tb_raw, full_problem, mac_info, primary_model, cluster=cluster)
-                    if tb_raw
-                    else None
+                    tb_raw = list(cur_pcfg.get("test_board_pool") or [])
+                tb_raw = expand_parametric_pool(tb_raw, cat, cluster)
+
+                wp_raw = expand_parametric_pool(list(cur_pcfg.get("worker_pool") or []), cat, cluster)
+                if not wp_raw and cur_pcfg.get("worker_policy") == "non_lead_size_matched":
+                    # Build size-matched non-lead helper fleet automatically from catalog!
+                    p_toks = max(1, len(cur_problem) // 3)
+                    if (cluster.get("m5_pro") or {}).get("available"):
+                        m5_d = cat.default_model_for_node("m5_pro")
+                        if m5_d:
+                            wp_raw.append(m5_d)
+                    if (cluster.get("rtx3080") or {}).get("available") and not cur_pcfg.get("pin_3080_profile"):
+                        r3_def_prof = cat.profile_of(cat.default_model_for_node("rtx3080")) or "1m"
+                        r3_prof = "swarm" if p_toks <= 18000 else ("256k" if p_toks <= 180000 else r3_def_prof)
+                        r3_m = cat.normalize_backend_model("rtx3080", None, profile=r3_prof) or cat.default_model_for_node("rtx3080")
+                        if r3_m:
+                            wp_raw.extend([r3_m] * max(1, min(2, cat.slots_of(r3_m))))
+
+                # Cross-family auditor selection: preserve explicitly configured cross-family auditor when available
+                # and context-compatible (so gvs5h-nano-audit keeps qwen4-m5-pro + 4x 3080 testers even when 3080 is warm at 256k!),
+                # and fall back dynamically via pick_cross_family_auditor when missing, same-family, or offline! (Astra #3, Opus)
+                raw_aud = cur_pcfg.get("auditor_model")
+                aud_policy = str(cur_pcfg.get("auditor_policy") or "").strip().lower()
+                p_toks_est = max(1, len(cur_problem) // 3)
+                if aud_policy in ("cross_family", "cross_family_if_hard"):
+                    raw_aud_ok = (
+                        bool(raw_aud)
+                        and _is_model_available(str(raw_aud), cluster)
+                        and cat.family_of(str(raw_aud)) != cat.family_of(plan_m)
+                        and p_toks_est <= int(_effective_model_ctx(str(raw_aud), cluster, cat=cat) * 0.72)
+                    )
+                    if raw_aud_ok:
+                        eff_aud_cand = str(raw_aud)
+                    else:
+                        eff_aud_cand = pick_cross_family_auditor(cat, plan_m, p_toks_est, cluster, allow_swap=True)
+                        if not eff_aud_cand and raw_aud and _is_model_available(str(raw_aud), cluster):
+                            eff_aud_cand = str(raw_aud)
+                else:
+                    eff_aud_cand = raw_aud
+
+                m5_cap = int(m_info.get("splash_safe_lanes") or load_config().get("m5_max_lanes", 1))
+                topo = plan_phase_topology(
+                    cat,
+                    lead_model=plan_m,
+                    prompt_tokens=p_toks_est,
+                    cluster=cluster,
+                    worker_pool=wp_raw,
+                    test_board_pool=tb_raw,
+                    auditor_model=eff_aud_cand,
+                    cutoff_model=c_model,
+                    m5_max_lanes=m5_cap,
+                    pin_3080_profile=cur_pcfg.get("pin_3080_profile"),
                 )
-                passed, best_files, final_text, last_verify = _run_multiagent(
-                    ws, full_problem, workdir, norm_outputs, verify_cmd, routes,
-                    max_iters=int(pcfg.get("multi_max_iters") or max_iters),
-                    parallel_workers=int(pcfg.get("parallel_workers", 1)),
-                    initial_files=best_files or None,
-                    initial_verify=last_verify,
-                    manager_decides_done=bool(pcfg.get("manager_decides_done", False)),
-                    test_board_pool=tb_live or None,
-                    test_board_effort=str(pcfg.get("test_board_effort", "medium")),
-                    test_board_max_tokens=int(pcfg.get("test_board_max_tokens", 12288)),
-                    test_board_grace_s=float(pcfg.get("test_board_grace_s", 20.0)),
-                    test_board_decision_model=pcfg.get("test_board_decision_model", "jev-decision"),
-                    auditor_model=pcfg.get("auditor_model"),
-                    auditor_effort=str(pcfg.get("auditor_effort", "high")),
-                    auditor_max_tokens=int(pcfg.get("auditor_max_tokens", 32768)),
-                    auditor_max_rounds=int(pcfg.get("auditor_max_rounds", 0)),
+                # Acquire short-TTL heartbeat-renewed 3080 lease if pinning a single 3080 profile for the whole phase
+                if topo.get("rtx3080_profile") and cur_pcfg.get("pin_3080_profile") and not in_batch_worker:
+                    lk3 = LeaseKeeper("rtx3080", topo["rtx3080_profile"], run_id=run_lease_id, ttl_s=90.0, renew_every_s=30.0)
+                    try:
+                        if lk3.start(cancel_event=ws.cancel_event, on_progress=on_progress):
+                            active_leases.append(lk3)
+                    except GatewayLeaseConflictError as exc:
+                        return {
+                            "passed": False,
+                            "deferred": False,
+                            "files": {},
+                            "text": f"Lease conflict: {exc}",
+                            "verify": {"ran": False, "passed": False, "returncode": 409, "output": str(exc)},
+                            "primary_model": p_model,
+                            "preset": cur_preset_name,
+                            "lease_conflict": True,
+                        }
+
+                if is_het:
+                    routes = build_heterogeneous_routes(
+                        plan_m,
+                        wrk_m,
+                        plan_effort=str(cur_pcfg.get("plan_effort", cur_pcfg.get("mgr_effort", "high"))),
+                        worker_effort=str(cur_pcfg.get("worker_effort", cur_pcfg.get("wrk_effort", "medium"))),
+                        mgr_effort=cur_pcfg.get("mgr_effort"),
+                        manage_model=cur_pcfg.get("manage_model"),
+                        max_tokens=m_tokens,
+                        use_json_mgr=bool(cur_pcfg.get("use_json_mgr", True)),
+                        cutoff_model=topo["cutoff_model"],
+                    )
+                else:
+                    routes = build_multiagent_routes(
+                        p_model,
+                        mgr_effort=str(cur_pcfg.get("mgr_effort", "low")),
+                        wrk_effort=str(cur_pcfg.get("wrk_effort", "medium")),
+                        max_tokens=m_tokens,
+                        use_json_mgr=bool(cur_pcfg.get("use_json_mgr", True)),
+                        cutoff_model=topo["cutoff_model"],
+                    )
+
+                eff_wp = topo["worker_pool"] or None
+                eff_tb = topo["test_board_pool"] or None
+                eff_aud = topo["auditor_model"]
+                a_passed, a_files, a_text, a_verify = _run_multiagent(
+                    ws, cur_problem, workdir, norm_outputs, verify_cmd, routes,
+                    max_iters=int(cur_pcfg.get("multi_max_iters") or max_iters),
+                    parallel_workers=len(eff_wp) if eff_wp else int(cur_pcfg.get("parallel_workers", 1)),
+                    worker_pool=eff_wp,
+                    pin_slot_sessions=bool(cur_pcfg.get("pin_slot_sessions", is_het)),
+                    initial_files=a_files or None,
+                    initial_verify=a_verify,
+                    manager_decides_done=bool(cur_pcfg.get("manager_decides_done", False)),
+                    test_board_pool=eff_tb,
+                    test_board_effort=str(cur_pcfg.get("test_board_effort", "medium")),
+                    test_board_max_tokens=int(cur_pcfg.get("test_board_max_tokens", 12288)),
+                    test_board_grace_s=float(cur_pcfg.get("test_board_grace_s", 20.0)),
+                    test_board_decision_model=_eff_ps5_decision(cur_pcfg, "test_board_decision_model"),
+                    auditor_model=eff_aud,
+                    auditor_effort=str(cur_pcfg.get("auditor_effort", "high")),
+                    auditor_max_tokens=int(cur_pcfg.get("auditor_max_tokens", 32768)),
+                    auditor_max_rounds=int(cur_pcfg.get("auditor_max_rounds", 6)),
+                    auditor_total_tokens=int(cur_pcfg.get("auditor_total_tokens", 32768)),
+                    skip_ideation=bool(cur_pcfg.get("skip_ideation", is_het)),
+                    pinned_lead_kv=bool(cur_pcfg.get("pinned_lead_kv", is_het)),
+                    lead_r1_role="none",
+                    escalate_worker_to_lead_on_round=int(cur_pcfg.get("escalate_worker_to_lead_on_round", 2 if is_het else 0)),
+                    lead_only_winners=bool(cur_pcfg.get("lead_only_winners", is_het)),
+                    worker_effort_override=str(cur_pcfg.get("worker_effort", cur_pcfg.get("wrk_effort", "medium"))),
                     timeout_s=timeout_s,
-                    verify_lock=verify_lock,
+                    verify_lock=v_lock,
                     on_progress=on_progress,
-                    worker_max_rounds=(int(pcfg["worker_max_rounds"]) if pcfg.get("worker_max_rounds") is not None else None),
+                    worker_max_rounds=(int(cur_pcfg["worker_max_rounds"]) if cur_pcfg.get("worker_max_rounds") is not None else None),
+                    shared_required_repros=solve_required_repros,
+                    shared_unresolved_evidence=solve_unresolved_evidence,
                 )
-        elif engine == "heterogeneous":
-            plan_m = _pick_live_model(pcfg["plan_model"], cluster, pool_models)
-            wrk_m = _pick_live_model(pcfg["worker_model"], cluster, [plan_m] + pool_models)
-            if wrk_m == "qwen4-m5-pro" and mac_info.get("m5_skipped_fallback_to_4090"):
-                wrk_m = plan_m
-            if gate_tier == "fast_single" and verify_cmd:
-                fast_route = build_role_route(wrk_m, pcfg.get("worker_effort", "medium"), "single", max_tokens)
-                _emit_progress(on_progress, f"[{tid_safe}] fast-first attempt on {wrk_m} (gated by {gate_model})")
-                passed, best_files, final_text, last_verify = _run_single_retry(
-                    ws, full_problem, workdir, norm_outputs, verify_cmd, fast_route, cutoff_route,
-                    max_iters=1, timeout_s=timeout_s, verify_lock=verify_lock,
-                    on_progress=on_progress,
-                )
-                if passed:
-                    _emit_progress(on_progress, f"[{tid_safe}] fast-first PASSED on {wrk_m}")
-            if not passed:
-                routes = build_heterogeneous_routes(
-                    plan_m, wrk_m,
-                    plan_effort=pcfg.get("plan_effort", "high"),
-                    worker_effort=pcfg.get("worker_effort", "medium"),
-                    mgr_effort=pcfg.get("mgr_effort"),
-                    max_tokens=max_tokens,
-                    use_json_mgr=bool(pcfg.get("use_json_mgr", True)),
-                    cutoff_model=cutoff_model,
-                )
-                passed, best_files, final_text, last_verify = _run_multiagent(
-                    ws, full_problem, workdir, norm_outputs, verify_cmd, routes,
-                    max_iters=max_iters,
-                    parallel_workers=1,
-                    initial_files=best_files or None,
-                    initial_verify=last_verify,
-                    timeout_s=timeout_s,
-                    verify_lock=verify_lock,
-                    on_progress=on_progress,
-                )
-        elif engine == "swarm_board":
-            raw_board_pool = list(pcfg.get("pool_models") or [primary_model] * max(2, int(pcfg.get("parallel_workers", 4))))
-            eff_board_pool = _filter_pool_for_prompt(
-                raw_board_pool, full_problem, mac_info, primary_model, cluster=cluster
+        elif eng == "swarm_board":
+            raw_board_pool = expand_parametric_pool(
+                list(cur_pcfg.get("pool_models") or [p_model] * max(2, int(cur_pcfg.get("parallel_workers", 4)))),
+                cat,
+                cluster,
             )
-            passed, best_files, final_text, last_verify, board_summary = _run_swarm_board(
+            eff_board_pool = _filter_pool_for_prompt(
+                raw_board_pool, cur_problem, m_info, p_model, cluster=cluster
+            )
+            a_passed, a_files, a_text, a_verify, board_summary = _run_swarm_board(
                 ws,
-                full_problem,
+                cur_problem,
                 workdir,
                 norm_outputs,
                 verify_cmd,
                 eff_board_pool,
-                effort=pcfg.get("wrk_effort", "xhigh"),
-                lead_effort=pcfg.get("lead_effort"),
-                max_tokens=max_tokens,
-                max_iters=max(1, min(max_iters, int(pcfg.get("board_max_iters", 2)))),
-                max_tool_rounds=int(pcfg.get("max_tool_rounds", 0)),
-                max_wakes=int(pcfg.get("max_wakes", 1)),
-                max_posts_per_seat=int(pcfg.get("max_posts_per_seat", 8)),
-                max_msg_len=int(pcfg.get("max_msg_len", 1200)),
-                collect_all=bool(pcfg.get("collect_all", False)),
-                collect_tail_grace_s=float(pcfg.get("collect_tail_grace_s", 60.0)),
-                require_peer_check=bool(pcfg.get("require_peer_check", False)),
-                peer_check_grace_s=float(pcfg.get("peer_check_grace_s", 35.0)),
-                coach_model=pcfg.get("coach_model", "jev-decision"),
-                decision_model=pcfg.get("decision_model", "jev-decision"),
-                lead_only_winners=bool(pcfg.get("lead_only_winners", False)),
+                effort=cur_pcfg.get("wrk_effort", "xhigh"),
+                lead_effort=cur_pcfg.get("lead_effort"),
+                max_tokens=m_tokens,
+                max_iters=max(1, min(max_iters, int(cur_pcfg.get("board_max_iters", 2)))),
+                max_tool_rounds=int(cur_pcfg.get("max_tool_rounds", 0)),
+                max_wakes=int(cur_pcfg.get("max_wakes", 1)),
+                max_posts_per_seat=int(cur_pcfg.get("max_posts_per_seat", 8)),
+                max_msg_len=int(cur_pcfg.get("max_msg_len", 1200)),
+                collect_all=bool(cur_pcfg.get("collect_all", False)),
+                collect_tail_grace_s=float(cur_pcfg.get("collect_tail_grace_s", 60.0)),
+                require_peer_check=bool(cur_pcfg.get("require_peer_check", False)),
+                peer_check_grace_s=float(cur_pcfg.get("peer_check_grace_s", 35.0)),
+                coach_model=_eff_ps5_decision(cur_pcfg, "coach_model"),
+                decision_model=_eff_ps5_decision(cur_pcfg, "decision_model"),
+                lead_only_winners=bool(cur_pcfg.get("lead_only_winners", False)),
                 timeout_s=timeout_s,
-                verify_lock=verify_lock,
+                verify_lock=v_lock,
                 on_progress=on_progress,
             )
-        elif engine == "parallel_race":
-            if not verify_cmd and pcfg.get("fallback_preset"):
-                fb = str(pcfg["fallback_preset"])
-                _emit_progress(on_progress, f"[{tid_safe}] no verify_cmd -> delegating {preset_name} to {fb}")
-                return solve_task(
-                    task=task,
-                    workdir=workdir,
-                    preset=fb,
-                    output_files=output_files,
-                    context_files=context_files,
-                    verify_cmd=verify_cmd,
-                    max_iters=max_iters,
-                    timeout_s=timeout_s,
-                    apply_on_pass_only=apply_on_pass_only,
-                    task_id=tid_safe,
-                    slot_model_override=slot_model_override,
-                    min_mac_free_pct=min_mac_free_pct,
-                    on_progress=on_progress,
+            # Carry ONLY spec-confirmed reproducers into outer solve-scope reproducer gate;
+            # unconfirmed blind peer tests stay advisory (Opus N3 + Astra #1 + Gemini #2).
+            if isinstance(board_summary, dict):
+                pc_s = board_summary.get("peer_cross_test") or {}
+                if isinstance(pc_s.get("confirmed_repro_scripts"), dict) and pc_s["confirmed_repro_scripts"]:
+                    solve_required_repros.update(pc_s["confirmed_repro_scripts"])
+                for adv_ref in list(pc_s.get("advisory_failed_refs") or []):
+                    ev_tag = f"board_peer:{adv_ref}"
+                    if ev_tag not in solve_unresolved_evidence:
+                        solve_unresolved_evidence.append(ev_tag)
+        elif eng == "parallel_race":
+            if not verify_cmd and cur_pcfg.get("fallback_preset"):
+                fb = str(cur_pcfg["fallback_preset"])
+                _emit_progress(on_progress, f"[{tid_safe}] no verify_cmd -> delegating {cur_preset_name} to {fb}")
+                fb_name, fb_cfg = get_preset(fb)
+                return _run_preset_attempt(
+                    fb_name,
+                    fb_cfg,
+                    cur_problem,
+                    attempt_slot_override=attempt_slot_override,
+                    attempt_initial_files=a_files,
+                    attempt_initial_verify=a_verify,
                 )
             eff_race_pool = _filter_pool_for_prompt(
-                list(pcfg.get("pool_models") or [primary_model]), full_problem, mac_info, primary_model, cluster=cluster
+                expand_parametric_pool(list(cur_pcfg.get("pool_models") or [p_model]), cat, cluster),
+                cur_problem,
+                m_info,
+                p_model,
+                cluster=cluster,
             )
             eff_fast_pool = (
-                _filter_pool_for_prompt(list(pcfg.get("fast_pool") or []), full_problem, mac_info, primary_model, cluster=cluster)
-                if pcfg.get("fast_pool")
+                _filter_pool_for_prompt(
+                    expand_parametric_pool(list(cur_pcfg.get("fast_pool") or []), cat, cluster),
+                    cur_problem,
+                    m_info,
+                    p_model,
+                    cluster=cluster,
+                )
+                if cur_pcfg.get("fast_pool")
                 else None
             )
-            passed, best_files, final_text, last_verify = _run_parallel_race(
+            a_passed, a_files, a_text, a_verify = _run_parallel_race(
                 ws,
-                full_problem,
+                cur_problem,
                 workdir,
                 norm_outputs,
                 verify_cmd or "",
                 eff_race_pool,
                 fast_pool=eff_fast_pool,
-                gate_tier=gate_tier,
-                effort=pcfg.get("wrk_effort", "medium"),
-                max_tokens=max_tokens,
-                cutoff_route=cutoff_route,
+                gate_tier=cur_gate_tier,
+                effort=cur_pcfg.get("wrk_effort", "medium"),
+                max_tokens=m_tokens,
+                cutoff_route=c_route,
                 max_iters=max_iters,
                 timeout_s=timeout_s,
-                verify_lock=verify_lock,
+                verify_lock=v_lock,
                 on_progress=on_progress,
             )
-        elif engine in ("cascade", "cascade_pool"):
-            raw_fast = slot_model_override or pcfg.get("fast_model") or primary_model
-            if is_m5_model(raw_fast) and mac_info.get("m5_skipped_fallback_to_4090"):
-                raw_fast = pcfg.get("heavy_model") or pcfg.get("slot_4090") or "qwen4-35b-a3b-swarm"
-            fast_model = _pick_live_model(raw_fast, cluster, pool_models)
-            raw_heavy = (
-                pcfg.get("heavy_model")
-                or (
-                    pcfg.get("slot_4090")
-                    if (
-                        slot_model_override
-                        and (is_3080_model(slot_model_override) or is_m5_model(slot_model_override))
-                        and pcfg.get("slot_4090")
-                    )
-                    else None
-                )
-                or slot_model_override
-                or primary_model
-            )
-            heavy_model = _pick_live_model(raw_heavy, cluster, pool_models)
-            heavy_raced = False
-            if skip_fast and prior_verify:
-                last_verify = prior_verify
+        elif eng in ("cascade", "cascade_pool"):
+            _prob_chars_c = len(cur_problem)
+            def _fits_cascade_ctx(mid_c: str | None) -> bool:
+                if not mid_c:
+                    return False
+                c_ctx = _effective_model_ctx(str(mid_c), None, cat=cat)
+                if c_ctx <= 0:
+                    return True
+                return _prob_chars_c <= min(900000, int(c_ctx * 2.2))
 
-            if (gate_tier == "fast_single" or verify_cmd) and not skip_fast:
-                raw_fast_pool = list(pcfg.get("fast_pool") or []) if not slot_model_override else []
+            raw_fast = attempt_slot_override or cur_pcfg.get("fast_model") or p_model
+            if is_m5_model(raw_fast) and m_info.get("m5_skipped_fallback_to_4090"):
+                raw_fast = cur_pcfg.get("heavy_model") or cur_pcfg.get("slot_4090") or cat.default_model_for_node("rtx4090")
+            _fast_pool_cand = list(dict.fromkeys([m for m in ([p_model] + list(p_models)) if m and _fits_cascade_ctx(m)])) or list(dict.fromkeys([m for m in ([p_model] + list(p_models)) if m]))
+            fast_model = _pick_live_model(str(raw_fast), cluster, _fast_pool_cand)
+            _slot4 = cur_pcfg.get("slot_4090")
+            _use_slot4 = bool(
+                attempt_slot_override
+                and (is_3080_model(attempt_slot_override) or is_m5_model(attempt_slot_override))
+                and _slot4
+                and _is_model_available(str(_slot4), cluster)
+                and _fits_cascade_ctx(str(_slot4))
+            )
+            raw_heavy = (
+                cur_pcfg.get("heavy_model")
+                or (_slot4 if _use_slot4 else None)
+                or attempt_slot_override
+                or p_model
+            )
+            _heavy_base = list(dict.fromkeys([m for m in ([p_model, fast_model] + list(p_models)) if m]))
+            _heavy_pool_cand = [m for m in _heavy_base if _fits_cascade_ctx(m)] or _heavy_base
+            heavy_model = _pick_live_model(str(raw_heavy), cluster, _heavy_pool_cand)
+            heavy_raced = False
+            attempted_any = False
+            if skip_fast and a_verify:
+                pass
+
+            if (cur_gate_tier == "fast_single" or verify_cmd) and not skip_fast:
+                attempted_any = True
+                raw_fast_pool = list(cur_pcfg.get("fast_pool") or []) if not attempt_slot_override else []
                 eff_fast_pool = (
-                    _filter_pool_for_prompt(raw_fast_pool, full_problem, mac_info, fast_model, cluster=cluster)
+                    _filter_pool_for_prompt(raw_fast_pool, cur_problem, m_info, fast_model, cluster=cluster)
                     if (len(raw_fast_pool) > 1 and verify_cmd)
                     else []
                 )
                 race_efforts: list[str] | None = None
                 if (
-                    pcfg.get("heavy_in_fast_race")
+                    cur_pcfg.get("heavy_in_fast_race")
                     and verify_cmd
-                    and not slot_model_override
+                    and not attempt_slot_override
                     and heavy_model != fast_model
                     and heavy_model not in eff_fast_pool
                 ):
-                    # Run the heavy single-shot as branch 1 of the race instead of after it, so the big GPU
-                    # works while the fast pool does; the first passing verify wins either way.
                     base_pool = eff_fast_pool or [fast_model]
                     eff_fast_pool = [heavy_model] + base_pool
-                    race_efforts = [pcfg.get("wrk_effort", "high")] + [pcfg.get("fast_effort", "medium")] * len(base_pool)
+                    race_efforts = [cur_pcfg.get("wrk_effort", "high")] + [cur_pcfg.get("fast_effort", "medium")] * len(base_pool)
                     heavy_raced = True
                 if len(eff_fast_pool) > 1:
-                    passed, best_files, final_text, last_verify = _run_fast_race(
+                    a_passed, a_files, a_text, a_verify = _run_fast_race(
                         ws,
-                        full_problem,
+                        cur_problem,
                         workdir,
                         norm_outputs,
                         verify_cmd,
                         eff_fast_pool,
-                        pcfg.get("fast_effort", "medium"),
-                        max_tokens,
-                        cutoff_route,
+                        cur_pcfg.get("fast_effort", "medium"),
+                        m_tokens,
+                        c_route,
                         timeout_s=timeout_s,
-                        verify_lock=verify_lock,
+                        verify_lock=v_lock,
                         on_progress=on_progress,
                         efforts=race_efforts,
                     )
                 else:
                     _emit_progress(
                         on_progress,
-                        f"[{tid_safe}] fast-first attempt on {fast_model} (effort={pcfg.get('fast_effort', 'medium')})",
+                        f"[{tid_safe}] fast-first attempt on {fast_model} (effort={cur_pcfg.get('fast_effort', 'medium')})",
                     )
-                    fast_route = build_role_route(fast_model, pcfg.get("fast_effort", "medium"), "single", max_tokens)
-                    passed, best_files, final_text, last_verify = _run_single_retry(
-                        ws, full_problem, workdir, norm_outputs, verify_cmd, fast_route, cutoff_route,
-                        max_iters=1, timeout_s=timeout_s, verify_lock=verify_lock,
+                    fast_route = build_role_route(fast_model, cur_pcfg.get("fast_effort", "medium"), "single", m_tokens)
+                    a_passed, a_files, a_text, a_verify = _run_single_retry(
+                        ws, cur_problem, workdir, norm_outputs, verify_cmd, fast_route, c_route,
+                        max_iters=1, timeout_s=timeout_s, verify_lock=v_lock,
                         on_progress=on_progress,
                     )
-                    if passed:
+                    if a_passed:
                         _emit_progress(on_progress, f"[{tid_safe}] fast-first PASSED on {fast_model}")
 
-            if not passed and not ws.is_cancelled() and defer_escalation:
-                deferred = True
+            if not a_passed and not ws.is_cancelled() and defer_escalation:
+                a_deferred = True
                 _emit_progress(on_progress, f"[{tid_safe}] fast attempt failed on {fast_model}; handing to a 4090 slot")
 
-            if not passed and not ws.is_cancelled() and not deferred and pcfg.get("heavy_single_first") and verify_cmd and not heavy_raced:
-                heavy_effort = pcfg.get("wrk_effort", "high")
-                heavy_iters = max(1, int(pcfg.get("heavy_single_iters", 1)))
+            # Guarantee unverified cascades (e.g., cascade-glimmer-8/22, cascade-fast-22) run >= 1 attempt! (Astra B2)
+            run_heavy_single = (
+                not a_passed
+                and not ws.is_cancelled()
+                and not a_deferred
+                and not heavy_raced
+                and (
+                    (cur_pcfg.get("heavy_single_first") and verify_cmd)
+                    or (not verify_cmd and not attempted_any)
+                )
+            )
+            if run_heavy_single:
+                attempted_any = True
+                heavy_effort = cur_pcfg.get("wrk_effort", "high")
+                heavy_iters = max(1, int(cur_pcfg.get("heavy_single_iters", 1)))
                 _emit_progress(
                     on_progress,
-                    f"[{tid_safe}] heavy single-shot on {heavy_model} (effort={heavy_effort}, iters={heavy_iters}, skipping manager overhead)",
+                    f"[{tid_safe}] heavy single-shot on {heavy_model} (effort={heavy_effort}, iters={heavy_iters})",
                 )
-                heavy_single_route = build_role_route(heavy_model, heavy_effort, "single", max_tokens)
-                length_retry = int(pcfg.get("length_retry_max_tokens") or 0) or None
-                if length_retry and _hit_token_limit(last_verify):
+                heavy_single_route = build_role_route(heavy_model, heavy_effort, "single", m_tokens)
+                length_retry = int(cur_pcfg.get("length_retry_max_tokens") or 0) or None
+                if length_retry and _hit_token_limit(a_verify):
                     heavy_single_route = dict(heavy_single_route, max_tokens=max(length_retry, int(heavy_single_route["max_tokens"])))
-                heavy_prompt = full_problem
-                if last_verify and last_verify.get("ran") and not last_verify.get("passed"):
+                heavy_prompt = cur_problem
+                if a_verify and a_verify.get("ran") and not a_verify.get("passed"):
                     heavy_prompt = (
-                        f"{full_problem}\n\nPRIOR FAST-RACE VERIFY FAILURE (avoid this mistake):\n"
-                        f"{(last_verify.get('output') or '')[:2000]}"
+                        f"{cur_problem}\n\nPRIOR FAST-RACE VERIFY FAILURE (avoid this mistake):\n"
+                        f"{(a_verify.get('output') or '')[:2000]}"
                     )
-                passed, h_files, h_text, h_verify = _run_single_retry(
-                    ws, heavy_prompt, workdir, norm_outputs, verify_cmd, heavy_single_route, cutoff_route,
-                    max_iters=heavy_iters, timeout_s=timeout_s, verify_lock=verify_lock,
+                a_passed, h_files, h_text, h_verify = _run_single_retry(
+                    ws, heavy_prompt, workdir, norm_outputs, verify_cmd, heavy_single_route, c_route,
+                    max_iters=heavy_iters, timeout_s=timeout_s, verify_lock=v_lock,
                     on_progress=on_progress, length_retry_max_tokens=length_retry,
                 )
                 if h_files:
-                    best_files = h_files
+                    a_files = h_files
                 if h_text:
-                    final_text = h_text
+                    a_text = h_text
                 if h_verify is not None:
-                    last_verify = h_verify
-                if passed:
+                    a_verify = h_verify
+                if a_passed:
                     _emit_progress(on_progress, f"[{tid_safe}] heavy single-shot PASSED on {heavy_model}")
 
-            if not passed and not ws.is_cancelled() and not deferred and not pcfg.get("skip_multiagent"):
-                raw_worker_pool = list(pcfg.get("worker_pool") or []) if not slot_model_override else []
+            if not a_passed and not ws.is_cancelled() and not a_deferred and not cur_pcfg.get("skip_multiagent"):
+                raw_worker_pool = list(cur_pcfg.get("worker_pool") or []) if not attempt_slot_override else []
                 eff_worker_pool = (
-                    _filter_pool_for_prompt(raw_worker_pool, full_problem, mac_info, heavy_model, cluster=cluster)
-                    if (len(raw_worker_pool) > 1 and verify_cmd)
+                    _filter_pool_for_prompt(raw_worker_pool, cur_problem, m_info, heavy_model, cluster=cluster, allow_empty=True)
+                    if raw_worker_pool
                     else None
                 )
                 _emit_progress(
                     on_progress,
                     f"[{tid_safe}] escalating to multiagent on {heavy_model} "
-                    f"(mgr={pcfg.get('mgr_effort', 'low')}, wrk={pcfg.get('wrk_effort', 'medium')}"
+                    f"(mgr={cur_pcfg.get('mgr_effort', 'low')}, wrk={cur_pcfg.get('wrk_effort', 'medium')}"
                     + (f", pool={_summarize_pool(eff_worker_pool)}" if eff_worker_pool else "")
                     + ")",
                 )
                 heavy_routes = build_multiagent_routes(
                     heavy_model,
-                    mgr_effort=pcfg.get("mgr_effort", "low"),
-                    wrk_effort=pcfg.get("wrk_effort", "medium"),
-                    max_tokens=max_tokens,
-                    use_json_mgr=bool(pcfg.get("use_json_mgr", True)),
-                    cutoff_model=cutoff_model,
+                    mgr_effort=cur_pcfg.get("mgr_effort", "low"),
+                    wrk_effort=cur_pcfg.get("wrk_effort", "medium"),
+                    max_tokens=m_tokens,
+                    use_json_mgr=bool(cur_pcfg.get("use_json_mgr", True)),
+                    cutoff_model=c_model,
                 )
-                passed, best_files, final_text, last_verify = _run_multiagent(
-                    ws, full_problem, workdir, norm_outputs, verify_cmd, heavy_routes,
+                a_passed, a_files, a_text, a_verify = _run_multiagent(
+                    ws, cur_problem, workdir, norm_outputs, verify_cmd, heavy_routes,
                     max_iters=max_iters,
                     parallel_workers=len(eff_worker_pool) if eff_worker_pool else 1,
                     worker_pool=eff_worker_pool,
-                    pin_slot_sessions=bool(pcfg.get("pin_slot_sessions", False)),
-                    initial_files=best_files or None,
-                    initial_verify=last_verify,
+                    pin_slot_sessions=bool(cur_pcfg.get("pin_slot_sessions", False)),
+                    initial_files=a_files or None,
+                    initial_verify=a_verify,
                     timeout_s=timeout_s,
-                    verify_lock=verify_lock,
+                    verify_lock=v_lock,
                     on_progress=on_progress,
                 )
 
-            eff_board_esc = board_escalate_preset or pcfg.get("board_escalate_preset")
-            if (
-                not passed
-                and not ws.is_cancelled()
-                and not deferred
-                and eff_board_esc
-                and verify_cmd
-            ):
+            # Fixed hard-tail board/multiagent rescue (supports BOTH swarm_board AND multiagent/lead_fleet! Fixes Opus B2, Astra B4)
+            eff_board_esc = board_escalate_preset or cur_pcfg.get("board_escalate_preset")
+            if eff_board_esc:
                 try:
-                    _, esc_cfg = get_preset(str(eff_board_esc))
-                    esc_pool, _ = _effective_pool(esc_cfg, min_mac_free_pct, cluster=cluster)
-                    esc_pool = _filter_pool_for_prompt(
-                        esc_pool, full_problem, mac_info, heavy_model, cluster=cluster
-                    )
-                    if len(esc_pool) >= 2:
-                        _emit_progress(
-                            on_progress,
-                            f"[{tid_safe}] hard-tail board rescue via {eff_board_esc} ({len(esc_pool)} peers)",
-                        )
-                        b_ok, b_files, b_text, b_verify, b_summary = _run_swarm_board(
-                            ws,
-                            full_problem,
-                            workdir,
-                            norm_outputs,
-                            verify_cmd,
-                            esc_pool,
-                            effort=str(esc_cfg.get("wrk_effort", "high")),
-                            lead_effort=esc_cfg.get("lead_effort"),
-                            max_tokens=int(esc_cfg.get("max_tokens", max_tokens)),
-                            max_iters=1,
-                            max_tool_rounds=int(esc_cfg.get("max_tool_rounds", 0)),
-                            max_wakes=int(esc_cfg.get("max_wakes", 1)),
-                            max_posts_per_seat=int(esc_cfg.get("max_posts_per_seat", 4)),
-                            max_msg_len=int(esc_cfg.get("max_msg_len", 600)),
-                            require_peer_check=bool(esc_cfg.get("require_peer_check", True)),
-                            peer_check_grace_s=float(esc_cfg.get("peer_check_grace_s", 30.0)),
-                            coach_model=esc_cfg.get("coach_model", "jev-decision"),
-                            decision_model=esc_cfg.get("decision_model", "jev-decision"),
-                            timeout_s=timeout_s,
-                            verify_lock=verify_lock,
-                            on_progress=on_progress,
-                        )
-                        board_summary = dict(b_summary, hard_tail_rescue_preset=str(eff_board_esc))
-                        if b_ok:
-                            passed = True
-                            if b_files:
-                                best_files = b_files
-                            if b_text:
-                                final_text = b_text
-                            if b_verify is not None:
-                                last_verify = b_verify
+                    _, _esc_chk = get_preset(str(eff_board_esc))
+                    _esc_m4 = [
+                        m for m in ([_esc_chk.get("slot_4090")] + list(_esc_chk.get("pool_models") or _esc_chk.get("board_pool") or []))
+                        if m and is_4090_model(str(m))
+                    ]
+                    if _esc_m4:
+                        _esc_fam = cat.family_of(str(_esc_m4[0])) or None
+                        _esc_prof = cat.profile_of(str(_esc_m4[0])) or None
+                        if _is_4090_busy_or_protected(cluster, cat, target_family=_esc_fam, target_profile=_esc_prof):
+                            eff_board_esc = None
                 except Exception:
                     pass
+            if (
+                not a_passed
+                and not ws.is_cancelled()
+                and not a_deferred
+                and eff_board_esc
+                and verify_cmd
+                and classify_failure_kind(a_verify, cancelled=ws.is_cancelled()) == "GENUINE_ASSERTION"
+            ):
+                try:
+                    esc_name, esc_cfg = get_preset(str(eff_board_esc))
+                    esc_eng = esc_cfg.get("engine")
+                    if esc_eng == "swarm_board":
+                        esc_pool, _ = _effective_pool(esc_cfg, min_mac_free_pct, cluster=cluster)
+                        esc_pool = _filter_pool_for_prompt(esc_pool, cur_problem, m_info, heavy_model, cluster=cluster)
+                        if len(esc_pool) >= 2:
+                            _emit_progress(on_progress, f"[{tid_safe}] hard-tail board rescue via {esc_name} ({len(esc_pool)} peers)")
+                            b_ok, b_files, b_text, b_verify, b_summary = _run_swarm_board(
+                                ws, cur_problem, workdir, norm_outputs, verify_cmd, esc_pool,
+                                effort=str(esc_cfg.get("wrk_effort", "high")),
+                                lead_effort=esc_cfg.get("lead_effort"),
+                                max_tokens=int(esc_cfg.get("max_tokens", m_tokens)),
+                                max_iters=1,
+                                max_tool_rounds=int(esc_cfg.get("max_tool_rounds", 0)),
+                                max_wakes=int(esc_cfg.get("max_wakes", 1)),
+                                max_posts_per_seat=int(esc_cfg.get("max_posts_per_seat", 4)),
+                                max_msg_len=int(esc_cfg.get("max_msg_len", 600)),
+                                require_peer_check=bool(esc_cfg.get("require_peer_check", True)),
+                                peer_check_grace_s=float(esc_cfg.get("peer_check_grace_s", 30.0)),
+                                coach_model=_eff_ps5_decision(esc_cfg, "coach_model"),
+                                decision_model=_eff_ps5_decision(esc_cfg, "decision_model"),
+                                timeout_s=timeout_s,
+                                verify_lock=v_lock,
+                                on_progress=on_progress,
+                            )
+                            board_summary = dict(b_summary, hard_tail_rescue_preset=esc_name)
+                            if b_ok:
+                                a_passed, a_files, a_text, a_verify = True, (b_files or a_files), (b_text or a_text), (b_verify or a_verify)
+                        else:
+                            _emit_progress(on_progress, f"[{tid_safe}] hard-tail rescue {esc_name} skipped: only {len(esc_pool)} live peer(s)")
+                    else:
+                        # Rescue preset is multiagent / lead_fleet / heterogeneous / single_retry -> execute it directly!
+                        _emit_progress(on_progress, f"[{tid_safe}] hard-tail rescue via {esc_name} (engine={esc_eng})")
+                        r_out = _run_preset_attempt(
+                            esc_name,
+                            esc_cfg,
+                            cur_problem,
+                            attempt_initial_files=a_files,
+                            attempt_initial_verify=a_verify,
+                        )
+                        board_summary = {"hard_tail_rescue_preset": esc_name, "rescue_engine": esc_eng, "passed": bool(r_out["passed"])}
+                        if r_out["passed"]:
+                            a_passed = True
+                            a_files = r_out["files"] or a_files
+                            a_text = r_out["text"] or a_text
+                            a_verify = r_out["verify"] or a_verify
+                except Exception as exc:
+                    _emit_progress(on_progress, f"[{tid_safe}] hard-tail rescue {eff_board_esc} failed: {type(exc).__name__}: {str(exc)[:180]}")
         else:
-            raise ValueError(f"Unsupported engine '{engine}' in preset '{preset_name}'")
+            raise ValueError(f"Unsupported engine '{eng}' in preset '{cur_preset_name}'")
+
+        # Astra #1: Verify winning candidate against ALL solve-scoped confirmed reproducers!
+        if a_passed and a_files and solve_required_repros:
+            rep_ok, rep_fails = _replay_solve_required_repros(a_files)
+            if not rep_ok:
+                a_passed = False
+                a_verify = {
+                    "ran": True,
+                    "passed": False,
+                    "returncode": 1,
+                    "output": "Candidate passed smoke verify_cmd but failed confirmed regression tests:\n" + "\n".join(rep_fails),
+                }
+
+        return {
+            "passed": a_passed,
+            "deferred": a_deferred,
+            "files": a_files,
+            "text": a_text,
+            "verify": a_verify,
+            "primary_model": p_model,
+            "preset": cur_preset_name,
+        }
+
+    try:
+        # Execute primary attempt inside the single outer publication owner
+        att = _run_preset_attempt(
+            preset_name,
+            pcfg,
+            full_problem,
+            attempt_slot_override=slot_model_override,
+            attempt_live_state=live_solver_state,
+            attempt_initial_files=best_files or None,
+            attempt_initial_verify=last_verify,
+        )
+        passed = bool(att["passed"])
+        deferred = bool(att["deferred"])
+        best_files = dict(att["files"] or {})
+        final_text = str(att["text"] or "")
+        last_verify = att["verify"]
+        final_preset_name = str(att["preset"])
+        final_primary_model = str(att["primary_model"])
+
+        # Guarded fallback & cross-family escalation ladder (NEVER recursive, NEVER runs inside batch workers!)
+        attempted_families: set[str] = set()
+        fam0 = cat.family_of(final_primary_model)
+        if fam0:
+            attempted_families.add(fam0)
+
+        # 1. Explicit preset fallback_preset (for single_retry, parallel_race, live_solver, etc.) on genuine failure
+        fail_kind = classify_failure_kind(
+            last_verify,
+            cancelled=ws.is_cancelled(),
+            infra_errors=sum(1 for c in ws.calls if c.get("infra_exhausted")),
+        )
+        if (
+            not passed
+            and not deferred
+            and not ws.is_cancelled()
+            and not in_batch_worker
+            and verify_cmd
+            and pcfg.get("fallback_preset")
+            and fail_kind == "GENUINE_ASSERTION"
+        ):
+            fb = str(pcfg["fallback_preset"])
+            if preset_name == "nano-solo" and fb == "gvs5h-nano-swarm32k" and len(full_problem) > 120000:
+                fb = "gvs5h-nano-board"
+            _emit_progress(on_progress, f"[{tid_safe}] auto-escalating {preset_name} to {fb} after verify failure")
+            escalated_chain.append(fb)
+            fb_name, fb_cfg = get_preset(fb)
+            fb_m = str(fb_cfg.get("model") or fb_cfg.get("slot_4090") or "")
+            if fb_m:
+                _release_leases_for_profile_change(cat.node_of(fb_m), cat.profile_of(fb_m))
+            else:
+                _release_leases_for_profile_change()
+            fb_problem = full_problem
+            if last_verify and last_verify.get("output"):
+                fb_problem = f"{full_problem}\n\nPRIOR ATTEMPT ({preset_name}) VERIFY FAILURE:\n{(last_verify.get('output') or '')[:2500]}"
+            att2 = _run_preset_attempt(
+                fb_name,
+                fb_cfg,
+                fb_problem,
+                attempt_slot_override=slot_model_override if fb_cfg.get("engine") in ("cascade_pool", "multiagent_pool") else None,
+                attempt_initial_files=best_files or None,
+                attempt_initial_verify=last_verify,
+            )
+            passed = bool(att2["passed"])
+            if att2["files"]:
+                best_files = dict(att2["files"])
+            if att2["text"]:
+                final_text = str(att2["text"])
+            if att2["verify"] is not None:
+                last_verify = att2["verify"]
+            final_preset_name = str(att2["preset"])
+            final_primary_model = str(att2["primary_model"])
+            fam1 = cat.family_of(final_primary_model)
+            if fam1:
+                attempted_families.add(fam1)
+
+        # 2. Automatic cross-family catalog escalation ladder for single verified Auto tasks (OFF inside batch workers!)
+        if (
+            not passed
+            and not deferred
+            and not ws.is_cancelled()
+            and verify_cmd
+            and not in_batch_worker
+            and requested_preset == "auto"
+        ):
+            for _step in range(2):
+                fk = classify_failure_kind(
+                    last_verify,
+                    cancelled=ws.is_cancelled(),
+                    infra_errors=sum(1 for c in ws.calls if c.get("infra_exhausted")),
+                )
+                if fk != "GENUINE_ASSERTION":
+                    break
+                # Gemini B3: Pass active tool presence into footprint so supports_tools=False models are skipped!
+                active_tools_fp = PYTHON_WORKER_TOOL_SPECS if _worker_tools_enabled(ws) else None
+                fp_cur = inspect_request_media_and_tokens([{"role": "user", "content": full_problem}], tools=active_tools_fp)
+                next_m = next_escalation_model(
+                    cat,
+                    final_primary_model,
+                    attempted_families,
+                    fp_cur,
+                    cluster,
+                    allow_extreme=allow_extreme_escalation,
+                    leases=cluster.get("leases") if isinstance(cluster, dict) else None,
+                    telemetry=get_telemetry_store().snapshot_all(),
+                )
+                if not next_m:
+                    break
+                # Gemini A1: Release prior profile leases before switching to a different escalation model!
+                _release_leases_for_profile_change(cat.node_of(next_m), cat.profile_of(next_m))
+                nfam = cat.family_of(next_m)
+                if nfam:
+                    attempted_families.add(nfam)
+                escalated_chain.append(next_m)
+                _emit_progress(on_progress, f"[{tid_safe}] cross-family escalation -> {next_m} (after {final_primary_model} failed verify)")
+                esc_problem = (
+                    f"{full_problem}\n\nPRIOR FAMILY ({final_primary_model}) VERIFY FAILURE:\n"
+                    f"{(last_verify.get('output') if last_verify else '')[:2500]}"
+                )
+                esc_pcfg = {
+                    "engine": "single_retry",
+                    "model": next_m,
+                    "wrk_effort": "xhigh" if cat.rank_of(next_m) >= 3 else "high",
+                    "max_tokens": min(32768, cat.hard_max_tokens_of(next_m)),
+                    "gate_model": None,
+                }
+                att_x = _run_preset_attempt(
+                    f"escalate:{next_m}",
+                    esc_pcfg,
+                    esc_problem,
+                    attempt_initial_files=best_files or None,
+                    attempt_initial_verify=last_verify,
+                )
+                passed = bool(att_x["passed"])
+                if att_x["files"]:
+                    best_files = dict(att_x["files"])
+                if att_x["text"]:
+                    final_text = str(att_x["text"])
+                if att_x["verify"] is not None:
+                    last_verify = att_x["verify"]
+                final_primary_model = str(att_x["primary_model"])
+                final_preset_name = str(att_x["preset"])
+                if passed:
+                    break
     finally:
+        # Astra #4: Stop/join all heartbeat threads FIRST so any in-flight lease expiry/loss is settled BEFORE
+        # sampling lease_lost and making the publication decision!
+        for lk in active_leases:
+            lk.stop()
+        if shared_lease_keeper is not None:
+            if hasattr(shared_lease_keeper, "settle_and_check"):
+                shared_lost, shared_conflict = shared_lease_keeper.settle_and_check()
+            else:
+                shared_lost = bool(getattr(shared_lease_keeper, "lease_lost", False))
+                shared_conflict = bool(getattr(shared_lease_keeper, "lease_conflict", False))
+        else:
+            shared_lost, shared_conflict = False, False
+        lease_lost = ever_lease_lost or shared_lost or any(bool(getattr(lk, "lease_lost", False)) for lk in active_leases)
+        lease_conflict_flag = bool(
+            ever_lease_conflict
+            or shared_conflict
+            or (last_verify or {}).get("returncode") == 409
+            or any(bool(getattr(lk, "lease_conflict", False)) for lk in active_leases)
+        )
+        # Astra #2: Cancellation after verification MUST NOT report passed=True or publish files!
+        if ws.is_cancelled() or lease_lost or lease_conflict_flag:
+            passed = False
+        # Single atomic publication owner: enforce concurrent-edit + symlink-identity guard on EVERY publication policy
+        # (including omitted output_files against pre-run workspace digest snapshot!).
+        concurrent_conflict = False
+        did_publish = False
+        written_digests: dict[str, str | None] = {}
         if passed and best_files:
-            _write_files_to_workdir(workdir, best_files)
-        elif norm_outputs and (ws.is_cancelled() or (apply_on_pass_only and verify_cmd)):
-            _restore_originals(workdir, originals)
-        elif best_files and not (ws.is_cancelled() or (apply_on_pass_only and verify_cmd)):
-            _write_files_to_workdir(workdir, best_files)
+            for rel in list(best_files.keys()):
+                expected_d = _lookup_baseline_digest(originals_digest, workdir, rel)
+                if not _path_digest_matches(workdir, rel, expected_d):
+                    concurrent_conflict = True
+                    break
+            if not concurrent_conflict:
+                _write_files_to_workdir(workdir, best_files)
+                did_publish = True
+                # Opus + Astra #4: Compute digests immediately from the published content BEFORE callbacks/telemetry!
+                written_digests = {rel: _content_state_digest(workdir, rel, body) for rel, body in best_files.items()}
+            else:
+                passed = False
+        elif norm_outputs and (ws.is_cancelled() or lease_lost or lease_conflict_flag or (apply_on_pass_only and verify_cmd)):
+            _restore_originals(workdir, originals, originals_digest=originals_digest)
+        elif best_files and not (ws.is_cancelled() or lease_lost or lease_conflict_flag or (apply_on_pass_only and verify_cmd)):
+            for rel in list(best_files.keys()):
+                expected_d = _lookup_baseline_digest(originals_digest, workdir, rel)
+                if not _path_digest_matches(workdir, rel, expected_d):
+                    concurrent_conflict = True
+                    break
+            if not concurrent_conflict:
+                _write_files_to_workdir(workdir, best_files)
+                did_publish = True
+                written_digests = {rel: _content_state_digest(workdir, rel, body) for rel, body in best_files.items()}
 
     elapsed_s = round(time.monotonic() - t_start, 2)
     status_lbl = "CANCELLED" if ws.is_cancelled() else ("PASSED" if passed else "FAILED")
@@ -4356,19 +6142,78 @@ def solve_task(
     total_ctok = sum(int(c.get("completion_tokens") or 0) for c in ws.calls)
     total_ptok = sum(int(c.get("prompt_tokens") or 0) for c in ws.calls)
     infra_errors = sum(1 for c in ws.calls if c.get("infra_exhausted"))
+    # Astra #6: Attribute serving metadata & decode speed to the ACTUAL winning candidate!
+    # Prefer explicit ws.winner_meta (set by race/board on the exact winning branch/round) so neither a failed
+    # 4090 primary nor a failed Round 2 skews the winning model or decode_tps.
+    _NON_WINNER_ROLES = {"adversarial_auditor", "test_board", "cutoff_summary", "decision", "triage", "coach"}
+    winner_calls = [
+        c for c in ws.calls
+        if (c.get("served_model") or c.get("model"))
+        and str(c.get("model") or "") != "jev-decision"
+        and str(c.get("role") or "") not in _NON_WINNER_ROLES
+        and not str(c.get("role") or "").startswith(("decision", "test_board", "auditor", "adversarial_auditor"))
+    ]
+    wmeta = getattr(ws, "winner_meta", None) if passed else None
+    if isinstance(wmeta, dict) and (wmeta.get("served_model") or wmeta.get("model")):
+        actual_served_model = str(wmeta.get("served_model") or wmeta.get("model"))
+        served_mismatch = bool(wmeta.get("served_model_mismatch", False))
+        avg_dec = float(wmeta["decode_tps"]) if wmeta.get("decode_tps") is not None else None
+    else:
+        win_seat = (board_summary or {}).get("winner_seat") if isinstance(board_summary, dict) else None
+        seat_winner_calls = [c for c in winner_calls if win_seat and c.get("seat") == win_seat]
+        primary_winner_calls = [
+            c for c in winner_calls
+            if cat.resolve_id(str(c.get("model") or "")) == cat.resolve_id(final_primary_model)
+        ]
+        attr_calls = seat_winner_calls or primary_winner_calls or winner_calls
+        actual_served_model = (
+            str(attr_calls[-1].get("served_model") or attr_calls[-1].get("model") or final_primary_model)
+            if attr_calls
+            else final_primary_model
+        )
+        served_mismatch = any(bool(c.get("served_model_mismatch")) for c in attr_calls) if attr_calls else any(
+            bool(c.get("served_model_mismatch")) for c in ws.calls
+        )
+        dec_vals = [float(c["decode_tps"]) for c in attr_calls if c.get("decode_tps")]
+        avg_dec = (sum(dec_vals) / len(dec_vals)) if dec_vals else None
 
-    wrote_files = (
-        sorted(best_files.keys())
-        if best_files and (passed or not (ws.is_cancelled() or (apply_on_pass_only and verify_cmd)))
-        else []
-    )
+    # Record verified telemetry outcome (excludes mocks <2s, cancelled, lease failures, infra errors, and unverified!)
+    if not lease_conflict_flag and not lease_lost:
+        try:
+            get_telemetry_store().record_outcome(
+                requested_model=final_primary_model,
+                served_model=actual_served_model,
+                profile=cat.profile_of(actual_served_model),
+                domain=eff_tooling_domain,
+                passed=passed,
+                verified=bool(verify_cmd),
+                cancelled=ws.is_cancelled(),
+                infra_error=bool(infra_errors > 0 and not passed),
+                elapsed_s=elapsed_s,
+                decode_tps=avg_dec,
+                run_id=tid_safe,
+            )
+        except Exception:
+            pass
+
+    wrote_files = sorted(best_files.keys()) if (did_publish and best_files) else []
     result: dict[str, Any] = {
-        "task_id": tid_safe,
+        "task_id": tid_raw,
         "passed": passed,
+        "verified": bool(verify_cmd),
+        "outcome": "cancelled" if ws.is_cancelled() else (("passed" if passed else "failed") if verify_cmd else "unverified"),
         "cancelled": ws.is_cancelled(),
-        "preset": preset_name,
+        "lease_conflict": lease_conflict_flag,
+        "lease_lost": lease_lost,
+        "concurrent_edit_conflict": concurrent_conflict,
+        "conflict_reason": "Concurrent external edit detected before publication" if concurrent_conflict else None,
+        "preset": final_preset_name,
         "slot_4090": pcfg.get("slot_4090"),
-        "primary_model": primary_model,
+        "primary_model": final_primary_model,
+        "served_model": actual_served_model,
+        "served_model_mismatch": served_mismatch,
+        "decode_tps": round(avg_dec, 2) if avg_dec is not None else None,
+        "escalated_chain": escalated_chain or None,
         "gate_tier": gate_tier,
         "elapsed_s": elapsed_s,
         "calls": len(ws.calls),
@@ -4377,6 +6222,7 @@ def solve_task(
         "infra_errors": infra_errors,
         "parse_fallbacks": len(ws.parse_fallbacks),
         "files_written": wrote_files,
+        "written_digests": written_digests,
         "verify": last_verify,
         "notes_tail": ws.read("notes.md")[-2000:].strip(),
         "final_text": final_text[:4000] if not norm_outputs else "",
@@ -4385,12 +6231,80 @@ def solve_task(
     }
     if deferred:
         result["deferred_escalation"] = True
+    if solve_unresolved_evidence:
+        result["unresolved_evidence"] = list(solve_unresolved_evidence)
     if board_summary is not None:
         result["board"] = board_summary
     if out_live_state is not None:
         result["live_solver_state"] = out_live_state
     ws.write("result.json", json.dumps(result, indent=2))
     return result
+
+
+def _task_fingerprint(item: dict[str, Any], default_workdir: str | None = None) -> str:
+    """Stable content fingerprint of a batch item including context_files content SHA-256 (Astra #6)."""
+    wd = str(item.get("workdir") or default_workdir or os.getcwd())
+    ctx_hashes: dict[str, str | None] = {}
+    for spec in sorted(str(p) for p in (item.get("context_files") or [])):
+        path_part = re.sub(r":\d+-\d+$", "", spec.strip())
+        p = Path(path_part)
+        if not p.is_absolute():
+            p = Path(wd) / p
+        ctx_hashes[spec] = _file_sha256(p)
+    payload = {
+        "task": str(item.get("task") or ""),
+        "verify_cmd": str(item.get("verify_cmd") or ""),
+        "output_files": sorted(str(p) for p in (item.get("output_files") or [])),
+        "context_files": ctx_hashes,
+        "workdir": str(item.get("workdir") or default_workdir or ""),
+    }
+    return hashlib.sha1(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+
+
+def _extract_failure_signature(output: str) -> str:
+    """Extract the substantive exception/assertion line rather than generic unittest summary lines."""
+    lines = [ln.strip() for ln in str(output or "").splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    generic_re = re.compile(r"^(?:FAILED\s*\(|Ran\s+\d+\s+test|OK$|\-+|=+)", re.IGNORECASE)
+    exc_re = re.compile(r"\b(?:Error|Exception|AssertionError|FAIL:|ERROR:|Traceback)\b")
+    for ln in reversed(lines):
+        if exc_re.search(ln) and not generic_re.match(ln):
+            return ln[:140]
+    for ln in reversed(lines):
+        if not generic_re.match(ln):
+            return ln[:140]
+    return lines[-1][:140]
+
+
+def _should_abort_wave_escalation(results: list[dict[str, Any]]) -> tuple[bool, str]:
+    """Systemic-failure circuit breaker: prevent climbing tiers on broken verify_cmd / OOM / mass failure."""
+    if not results:
+        return True, "empty_wave"
+    total = len(results)
+    failed = [r for r in results if not r.get("passed") and not r.get("cancelled")]
+    if not failed:
+        return True, "all_passed"
+    # Check if failures are non-retryable infra/verify bugs
+    infra_cnt = 0
+    sigs: dict[str, int] = {}
+    for r in failed:
+        fk = classify_failure_kind(r.get("verify"), cancelled=bool(r.get("cancelled")), infra_errors=int(r.get("infra_errors") or 0))
+        if fk in ("INFRA_FATAL", "CANCELLED"):
+            infra_cnt += 1
+        sig = _extract_failure_signature(str((r.get("verify") or {}).get("output") or ""))
+        if sig:
+            sigs[sig] = sigs.get(sig, 0) + 1
+    if infra_cnt == len(failed):
+        return True, "all_failures_infra_fatal"
+    passed_cnt = total - len(failed)
+    if total >= 8 and (passed_cnt / total) < 0.15:
+        return True, f"low_wave1_pass_rate({passed_cnt}/{total})"
+    if len(failed) >= 5 and sigs:
+        top_sig_cnt = max(sigs.values())
+        if (top_sig_cnt / len(failed)) >= 0.60:
+            return True, f"identical_error_burst({top_sig_cnt}/{len(failed)})"
+    return False, ""
 
 
 def solve_batch(
@@ -4407,6 +6321,9 @@ def solve_batch(
     on_progress: Callable[[str], None] | None = None,
     cluster_override: dict[str, Any] | None = None,
     cancel_event: threading.Event | None = None,
+    wave_escalate: bool = False,
+    max_wave3_tasks: int = 10,
+    _shared_batch_written: tuple[dict[str, dict[str, str | None]], threading.Lock] | None = None,
 ) -> dict[str, Any]:
     """Run multiple independent tasks concurrently across the preset's GPU slot pool (zero mid-batch 4090 swaps)."""
     if os.environ.get("GVS5H_IN_WORKER_SANDBOX") == "1":
@@ -4431,16 +6348,123 @@ def solve_batch(
     else:
         preset_name, pcfg = get_preset(requested_preset)
 
+    # Assign UNIQUE stable task IDs once up front avoiding collisions with explicit IDs (Astra #6)!
+    used_task_ids: set[str] = {
+        str(it.get("id") or it.get("task_id")).strip()
+        for it in tasks
+        if it.get("id") or it.get("task_id")
+    }
+    normalized_tasks: list[dict[str, Any]] = []
+    auto_seq = 1
+    for item in tasks:
+        it_copy = dict(item)
+        if not it_copy.get("id") and not it_copy.get("task_id"):
+            while f"task_{auto_seq}" in used_task_ids:
+                auto_seq += 1
+            cand_id = f"task_{auto_seq}"
+            used_task_ids.add(cand_id)
+            it_copy["id"] = cand_id
+            auto_seq += 1
+        normalized_tasks.append(it_copy)
+    tasks = normalized_tasks
+
+    # Astra B7 / #3 / #4: Explicit zero-call per-item failure when routing marked unavailable OR all nodes are offline!
+    # Check BEFORE any secondary PS5 classify_work_ps5 call so unavailable batches send zero network requests.
+    if (route_info and route_info.get("unavailable")) or (
+        isinstance(cluster, dict)
+        and all(
+            n in cluster and not bool((cluster.get(n) or {}).get("available", True))
+            for n in ("rtx4090", "rtx3080", "m5_pro")
+        )
+    ):
+        unavail_results = [
+            {
+                "task_id": str(it.get("id") or it.get("task_id") or f"task_{i + 1}"),
+                "passed": False,
+                "unavailable": True,
+                "cancelled": False,
+                "preset": preset_name,
+                "primary_model": "",
+                "elapsed_s": 0.0,
+                "calls": 0,
+                "completion_tokens": 0,
+                "files_written": [],
+                "error": "No eligible cluster node available",
+                "verify": {"ran": False, "passed": False, "returncode": -1, "output": "No eligible cluster node available"},
+            }
+            for i, it in enumerate(tasks)
+        ]
+        return {
+            "preset": preset_name,
+            "slot_4090": pcfg.get("slot_4090"),
+            "unavailable": True,
+            "concurrency": 0,
+            "total": len(tasks),
+            "completed": len(unavail_results),
+            "passed": 0,
+            "failed": len(unavail_results),
+            "resumed_from_checkpoint": 0,
+            "elapsed_s": round(time.monotonic() - t0, 2),
+            "total_completion_tokens": 0,
+            "aggregate_tok_s": 0.0,
+            "failed_ids": [r["task_id"] for r in unavail_results],
+            "results": unavail_results,
+        }
+
+    cat = get_catalog()
+    pool_models, mac_info = _effective_pool(pcfg, min_mac_free_pct, cluster=cluster)
+    # Astra R18 #3: Check zero-4090 helper eligibility BEFORE calling remote PS5 classify_work_ps5 so unavailable
+    # explicit zero-4090 presets make ZERO /v1/decision calls and ZERO chat calls!
+    if not pool_models and _zero_4090_preset_unavailable(preset_name, pcfg, pool_models, cluster):
+        unavail_results = [
+            {
+                "task_id": str(it.get("id") or it.get("task_id") or f"task_{i + 1}"),
+                "passed": False,
+                "unavailable": True,
+                "cancelled": False,
+                "preset": preset_name,
+                "primary_model": "",
+                "elapsed_s": 0.0,
+                "calls": 0,
+                "completion_tokens": 0,
+                "files_written": [],
+                "error": f"No eligible helper node available for {preset_name}",
+                "verify": {"ran": False, "passed": False, "returncode": -1, "output": f"No eligible helper node available for {preset_name}"},
+            }
+            for i, it in enumerate(tasks)
+        ]
+        return {
+            "preset": preset_name,
+            "slot_4090": pcfg.get("slot_4090"),
+            "unavailable": True,
+            "concurrency": 0,
+            "total": len(tasks),
+            "completed": len(unavail_results),
+            "passed": 0,
+            "failed": len(unavail_results),
+            "resumed_from_checkpoint": 0,
+            "elapsed_s": round(time.monotonic() - t0, 2),
+            "total_completion_tokens": 0,
+            "aggregate_tok_s": 0.0,
+            "failed_ids": [r["task_id"] for r in unavail_results],
+            "results": unavail_results,
+        }
+
     batch_tooling_domain = str((route_info or {}).get("tooling_domain") or "none")
     batch_tool_mode = (route_info or {}).get("tool_mode")
     batch_board_policy = (route_info or {}).get("board_policy") or {}
     batch_escalate_board = batch_board_policy.get("escalate_board_preset")
     batch_shared_shelf_dir: str | None = None
     if batch_board_policy.get("shared_shelf_batch"):
-        shelf_path = _artifact_root() / f"batch_shelf_{time.strftime('%Y%m%d-%H%M%S')}"
+        shelf_path = _artifact_root() / f"batch_shelf_{time.strftime('%Y%m%d-%H%M%S')}_{uuid.uuid4().hex[:8]}"
         shelf_path.mkdir(parents=True, exist_ok=True)
         batch_shared_shelf_dir = str(shelf_path)
-    if (batch_tooling_domain == "none" or not batch_tool_mode) and tasks:
+    ps5_avail = bool((cluster.get("ps5") or {}).get("available", True)) if isinstance(cluster, dict) else True
+    if (
+        route_info is None
+        and (batch_tooling_domain == "none" or not batch_tool_mode)
+        and tasks
+    ):
         sample_blob = "\n---\n".join(str(it.get("task") or "")[:600] for it in tasks[:3] if it.get("task"))
         if sample_blob.strip():
             cls_batch = classify_work_ps5(
@@ -4448,12 +6472,28 @@ def solve_batch(
                 task_count=len(tasks),
                 has_verify_cmd=any(bool(it.get("verify_cmd")) for it in tasks),
                 decision_fn=gateway_decision,
+                use_remote=ps5_avail,
             )
             if batch_tooling_domain == "none":
                 batch_tooling_domain = str(cls_batch.get("tooling_domain") or "none")
             if not batch_tool_mode:
                 batch_tool_mode = cls_batch.get("tool_mode")
-    pool_models, mac_info = _effective_pool(pcfg, min_mac_free_pct, cluster=cluster)
+    # Preserve warm catalogued 3080 profile chosen by _offload_route (e.g. qwen4-3080-256k on 3080-only) in solve_batch
+    # ONLY when it fits the batch's largest item within the 2.2x packing budget!
+    if (
+        preset_name == "3080-only"
+        and route_info
+        and route_info.get("orchestrator_model")
+        and cat.node_of(str(route_info["orchestrator_model"])) == "rtx3080"
+        and route_info["orchestrator_model"] != cat.default_model_for_node("rtx3080")
+    ):
+        warm_r3 = str(route_info["orchestrator_model"])
+        max_batch_item_chars = max(
+            (_estimate_item_prompt_chars(it, default_workdir=default_workdir) for it in tasks),
+            default=0,
+        )
+        if max_batch_item_chars <= int(cat.ctx_of(warm_r3) * 2.2):
+            pool_models = [warm_r3] * max(1, min(len(pool_models) or 1, cat.slots_of(warm_r3)))
     if (
         cluster_override is None
         and pcfg.get("uses_m5")
@@ -4465,12 +6505,53 @@ def solve_batch(
             # Keep one standby M5 slot so transient startup memory_pressure dips can recover mid-batch.
             pool_models = list(pool_models) + [raw_m5[0]]
             mac_info["m5_standby_reprobe"] = True
+
     if not pool_models:
+        # Opus NB #1 + Gemini #2A + Astra #3: Zero-4090 presets (pool_models OR model-based like mbp-1m/nano-3080-solo/gvs5h-offload*)
+        # must NEVER spill onto the 4090 or dispatch to a leased helper!
+        if _zero_4090_preset_unavailable(preset_name, pcfg, pool_models, cluster):
+            unavail_results = [
+                {
+                    "task_id": str(it.get("id") or it.get("task_id") or f"task_{i + 1}"),
+                    "passed": False,
+                    "unavailable": True,
+                    "cancelled": False,
+                    "preset": preset_name,
+                    "primary_model": "",
+                    "elapsed_s": 0.0,
+                    "calls": 0,
+                    "completion_tokens": 0,
+                    "files_written": [],
+                    "error": f"No eligible helper node available for {preset_name}",
+                    "verify": {"ran": False, "passed": False, "returncode": -1, "output": f"No eligible helper node available for {preset_name}"},
+                }
+                for i, it in enumerate(tasks)
+            ]
+            return {
+                "preset": preset_name,
+                "slot_4090": pcfg.get("slot_4090"),
+                "unavailable": True,
+                "concurrency": 0,
+                "total": len(tasks),
+                "completed": len(unavail_results),
+                "passed": 0,
+                "failed": len(unavail_results),
+                "resumed_from_checkpoint": 0,
+                "elapsed_s": round(time.monotonic() - t0, 2),
+                "total_completion_tokens": 0,
+                "aggregate_tok_s": 0.0,
+                "failed_ids": [r["task_id"] for r in unavail_results],
+                "results": unavail_results,
+            }
         m = _pick_live_model(
             pcfg.get("model") or pcfg.get("heavy_model") or pcfg.get("plan_model") or "qwen4-35b-a3b-swarm",
             cluster,
         )
-        pool_models = [m] * int(pcfg.get("max_parallel", 1))
+        raw_fallback_slots = [m] * int(pcfg.get("max_parallel", 1))
+        # Astra B5 / #4: Cap fallback M5 pool to m5_max_lanes (1) so offline workloads NEVER flood M5 with 8 workers!
+        pool_models, _ = _cap_m5_lanes(raw_fallback_slots, mac_info)
+        if not pool_models:
+            pool_models = [m]
 
     concurrency = min(
         int(max_parallel or pcfg.get("max_parallel", len(pool_models))),
@@ -4482,7 +6563,7 @@ def solve_batch(
         f"[batch] starting {len(tasks)} task(s) preset={preset_name} concurrency={concurrency}",
     )
 
-    # Load resumable checkpoint if given
+    # Load resumable checkpoint with task fingerprint + output existence verification (Astra #6!)
     done_by_id: dict[str, dict[str, Any]] = {}
     ckpt_lock = threading.Lock()
     if checkpoint_file and os.path.exists(checkpoint_file):
@@ -4498,14 +6579,23 @@ def solve_batch(
                 except Exception:
                     continue
 
+    cat = get_catalog()
+    tel_snap = get_telemetry_store().snapshot_all()
     active_slots = pool_models[:concurrency]
     fast_4090_slots = sum(1 for m in active_slots if is_4090_model(m))
     slow_slots = len(active_slots) - fast_4090_slots
     raw_tail = pcfg.get("slow_tail_cutoff")
     if raw_tail is not None:
         tail_cutoff = max(0, int(raw_tail)) if (fast_4090_slots > 0 and slow_slots > 0) else 0
+    elif fast_4090_slots > 0 and slow_slots > 0:
+        fast_models = [m for m in active_slots if is_4090_model(m)]
+        slow_models = [m for m in active_slots if not is_4090_model(m)]
+        # Opus #7: Use loaded PER-SLOT batch speed (not single-stream speed!) so 3080/M5 stay active!
+        fast_tps = cat.batch_slot_tps_of(fast_models[0])
+        slow_tps = cat.batch_slot_tps_of(slow_models[0])
+        tail_cutoff = compute_dynamic_tail_cutoff(fast_4090_slots, fast_tps, slow_tps)
     else:
-        tail_cutoff = fast_4090_slots if (fast_4090_slots > 0 and slow_slots > 0) else 0
+        tail_cutoff = 0
 
     results: list[dict[str, Any]] = []
     skipped = 0
@@ -4515,8 +6605,35 @@ def solve_batch(
 
     for idx, item in enumerate(tasks):
         tid = str(item.get("id") or item.get("task_id") or f"task_{idx + 1}")
-        if tid in done_by_id:
-            rec = dict(done_by_id[tid], resumed_from_checkpoint=True)
+        fp_item = _task_fingerprint(item, default_workdir)
+        prev_rec = done_by_id.get(tid)
+        # Astra #6: Verify fingerprint match AND that all declared output_files exist AND match recorded SHA-256 hashes!
+        item_wd = str(item.get("workdir") or default_workdir or os.getcwd())
+        outs_ok = True
+        saved_hashes = prev_rec.get("output_hashes") if isinstance(prev_rec, dict) else None
+        check_outputs: set[str] = {normalize_rel_path(str(rel)) for rel in (item.get("output_files") or []) if str(rel).strip()}
+        if isinstance(prev_rec, dict):
+            for rel in (prev_rec.get("files_written") or []):
+                if str(rel).strip():
+                    check_outputs.add(normalize_rel_path(str(rel)))
+        if isinstance(saved_hashes, dict):
+            for rel in saved_hashes.keys():
+                if str(rel).strip():
+                    check_outputs.add(normalize_rel_path(str(rel)))
+        for rel_n in sorted(check_outputs):
+            p_out = Path(item_wd) / rel_n
+            if not p_out.exists():
+                outs_ok = False
+                break
+            # Astra #6: Require complete recorded SHA-256 hashes before trusting any checkpoint (including implicit outputs!)
+            if not isinstance(saved_hashes, dict) or rel_n not in saved_hashes:
+                outs_ok = False
+                break
+            if _file_sha256(p_out) != saved_hashes[rel_n]:
+                outs_ok = False
+                break
+        if prev_rec and outs_ok and (not prev_rec.get("task_fingerprint") or prev_rec.get("task_fingerprint") == fp_item):
+            rec = dict(prev_rec, resumed_from_checkpoint=True)
             results.append(rec)
             skipped += 1
             completed_count += 1
@@ -4528,6 +6645,67 @@ def solve_batch(
             )
         else:
             pending_items.append((idx, item))
+
+    # Astra #2: Capture per-item baseline digests BEFORE Wave 1 so deferred M5->4090 handoffs and Wave 2/3
+    # retries NEVER recapture a concurrent external edit and silently overwrite it!
+    item_pre_digests: dict[str, dict[str, str | None]] = {}
+    _wd_snap_cache: dict[str, dict[str, str | None]] = {}
+    for idx_d, item_d in pending_items:
+        tid_d = str(item_d.get("id") or item_d.get("task_id") or f"task_{idx_d + 1}")
+        if isinstance(item_d.get("_pre_captured_originals_digest"), dict):
+            item_pre_digests[tid_d] = dict(item_d["_pre_captured_originals_digest"])
+            continue
+        wd_d = str(item_d.get("workdir") or default_workdir or os.getcwd())
+        outs_d = [normalize_rel_path(str(p)) for p in (item_d.get("output_files") or []) if str(p).strip()]
+        if outs_d:
+            item_pre_digests[tid_d] = {rel: _path_state_digest(wd_d, rel) for rel in outs_d}
+        else:
+            if wd_d not in _wd_snap_cache:
+                _wd_snap_cache[wd_d] = _snapshot_workspace_digests(wd_d)
+            item_pre_digests[tid_d] = dict(_wd_snap_cache[wd_d])
+
+    # Opus Blocker 2: Files this batch published itself (a kept failed attempt or an earlier item in the same
+    # batch) are NOT external edits: when an attempt starts, advance its baseline to the batch's own last write,
+    # but ONLY if that exact version is still untouched on disk!
+    if _shared_batch_written is not None:
+        batch_written, batch_written_lock = _shared_batch_written
+    else:
+        batch_written = {}
+        batch_written_lock = threading.Lock()
+
+    def _item_baseline(tid: str, item: dict[str, Any]) -> dict[str, str | None] | None:
+        base = item_pre_digests.get(tid)
+        if base is None:
+            return None
+        base = dict(base)
+        wd = os.path.realpath(str(item.get("workdir") or default_workdir or os.getcwd()))
+        with batch_written_lock:
+            own = dict(batch_written.get(wd) or {})
+        # Always advance baseline to this batch's own last write (including symlink aliases), so BOTH external
+        # edits AND external reverts back to the pre-batch version diverge from `own` and trigger a conflict!
+        base.update(own)
+        for rel, digest in list(base.items()):
+            target = digest[len("link:"):].partition("|")[0] if (digest or "").startswith("link:") else ""
+            if target and own.get(target):
+                raw_d = own[target]
+                if raw_d and not raw_d.startswith("link:"):
+                    base[rel] = f"link:{target}|{raw_d}"
+        return base
+
+    def _record_batch_writes(item: dict[str, Any], res: dict[str, Any]) -> None:
+        wd = os.path.realpath(str(item.get("workdir") or default_workdir or os.getcwd()))
+        wd_map: dict[str, str | None] = {}
+        for rel, digest in (res.pop("written_digests", None) or {}).items():
+            if digest is None:
+                continue
+            wd_map[rel] = digest
+            if digest.startswith("link:"):
+                t_rel, _, t_d = digest[len("link:"):].partition("|")
+                if t_rel and t_d and t_d != "__MISSING__":
+                    wd_map[t_rel] = t_d
+        if wd_map:
+            with batch_written_lock:
+                batch_written.setdefault(wd, {}).update(wd_map)
 
     work_lock = threading.Lock()
     next_idx = 0
@@ -4587,6 +6765,8 @@ def solve_batch(
         nonlocal next_idx, completed_count, slow_inflight, esc_inflight
         is_slow = not is_4090_model(slot_model)
         is_m5_slot = is_m5_model(slot_model)
+        m5_only_pool = all(is_m5_model(m) for m in active_slots)
+        m5_down_since: float | None = None
         defer = defer_slow and is_slow
         while True:
             if cancel_event is not None and cancel_event.is_set():
@@ -4599,8 +6779,14 @@ def solve_batch(
                     return
                 m5_ok, slot_cluster = _check_m5_live()
                 if not m5_ok:
+                    if m5_down_since is None:
+                        m5_down_since = time.monotonic()
+                    if m5_only_pool and (time.monotonic() - m5_down_since) >= 30.0:
+                        # Bounded exit when the sole M5 lane stays unavailable (fixes infinite wait!)
+                        return
                     time.sleep(min(1.0, max(0.02, _M5_REPROBE_INTERVAL_S / 4.0)))
                     continue
+                m5_down_since = None
             prior: dict[str, Any] | None = None
             took_esc = False
             with work_lock:
@@ -4656,6 +6842,9 @@ def solve_batch(
         merged["escalated_from"] = first.get("primary_model")
         return merged
 
+    batch_lease_run_id: str | None = None
+    batch_lease_keeper: LeaseKeeper | None = None
+
     def _run_slot_task(
         item: dict[str, Any],
         tid: str,
@@ -4665,30 +6854,128 @@ def solve_batch(
         prior: dict[str, Any] | None,
         slot_cluster: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        return solve_task(
-                task=str(item["task"]),
-                workdir=str(item.get("workdir") or default_workdir or os.getcwd()),
-                preset=preset_name,
-                output_files=item.get("output_files"),
-                context_files=item.get("context_files"),
-                verify_cmd=item.get("verify_cmd"),
-                max_iters=int(item.get("max_iters", max_iters)),
-                timeout_s=int(item.get("timeout_s", timeout_s)),
-                apply_on_pass_only=bool(item.get("apply_on_pass_only", apply_on_pass_only)),
-                task_id=tid,
-                slot_model_override=slot_model if pcfg["engine"] in ("multiagent_pool", "cascade_pool") else None,
-                min_mac_free_pct=min_mac_free_pct,
-                on_progress=on_progress,
-                cluster_override=slot_cluster if slot_cluster is not None else cluster,
-                cancel_event=cancel_event,
-                tooling_domain=item.get("tooling_domain") or batch_tooling_domain,
-                tool_mode=item.get("tool_mode") or batch_tool_mode,
-                defer_escalation=defer and prior is None,
-                skip_fast=prior is not None,
-                prior_verify=(prior or {}).get("verify"),
-                board_escalate_preset=item.get("board_escalate_preset") or batch_escalate_board,
-                shared_shelf_dir=item.get("shared_shelf_dir") or batch_shared_shelf_dir,
-            )
+        eff_c = slot_cluster if slot_cluster is not None else cluster
+        eff_override = slot_model if pcfg["engine"] in ("multiagent_pool", "cascade_pool") else None
+        eff_max_ctx_override: int | None = None
+        # Astra R18 #4b + Astra R19 #4a/#4b + Gemini R19 #1 + Opus R19 N1/N2:
+        # In mixed-size batches or capped presets, promote individual outlier items exceeding the slot's
+        # effective packable budget to an eligible higher-context model (respecting preset node boundaries,
+        # zero mid-batch 4090 swaps, M5-before-3080 priority, and the 900K hard pack cap), or return item-level
+        # unavailable instead of silently truncating!
+        eff_model_for_cap = eff_override or slot_model
+        if eff_model_for_cap:
+            item_chars = _estimate_item_prompt_chars(item, default_workdir=default_workdir)
+            slot_pack_cap = min(900000, int(_effective_model_ctx(eff_model_for_cap, None, cat=cat) * 2.2))
+            if pcfg.get("max_context_chars") is not None:
+                slot_pack_cap = min(slot_pack_cap, int(pcfg["max_context_chars"]))
+            if item_chars > slot_pack_cap:
+                r4_blk = _is_4090_blocked_for_auto(eff_c) if isinstance(eff_c, dict) else False
+                preset_allows_4090 = _preset_uses_4090(preset_name)
+                raw_pm = [
+                    str(m.get("model")) if isinstance(m, dict) and m.get("model") else str(m)
+                    for m in (pcfg.get("pool_models") or [])
+                    if isinstance(m, str) or (isinstance(m, dict) and m.get("model"))
+                ]
+                preset_allows_m5 = bool(
+                    requested_preset in ("auto", "daily")
+                    or pcfg.get("uses_m5")
+                    or any(is_m5_model(m) for m in raw_pm)
+                )
+                preset_allows_3080 = bool(
+                    requested_preset in ("auto", "daily")
+                    or any(is_3080_model(m) for m in raw_pm)
+                    or is_3080_model(str(pcfg.get("model") or ""))
+                )
+                promo_order: list[str] = []
+                if preset_allows_4090 and not r4_blk:
+                    slot4 = pcfg.get("slot_4090")
+                    if slot4:
+                        promo_order.append(str(slot4))
+                    r4_def = cat.default_model_for_node("rtx4090")
+                    if r4_def and (not slot4 or cat.profile_of(r4_def) == cat.profile_of(str(slot4))):
+                        if r4_def not in promo_order:
+                            promo_order.append(r4_def)
+                if preset_allows_m5:
+                    m5_def = cat.default_model_for_node("m5_pro")
+                    if m5_def:
+                        promo_order.append(m5_def)
+                if preset_allows_3080:
+                    r3_def = cat.default_model_for_node("rtx3080")
+                    if r3_def:
+                        promo_order.append(r3_def)
+                promoted = next(
+                    (
+                        m_c
+                        for m_c in promo_order
+                        if m_c
+                        and _is_model_available(m_c, eff_c)
+                        and item_chars <= min(900000, int(_effective_model_ctx(m_c, None, cat=cat) * 2.2))
+                    ),
+                    None,
+                )
+                if promoted:
+                    eff_override = promoted
+                    eff_max_ctx_override = min(900000, max(60000, int(_effective_model_ctx(promoted, None, cat=cat) * 2.4)))
+                else:
+                    return {
+                        "task_id": tid,
+                        "passed": False,
+                        "verified": bool(item.get("verify_cmd")),
+                        "outcome": "unavailable",
+                        "unavailable": True,
+                        "cancelled": False,
+                        "preset": preset_name,
+                        "primary_model": eff_model_for_cap,
+                        "elapsed_s": 0.0,
+                        "calls": 0,
+                        "files_written": [],
+                        "error": f"Item context ({item_chars} chars) exceeds all eligible models",
+                        "verify": {"ran": False, "passed": False, "returncode": -1, "output": "Item context exceeds all eligible models"},
+                    }
+        res = solve_task(
+            task=str(item["task"]),
+            workdir=str(item.get("workdir") or default_workdir or os.getcwd()),
+            preset=preset_name,
+            output_files=item.get("output_files"),
+            context_files=item.get("context_files"),
+            verify_cmd=item.get("verify_cmd"),
+            max_iters=int(item.get("max_iters", max_iters)),
+            timeout_s=int(item.get("timeout_s", timeout_s)),
+            apply_on_pass_only=bool(item.get("apply_on_pass_only", apply_on_pass_only)),
+            task_id=tid,
+            slot_model_override=eff_override,
+            min_mac_free_pct=min_mac_free_pct,
+            on_progress=on_progress,
+            cluster_override=eff_c,
+            cancel_event=cancel_event,
+            tooling_domain=item.get("tooling_domain") or batch_tooling_domain,
+            tool_mode=item.get("tool_mode") or batch_tool_mode,
+            defer_escalation=defer and prior is None,
+            skip_fast=prior is not None,
+            prior_verify=(prior or {}).get("verify"),
+            board_escalate_preset=item.get("board_escalate_preset") or batch_escalate_board,
+            shared_shelf_dir=item.get("shared_shelf_dir") or batch_shared_shelf_dir,
+            allow_mode_reroute=False,
+            in_batch_worker=True,
+            pre_captured_originals_digest=_item_baseline(tid, item),
+            max_context_chars_override=eff_max_ctx_override,
+            run_lease_id_override=batch_lease_run_id,
+            shared_lease_keeper=batch_lease_keeper,
+        )
+        _record_batch_writes(item, res)
+        res["task_fingerprint"] = _task_fingerprint(item, default_workdir)
+        # Astra #6: Persist output SHA-256 hashes for BOTH declared output_files AND implicit files_written!
+        item_wd = str(item.get("workdir") or default_workdir or os.getcwd())
+        out_hashes: dict[str, str] = {}
+        tracked_outs = list(dict.fromkeys(list(item.get("output_files") or []) + list(res.get("files_written") or [])))
+        for rel in tracked_outs:
+            rel_n = normalize_rel_path(str(rel))
+            p_out = Path(item_wd) / rel_n
+            if p_out.is_file():
+                out_hashes[rel_n] = _file_sha256(p_out) or ""
+        if out_hashes:
+            res["output_hashes"] = out_hashes
+        return res
 
     def _record(res: dict[str, Any]) -> None:
         nonlocal completed_count
@@ -4711,23 +6998,189 @@ def solve_batch(
 
     try:
         if pending_items:
+            # Astra R19 #8: Acquire one batch-level LeaseKeeper for preserve_warm 4090 leads (e.g. nano-solo,
+            # gvs5h-overnight) so batches wait cleanly for an active 4090 lease instead of firing HTTP 409s!
+            pw_lead_4090 = next(
+                (m for m in active_slots if cat.node_of(m) == "rtx4090" and cat.is_preserve_warm(m)),
+                None,
+            )
+            if pw_lead_4090:
+                batch_lease_run_id = f"batch-{uuid.uuid4().hex[:10]}"
+                lk = LeaseKeeper(
+                    "rtx4090",
+                    cat.profile_of(pw_lead_4090),
+                    run_id=batch_lease_run_id,
+                    ttl_s=90.0,
+                    renew_every_s=30.0,
+                )
+                try:
+                    if lk.start(cancel_event=cancel_event, on_progress=on_progress):
+                        batch_lease_keeper = lk
+                except GatewayLeaseConflictError as exc:
+                    for idx_c, item_c in pending_items:
+                        tid_c = str(item_c.get("id") or item_c.get("task_id") or f"task_{idx_c + 1}")
+                        _record(
+                            {
+                                "task_id": tid_c,
+                                "passed": False,
+                                "verified": bool(item_c.get("verify_cmd")),
+                                "outcome": "lease_conflict",
+                                "unavailable": False,
+                                "cancelled": False,
+                                "preset": preset_name,
+                                "primary_model": pw_lead_4090,
+                                "elapsed_s": 0.0,
+                                "calls": 0,
+                                "files_written": [],
+                                "error": f"Lease conflict: {exc}",
+                                "verify": {"ran": False, "passed": False, "returncode": 409, "output": str(exc)},
+                            }
+                        )
+                    pending_items = []
+        if pending_items:
             ex = ThreadPoolExecutor(max_workers=len(active_slots))
             try:
                 futs = {ex.submit(_slot_worker, m) for m in active_slots}
                 while futs:
                     if cancel_event is not None and cancel_event.is_set():
-                        ex.shutdown(wait=False, cancel_futures=True)
+                        # Join running workers cleanly so no worker writes files after cancellation returns!
+                        ex.shutdown(wait=True, cancel_futures=True)
                         break
                     done_futs, futs = wait(futs, timeout=0.2, return_when=FIRST_COMPLETED)
                     for f in done_futs:
                         f.result()
             finally:
-                ex.shutdown(wait=False, cancel_futures=True)
+                ex.shutdown(wait=True, cancel_futures=True)
     finally:
+        if batch_lease_keeper is not None:
+            batch_lease_keeper.stop()
         try:
             cleanup_orphaned_sandbox_processes()
         except Exception:
             pass
+
+    # Optional Wave-Boundary Cross-Family Escalation (Wave 1 -> Wave 2 Glimmer -> Wave 3 Nano capped!)
+    wave_history: list[dict[str, Any]] = []
+    if wave_escalate and not (cancel_event and cancel_event.is_set()):
+        abort_w, abort_reason = _should_abort_wave_escalation(results)
+        if abort_w:
+            wave_history.append({"wave": 2, "skipped": True, "reason": abort_reason})
+        else:
+            item_by_id = {str(it.get("id") or it.get("task_id") or f"task_{i + 1}"): it for i, it in enumerate(tasks)}
+            res_by_id = {r["task_id"]: r for r in results}
+            cur_failed_ids = [
+                r["task_id"] for r in results
+                if not r.get("passed") and not r.get("cancelled") and not r.get("concurrent_edit_conflict")
+            ]
+            w1_families = {cat.family_of(str(r.get("primary_model") or "")) for r in results if r.get("primary_model")}
+            w1_families.discard("")
+
+            def _merge_wave_result(prev: dict[str, Any] | None, nxt: dict[str, Any]) -> dict[str, Any]:
+                if prev is None:
+                    return nxt
+                merged = dict(nxt)
+                for k in ("calls", "prompt_tokens", "completion_tokens", "infra_errors", "parse_fallbacks"):
+                    merged[k] = int(nxt.get(k) or 0) + int(prev.get(k) or 0)
+                merged["elapsed_s"] = round(float(nxt.get("elapsed_s") or 0.0) + float(prev.get("elapsed_s") or 0.0), 2)
+                return merged
+
+            # Wave 2: Mid-tier cross-family (Glimmer 8 vs 22 — check physical target_profile so active Glimmer Swarm/1M is never evicted!)
+            glimmer_fam = cat.family_of(cat.model_for_4090_tier("glimmer"))
+            if cur_failed_ids and glimmer_fam not in w1_families:
+                w2_items = [
+                    dict(item_by_id[tid], id=tid, _pre_captured_originals_digest=_item_baseline(tid, item_by_id[tid]))
+                    for tid in cur_failed_ids
+                    if tid in item_by_id and item_by_id[tid].get("verify_cmd")
+                ]
+                if w2_items:
+                    # Astra #5 / Gemini non-blocking: Strip :start-end line ranges when sizing context_files!
+                    def _item_prompt_chars(it: dict[str, Any]) -> int:
+                        total_c = len(str(it.get("task") or ""))
+                        wd_i = str(it.get("workdir") or default_workdir or os.getcwd())
+                        for cf in (it.get("context_files") or []):
+                            raw_cf = str(cf or "").strip()
+                            m_rng = re.match(r"^(.*):(\d+)-(\d+)$", raw_cf)
+                            cf_path = m_rng.group(1) if m_rng else raw_cf
+                            p_cf = Path(wd_i, cf_path)
+                            try:
+                                if m_rng:
+                                    s_ln = max(1, int(m_rng.group(2)))
+                                    e_ln = max(s_ln, int(m_rng.group(3)))
+                                    lines = p_cf.read_text(encoding="utf-8", errors="replace").splitlines()
+                                    total_c += sum(len(ln) + 1 for ln in lines[s_ln - 1 : e_ln])
+                                else:
+                                    total_c += p_cf.stat().st_size
+                            except OSError:
+                                pass
+                        return total_c
+                    max_w2_chars = max(_item_prompt_chars(it) for it in w2_items)
+                    w2_preset = "cascade-glimmer-22" if (len(w2_items) >= 12 and max_w2_chars <= 56000) else "cascade-glimmer-8"
+                    w2_prof = cat.profile_of(get_preset(w2_preset)[1].get("slot_4090")) or None
+                    if not _is_4090_busy_or_protected(cluster, cat, target_family=glimmer_fam, target_profile=w2_prof):
+                        _emit_progress(on_progress, f"[batch] Wave 2 cross-family escalation ({len(w2_items)} failed items -> {w2_preset})")
+                        w2_out = solve_batch(
+                            tasks=w2_items,
+                            preset=w2_preset,
+                            default_workdir=default_workdir,
+                            max_iters=max_iters,
+                            timeout_s=timeout_s,
+                            apply_on_pass_only=apply_on_pass_only,
+                            checkpoint_file=checkpoint_file,
+                            min_mac_free_pct=min_mac_free_pct,
+                            on_progress=on_progress,
+                            cluster_override=cluster,
+                            cancel_event=cancel_event,
+                            wave_escalate=False,
+                            _shared_batch_written=(batch_written, batch_written_lock),
+                        )
+                        for r2 in w2_out.get("results") or []:
+                            tid2 = r2["task_id"]
+                            res_by_id[tid2] = _merge_wave_result(res_by_id.get(tid2), r2)
+                        wave_history.append({"wave": 2, "preset": w2_preset, "attempted": len(w2_items), "passed": w2_out.get("passed", 0)})
+                        results = list(res_by_id.values())
+                        cur_failed_ids = [
+                            r["task_id"] for r in results
+                            if not r.get("passed") and not r.get("cancelled") and not r.get("concurrent_edit_conflict")
+                        ]
+
+            # Wave 3: Frontier 1-slot Nano tail rescue (check physical target_profile so active Nano 1M/Vision is never evicted!)
+            nano_apex_m = cat.model_for_4090_tier("apex")
+            nano_fam = cat.family_of(nano_apex_m)
+            nano_prof = cat.profile_of(nano_apex_m) or None
+            if (
+                cur_failed_ids
+                and nano_fam not in w1_families
+                and max_wave3_tasks > 0
+                and not _is_4090_busy_or_protected(cluster, cat, target_family=nano_fam, target_profile=nano_prof)
+            ):
+                w3_items = [
+                    dict(item_by_id[tid], id=tid, _pre_captured_originals_digest=_item_baseline(tid, item_by_id[tid]))
+                    for tid in cur_failed_ids[:max_wave3_tasks]
+                    if tid in item_by_id and item_by_id[tid].get("verify_cmd")
+                ]
+                if w3_items:
+                    _emit_progress(on_progress, f"[batch] Wave 3 frontier rescue ({len(w3_items)}/{len(cur_failed_ids)} failed items -> nano-solo)")
+                    w3_out = solve_batch(
+                        tasks=w3_items,
+                        preset="nano-solo",
+                        default_workdir=default_workdir,
+                        max_parallel=1,
+                        max_iters=max_iters,
+                        timeout_s=timeout_s,
+                        apply_on_pass_only=apply_on_pass_only,
+                        checkpoint_file=checkpoint_file,
+                        min_mac_free_pct=min_mac_free_pct,
+                        on_progress=on_progress,
+                        cluster_override=cluster,
+                        cancel_event=cancel_event,
+                        wave_escalate=False,
+                        _shared_batch_written=(batch_written, batch_written_lock),
+                    )
+                    for r3 in w3_out.get("results") or []:
+                        tid3 = r3["task_id"]
+                        res_by_id[tid3] = _merge_wave_result(res_by_id.get(tid3), r3)
+                    wave_history.append({"wave": 3, "preset": "nano-solo", "attempted": len(w3_items), "passed": w3_out.get("passed", 0)})
+                    results = list(res_by_id.values())
 
     # Preserve input order
     order = {str(item.get("id") or item.get("task_id") or f"task_{i + 1}"): i for i, item in enumerate(tasks)}
@@ -4752,7 +7205,8 @@ def solve_batch(
         "board_policy": batch_board_policy or None,
         "shared_shelf_dir": batch_shared_shelf_dir,
         "concurrency": concurrency,
-        "total": len(results),
+        "total": len(tasks),
+        "completed": len(results),
         "passed": passed_count,
         "failed": len(results) - passed_count,
         "resumed_from_checkpoint": skipped,
@@ -4760,6 +7214,7 @@ def solve_batch(
         "total_completion_tokens": total_ctok,
         "aggregate_tok_s": agg_tps,
         "failed_ids": [r["task_id"] for r in results if not r.get("passed")],
+        "wave_history": wave_history or None,
         "mac_guard": mac_info or None,
         "results": results,
     }

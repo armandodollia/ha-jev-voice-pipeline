@@ -52,6 +52,20 @@ def _cluster(
 
 
 class TestAutoDailyRouter(unittest.TestCase):
+    def setUp(self) -> None:
+        # Opus R18 N4: Isolate telemetry DB per test so prior telemetry entries never affect router unit tests!
+        self._tel_tmp = tempfile.TemporaryDirectory()
+        self._tel_patch = mock.patch.dict("os.environ", {"GVS5H_TELEMETRY_DB": str(Path(self._tel_tmp.name) / "tel.sqlite")})
+        self._tel_patch.start()
+        from gvs5h_local import telemetry as _tel
+        _tel._DEFAULT_STORE = None
+
+    def tearDown(self) -> None:
+        from gvs5h_local import telemetry as _tel
+        _tel._DEFAULT_STORE = None
+        self._tel_patch.stop()
+        self._tel_tmp.cleanup()
+
     def test_idle_unloaded_is_wakeable_and_available_while_gaming_is_blocked(self) -> None:
         c_idle = _cluster(r4_state="idle_unloaded", r3_state="idle_unloaded")
         self.assertTrue(c_idle["rtx4090"]["available"])
@@ -99,15 +113,15 @@ class TestAutoDailyRouter(unittest.TestCase):
         )
         self.assertEqual(r2b["solve_preset"], "apex-multi")
 
-        # hard_reasoning -> auto-escalates to Mistral 5 Nano gvs5h-nano-swarm32k (3080 arm orchestrates so 4090 stays warm)
+        # hard_reasoning -> auto-escalates to Mistral 5 Nano solo default (3080 arm orchestrates so 4090 stays warm; board is opt-in or verify-fail fallback)
         r3 = router.resolve_session_route(
             "auto",
             {"work_type": "hard_reasoning", "needs_apex": True, "needs_manager": True},
             c_home,
             sticky_4090_tier="home",
         )
-        self.assertEqual(r3["orchestrator_model"], "qwen4-3080-swarm")
-        self.assertEqual(r3["solve_preset"], "gvs5h-nano-swarm32k")
+        self.assertEqual(r3["orchestrator_model"], "qwen4-3080")
+        self.assertEqual(r3["solve_preset"], "nano-solo")
         self.assertEqual(r3["sticky_4090_tier"], "apex")
 
         # hard_reasoning with strong verify & no manager -> fast Mistral 5 Nano nano-solo orchestrated by 3080 arm
@@ -128,7 +142,7 @@ class TestAutoDailyRouter(unittest.TestCase):
             c_home,
             sticky_4090_tier=r3["sticky_4090_tier"],
         )
-        self.assertEqual(r4["orchestrator_model"], "qwen4-3080-swarm")
+        self.assertEqual(r4["orchestrator_model"], "qwen4-3080")
         self.assertEqual(r4["sticky_4090_tier"], "apex")
 
         # bulk_batch context autoscaling (aligned to Basalt max-running=22 + Splash m5_max_lanes=2):
@@ -216,14 +230,16 @@ class TestAutoDailyRouter(unittest.TestCase):
             self.assertEqual(p_fast_med, "cascade-fast-22")
 
     def test_auto_reuses_already_warm_4090_model(self) -> None:
+        # Warm single-slot preserve_warm model (mistral5-nano): quick_chat preserves 4090 KV by routing
+        # to M5/3080 WITHOUT poisoning the fresh session's sticky_4090_tier to apex!
         c_warm_nano = _cluster(r4_state="available", r4_model="mistral5-nano")
         r = router.resolve_session_route(
             "auto",
             {"work_type": "quick_chat", "needs_apex": False, "needs_manager": False},
             c_warm_nano,
         )
-        self.assertEqual(r["orchestrator_model"], "qwen4-3080-swarm")
-        self.assertEqual(r["sticky_4090_tier"], "apex")
+        self.assertIn(r["orchestrator_model"], ("qwen4-3080", "qwen4-m5-pro"))
+        self.assertEqual(r["sticky_4090_tier"], "home")
         # If 3080 is gaming while 4090 holds mistral5-nano, fall back to M5 Pro so 4090 stays warm
         c_warm_nano_no3080 = _cluster(r4_state="available", r4_model="mistral5-nano", r3_state="gaming", m5_ok=True)
         r_m5 = router.resolve_session_route(
@@ -232,7 +248,16 @@ class TestAutoDailyRouter(unittest.TestCase):
             c_warm_nano_no3080,
         )
         self.assertEqual(r_m5["orchestrator_model"], "qwen4-m5-pro")
-        self.assertEqual(r_m5["sticky_4090_tier"], "apex")
+        self.assertEqual(r_m5["sticky_4090_tier"], "home")
+        # Warm multi-slot model (muse-glimmer-1.5, 8 slots): IS reused directly with zero swap!
+        c_warm_glimmer = _cluster(r4_state="available", r4_model="muse-glimmer-1.5")
+        r_gl = router.resolve_session_route(
+            "auto",
+            {"work_type": "quick_chat", "needs_apex": False, "needs_manager": False},
+            c_warm_glimmer,
+        )
+        self.assertEqual(r_gl["orchestrator_model"], "muse-glimmer-1.5")
+        self.assertEqual(r_gl["sticky_4090_tier"], "glimmer")
 
     def test_daily_mode_never_swaps_4090_and_caps_home_to_one_slot(self) -> None:
         c_home = _cluster(r4_state="available", r4_model="qwen4-35b-a3b")
@@ -243,7 +268,7 @@ class TestAutoDailyRouter(unittest.TestCase):
         )
         self.assertEqual(r["orchestrator_model"], "qwen4-35b-a3b")
         self.assertEqual(r["solve_preset"], "gvs5h-daily")
-        self.assertEqual(r["batch_preset"], "daily")
+        self.assertEqual(r["batch_preset"], "daily-batch")
         self.assertFalse(r["needs_apex"])
         self.assertIn("[ps5-daily]", r["summary"])
 
@@ -333,13 +358,22 @@ class TestAutoDailyRouter(unittest.TestCase):
                 self.assertEqual(m, "qwen4-m5-pro-1m")
 
     def test_explicit_nano_and_audit_request_routes_to_nano(self) -> None:
+        # Default frontier nano routes to verified solo default (nano-solo); explicit peer_board opts into gvs5h-nano-swarm32k
         r = router.resolve_session_route(
             "auto",
             {"work_type": "hard_reasoning", "needs_apex": True, "needs_manager": True, "wants_nano": True},
             _cluster(),
         )
-        self.assertEqual(r["orchestrator_model"], "qwen4-3080-swarm")
-        self.assertEqual(r["solve_preset"], "gvs5h-nano-swarm32k")
+        self.assertEqual(r["orchestrator_model"], "qwen4-3080")
+        self.assertEqual(r["solve_preset"], "nano-solo")
+
+        r_board = router.resolve_session_route(
+            "auto",
+            {"work_type": "hard_reasoning", "needs_apex": True, "needs_manager": True, "wants_nano": True, "board_explicit": "peer_board"},
+            _cluster(),
+        )
+        self.assertEqual(r_board["orchestrator_model"], "qwen4-3080-swarm")
+        self.assertEqual(r_board["solve_preset"], "gvs5h-nano-swarm32k")
 
         # Explicit white-box audit request -> gvs5h-nano-audit (1-slot sequential auditor), 3080 orchestrator
         r_aud = router.resolve_session_route(
@@ -606,10 +640,10 @@ class TestAutoDailyRouter(unittest.TestCase):
         c_swarm = _cluster(r4_state="available", r4_model="qwen4-35b-a3b-swarm-32k")
         c_3080_only = _cluster(r4_state="gaming", r3_state="available", m5_ok=False, m5_free=8)
 
-        # 1. Auto + peer_board on hard_reasoning -> gvs5h-nano-swarm32k (100% Mistral 5 Nano frontier)
+        # 1. Auto + explicit peer_board on hard_reasoning -> gvs5h-nano-swarm32k (opt-in board)
         r_auto_b = router.resolve_session_route(
             "auto",
-            {"work_type": "hard_reasoning", "needs_apex": True, "needs_manager": True, "board_mode": "peer_board"},
+            {"work_type": "hard_reasoning", "needs_apex": True, "needs_manager": True, "board_mode": "peer_board", "board_explicit": "peer_board"},
             c_home,
             has_verify_cmd=False,
         )
@@ -618,20 +652,27 @@ class TestAutoDailyRouter(unittest.TestCase):
         self.assertTrue(r_auto_b["board_policy"]["board_enabled"])
         self.assertIn("board=peer_board", r_auto_b["summary"])
 
-        # 2. Auto + peer_board on long-context (>120K) hard_reasoning -> gvs5h-nano-board (3080 256K orchestrator)
+        # 2. Auto + explicit peer_board on long-context (>120K) hard_reasoning -> gvs5h-nano-board (3080 256K orchestrator)
         r_nano_b = router.resolve_session_route(
             "auto",
-            {"work_type": "hard_reasoning", "needs_apex": True, "wants_nano": True, "board_mode": "peer_board"},
+            {"work_type": "hard_reasoning", "needs_apex": True, "wants_nano": True, "board_mode": "peer_board", "board_explicit": "peer_board"},
             c_home,
             prompt_chars=150000,
         )
         self.assertEqual(r_nano_b["solve_preset"], "gvs5h-nano-board")
         self.assertEqual(r_nano_b["orchestrator_model"], "qwen4-3080-256k")
 
-        # 3. Auto warm on 32K swarm + peer_board (<=56K chars) -> swarm-board-32k (3x 32K seats, zero swap)
-        r_sw32 = router.resolve_session_route(
+        # 3. Auto warm on 32K swarm: PS5 peer_board guess stays solo/off, while explicit board_explicit='peer_board' enables swarm-board-32k!
+        r_sw32_guess = router.resolve_session_route(
             "auto",
             {"work_type": "single_code", "needs_125b": False, "needs_manager": True, "board_mode": "peer_board"},
+            c_swarm,
+            prompt_chars=12000,
+        )
+        self.assertFalse(r_sw32_guess["board_policy"]["board_enabled"])
+        r_sw32 = router.resolve_session_route(
+            "auto",
+            {"work_type": "single_code", "needs_125b": False, "needs_manager": True, "board_mode": "peer_board", "board_explicit": "peer_board"},
             c_swarm,
             prompt_chars=12000,
         )
@@ -684,10 +725,10 @@ class TestAutoDailyRouter(unittest.TestCase):
         self.assertTrue(r_re["board_policy"]["shared_shelf_batch"])
         self.assertEqual(r_re["board_policy"]["max_posts_per_seat"], 0)
 
-        # 7. Tight 16K 3080-micro offload with board requested -> capped at micro-board-16k (2 posts/seat)
+        # 7. Tight 16K 3080-micro offload with explicit board requested -> capped at micro-board-16k (2 posts/seat)
         r_16k = router.resolve_session_route(
             "auto",
-            {"work_type": "single_code", "board_mode": "peer_board"},
+            {"work_type": "single_code", "board_mode": "peer_board", "board_explicit": "peer_board"},
             c_3080_only,
             prompt_chars=6000,
             worker_tools_off=True,
@@ -897,9 +938,12 @@ class TestAutoDailyRouter(unittest.TestCase):
         self.assertEqual(r_solo["batch_preset"], "cascade-glimmer-8")
         self.assertEqual(r_solo["sticky_4090_tier"], "glimmer")
 
-        # Manager / board task on Glimmer -> gvs5h-glimmer-board
+        # Default Glimmer stays glimmer-solo; explicit peer_board opts into gvs5h-glimmer-board
         cls_gb = dict(cls_g, needs_manager=True)
-        r_board = router.resolve_session_route("auto", cls_gb, c, has_verify_cmd=False, prompt_chars=5000)
+        r_solo_def = router.resolve_session_route("auto", cls_gb, c, has_verify_cmd=False, prompt_chars=5000)
+        self.assertEqual(r_solo_def["solve_preset"], "glimmer-solo")
+        cls_gb_exp = dict(cls_g, needs_manager=True, board_explicit="peer_board")
+        r_board = router.resolve_session_route("auto", cls_gb_exp, c, has_verify_cmd=False, prompt_chars=5000)
         self.assertEqual(r_board["solve_preset"], "gvs5h-glimmer-board")
 
         # Large compact tools-off Glimmer batch -> cascade-glimmer-22

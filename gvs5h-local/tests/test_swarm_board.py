@@ -340,7 +340,7 @@ class TestSwarmBoardWorkerAndSolver(unittest.TestCase):
             route = presets.build_role_route("qwen4-35b-a3b", "xhigh", "worker", 40960)
             self.assertEqual(route["reasoning_effort"], "xhigh")
             self.assertEqual(route["reasoning_budget_tokens"], 24576)
-            self.assertEqual(route["max_tokens"], 32768)
+            self.assertEqual(route["max_tokens"], 40960)
 
     def test_shared_file_shelf_save_as_round_ledger_and_ps5_coach(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -634,13 +634,14 @@ class TestSwarmBoardWorkerAndSolver(unittest.TestCase):
         self.assertEqual(acp_bridge.orchestrator_model_for_preset("gvs5h-qwen4-256k-board"), "qwen4-35b-a3b")
         with mock.patch.dict(os.environ, {"GVS5H_PRESETS_URL": "off"}):
             cfg = presets.load_config()
-            self.assertEqual(cfg["model_ctx"]["mistral5-nano"], 1048576)
+            self.assertEqual(cfg["model_ctx"]["mistral5-nano"], 524288)
+            self.assertEqual(cfg["model_ctx"]["mistral5-nano-1m"], 1048576)
             self.assertEqual(cfg["model_ctx"]["mistral5-nano-vision"], 262144)
             all_p = cfg["presets"]
             na = all_p["gvs5h-nano-audit"]
             self.assertEqual(na["engine"], "multiagent")
             self.assertEqual(na["model"], "mistral5-nano")
-            self.assertEqual(na["auditor_model"], "mistral5-nano")
+            self.assertEqual(na["auditor_model"], "qwen4-m5-pro")
             q256 = all_p["gvs5h-qwen4-256k-board"]
             self.assertEqual(q256["engine"], "multiagent")
             self.assertTrue(q256["manager_decides_done"])

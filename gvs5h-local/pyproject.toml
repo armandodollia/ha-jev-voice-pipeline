@@ -20,3 +20,6 @@ gvs5h-presets = "gvs5h_local.cli:main_presets"
 
 [tool.setuptools.packages.find]
 include = ["gvs5h_local*"]
+
+[tool.setuptools.package-data]
+gvs5h_local = ["data/*.json"]

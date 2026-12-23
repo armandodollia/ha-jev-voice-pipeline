@@ -33,15 +33,20 @@ from .gateway import (
     check_gateway_health,
     check_mac_resources,
     est_prompt_tokens,
+    fetch_cluster_availability,
     fetch_monitor_state,
     gateway_chat,
     gateway_chat_stream,
     gateway_decision,
     parse_cluster_availability,
 )
-from .presets import list_presets, load_config
+from .presets import get_catalog, list_presets, load_config
 from .proc_guard import kill_process_tree
 from .router import (
+    _cluster_can_accept_mode,
+    _is_3080_unknown_or_busy_legacy,
+    _is_m5_usable,
+    _node_lease_blocks_model,
     classify_work_ps5,
     evaluate_turn_progress_ps5,
     is_3080_model,
@@ -53,6 +58,7 @@ from .router import (
     resolve_worker_tool_mode,
     tier_for_4090_model,
 )
+from .routing_core import extract_text_and_media
 from .solver import DEFAULT_ARTIFACT_ROOT, LIVE_SOLVER_MAX_TOKENS, pack_context_files, solve_batch, solve_task, strip_think
 from .tooling import build_tooling_guidance
 from .worker_agent import READONLY_PYTHON_TOOL_SPECS, WorkerSandbox, _sbx_run_python, tool_template_signature
@@ -62,8 +68,28 @@ EFFORTS = ["none", "low", "medium", "high"]
 # 0 = unlimited tool rounds per turn (stops only when model finishes or user cancels).
 MAX_TOOL_ROUNDS = int(os.environ.get("GVS5H_ACP_MAX_ROUNDS", "0"))
 LARGE_CTX_COMPACT_TOKENS = int(os.environ.get("GVS5H_1M_COMPACT_TOKENS", "750000"))
-LIVE_SOLVER_PRESETS = frozenset({"nano-solo", "gvs5h-nano-board", "gvs5h-nano-swarm32k", "gvs5h-nano-audit"})
 DIRECT_SOLVE_KICKOFF = os.environ.get("GVS5H_DIRECT_SOLVE_KICKOFF", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def _live_solver_presets() -> set[str]:
+    """Derive live-solver-eligible presets dynamically: ONLY solo single-worker presets (never board/swarm/audit!)."""
+    cat = get_catalog()
+    out: set[str] = set()
+    for name, pcfg in list_presets().items():
+        if not isinstance(pcfg, dict):
+            continue
+        # Astra #6 / Opus B4: Never bypass requested multiagent boards, swarms, or auditors into the live solver!
+        if pcfg.get("engine") != "single_retry":
+            continue
+        if pcfg.get("test_board_pool") or pcfg.get("auditor_model") or pcfg.get("auditor_policy"):
+            continue
+        m = str(pcfg.get("model") or pcfg.get("slot_4090") or "")
+        if m and cat.is_live_solver(m) and not cat.is_overnight_only(m):
+            out.add(name)
+    return out
+
+
+LIVE_SOLVER_PRESETS = frozenset(_live_solver_presets())
 SKIP_DIRS = {
     ".git",
     "node_modules",
@@ -85,7 +111,13 @@ PRESET_ORDER: list[tuple[str, str]] = [
 ]
 
 DEEPSEEK_PRESET = "gvs5h-overnight"
-DEEPSEEK_MODEL = "deepseek-v4.1-flash"
+
+
+def _deepseek_model() -> str:
+    return get_catalog().model_for_4090_tier("deepseek")
+
+
+DEEPSEEK_MODEL = _deepseek_model()
 
 _OUT_LOCK = threading.Lock()
 _SESSIONS_LOCK = threading.Lock()
@@ -142,49 +174,33 @@ def valid_preset_names() -> set[str]:
 
 
 def orchestrator_model_for_preset(preset_name: str) -> str:
-    """Choose the outer chat orchestrator model so Basalt 4090 does ZERO unintended swaps."""
+    """Choose the outer chat orchestrator model dynamically from presets.json + catalog."""
+    cat = get_catalog()
     name = (preset_name or DEFAULT_PRESET).strip()
-    if name == DEEPSEEK_PRESET:
-        return DEEPSEEK_MODEL
-    if name in ("auto", "daily", "daily-race", "daily-board", "gvs5h-daily", "gvs5h-daily-256k", "gvs5h-qwen4-256k-board", "home-race", "apex-multi"):
-        return "qwen4-35b-a3b"
-    # Dedicated 3080 arm orchestrates Mistral 5 Nano sessions so the single-slot 4090 stays warm for live 750K solving.
-    if name == "gvs5h-nano-board":
-        return "qwen4-3080-256k"
-    if name in ("gvs5h-nano-swarm32k", "gvs5h-nano-audit"):
-        return "qwen4-3080-swarm"
-    if name == "nano-solo":
-        return "qwen4-3080"
-    if name in ("glimmer-solo", "gvs5h-glimmer-board", "cascade-glimmer-8"):
-        return "muse-glimmer-1.5"
-    if name == "cascade-glimmer-22":
-        return "muse-glimmer-1.5-swarm"
-    if name in ("swarm-board-32k", "cascade-fast-22", "cascade-32", "cascade-28-32k"):
-        return "qwen4-35b-a3b-swarm-32k"
-    if name == "cascade-8":
-        return "qwen4-35b-a3b-swarm"
-    if name in ("gvs5h-offload", "gvs5h-offload-nano", "offload-batch-16k", "offload-batch-32k"):
-        return "qwen4-m5-pro"
-    if name == "nano-3080-solo":
-        return "mistral5-3080"
-    if name == "mbp-1m":
-        return "qwen4-m5-pro-1m"
-    if name in ("micro-board-16k", "3080-micro"):
-        return "qwen4-3080-micro"
-    if name == "3080-swarm":
-        return "qwen4-3080-swarm"
-    if name == "3080-only":
-        return "qwen4-3080"
+    if name in ("auto", "daily"):
+        return cat.default_model_for_node("rtx4090")
     presets = list_presets()
     pcfg = presets.get(name) or {}
-    if pcfg.get("slot_4090"):
-        return str(pcfg["slot_4090"])
+    if name == DEEPSEEK_PRESET or pcfg.get("engine") == "lead_fleet":
+        return str(pcfg.get("plan_model") or pcfg.get("model") or cat.model_for_4090_tier("deepseek"))
+    # Single-slot preserve_warm 4090 presets (e.g. Nano) use a non-4090 orchestrator to preserve 4090 KV!
+    s4 = str(pcfg.get("slot_4090") or pcfg.get("model") or "")
+    if s4 and cat.is_node_model(s4, "rtx4090") and cat.is_preserve_warm(s4) and cat.slots_of(s4) == 1:
+        tb = pcfg.get("test_board_pool") or []
+        for m in tb:
+            if isinstance(m, str) and cat.is_node_model(m, "rtx3080"):
+                return m
+        return cat.default_model_for_node("rtx3080") or cat.default_model_for_node("m5_pro")
     if pcfg.get("model"):
         return str(pcfg["model"])
+    if pcfg.get("slot_4090"):
+        return str(pcfg["slot_4090"])
     pool = pcfg.get("pool_models") or []
-    if pool:
-        return str(pool[0])
-    return "qwen4-35b-a3b"
+    for item in pool:
+        m_id = item if isinstance(item, str) else (str(item.get("model") or "") if isinstance(item, dict) else "")
+        if m_id:
+            return cat.resolve_id(m_id) if cat.is_node_model(m_id, "m5_pro") else m_id
+    return cat.default_model_for_node("rtx4090")
 
 
 def default_effort_for_preset(preset_name: str) -> str:
@@ -276,7 +292,8 @@ def _load_or_create_session(sid: str, cwd: str | None = None) -> dict[str, Any]:
             effort = None
 
         sticky_tier = saved.get("sticky_4090_tier")
-        if sticky_tier not in ("home", "swarm", "glimmer", "apex"):
+        valid_tiers = set(get_catalog().tier_ranks.keys()) or {"home", "swarm", "glimmer", "apex", "deepseek"}
+        if sticky_tier not in valid_tiers:
             sticky_tier = None
 
         effective_cwd = _normalize_cwd(cwd) or _normalize_cwd(saved.get("cwd")) or os.getcwd()
@@ -491,7 +508,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
             "name": "swarm_explore",
             "description": (
                 "Launch 2 to 4 tool-equipped parallel research/analysis sub-agents simultaneously across "
-                "Apple M5 Pro (2x qwen4-m5-pro) + RTX 3080 (2x qwen4-3080 64K) without contending with the 4090. "
+                "Apple M5 Pro (1x qwen4-m5-pro) + RTX 3080 (1x qwen4-3080 1M) without contending with the 4090. "
                 "Each sub-agent can run list_files, search_text, read_file, and shell inspection commands "
                 "(gh api, grep, xxd, strings, python3 -c, etc.) for up to 8 rounds and returns verified findings. "
                 "Use this whenever you have 2+ files, GitHub paths, binary regions, or hypotheses to investigate in parallel."
@@ -595,7 +612,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
             "description": (
                 "Run multiple independent tasks in parallel across the local GPU pool (preset='auto' picks "
                 "31-arm cascade-fast-22 / cascade-32, 27-arm cascade-28-32k, or 7-arm cascade-8 with auto-offload; "
-                "preset='daily' caps at 1 of 2 4090 home slots + M5 Pro + 2x 3080 64K with zero swap). "
+                "preset='daily' caps at 1 of 2 4090 home slots + M5 Pro + 1x 3080 1M with zero swap). "
                 "Ensure output_files do not overlap across parallel tasks."
             ),
             "parameters": {
@@ -1006,8 +1023,21 @@ def _tool_run_command(s: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]
 
 
 def _poll_cluster_availability() -> dict[str, Any]:
+    from . import gateway as _gw
+
     mac_ok, mac_info = check_mac_resources()
+    if _gw.direct_splash_forced():
+        _gw._HOME_GATEWAY_OFFLINE_UNTIL = time.monotonic() + 30.0
+        return parse_cluster_availability(None, mac_ok, mac_info, gateway_offline=True)
     mon = fetch_monitor_state(timeout=3)
+    if mon is not None:
+        _gw._HOME_GATEWAY_OFFLINE_UNTIL = 0.0
+        return parse_cluster_availability(mon, mac_ok, mac_info)
+    if mac_ok and (mac_info.get("splash_ready") or _gw._local_splash_reachable()):
+        gw = check_gateway_health(timeout=2)
+        if not gw.get("healthy"):
+            _gw._HOME_GATEWAY_OFFLINE_UNTIL = time.monotonic() + 15.0
+            return parse_cluster_availability(None, mac_ok, mac_info, gateway_offline=True)
     return parse_cluster_availability(mon, mac_ok, mac_info)
 
 
@@ -1017,28 +1047,25 @@ def _tool_cluster_status(s: dict[str, Any]) -> dict[str, Any]:
     mac_info = cluster["m5_pro"]
     models = gw.get("models") or []
     presets = list_presets()
+    cat = get_catalog()
 
     machines = {
         "rtx_4090_basalt": {
-            "models": [
-                m for m in models
-                if "3080" not in m
-                and any(m.startswith(p) for p in ("deepseek-", "mistral5-", "muse-glimmer", "qwen4-35b", "qwen4-cleanup"))
-            ],
+            "models": [m for m in models if cat.is_node_model(m, "rtx4090")],
             "tier_4090": (gw.get("health") or {}).get("tier_4090") if isinstance(gw.get("health"), dict) else None,
             **cluster["rtx4090"],
         },
         "apple_m5_pro_splash": {
-            "models": [m for m in models if "m5-pro" in m],
+            "models": [m for m in models if cat.is_node_model(m, "m5_pro")],
             "mac_ok": bool(mac_info.get("available")),
             **mac_info,
         },
         "rtx_3080_strata": {
-            "models": [m for m in models if "3080" in m or "strata" in m],
+            "models": [m for m in models if cat.is_node_model(m, "rtx3080")],
             **cluster["rtx3080"],
         },
         "ps5_ps5lm": {
-            "models": [m for m in models if "jev-decision" in m],
+            "models": [m for m in models if cat.is_node_model(m, "ps5")],
             **cluster["ps5"],
         },
     }
@@ -1297,10 +1324,13 @@ def _tool_gvs5h_solve(sid: str, s: dict[str, Any], tcid: str, args: dict[str, An
     constraint_block = _session_constraint_block(s, task)
     if constraint_block:
         task = task + constraint_block
+    req_solve_preset = str(args.get("preset") or "").strip()
     if s.get("preset") == DEEPSEEK_PRESET:
-        preset = DEEPSEEK_PRESET
+        tr_cl = (s.get("_turn_route") or {}).get("cluster") or {}
+        has_4090_now = bool((tr_cl.get("rtx4090") or {}).get("available", True))
+        preset = DEEPSEEK_PRESET if has_4090_now else "gvs5h-offload-nano"
     else:
-        preset = _guard_sticky_apex_preset(s, str(args.get("preset") or s["preset"]).strip())
+        preset = _guard_sticky_apex_preset(s, req_solve_preset or s["preset"])
     output_files = args.get("output_files")
     if isinstance(output_files, str):
         output_files = [output_files]
@@ -1318,10 +1348,8 @@ def _tool_gvs5h_solve(sid: str, s: dict[str, Any], tcid: str, args: dict[str, An
     turn_cluster = turn_route.get("cluster")
     turn_domain = turn_route.get("tooling_domain")
     explicit_tool_mode = str(args.get("tool_mode") or "").strip().lower() or None
-    use_live_solver = (
-        preset in LIVE_SOLVER_PRESETS
-        or (preset == "auto" and s.get("sticky_4090_tier") == "apex")
-    )
+    live_presets = _live_solver_presets()
+    use_live_solver = preset in live_presets
     live_in: dict[str, Any] | None = None
     if use_live_solver:
         cur_live = s.get("live_solver")
@@ -1362,7 +1390,7 @@ def _tool_gvs5h_solve(sid: str, s: dict[str, Any], tcid: str, args: dict[str, An
     # and hand the outer orchestrator to a 3080 arm so Basalt 4090 stays warm for the live 750K Mistral solver.
     if s.get("preset") == "auto":
         used_4090 = tier_for_4090_model(res.get("slot_4090"))
-        rank = {"home": 1, "swarm": 2, "glimmer": 3, "apex": 4}
+        rank = dict(get_catalog().tier_ranks) or {"home": 1, "swarm": 2, "glimmer": 3, "apex": 4, "deepseek": 5}
         cur_tier = s.get("sticky_4090_tier")
         if used_4090 and rank.get(used_4090, 0) > rank.get(cur_tier or "", 0):
             s["sticky_4090_tier"] = used_4090
@@ -1401,10 +1429,14 @@ def _tool_gvs5h_batch(sid: str, s: dict[str, Any], tcid: str, args: dict[str, An
     tasks = args.get("tasks")
     if not isinstance(tasks, list) or not tasks:
         return {"error": "tasks must be a non-empty array"}
-    if s.get("preset") == DEEPSEEK_PRESET:
-        preset = DEEPSEEK_PRESET
+    req_solve_preset = str(args.get("preset") or "").strip()
+    # Gemini A8 / Opus B13: Never force single-slot DEEPSEEK_PRESET onto batches; respect explicit batch preset or auto!
+    if req_solve_preset:
+        preset = _guard_sticky_apex_preset(s, req_solve_preset)
+    elif s.get("preset") == DEEPSEEK_PRESET:
+        preset = "auto"
     else:
-        preset = _guard_sticky_apex_preset(s, str(args.get("preset") or s["preset"]).strip())
+        preset = _guard_sticky_apex_preset(s, s["preset"])
     default_workdir = str(_resolve_solve_workdir(s["cwd"], args.get("default_workdir") or "."))
     max_parallel = int(args["max_parallel"]) if args.get("max_parallel") is not None else None
     max_iters = max(1, min(10, int(args.get("max_iters") or 5)))
@@ -1482,31 +1514,34 @@ def _tool_swarm_explore(sid: str, s: dict[str, Any], tcid: str, args: dict[str, 
     mac_info = {k: v for k, v in (cluster.get("m5_pro") or {}).items() if k not in ("available", "state")}
     has_3080 = bool((cluster.get("rtx3080") or {}).get("available", True))
     has_4090 = bool((cluster.get("rtx4090") or {}).get("available", True))
-    # Live slot pool honoring Splash m5_max_lanes (default 1) + 2x RTX 3080 (64K); skips gaming/unavailable GPUs
+    # Live slot pool honoring Splash m5_max_lanes (default 1) + 1x RTX 3080 (1M); skips gaming/unavailable GPUs
     cfg_exp = load_config()
     m5_lanes = max(1, int(cfg_exp.get("m5_max_lanes", 1)))
     slots: list[str] = []
+    cat = get_catalog()
+    m5_def = cat.default_model_for_node("m5_pro")
+    r3_active = str((cluster.get("rtx3080") or {}).get("active_model") or "")
+    r3_def = r3_active if (r3_active and cat.is_node_model(r3_active, "rtx3080")) else cat.default_model_for_node("rtx3080")
+    r3_slots = cat.slots_of(r3_def) if r3_def else 1
     if s.get("preset") == DEEPSEEK_PRESET:
-        # Keep every helper machine at its maximum context window: M5 Pro 1M + RTX 3080 256K (no 64K/32K swap).
-        if mac_ok and has_3080:
-            slots = ["qwen4-m5-pro"] * m5_lanes + ["qwen4-3080-256k"]
-        elif mac_ok:
-            slots = ["qwen4-m5-pro"] * m5_lanes
+        # Keep 3080 pinned to mistral5-3080 (zero swap ping-pong!): M5 Pro 1M handles Qwen4 exploration!
+        if mac_ok:
+            slots = [m5_def] * m5_lanes
         elif has_3080:
-            slots = ["qwen4-3080-256k"]
+            slots = [r3_def]
         else:
-            slots = [DEEPSEEK_MODEL]
+            slots = [_deepseek_model()]
     elif mac_ok and has_3080:
-        slots = ["qwen4-m5-pro"] * m5_lanes + ["qwen4-3080", "qwen4-3080"]
+        slots = [m5_def] * m5_lanes + [r3_def] * min(2, max(1, r3_slots))
     elif mac_ok:
-        slots = ["qwen4-m5-pro"] * m5_lanes
+        slots = [m5_def] * m5_lanes
     elif has_3080:
-        slots = ["qwen4-3080", "qwen4-3080"]
+        slots = [r3_def] * min(2, max(1, r3_slots))
     elif has_4090:
         fallback_4090 = (s.get("_turn_route") or {}).get("orchestrator_model") or orchestrator_model_for_preset(s["preset"])
         slots = [fallback_4090]
     else:
-        slots = ["qwen4-m5-pro"]
+        slots = [m5_def]
 
     emit = _make_progress_emitter(sid, tcid, "swarm_explore")
     cancel_ev: threading.Event = s.get("cancel_event") or threading.Event()
@@ -1530,13 +1565,9 @@ def _tool_swarm_explore(sid: str, s: dict[str, Any], tcid: str, args: dict[str, 
 
         leased_slot = slot_queue.get()
         model = leased_slot
-        if model == "qwen4-3080" and len(full_user) > 115000:
-            if mac_ok:
-                model = "qwen4-m5-pro"
-            elif has_4090:
-                model = (s.get("_turn_route") or {}).get("orchestrator_model") or orchestrator_model_for_preset(s["preset"])
-        elif model == "qwen4-3080-256k" and len(full_user) > 480000:
-            if mac_ok:
+        model_char_budget = int(get_catalog().ctx_of(model, 131072) * 2.4)
+        if len(full_user) > model_char_budget:
+            if mac_ok and model != "qwen4-m5-pro":
                 model = "qwen4-m5-pro"
             elif has_4090:
                 model = (s.get("_turn_route") or {}).get("orchestrator_model") or orchestrator_model_for_preset(s["preset"])
@@ -1592,11 +1623,12 @@ def _tool_swarm_explore(sid: str, s: dict[str, Any], tcid: str, args: dict[str, 
                         "error": "cancelled",
                     }
                 req_msgs = [sys_msg] + _trim_history_for_model(model, sys_msg, sub_msgs)
+                exp_tools = active_explore_specs if get_catalog().supports_tools(model) else None
                 res = gateway_chat_stream(
                     model,
                     req_msgs,
-                    tools=active_explore_specs,
-                    tool_choice="auto",
+                    tools=exp_tools,
+                    tool_choice="auto" if exp_tools else None,
                     temperature=0.25,
                     reasoning_effort=effort,
                     max_tokens=max_tokens,
@@ -1835,6 +1867,14 @@ def _extract_prompt_parts(blocks: list[dict[str, Any]] | None) -> tuple[str, lis
                 images.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{data}"}})
             elif uri:
                 images.append({"type": "image_url", "image_url": {"url": uri}})
+        elif t == "video":
+            data = str(b.get("data") or "").strip()
+            mime = str(b.get("mimeType") or b.get("mime_type") or "video/mp4").strip()
+            uri = str(b.get("uri") or "").strip()
+            if data:
+                images.append({"type": "video_url", "video_url": {"url": f"data:{mime};base64,{data}"}})
+            elif uri:
+                images.append({"type": "video_url", "video_url": {"url": uri}})
         elif t == "resource":
             r = b.get("resource") or {}
             if r.get("text"):
@@ -1898,7 +1938,7 @@ def _system_prompt(s: dict[str, Any], *, orch_model: str | None = None, turn_rou
         "1. Quick inspection & running existing commands: use `list_files`, `search_text`, `read_file`, `cluster_status`, or short `run_command` calls. "
         "Never micro-step through a multi-offset sweep, probe range, or file pagination one `run_command`/`read_file` per LLM round — batch the loop into ONE short Python/shell command.\n"
         "2. Parallel research, reverse engineering, or multi-hypothesis analysis: call `swarm_explore` to launch 2 to 4 tool-equipped sub-agents "
-        "simultaneously across Apple M5 Pro (1x qwen4-m5-pro) + RTX 3080 (2x qwen4-3080 64K), auto-skipping any gaming/unavailable GPU. Each sub-agent can run `gh api`, `grep`, `read_file`, "
+        "simultaneously across Apple M5 Pro (1x qwen4-m5-pro) + RTX 3080 (1x qwen4-3080 1M), auto-skipping any gaming/unavailable GPU. Each sub-agent can run `gh api`, `grep`, `read_file`, "
         "`search_text`, `xxd`, and short probes in parallel and return verified findings for you to synthesize.\n"
         "3. Writing or fixing ANY non-trivial script, decrypter, tool, or code file (in workspace OR `/tmp`): NEVER hack large inline scripts inside `run_command`. "
         "Instead, identify a real `verify_cmd` (test vector, pytest, unittest, build, or check command) and call `gvs5h_solve` "
@@ -1937,14 +1977,34 @@ def _build_turn_routing_note(cwd: str, turn_route: dict[str, Any] | None, route_
     return "\n".join(parts).strip()
 
 
-def _render_messages_for_model(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Strip internal metadata keys and attach stored per-turn routing notes deterministically."""
+def _render_messages_for_model(
+    messages: list[dict[str, Any]],
+    *,
+    allowed_modalities: set[str] | frozenset[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Strip internal metadata keys, attach per-turn routing notes, and omit incompatible older media blocks."""
     rendered: list[dict[str, Any]] = []
+    allow_img = True if allowed_modalities is None else ("image" in allowed_modalities)
+    allow_vid = True if allowed_modalities is None else ("video" in allowed_modalities)
     for m in messages:
         note = m.get("_turn_note")
         out = {k: v for k, v in m.items() if not str(k).startswith("_")}
+        c = out.get("content")
+        if isinstance(c, list) and (not allow_img or not allow_vid):
+            filtered: list[Any] = []
+            for blk in c:
+                if isinstance(blk, dict):
+                    bt = str(blk.get("type") or "").lower()
+                    if bt in ("video", "video_url", "input_video") and not allow_vid:
+                        filtered.append({"type": "text", "text": "[prior video attachment omitted for non-video model]"})
+                        continue
+                    if bt in ("image", "image_url", "input_image") and not allow_img:
+                        filtered.append({"type": "text", "text": "[prior image attachment omitted for text-only model]"})
+                        continue
+                filtered.append(blk)
+            c = filtered
+            out["content"] = c
         if note and out.get("role") == "user":
-            c = out.get("content")
             if isinstance(c, str):
                 out["content"] = f"{c}\n\n{note}" if c else str(note)
             elif isinstance(c, list):
@@ -2003,13 +2063,19 @@ def _maybe_compact_session(sid: str, s: dict[str, Any], model: str, sys_msg: dic
         return
 
     cfg = load_config()
-    model_ctx = int((cfg.get("model_ctx") or {}).get(model, 131072))
-    # Use the full 750K runway on 1M models (mistral5-nano, deepseek-v4.1-flash, qwen4 1M) instead of compacting early.
-    if model_ctx >= 524288:
+    cat = get_catalog(cfg)
+    model_ctx = int((cfg.get("model_ctx") or {}).get(model) or cat.ctx_of(model, 131072))
+    # True 1M models compact at 750K; 512K models compact at ~72% (~368K) instead of never firing!
+    if model_ctx >= 1048576:
         trigger_tokens = LARGE_CTX_COMPACT_TOKENS
         tail_keep = 24
         summary_max_tokens = 2560
         summary_word_cap = 1500
+    elif model_ctx >= 524288:
+        trigger_tokens = int(model_ctx * 0.72)
+        tail_keep = 20
+        summary_max_tokens = 2048
+        summary_word_cap = 1200
     elif model_ctx >= 262144:
         trigger_tokens = 180000
         tail_keep = 16
@@ -2097,21 +2163,22 @@ def _maybe_compact_session(sid: str, s: dict[str, Any], model: str, sys_msg: dic
     else:
         mac_ok, _ = check_mac_resources()
         has_3080 = True
+    m5_def_c = cat.default_model_for_node("m5_pro")
+    r3_act_c = str(((turn_cluster or {}).get("rtx3080") or {}).get("active_model") or "")
+    r3_def_c = r3_act_c if (r3_act_c and cat.is_node_model(r3_act_c, "rtx3080")) else cat.default_model_for_node("rtx3080")
     if s.get("preset") == DEEPSEEK_PRESET:
-        if mac_ok:
-            comp_model = "qwen4-m5-pro"
-        elif has_3080:
-            comp_model = "qwen4-3080-256k"
-        else:
-            comp_model = DEEPSEEK_MODEL
+        # Keep 3080 pinned (zero swap!): M5 Pro 1M handles compaction!
+        comp_model = m5_def_c if mac_ok else (r3_def_c if has_3080 else _deepseek_model())
     elif mac_ok:
-        comp_model = "qwen4-m5-pro"
+        comp_model = m5_def_c
     elif has_3080:
-        comp_model = "qwen4-3080"
+        comp_model = r3_def_c
     else:
         comp_model = model
-    if comp_model == "qwen4-3080" and len(transcript) > 56000:
-        transcript = transcript[-56000:]
+    comp_ctx = cat.ctx_of(comp_model, 65536)
+    max_trans_chars = min(48000, int(comp_ctx * 1.5))
+    if len(transcript) > max_trans_chars:
+        transcript = transcript[-max_trans_chars:]
 
     try:
         summary = strip_think(
@@ -2182,7 +2249,9 @@ def _maybe_compact_session(sid: str, s: dict[str, Any], model: str, sys_msg: dic
 
 def _trim_history_for_model(model: str, sys_msg: dict[str, Any], messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     cfg = load_config()
-    model_ctx = int((cfg.get("model_ctx") or {}).get(model, 131072))
+    cat = get_catalog(cfg)
+    cat_ctx = cat.ctx_of(model, 0) if cat.get(model) else 0
+    model_ctx = int((cfg.get("model_ctx") or {}).get(model) or cat_ctx or 131072)
     if model_ctx >= 524288:
         budget_tokens = min(int(model_ctx * 0.80), max(LARGE_CTX_COMPACT_TOKENS + 60000, 810000))
     else:
@@ -2394,7 +2463,7 @@ def _tool_title(name: str, args: dict[str, Any]) -> str:
         return f"gvs5h_batch ({preset}): {n} task(s)"[:140]
     if name == "swarm_explore":
         n = len(args.get("tasks") or []) if isinstance(args.get("tasks"), list) else 0
-        return f"swarm_explore (M5 Pro + 2x 3080 64K): {n} angle(s)"[:140]
+        return f"swarm_explore (M5 Pro + 1x 3080 1M): {n} angle(s)"[:140]
     if name == "ps5lm_watch":
         hrs = f" {args.get('hours', 3)}h" if args.get("action") == "pause" else ""
         return f"ps5lm_watch: {args.get('action', 'status')}{hrs}"[:140]
@@ -2425,12 +2494,18 @@ _WORK_TYPE_HINTS: dict[str, str] = {
 }
 
 
+def _text_chars(messages: list[dict[str, Any]] | None) -> int:
+    """Text size of a chat. An image costs ~1500 tokens whatever its file size, so its base64 must not count as text."""
+    return sum(len(extract_text_and_media(m.get("content"))[0]) for m in messages or [])
+
+
 def _triage_prompt_route(
     sid: str,
     s: dict[str, Any],
     user_text: str,
     *,
     needs_vision: bool = False,
+    needs_video: bool = False,
 ) -> tuple[str, dict[str, Any], str]:
     """Fast (~100ms) PS5 jev-decision turn classifier + live cluster availability offload router."""
     clean = _T3_INSTR_RE.sub("", user_text or "").strip()
@@ -2438,7 +2513,70 @@ def _triage_prompt_route(
     preset = s["preset"]
 
     if preset == DEEPSEEK_PRESET:
-        summary = f"[gvs5h-overnight] 4090={DEEPSEEK_MODEL}(1M) + max-ctx helpers (M5 1M / 3080 256K)"
+        cat = get_catalog()
+        r4_avail = bool((cluster.get("rtx4090") or {}).get("available", True))
+        r3_front = next(
+            (mid for mid, rec in cat.all_models().items() if rec.get("node") == "rtx3080" and int(rec.get("rank") or 0) >= 4),
+            "",
+        )
+        r3_def_m = cat.default_model_for_node("rtx3080")
+        r3_raw_avail = bool((cluster.get("rtx3080") or {}).get("available", True))
+        r3_avail = bool(
+            r3_raw_avail
+            and not _is_3080_unknown_or_busy_legacy(cluster)
+            and not all(
+                _node_lease_blocks_model(cluster, "rtx3080", mid)
+                for mid, rec in cat.all_models().items()
+                if rec.get("node") == "rtx3080" and rec.get("kind") not in ("auto", "jev")
+            )
+        )
+        r3_front_ok = bool(r3_avail and r3_front and not _node_lease_blocks_model(cluster, "rtx3080", r3_front))
+        m5_avail = _is_m5_usable(cluster)
+        ds_model = _deepseek_model()
+        total_c = max(len(clean), _text_chars(s.get("messages")))
+        ds_unavail = False
+        if r4_avail:
+            # Opus B3: DeepSeek has supports_tools=false, so orchestrate ACP turns from a tool-capable non-4090
+            # helper (3080/M5) to keep DeepSeek warm on the 4090 AND allow read_file/gvs5h_solve tool calls!
+            # If no helper is online, allow direct_solve kickoff to gvs5h-overnight for coding prompts.
+            if r3_avail or m5_avail:
+                orch_m = pick_3080_orchestrator_model(cluster, DEEPSEEK_PRESET, prompt_chars=total_c, needs_vision=needs_vision)
+                if not cat.supports_tools(orch_m) or cat.node_of(orch_m) == "rtx4090":
+                    orch_m = cat.default_model_for_node("m5_pro") if m5_avail else ds_model
+            else:
+                orch_m = ds_model
+            solve_p = DEEPSEEK_PRESET
+            batch_p = "auto"
+            excl_ds: list[str] = []
+            summary = f"[gvs5h-overnight] orch={orch_m} -> 4090={ds_model}(1M pinned KV) + M5 1M Qwen4 + pinned 3080 frontier auditor"
+        else:
+            # 4090 gaming/offline -> offload cleanly instead of 4-hour gateway HOLD!
+            excl_ds = [f"4090({(cluster.get('rtx4090') or {}).get('state') or 'unavailable'})"]
+            r3_front_chars = int(cat.ctx_of(r3_front, 1048576) * 2.4) if r3_front else 0
+            if r3_front_ok and total_c <= r3_front_chars:
+                orch_m = r3_front
+                solve_p = "gvs5h-offload-nano" if m5_avail else "nano-3080-solo"
+                batch_p = "offload-batch-32k" if m5_avail else "3080-only"
+                summary = f"[gvs5h-overnight] 4090 unavailable -> offloaded to {orch_m} ({solve_p})"
+            elif m5_avail:
+                orch_m = cat.default_model_for_node("m5_pro")
+                solve_p = "gvs5h-offload" if (r3_avail and not _node_lease_blocks_model(cluster, "rtx3080", r3_def_m)) else "mbp-1m"
+                batch_p = "mbp-1m"
+                summary = f"[gvs5h-overnight] 4090 unavailable -> offloaded to M5 Pro 1M ({solve_p})"
+            elif r3_avail and not _node_lease_blocks_model(cluster, "rtx3080", r3_def_m):
+                orch_m = r3_def_m
+                solve_p = "3080-only"
+                batch_p = "3080-only"
+                summary = f"[gvs5h-overnight] 4090 unavailable -> offloaded to {orch_m} ({solve_p})"
+            else:
+                orch_m = ds_model
+                solve_p = DEEPSEEK_PRESET
+                batch_p = "auto"
+                ds_unavail = True
+                summary = f"[gvs5h-overnight] 4090 unavailable and no eligible helpers online -> unavailable"
+        # Astra #3: Explicit overnight with unsupported media (video/image) returns clean unavailable rather than HTTP 400!
+        if (needs_video and "video" not in cat.modalities_of(orch_m)) or (needs_vision and "image" not in cat.modalities_of(orch_m)):
+            ds_unavail = True
         _notify(
             sid,
             {
@@ -2448,35 +2586,37 @@ def _triage_prompt_route(
         )
         route = {
             "mode": DEEPSEEK_PRESET,
-            "orchestrator_model": DEEPSEEK_MODEL,
-            "solve_preset": DEEPSEEK_PRESET,
-            "batch_preset": DEEPSEEK_PRESET,
+            "orchestrator_model": orch_m,
+            "solve_preset": solve_p,
+            "batch_preset": batch_p,
+            "direct_solve": bool(not cat.supports_tools(orch_m) and clean and not needs_vision and not needs_video),
+            "unavailable": ds_unavail,
             "tooling_domain": "none",
             "tool_mode": "python",
-            "excluded": [],
+            "excluded": excl_ds,
             "cluster": cluster,
             "work_type": "hard_reasoning",
             "summary": summary,
         }
-        return DEEPSEEK_MODEL, route, ""
+        return orch_m, route, ""
 
-    if not clean and not needs_vision:
+    if not clean and not needs_vision and not needs_video:
         base_model = orchestrator_model_for_preset(preset)
         return base_model, {"cluster": cluster, "solve_preset": preset, "batch_preset": preset, "excluded": []}, ""
 
-    total_chars = max(
-        len(clean),
-        sum(len(str(m.get("content") or "")) for m in (s.get("messages") or [])),
-    )
+    total_chars = max(len(clean), _text_chars(s.get("messages")))
     ps5_avail = bool((cluster.get("ps5") or {}).get("available", True))
-    if ps5_avail:
-        cls = classify_work_ps5(clean, prompt_chars=total_chars, decision_fn=gateway_decision)
-    else:
-        cls = classify_work_ps5(
-            clean,
+    use_ps5 = ps5_avail and (
+        preset not in ("auto", "daily")
+        or _cluster_can_accept_mode(
+            preset,
+            cluster,
+            needs_vision=needs_vision,
+            needs_video=needs_video,
             prompt_chars=total_chars,
-            decision_fn=lambda *a, **kw: {},
         )
+    )
+    cls = classify_work_ps5(clean, prompt_chars=total_chars, decision_fn=gateway_decision, use_remote=use_ps5)
 
     if preset in ("auto", "daily"):
         route = resolve_session_route(
@@ -2486,6 +2626,7 @@ def _triage_prompt_route(
             sticky_4090_tier=s.get("sticky_4090_tier"),
             prompt_chars=total_chars,
             needs_vision=needs_vision,
+            needs_video=needs_video,
         )
         if route.get("sticky_4090_tier"):
             s["sticky_4090_tier"] = route["sticky_4090_tier"]
@@ -2501,18 +2642,22 @@ def _triage_prompt_route(
         hint_block = f"\n\nPS5 jev-decision routing: work_type={wt}, solve_preset={route['solve_preset']}, batch_preset={route['batch_preset']}. {hint}"
         return route["orchestrator_model"], route, hint_block
 
-    # Legacy explicit preset: still apply PS5 hint + automatic offload if its target GPU is gaming/offline
+    # Legacy explicit preset: still apply PS5 hint + catalog-driven automatic offload if target GPU is gaming/offline
+    cat = get_catalog()
+    m4090_def = cat.default_model_for_node("rtx4090")
+    m3080_def = cat.default_model_for_node("rtx3080")
+    m5_def = cat.default_model_for_node("m5_pro")
     base_model = orchestrator_model_for_preset(preset)
     excluded: list[str] = []
     if is_4090_model(base_model) and not (cluster.get("rtx4090") or {}).get("available", True):
         excluded.append(f"4090({cluster['rtx4090'].get('state')})")
-        base_model = "qwen4-m5-pro" if (cluster.get("m5_pro") or {}).get("available", True) else "qwen4-3080"
+        base_model = m5_def if (cluster.get("m5_pro") or {}).get("available", True) else m3080_def
     elif is_3080_model(base_model) and not (cluster.get("rtx3080") or {}).get("available", True):
         excluded.append(f"3080({cluster['rtx3080'].get('state')})")
-        base_model = "qwen4-m5-pro" if (cluster.get("m5_pro") or {}).get("available", True) else "qwen4-35b-a3b"
+        base_model = m5_def if (cluster.get("m5_pro") or {}).get("available", True) else m4090_def
     elif is_m5_model(base_model) and not (cluster.get("m5_pro") or {}).get("available", True):
         excluded.append("M5(low_ram)")
-        base_model = "qwen4-35b-a3b" if (cluster.get("rtx4090") or {}).get("available", True) else "qwen4-3080"
+        base_model = m4090_def if (cluster.get("rtx4090") or {}).get("available", True) else m3080_def
 
     wt = cls["work_type"]
     dom = str(cls.get("tooling_domain") or "none")
@@ -2569,9 +2714,33 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
         _persist_session(s)
 
         effort = s["effort"] or default_effort_for_preset(s["preset"])
-        model, turn_route, route_hint = _triage_prompt_route(
-            sid, s, user_text, needs_vision=bool(image_parts)
+        has_video = any(
+            isinstance(p, dict) and str(p.get("type") or "").lower() in ("video", "video_url", "input_video")
+            for p in (image_parts or [])
         )
+        has_image = any(
+            isinstance(p, dict) and str(p.get("type") or "").lower() in ("image", "image_url", "input_image")
+            for p in (image_parts or [])
+        )
+        model, turn_route, route_hint = _triage_prompt_route(
+            sid, s, user_text, needs_vision=has_image, needs_video=has_video
+        )
+        if turn_route.get("unavailable"):
+            # Astra #3: Remove the rejected media user_msg from session history so subsequent plain-text turns
+            # on M5/3080 are NEVER polluted with stale video/image blocks and HTTP 400!
+            if s["messages"] and s["messages"][-1] is user_msg:
+                s["messages"].pop()
+            req_kind = "video" if has_video else ("image" if has_image else "this request")
+            unavail_msg = (
+                f"No online cluster model currently supports {req_kind} "
+                f"(try again when the RTX 4090 is online)."
+            )
+            _notify(
+                sid,
+                {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": unavail_msg}},
+            )
+            _persist_session(s)
+            return {"stopReason": "end_turn"}
         turn_note = _build_turn_routing_note(s["cwd"], turn_route, route_hint)
         if turn_note:
             user_msg["_turn_note"] = turn_note
@@ -2607,24 +2776,19 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
         s["_last_user_text"] = clean_goal
         _record_user_directive(s, clean_goal)
 
-        # PS5 direct-to-solver kickoff: skip the outer 3080/4090 orchestrator turn on actionable coding/RE turns
-        # and dispatch straight to the persistent live 750K Mistral solver on Basalt, keeping 3080/M5 free.
+        # PS5 direct-to-solver kickoff: skip the outer 3080/4090 orchestrator turn ONLY when the
+        # resolved solve_preset is genuinely a solo live-solver preset (Gemini #4: never override explicit board/audit opt-ins!).
+        live_set_now = _live_solver_presets()
         kickoff_preset = str(turn_route.get("solve_preset") or s.get("preset") or "")
         direct_eligible = (
             DIRECT_SOLVE_KICKOFF
             and bool(turn_route.get("direct_solve"))
             and not image_parts
-            and s.get("preset") != DEEPSEEK_PRESET
             and bool(clean_goal)
-            and (
-                kickoff_preset in LIVE_SOLVER_PRESETS
-                or (s.get("preset") == "auto" and turn_route.get("sticky_4090_tier") == "apex")
-            )
+            and (kickoff_preset in live_set_now or (kickoff_preset == DEEPSEEK_PRESET and not get_catalog().supports_tools(model)))
             and bool((turn_route.get("cluster") or {}).get("rtx4090", {}).get("available", True))
         )
         if direct_eligible:
-            if kickoff_preset not in LIVE_SOLVER_PRESETS:
-                kickoff_preset = "gvs5h-nano-board" if len(clean_goal) > 120000 else "gvs5h-nano-swarm32k"
             kick_tcid = f"ps5_kickoff_{uuid.uuid4().hex[:8]}"
             _notify(
                 sid,
@@ -2663,7 +2827,7 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
                 )
                 _persist_session(s)
                 return {"stopReason": "cancelled"}
-            k_ok = isinstance(kres, dict) and not kres.get("error")
+            k_ok = isinstance(kres, dict) and not kres.get("error") and bool(kres.get("passed"))
             _notify(
                 sid,
                 {
@@ -2709,7 +2873,11 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
                     sys_msg = {"role": "system", "content": _system_prompt(s, orch_model=model)}
 
             _maybe_compact_session(sid, s, model, sys_msg)
-            req_messages = [sys_msg] + _trim_history_for_model(model, sys_msg, _render_messages_for_model(s["messages"]))
+            req_messages = [sys_msg] + _trim_history_for_model(
+                model,
+                sys_msg,
+                _render_messages_for_model(s["messages"], allowed_modalities=get_catalog().modalities_of(model)),
+            )
             stream_extra_kwargs: dict[str, Any] = {}
             round_temp = 0.2
             if loop_retry_nudge:
@@ -2749,11 +2917,14 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
                     {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": delta}},
                 )
 
+            # Opus N5 + Astra #3: Never send OpenAI tools to a model with supports_tools=false (e.g. deepseek-v4.1-flash)!
+            cat_now = get_catalog()
+            eff_tools = _tool_specs_for_preset(s.get("preset")) if cat_now.supports_tools(model) else None
             res = gateway_chat_stream(
                 model,
                 req_messages,
-                tools=_tool_specs_for_preset(s.get("preset")),
-                tool_choice="auto",
+                tools=eff_tools,
+                tool_choice="auto" if eff_tools else None,
                 temperature=round_temp,
                 reasoning_effort=effort,
                 max_tokens=16384,
@@ -3139,7 +3310,11 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
                 "what remains, and the concrete next step if the user wants you to continue."
             ),
         }
-        req_messages = [sys_msg] + _trim_history_for_model(model, sys_msg, _render_messages_for_model(s["messages"])) + [wrap_prompt]
+        req_messages = [sys_msg] + _trim_history_for_model(
+            model,
+            sys_msg,
+            _render_messages_for_model(s["messages"], allowed_modalities=get_catalog().modalities_of(model)),
+        ) + [wrap_prompt]
         wrap_emitted = False
 
         def _on_wrap_content(delta: str) -> None:

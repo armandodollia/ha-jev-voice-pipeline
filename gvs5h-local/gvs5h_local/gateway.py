@@ -14,7 +14,14 @@ import urllib.error
 import urllib.request
 from typing import Any, Callable
 
-from .presets import load_config
+from .presets import get_catalog, load_config
+from .routing_core import (
+    CONTEXT_SAFETY_MARGIN,
+    inspect_request_media_and_tokens,
+    map_effort_for_model,
+    normalize_cluster_state,
+)
+from .telemetry import get_telemetry_store
 
 
 class _RequestCancelled(Exception):
@@ -153,20 +160,9 @@ def est_prompt_tokens(
     messages: list[dict[str, Any]],
     tools: list[dict[str, Any]] | None = None,
 ) -> int:
-    chars = 0
-    for m in messages:
-        chars += len(str(m.get("content") or "")) + 24
-        if m.get("tool_calls"):
-            try:
-                chars += len(json.dumps(m["tool_calls"]))
-            except Exception:
-                chars += len(str(m["tool_calls"]))
-    if tools:
-        try:
-            chars += len(json.dumps(tools))
-        except Exception:
-            chars += len(str(tools))
-    return int(chars / 3.2) + 64
+    """Estimate prompt + media tokens cleanly without inflating base64 image/video payloads."""
+    fp = inspect_request_media_and_tokens(messages, tools=tools)
+    return fp.total_prompt_tokens
 
 
 def safe_max_tokens(
@@ -174,18 +170,26 @@ def safe_max_tokens(
     messages: list[dict[str, Any]],
     role_cap: int | None = None,
     tools: list[dict[str, Any]] | None = None,
+    *,
+    strict: bool = False,
 ) -> int:
     cfg = load_config()
-    model_ctx = int((cfg.get("model_ctx") or {}).get(model_name, 131072))
+    cat = get_catalog(cfg)
+    cat_ctx = cat.ctx_of(model_name, 0) if cat.get(model_name) else 0
+    model_ctx = int((cfg.get("model_ctx") or {}).get(model_name) or cat_ctx or 131072)
     est_prompt = est_prompt_tokens(messages, tools=tools)
-    avail = model_ctx - est_prompt - 1024
+    if strict and est_prompt >= model_ctx - 256:
+        return 0
+    avail = model_ctx - est_prompt - CONTEXT_SAFETY_MARGIN
     if avail < 256:
-        avail = max(128, model_ctx - est_prompt - 256)
+        avail = max(0 if strict else 128, model_ctx - est_prompt - 256)
     cap = int(role_cap) if (role_cap is not None and role_cap > 0) else 16384
     hard_cap = (cfg.get("model_hard_max_tokens") or {}).get(model_name)
+    if hard_cap is None and cat.get(model_name):
+        hard_cap = cat.hard_max_tokens_of(model_name)
     if hard_cap is not None:
         cap = min(cap, int(hard_cap))
-    return max(128, min(cap, avail))
+    return max(0 if strict else 128, min(cap, avail))
 
 
 _SPLASH_HYSTERESIS_LOCK = threading.Lock()
@@ -363,72 +367,18 @@ def check_gateway_health(timeout: int = 8) -> dict[str, Any]:
     return result
 
 
-_BASALT_MODEL_MAP: dict[str, str] = {
-    "home": "qwen4-35b-a3b",
-    "home-uncensored": "qwen4-35b-a3b-uncensored",
-    "qwen4-swarm": "qwen4-35b-a3b-swarm",
-    "qwen4-swarm-uncensored": "qwen4-35b-a3b-swarm-uncensored",
-    "qwen4-swarm-32k": "qwen4-35b-a3b-swarm-32k",
-    "qwen4-micro": "qwen4-35b-a3b-micro",
-    "qwen4-35b-a3b": "qwen4-35b-a3b",
-    "qwen4-35b-a3b-swarm": "qwen4-35b-a3b-swarm",
-    "qwen4-35b-a3b-swarm-32k": "qwen4-35b-a3b-swarm-32k",
-    "qwen4-35b-a3b-micro": "qwen4-35b-a3b-micro",
-    "mistral5-nano": "mistral5-nano",
-    "mistral5-nano-1m": "mistral5-nano-1m",
-    "mistral5-nano-vision": "mistral5-nano-vision",
-    "muse-glimmer-1.5": "muse-glimmer-1.5",
-    "muse-glimmer-1.5-1m": "muse-glimmer-1.5-1m",
-    "muse-glimmer-1.5-swarm": "muse-glimmer-1.5-swarm",
-    "deepseek-v4.1-flash": "deepseek-v4.1-flash",
-}
-
-
 def _normalize_4090_model(raw: Any) -> str | None:
     if not raw or not isinstance(raw, str):
         return None
-    s = raw.strip()
-    if not s or s.lower() in ("none", "null", "unloaded", "idle"):
-        return None
-    return _BASALT_MODEL_MAP.get(s, s)
+    return get_catalog().normalize_backend_model("rtx4090", raw, exact_only=True)
 
 
 def _normalize_3080_model(node: dict[str, Any]) -> str | None:
-    raw = node.get("active_model") or node.get("loaded_model") or node.get("model")
-    if isinstance(raw, str) and raw.strip() and raw.strip().lower() not in ("none", "null", "unloaded"):
-        s = raw.strip()
-        if s in (
-            "qwen4-3080",
-            "qwen4-3080-256k",
-            "qwen4-3080-swarm",
-            "qwen4-3080-micro",
-            "mistral5-3080",
-            "gemma-3080",
-        ):
-            return s
-        low = s.lower()
-        if "nemochonk" in low or "mistral5" in low or "mistral-5" in low:
-            return "mistral5-3080"
-    prof = str(node.get("profile") or "").strip().lower()
-    if prof == "mistral5":
-        return "mistral5-3080"
-    if prof == "256k":
-        return "qwen4-3080-256k"
-    if prof == "micro":
-        return "qwen4-3080-micro"
-    if prof == "swarm":
-        return "qwen4-3080-swarm"
-    if prof in ("64k", "default"):
-        return "qwen4-3080"
-    n_ctx = node.get("n_ctx")
-    if isinstance(n_ctx, int) and n_ctx >= 131072:
-        return "qwen4-3080-256k"
-    slots_total = node.get("slots_total")
-    if isinstance(slots_total, int) and slots_total >= 8:
-        return "qwen4-3080-micro"
-    if isinstance(slots_total, int) and slots_total >= 4:
-        return "qwen4-3080-swarm"
-    return "qwen4-3080" if node.get("loaded") else None
+    raw = node.get("active_model") or node.get("loaded_model") or node.get("model_id") or node.get("model")
+    prof = str(node.get("profile") or "").strip().lower() or None
+    n_ctx = int(node.get("n_ctx") or 0)
+    slots = int(node.get("slots_total") or 0)
+    return get_catalog().normalize_backend_model("rtx3080", raw, profile=prof, n_ctx=n_ctx, slots=slots)
 
 
 def fetch_monitor_state(timeout: int = 4) -> dict[str, Any] | None:
@@ -463,150 +413,251 @@ def parse_cluster_availability(
     gateway_offline: bool = False,
 ) -> dict[str, Any]:
     """Normalize live cluster node availability from /monitor/state + Mac memory_pressure."""
-    nodes = (monitor_state.get("nodes") or {}) if isinstance(monitor_state, dict) else {}
-    tier_4090 = str((monitor_state or {}).get("tier_4090") or "").strip().lower()
-
-    # --- RTX 4090 (Basalt) ---
-    n4090 = nodes.get("rtx4090") if isinstance(nodes.get("rtx4090"), dict) else {}
-    if gateway_offline:
-        r4090 = {
-            "available": False,
-            "gaming": False,
-            "state": "offline",
-            "wakeable": False,
-            "active_model": None,
-        }
-    elif not monitor_state:
-        r4090 = {
-            "available": True,
-            "gaming": False,
-            "state": "available",
-            "wakeable": False,
-            "active_model": None,
-        }
-    else:
-        st4 = str(n4090.get("state") or "").strip().lower()
-        gaming4 = bool(n4090.get("gaming")) or st4 == "gaming" or tier_4090 == "gaming"
-        if not st4:
-            if gaming4:
-                st4 = "gaming"
-            elif n4090.get("online") is False or tier_4090 in ("offline", "down"):
-                st4 = "offline"
-            elif n4090.get("loaded") is False:
-                st4 = "idle_unloaded"
-            else:
-                st4 = "available"
-        wakeable4 = bool(n4090.get("wakeable")) or st4 == "idle_unloaded"
-        if isinstance(n4090.get("available"), bool):
-            avail4 = bool(n4090["available"]) and not gaming4
-        else:
-            avail4 = st4 in ("available", "idle_unloaded") and not gaming4
-        raw_m4 = (
-            n4090.get("active_model")
-            or n4090.get("loaded_model")
-            or n4090.get("model")
-        )
-        active4 = _normalize_4090_model(raw_m4) if st4 == "available" else None
-        r4090 = {
-            "available": avail4,
-            "gaming": gaming4,
-            "state": st4,
-            "wakeable": wakeable4,
-            "active_model": active4,
-        }
-
-    # --- RTX 3080 (Strata) ---
-    n3080 = nodes.get("rtx3080") if isinstance(nodes.get("rtx3080"), dict) else {}
-    if gateway_offline:
-        r3080 = {
-            "available": False,
-            "gaming": False,
-            "state": "offline",
-            "wakeable": False,
-            "active_model": None,
-        }
-    elif not monitor_state:
-        r3080 = {
-            "available": True,
-            "gaming": False,
-            "state": "available",
-            "wakeable": False,
-            "active_model": None,
-        }
-    else:
-        st3 = str(n3080.get("state") or "").strip().lower()
-        gaming3 = bool(n3080.get("gaming")) or st3 == "gaming"
-        if not st3:
-            if gaming3:
-                st3 = "gaming"
-            elif n3080.get("online") is False:
-                st3 = "offline"
-            elif n3080.get("loaded") is False:
-                st3 = "idle_unloaded"
-            else:
-                st3 = "available"
-        wakeable3 = bool(n3080.get("wakeable")) or st3 == "idle_unloaded"
-        if isinstance(n3080.get("available"), bool):
-            avail3 = bool(n3080["available"]) and not gaming3
-        else:
-            avail3 = st3 in ("available", "idle_unloaded") and not gaming3
-        active3 = _normalize_3080_model(n3080) if st3 == "available" else None
-        r3080 = {
-            "available": avail3,
-            "gaming": gaming3,
-            "state": st3,
-            "wakeable": wakeable3,
-            "active_model": active3,
-        }
-
-    # --- Apple M5 Pro (Splash) ---
-    m5_low_ram = (
-        str(mac_info.get("splash_system_pressure") or "").lower() == "critical"
-        or int(mac_info.get("splash_waiting_memory") or 0) > 0
-        or (mac_info.get("free_pct") is not None and mac_info.get("free_pct") < mac_info.get("min_free_pct", 15))
+    return normalize_cluster_state(
+        monitor_state,
+        mac_ok=mac_ok,
+        mac_info=mac_info,
+        gateway_offline=gateway_offline,
+        catalog=get_catalog(),
+        is_macos_client=(sys.platform == "darwin"),
     )
-    m5_state = "available" if mac_ok else ("low_ram" if m5_low_ram else "offline")
-    m5 = {
-        "available": bool(mac_ok),
-        "state": m5_state,
-        **dict(mac_info or {}),
-    }
-
-    # --- PS5 (PS5LM jev-decision) ---
-    nps5 = nodes.get("ps5") if isinstance(nodes.get("ps5"), dict) else {}
-    if gateway_offline:
-        ps5_avail = False
-    else:
-        ps5_avail = True if not nps5 else (nps5.get("online") is not False and str(nps5.get("state") or "").lower() != "offline")
-    ps5 = {
-        "available": bool(ps5_avail),
-        "state": "available" if ps5_avail else "offline",
-    }
-
-    return {
-        "rtx4090": r4090,
-        "rtx3080": r3080,
-        "m5_pro": m5,
-        "ps5": ps5,
-        "monitor_ok": monitor_state is not None,
-        "direct_local_splash": bool(gateway_offline and mac_ok),
-    }
 
 
 _HOME_GATEWAY_OFFLINE_UNTIL: float = 0.0
 _LOCAL_SPLASH_SWITCH_LOCK = threading.Lock()
-_M5_SPLASH_MODELS = frozenset(
-    {"qwen4-m5-pro", "qwen4-m5-pro-1m", "qwen4-m5-pro-512k", "qwen4-m5-pro-swarm", "qwen4-m5-pro-micro"}
-)
-# Splash on the M5 has two profiles: 1m (default, 1 lane x 1M) and 512x2 (2 lanes x 512K, manual only).
-# Every M5 model name uses 1m: a second lane waits on a memory claim and adds no throughput.
-_M5_PROFILE_FOR_MODEL: dict[str, str] = {
-    "qwen4-m5-pro": "1m",
-    "qwen4-m5-pro-1m": "1m",
-    "qwen4-m5-pro-512k": "1m",
-    "qwen4-m5-pro-swarm": "1m",
-    "qwen4-m5-pro-micro": "1m",
-}
+
+
+class GatewayLeaseConflictError(RuntimeError):
+    """Raised when the control-plane gateway rejects a lease request with HTTP 409 conflict."""
+
+
+def acquire_gateway_lease(
+    node: str,
+    profile: str,
+    *,
+    run_id: str = "",
+    ttl_s: float = 300.0,
+    timeout: float = 3.0,
+    raise_on_conflict: bool = False,
+) -> str | None:
+    """Acquire an expiring physical profile lease on the control-plane gateway."""
+    if _use_direct_local_splash():
+        return None
+    base = gateway_base_url()
+    if not base:
+        return None
+    root = base[:-3] if base.endswith("/v1") else base
+    try:
+        key = gateway_api_key()
+        body = json.dumps({"node": node, "profile": profile, "run_id": run_id, "ttl_s": float(ttl_s)}).encode("utf-8")
+        req = urllib.request.Request(
+            f"{root}/v1/gvs5h/lease",
+            data=body,
+            headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if resp.status == 200:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                return str(data.get("lease_id") or "") or None
+    except urllib.error.HTTPError as e:
+        if e.code == 409 and raise_on_conflict:
+            detail = ""
+            try:
+                detail = e.read().decode("utf-8", errors="replace")[:300]
+            except Exception:
+                pass
+            raise GatewayLeaseConflictError(f"Lease conflict on {node}/{profile}: {detail or 'HTTP 409'}") from e
+    except Exception:
+        pass
+    return None
+
+
+def release_gateway_lease(lease_id: str | None, *, timeout: float = 2.0) -> None:
+    """Release an active physical profile lease on the control-plane gateway."""
+    if not lease_id or _use_direct_local_splash():
+        return
+    base = gateway_base_url()
+    if not base:
+        return
+    root = base[:-3] if base.endswith("/v1") else base
+    try:
+        key = gateway_api_key()
+        req = urllib.request.Request(
+            f"{root}/v1/gvs5h/lease/{lease_id}",
+            headers={"Authorization": f"Bearer {key}"},
+            method="DELETE",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            resp.read()
+    except Exception:
+        pass
+
+
+class LeaseKeeper:
+    """Short-TTL gateway lease with background heartbeat renewal and guaranteed release.
+
+    Uses a bounded 90s TTL renewed every 30s so even a SIGKILL'd worker frees the GPU promptly,
+    and normal exits/cancellations/exceptions release immediately.
+    """
+
+    def __init__(
+        self,
+        node: str,
+        profile: str,
+        *,
+        run_id: str = "",
+        ttl_s: float = 90.0,
+        renew_every_s: float = 30.0,
+    ) -> None:
+        self.node = node
+        self.profile = profile
+        self.run_id = run_id
+        self.ttl_s = max(30.0, float(ttl_s))
+        self.renew_every_s = max(5.0, min(float(renew_every_s), self.ttl_s / 2.0))
+        self.lease_id: str | None = None
+        self.acquired: bool = False
+        self.lease_lost: bool = False
+        self.lease_conflict: bool = False
+        self._last_ok_mono: float | None = None
+        self._renew_lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def start(
+        self,
+        *,
+        max_wait_s: float | None = None,
+        retry_delay_s: float = 0.25,
+        cancel_event: threading.Event | None = None,
+        on_progress: Callable[[str], None] | None = None,
+    ) -> str | None:
+        self.lease_conflict = False
+        if max_wait_s is None:
+            try:
+                max_wait_s = float(os.environ.get("GVS5H_LEASE_WAIT_S", "95.0"))
+            except ValueError:
+                max_wait_s = 95.0
+        max_wait_s = max(0.0, float(max_wait_s))
+        t0 = time.monotonic()
+        notified = False
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                self.lease_id = None
+                self.acquired = False
+                return None
+            try:
+                self.lease_id = acquire_gateway_lease(
+                    self.node, self.profile, run_id=self.run_id, ttl_s=self.ttl_s, raise_on_conflict=True
+                )
+                break
+            except GatewayLeaseConflictError:
+                elapsed = time.monotonic() - t0
+                rem = max_wait_s - elapsed
+                if rem <= 0.01:
+                    self.lease_id = None
+                    self.acquired = False
+                    self.lease_conflict = True
+                    raise
+                if not notified and elapsed >= 1.0 and on_progress is not None:
+                    notified = True
+                    try:
+                        on_progress(f"[lease] waiting for {self.node}/{self.profile} ({rem:.0f}s budget remaining)")
+                    except Exception:
+                        pass
+                step = min(max(0.05, float(retry_delay_s)), rem)
+                if cancel_event is not None:
+                    if cancel_event.wait(step):
+                        self.lease_id = None
+                        self.acquired = False
+                        return None
+                else:
+                    time.sleep(step)
+        self.acquired = bool(self.lease_id)
+        self.lease_lost = False
+        self._last_ok_mono = time.monotonic()
+        if self.lease_id:
+            def _beat() -> None:
+                wait_interval = self.renew_every_s
+                while not self._stop.wait(wait_interval):
+                    renewed_to_release: str | None = None
+                    with self._renew_lock:
+                        if self._stop.is_set():
+                            break
+                        try:
+                            renewed = acquire_gateway_lease(
+                                self.node, self.profile, run_id=self.run_id, ttl_s=self.ttl_s, raise_on_conflict=True
+                            )
+                        except GatewayLeaseConflictError:
+                            self.lease_conflict = True
+                            self.lease_lost = True
+                            renewed = None
+                        if self.lease_lost:
+                            pass
+                        elif renewed:
+                            # Astra #4: If the lease already expired before renewal succeeded (or gateway issued a brand-new
+                            # lease ID after TTL expiry), mark lease_lost FIRST (before any blocking release HTTP call)
+                            # so concurrent stop()/publish checks never race ahead of release, then release the new ID!
+                            if renewed != self.lease_id or (time.monotonic() - (self._last_ok_mono or 0.0)) >= self.ttl_s:
+                                self.lease_lost = True
+                                if renewed != self.lease_id:
+                                    renewed_to_release = renewed
+                            else:
+                                self._last_ok_mono = time.monotonic()
+                                wait_interval = self.renew_every_s
+                        else:
+                            # Opus B2: A single transient heartbeat timeout must NOT discard a verified run!
+                            # Keep retrying until the lease's TTL has actually expired without renewal.
+                            if (time.monotonic() - (self._last_ok_mono or 0.0)) >= self.ttl_s:
+                                self.lease_lost = True
+                            else:
+                                wait_interval = min(5.0, max(1.0, self.renew_every_s / 3.0))
+                    if renewed_to_release:
+                        release_gateway_lease(renewed_to_release)
+                    if self.lease_lost:
+                        break
+            self._thread = threading.Thread(target=_beat, daemon=True)
+            self._thread.start()
+        return self.lease_id
+
+    def settle_and_check(self, timeout: float = 7.0) -> tuple[bool, bool]:
+        """Wait for any in-flight renewal heartbeat to settle and check TTL expiry without stopping the keeper."""
+        acquired = self._renew_lock.acquire(timeout=max(0.1, float(timeout)))
+        if not acquired:
+            self.lease_lost = True
+            return True, bool(getattr(self, "lease_conflict", False))
+        try:
+            if self.lease_id and not self.lease_lost:
+                last_ok = getattr(self, "_last_ok_mono", None)
+                if last_ok is not None and (time.monotonic() - last_ok) >= self.ttl_s:
+                    self.lease_lost = True
+            return bool(self.lease_lost), bool(getattr(self, "lease_conflict", False))
+        finally:
+            self._renew_lock.release()
+
+    def stop(self) -> None:
+        self._stop.set()
+        still_alive = False
+        if self._thread is not None:
+            # Outlast one renewal call (3s connect + 3s read) so a slow success isn't misread as a lost lease
+            self._thread.join(timeout=7.0)
+            still_alive = self._thread.is_alive()
+            self._thread = None
+        if self.lease_id:
+            # Astra #6 + Opus non-blocking: If TTL expired while sleeping between failed renewals,
+            # or if an in-flight renewal exceeded the join timeout, mark the lease lost before release!
+            if still_alive or (time.monotonic() - self._last_ok_mono) >= self.ttl_s:
+                self.lease_lost = True
+            release_gateway_lease(self.lease_id)
+            self.lease_id = None
+
+    def __enter__(self) -> "LeaseKeeper":
+        self.start()
+        return self
+
+    def __exit__(self, *args: Any) -> bool:
+        self.stop()
+        return False
 
 
 def direct_splash_forced() -> bool:
@@ -651,7 +702,9 @@ def _local_splash_reachable() -> bool:
 
 
 def _ensure_local_splash_profile(model: str, timeout: int = 80) -> None:
-    target = _M5_PROFILE_FOR_MODEL.get((model or "").strip(), "1m")
+    cat = get_catalog()
+    target = cat.profile_of(model) if cat.is_node_model(model, "m5_pro") else "1m"
+    target = target or "1m"
     skey = local_splash_api_key()
     if not skey:
         return
@@ -698,7 +751,8 @@ def _resolve_chat_endpoint(model: str) -> tuple[str, str, str, bool]:
         skey = local_splash_api_key()
         if skey:
             _ensure_local_splash_profile(model)
-            return f"{local_splash_base_url()}/v1/chat/completions", skey, "qwen4-m5-pro", True
+            m5_default = get_catalog().default_model_for_node("m5_pro")
+            return f"{local_splash_base_url()}/v1/chat/completions", skey, m5_default, True
     return f"{gateway_base_url()}/chat/completions", gateway_api_key(), model, False
 
 
@@ -731,35 +785,28 @@ def _apply_reasoning_params(
     reasoning_effort: str | None,
     reasoning_budget_tokens: int | None,
 ) -> None:
-    """Attach reasoning_effort and thinking-budget fields, adapting for Splash 1.8.1 on M5 Pro.
-
-    Splash 1.8.1 aliases Qwen4 'medium' -> 'high' and 'minimal' -> 'low' (the chat template rejects
-    minimal, so 'minimal' silently enables full low thinking). For M5 Splash:
-    - 'minimal' / 'none' / 'off' -> 'none' (true zero-think) and omit thinking budgets.
-    - 'medium' -> 'low' with 'thinking_token_budget' (Splash ignores 'reasoning_budget_tokens').
-    """
-    is_m5 = (model or "").strip() in _M5_SPLASH_MODELS
-    m5_zero_think = False
+    """Attach reasoning_effort and thinking-budget fields purely from catalog capabilities."""
+    cat = get_catalog()
+    rec = cat.get(model) or {}
+    t_param = str(rec.get("thinking_budget_param") or "")
+    zero_think = False
     if reasoning_effort:
-        eff = reasoning_effort.strip()
-        eff_low = eff.lower()
-        if is_m5 and eff_low in ("minimal", "none", "off"):
-            eff = "none"
-            m5_zero_think = True
-        elif is_m5 and eff_low == "medium":
-            eff = "low"
+        eff_raw = reasoning_effort.strip().lower()
+        eff = map_effort_for_model(cat, model, eff_raw)
+        if eff in ("none", "off"):
+            zero_think = True
         body["reasoning_effort"] = eff
-    if not m5_zero_think and reasoning_budget_tokens is not None and int(reasoning_budget_tokens) > 0:
+    if not zero_think and reasoning_budget_tokens is not None and int(reasoning_budget_tokens) > 0:
         rb = int(reasoning_budget_tokens)
         body["reasoning_budget_tokens"] = rb
-        if is_m5:
-            body["thinking_token_budget"] = rb
+        if t_param:
+            body[t_param] = rb
 
 
 _SAFE_REPEAT_CHARS = frozenset(" \t\r\n-=*#_~|.+/\\0x,:")
 
 
-def detect_repetition_loop(buf: str) -> tuple[int, int] | None:
+def detect_repetition_loop(buf: str, *, long_period: bool = False) -> tuple[int, int] | None:
     """Detect a degenerate periodic repetition at the end of `buf`.
 
     Returns ``(period, run_chars)`` when tripped, else ``None``.
@@ -768,6 +815,8 @@ def detect_repetition_loop(buf: str) -> tuple[int, int] | None:
       - period 5..64: >= 10 consecutive reps and >= max(120, 10 * period) chars
     - Pure decorative/whitespace/hex units (e.g. ``---``, ``00 ``, indentation):
       require >= 600 chars so markdown dividers, indentation, and hex dumps never false-trigger.
+    - `long_period` (reasoning only; answers may legitimately repeat 65+ char rows like padding/CSV):
+      period 65..2000: >= 4 consecutive verbatim reps and >= 2000 chars.
     """
     if len(buf) < 48:
         return None
@@ -791,6 +840,28 @@ def detect_repetition_loop(buf: str) -> tuple[int, int] | None:
             pos -= p
         if reps >= need_reps:
             return p, reps * p
+    # Long-period paragraph/thinking loop (reasoning only): >= 4 consecutive verbatim reps AND >= 2000 chars
+    if long_period and len(buf) >= 2000:
+        long_tail = buf[-12000:]
+        anchor = long_tail[-64:]
+        if len(anchor.strip()) >= 32 and not all(ch in _SAFE_REPEAT_CHARS for ch in anchor):
+            idxs: list[int] = []
+            start = 0
+            while True:
+                pos = long_tail.find(anchor, start)
+                if pos == -1:
+                    break
+                idxs.append(pos)
+                start = pos + 1
+            if len(idxs) >= 4:
+                period = idxs[-1] - idxs[-2]
+                if 65 <= period <= 2000:
+                    unit = long_tail[-period:]
+                    reps = 1
+                    while len(long_tail) >= (reps + 1) * period and long_tail[-(reps + 1) * period : -reps * period] == unit:
+                        reps += 1
+                    if reps >= 4 and reps * period >= 2000:
+                        return period, reps * period
     return None
 
 
@@ -814,27 +885,27 @@ def _apply_model_sampling_defaults(
     presence_penalty: float | None = None,
     repetition_penalty: float | None = None,
 ) -> None:
-    """Apply model-appropriate sampling defaults (DeepSeek V4.1 Flash needs temp=1.0/top_p=0.95; Strata NemoChonk refuses penalties)."""
+    """Apply catalog-declared sampling defaults and refused parameter stripping."""
+    cat = get_catalog()
+    sdef = cat.sampling_defaults_of(model)
     eff_temp = float(temperature)
-    mlow = (model or "").strip().lower()
-    is_deepseek_v4 = mlow.startswith("deepseek-v4")
-    is_nemochonk_strata = mlow == "mistral5-3080" or "nemochonk" in mlow
-    if is_deepseek_v4:
-        # DeepSeek-V4.1-Flash (especially 1.5-bit UD-IQ1_M at long ctx) locks into `<` loops at greedy temp=0.2.
-        if 0.0 < eff_temp <= 0.35:
-            eff_temp = 1.0
-        if top_p is None:
-            top_p = 0.95
-        if presence_penalty is None:
-            presence_penalty = 0.15
+    min_temp = sdef.get("min_temp")
+    if min_temp is not None and 0.0 < eff_temp <= 0.35:
+        eff_temp = max(eff_temp, float(min_temp))
+    if top_p is None and sdef.get("top_p") is not None:
+        top_p = float(sdef["top_p"])
+    if presence_penalty is None and sdef.get("presence_penalty") is not None:
+        presence_penalty = float(sdef["presence_penalty"])
     body["temperature"] = eff_temp
     if top_p is not None:
         body["top_p"] = float(top_p)
-    if not is_nemochonk_strata:
+    if cat.supports_penalties(model):
         if presence_penalty is not None:
             body["presence_penalty"] = float(presence_penalty)
         if repetition_penalty is not None:
             body["repetition_penalty"] = float(repetition_penalty)
+    for refused in cat.refused_params_of(model):
+        body.pop(refused, None)
 
 
 def gateway_chat(
@@ -850,6 +921,8 @@ def gateway_chat(
     max_tokens: int | None = None,
     response_format: dict[str, Any] | None = None,
     headers: dict[str, str] | None = None,
+    run_id: str | None = None,
+    no_substitute: bool = False,
     cancel_event: threading.Event | None = None,
     chunk_timeout: int = 300,
     wall_timeout: int = 1800,
@@ -886,6 +959,10 @@ def gateway_chat(
             for k, v in headers.items():
                 if v is not None:
                     req_headers[str(k)] = str(v)
+        if run_id and "X-GVS5H-Run-Id" not in req_headers:
+            req_headers["X-GVS5H-Run-Id"] = str(run_id)
+        if no_substitute and "X-GVS5H-No-Substitute" not in req_headers:
+            req_headers["X-GVS5H-No-Substitute"] = "1"
         body: dict[str, Any] = {
             "model": req_model,
             "messages": req_messages,
@@ -895,13 +972,13 @@ def gateway_chat(
         }
         _apply_model_sampling_defaults(
             body,
-            "qwen4-m5-pro" if is_direct else model,
+            req_model if is_direct else model,
             temperature=temperature,
             top_p=top_p,
             presence_penalty=presence_penalty,
             repetition_penalty=repetition_penalty,
         )
-        _apply_reasoning_params(body, "qwen4-m5-pro" if is_direct else model, reasoning_effort, reasoning_budget_tokens)
+        _apply_reasoning_params(body, req_model if is_direct else model, reasoning_effort, reasoning_budget_tokens)
         if is_direct:
             body.pop("reasoning_budget_tokens", None)
         if use_response_format is not None:
@@ -925,9 +1002,14 @@ def gateway_chat(
         resp = None
         cancel_done: threading.Event | None = None
 
+        served_model_hdr = ""
+        served_profile_hdr = ""
         try:
             resp = _open_cancellable(req, chunk_timeout, cancel_event)
             cancel_done = _attach_cancel_closer(resp, cancel_event)
+            if resp is not None and getattr(resp, "headers", None) is not None:
+                served_model_hdr = str(resp.headers.get("X-GVS5H-Served-Model") or "").strip()
+                served_profile_hdr = str(resp.headers.get("X-GVS5H-Served-Profile") or "").strip()
             while True:
                 if cancel_event is not None and cancel_event.is_set():
                     raise _RequestCancelled()
@@ -964,7 +1046,7 @@ def gateway_chat(
                         if t_first is None:
                             t_first = time.monotonic()
                         content_parts.append(dc)
-                        content_tail = (content_tail + dc)[-2048:]
+                        content_tail = (content_tail + dc)[-12000:]
                         hit = detect_repetition_loop(content_tail)
                         if hit is not None:
                             loop_hit = ("content", hit[0], hit[1])
@@ -974,8 +1056,8 @@ def gateway_chat(
                         if t_first is None:
                             t_first = time.monotonic()
                         reasoning_parts.append(dr)
-                        reasoning_tail = (reasoning_tail + dr)[-2048:]
-                        hit = detect_repetition_loop(reasoning_tail)
+                        reasoning_tail = (reasoning_tail + dr)[-12000:]
+                        hit = detect_repetition_loop(reasoning_tail, long_period=True)
                         if hit is not None:
                             loop_hit = ("reasoning", hit[0], hit[1])
                             finish_reason = "repetition_loop"
@@ -1005,7 +1087,12 @@ def gateway_chat(
             ) and cur_max > 256:
                 cur_max = max(128, cur_max // 2)
                 continue
-            if e.code in (400, 401, 402, 403, 404):
+            if e.code >= 500:
+                try:
+                    get_telemetry_store().record_upstream_error(model)
+                except Exception:
+                    pass
+            if e.code in (400, 401, 402, 403, 404, 409):
                 break
             if _sleep_cancellable(min(15.0, 2.0 * (attempt + 1)), cancel_event):
                 if meta is not None:
@@ -1035,6 +1122,7 @@ def gateway_chat(
                 and local_splash_api_key() is not None
                 and _local_splash_reachable()
                 and attempt + 1 < attempts_limit
+                and not check_gateway_health(timeout=2).get("healthy")
             ):
                 global _HOME_GATEWAY_OFFLINE_UNTIL
                 _HOME_GATEWAY_OFFLINE_UNTIL = time.monotonic() + 15.0
@@ -1101,13 +1189,22 @@ def gateway_chat(
         elif ctok and elapsed_s > 0.05:
             decode_tps = ctok / elapsed_s
 
+        actual_served = served_model_hdr or (req_model if is_direct else model)
+        cat_now = get_catalog()
+        req_canon = cat_now.resolve_id(model) or model
+        srv_canon = cat_now.resolve_id(actual_served) or actual_served
+        served_mismatch = bool(actual_served and srv_canon != req_canon)
         if meta is not None:
             meta.update({
                 "finish_reason": finish_reason,
                 "completion_tokens": ctok,
                 "prompt_tokens": ptok,
                 "reasoning_chars": len(reasoning),
-                "model": model,
+                "model": actual_served,
+                "requested_model": model,
+                "served_model": actual_served,
+                "served_profile": served_profile_hdr or cat_now.profile_of(actual_served),
+                "served_model_mismatch": served_mismatch,
                 "ttft_s": round(ttft_s, 3),
                 "elapsed_s": round(elapsed_s, 3),
                 "decode_tps": round(decode_tps, 2) if decode_tps is not None else None,
@@ -1126,6 +1223,10 @@ def gateway_chat(
 
     if meta is not None and not last_text.strip():
         meta["infra_exhausted"] = True
+        try:
+            get_telemetry_store().record_upstream_error(model)
+        except Exception:
+            pass
     return last_text
 
 
@@ -1143,6 +1244,8 @@ def gateway_chat_stream(
     reasoning_budget_tokens: int | None = None,
     max_tokens: int | None = None,
     headers: dict[str, str] | None = None,
+    run_id: str | None = None,
+    no_substitute: bool = False,
     on_content_delta: Callable[[str], None] | None = None,
     on_reasoning_delta: Callable[[str], None] | None = None,
     cancel_event: threading.Event | None = None,
@@ -1181,6 +1284,10 @@ def gateway_chat_stream(
             for k, v in headers.items():
                 if v is not None:
                     req_headers[str(k)] = str(v)
+        if run_id and "X-GVS5H-Run-Id" not in req_headers:
+            req_headers["X-GVS5H-Run-Id"] = str(run_id)
+        if no_substitute and "X-GVS5H-No-Substitute" not in req_headers:
+            req_headers["X-GVS5H-No-Substitute"] = "1"
 
         body: dict[str, Any] = {
             "model": req_model,
@@ -1191,7 +1298,7 @@ def gateway_chat_stream(
         }
         _apply_model_sampling_defaults(
             body,
-            "qwen4-m5-pro" if is_direct else model,
+            req_model if is_direct else model,
             temperature=temperature,
             top_p=top_p,
             presence_penalty=presence_penalty,
@@ -1200,7 +1307,7 @@ def gateway_chat_stream(
         if tools:
             body["tools"] = tools
             body["tool_choice"] = tool_choice if tool_choice is not None else "auto"
-        _apply_reasoning_params(body, "qwen4-m5-pro" if is_direct else model, reasoning_effort, reasoning_budget_tokens)
+        _apply_reasoning_params(body, req_model if is_direct else model, reasoning_effort, reasoning_budget_tokens)
         if is_direct:
             body.pop("reasoning_budget_tokens", None)
 
@@ -1254,9 +1361,14 @@ def gateway_chat_stream(
                         else:
                             slot["function"]["arguments"] += str(arg_piece)
 
+        served_model_hdr_s = ""
+        served_profile_hdr_s = ""
         try:
             resp = _open_cancellable(req, chunk_timeout, cancel_event)
             cancel_done_s = _attach_cancel_closer(resp, cancel_event)
+            if resp is not None and getattr(resp, "headers", None) is not None:
+                served_model_hdr_s = str(resp.headers.get("X-GVS5H-Served-Model") or "").strip()
+                served_profile_hdr_s = str(resp.headers.get("X-GVS5H-Served-Profile") or "").strip()
             ctype = (resp.headers.get("Content-Type") or "").lower()
             if "application/json" in ctype and "text/event-stream" not in ctype:
                 raw_json = resp.read().decode("utf-8", errors="replace")
@@ -1322,8 +1434,8 @@ def gateway_chat_stream(
                         if t_first is None:
                             t_first = time.monotonic()
                         reasoning_parts.append(dr)
-                        reasoning_tail = (reasoning_tail + dr)[-2048:]
-                        hit = detect_repetition_loop(reasoning_tail)
+                        reasoning_tail = (reasoning_tail + dr)[-12000:]
+                        hit = detect_repetition_loop(reasoning_tail, long_period=True)
                         if hit is not None:
                             loop_hit = ("reasoning", hit[0], hit[1])
                             finish_reason = "repetition_loop"
@@ -1335,7 +1447,7 @@ def gateway_chat_stream(
                         if t_first is None:
                             t_first = time.monotonic()
                         content_parts.append(dc)
-                        content_tail = (content_tail + dc)[-2048:]
+                        content_tail = (content_tail + dc)[-12000:]
                         hit = detect_repetition_loop(content_tail)
                         if hit is not None:
                             loop_hit = ("content", hit[0], hit[1])
@@ -1364,7 +1476,12 @@ def gateway_chat_stream(
             ):
                 cur_max = max(128, cur_max // 2)
                 continue
-            if emitted_any or e.code in (400, 401, 402, 403, 404) or attempt + 1 >= attempts_limit:
+            if e.code >= 500:
+                try:
+                    get_telemetry_store().record_upstream_error(model)
+                except Exception:
+                    pass
+            if emitted_any or e.code in (400, 401, 402, 403, 404, 409) or attempt + 1 >= attempts_limit:
                 raise last_err from e
             if _sleep_cancellable(min(10.0, 2.0 * (attempt + 1)), cancel_event):
                 cancelled = True
@@ -1384,11 +1501,16 @@ def gateway_chat_stream(
                     and local_splash_api_key() is not None
                     and _local_splash_reachable()
                     and attempt + 1 < attempts_limit
+                    and not check_gateway_health(timeout=2).get("healthy")
                 ):
                     global _HOME_GATEWAY_OFFLINE_UNTIL
                     _HOME_GATEWAY_OFFLINE_UNTIL = time.monotonic() + 15.0
                     continue
                 if emitted_any or attempt + 1 >= attempts_limit:
+                    try:
+                        get_telemetry_store().record_upstream_error(model)
+                    except Exception:
+                        pass
                     raise
                 if _sleep_cancellable(2.0 * (attempt + 1), cancel_event):
                     cancelled = True
@@ -1421,6 +1543,17 @@ def gateway_chat_stream(
             else:
                 final_reasoning = trim_repetition_tail(final_reasoning, lperiod)
 
+        actual_served_s = served_model_hdr_s or (req_model if is_direct else model)
+        cat_s = get_catalog()
+        req_c_s = cat_s.resolve_id(model) or model
+        srv_c_s = cat_s.resolve_id(actual_served_s) or actual_served_s
+        ctok_s = int(usage.get("completion_tokens") or 0)
+        dec_dur_s = max(0.0, elapsed_s - ttft_s)
+        dec_tps_s = None
+        if ctok_s > 0 and dec_dur_s > 0.05:
+            dec_tps_s = round(ctok_s / dec_dur_s, 2)
+        elif ctok_s > 0 and elapsed_s > 0.05:
+            dec_tps_s = round(ctok_s / elapsed_s, 2)
         return {
             "content": final_content,
             "reasoning": final_reasoning,
@@ -1430,9 +1563,14 @@ def gateway_chat_stream(
             "loop_detected": loop_detected,
             "loop_detail": loop_detail,
             "usage": usage,
-            "model": model,
+            "model": actual_served_s,
+            "requested_model": model,
+            "served_model": actual_served_s,
+            "served_profile": served_profile_hdr_s or cat_s.profile_of(actual_served_s),
+            "served_model_mismatch": bool(actual_served_s and srv_c_s != req_c_s),
             "elapsed_s": round(elapsed_s, 3),
             "ttft_s": round(ttft_s, 3),
+            "decode_tps": dec_tps_s,
         }
 
     raise RuntimeError(f"gateway_chat_stream({model}) failed: {last_err}")
@@ -1444,7 +1582,7 @@ def gateway_decision(
     schema: dict[str, Any],
     *,
     model: str = "jev-decision",
-    timeout: int = 20,
+    timeout: int = 5,
     headers: dict[str, str] | None = None,
     meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -1457,6 +1595,7 @@ def gateway_decision(
         "Content-Type": "application/json",
         "Authorization": f"Bearer {api_key}",
         "User-Agent": "gvs5h-local/0.1",
+        "X-Gateway-Forwarded": "1",
     }
     if headers:
         for k, v in headers.items():

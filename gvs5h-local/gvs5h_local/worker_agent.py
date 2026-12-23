@@ -8,8 +8,11 @@ edit, compile, run Python/C probes, and verify concurrently with zero file colli
 
 from __future__ import annotations
 
+import atexit
+from contextlib import contextmanager
 import fnmatch
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -25,7 +28,7 @@ from typing import Any, Callable
 
 from .board import SwarmBoard
 from .gateway import est_prompt_tokens, gateway_chat_stream
-from .presets import load_config
+from .presets import get_catalog, load_config
 from .proc_guard import cleanup_sandbox_processes, record_retired_sandbox, run_guarded_command
 
 # 0 = unlimited tool rounds while advancing (stops on stall or safety cap).
@@ -110,6 +113,597 @@ def _looks_binary(p: Path) -> bool:
     return b"\x00" in head
 
 
+_RUNTIME_ENV_DIRS: frozenset[str] = frozenset({".venv", "venv", "node_modules"})
+
+
+def _is_venv_dir(p: Path) -> bool:
+    try:
+        return (
+            p.is_dir()
+            and not p.is_symlink()
+            and (
+                p.name in (".venv", "venv")
+                or (p / "pyvenv.cfg").is_file()
+                or (p / "conda-meta").is_dir()
+            )
+        )
+    except OSError:
+        return False
+
+
+_STAGED_HOST_LOCK = threading.Lock()
+_STAGED_HOST_MAP: dict[str, tuple[Path, Path]] = {}
+
+
+@contextmanager
+def _staged_host_context(stage_dir: str | Path, host_workdir: str | Path):
+    """Associate a temporary staging directory with its original host workdir across worker threads."""
+    key = os.path.realpath(str(stage_dir))
+    val = (Path(host_workdir), Path(os.path.abspath(str(host_workdir))))
+    with _STAGED_HOST_LOCK:
+        prev = _STAGED_HOST_MAP.get(key)
+        _STAGED_HOST_MAP[key] = val
+    try:
+        yield
+    finally:
+        with _STAGED_HOST_LOCK:
+            if prev is None:
+                _STAGED_HOST_MAP.pop(key, None)
+            else:
+                _STAGED_HOST_MAP[key] = prev
+
+
+def _expand_staged_workdirs(*workdirs: Path) -> list[Path]:
+    out: list[Path] = []
+    seen: set[str] = set()
+    queue: list[Path] = [w for w in workdirs if w is not None]
+    while queue:
+        w = queue.pop(0)
+        out.append(w)
+        rk = os.path.realpath(str(w))
+        if rk in seen:
+            continue
+        seen.add(rk)
+        with _STAGED_HOST_LOCK:
+            mapped = _STAGED_HOST_MAP.get(rk)
+        if mapped:
+            queue.extend(mapped)
+    return out
+
+
+def _host_path_spellings(*workdirs: Path) -> list[str]:
+    """Every way a shell command can spell host workdir(s) (absolute, ~, $HOME, ${HOME}, split-quoted), longest first."""
+    expanded = _expand_staged_workdirs(*workdirs)
+    out = {str(p).rstrip(os.sep) for w in expanded for p in (w, w.resolve())}
+    home = os.environ.get("HOME", "")
+    for h in {home.rstrip(os.sep), os.path.realpath(home)} if home else ():
+        for p in list(out):
+            if p.startswith(h + os.sep):
+                tail = p[len(h):]
+                out.update(pre + tail for pre in ("~", "$HOME", "${HOME}", '"$HOME"', '"${HOME}"'))
+    return sorted((p for p in out if p), key=len, reverse=True)
+
+
+def _host_path_pattern(raw_p: str) -> str:
+    """Match a whole host path, including one glued to a flag (-I/abs, -L/abs, -o/abs) or a file:// scheme."""
+    return r"(?<![\w./-])((?:-[A-Za-z][\w-]*|file://)?)" + re.escape(raw_p) + r"(?![\w.-])"
+
+
+# Loaded by every Python the isolated command starts. Editable installs in a venv outside the workdir still put
+# host paths on sys.path, so remap those entries in place (order kept, nothing added that could shadow stdlib).
+# The default map is baked into each sandbox's sitecustomize.py so even `env -i` preserves host->sandbox remapping!
+_PYSHIM_SRC = '''
+import json, os, sys
+
+_DEFAULT_MAP = json.loads(__DEFAULT_MAP_JSON__)
+
+
+def _remap():
+    raw = os.environ.get("GVS5H_PATH_MAP")
+    m = json.loads(raw) if raw else _DEFAULT_MAP
+    roots, iso = m.get("from") or [], m.get("to") or ""
+
+    def fix(p):
+        for r in roots:
+            if isinstance(p, str) and (p == r or p.startswith(r + os.sep)):
+                return iso + p[len(r):]
+        return p
+
+    sys.path[:] = [fix(p) for p in sys.path]
+    for name, mod in list(sys.modules.items()):
+        if name.startswith(("__editable__", "_editable")):
+            for k, v in list((getattr(mod, "MAPPING", None) or {}).items()):
+                mod.MAPPING[k] = fix(v)
+            for k, v in list((getattr(mod, "NAMESPACES", None) or {}).items()):
+                mod.NAMESPACES[k] = [fix(p) for p in v]
+
+
+def _chain():
+    from importlib.machinery import PathFinder
+    from importlib.util import module_from_spec
+    here = os.path.realpath(os.path.dirname(__file__))
+    spec = PathFinder.find_spec("sitecustomize", [p for p in sys.path if os.path.realpath(p) != here])
+    if spec is not None and spec.loader is not None:
+        spec.loader.exec_module(module_from_spec(spec))
+
+
+_remap()
+_chain()
+'''
+_pyshim_lock = threading.Lock()
+_pyshim_cache: dict[tuple[tuple[str, ...], str], str] = {}
+atexit.register(lambda: [shutil.rmtree(d, True) for d in _pyshim_cache.values()])
+
+
+def _ensure_pyshim_dir(from_roots: tuple[str, ...] | list[str] = (), iso_to: str = "") -> str:
+    key = (tuple(from_roots), str(iso_to))
+    with _pyshim_lock:
+        d = _pyshim_cache.get(key)
+        if d and os.path.isfile(os.path.join(d, "sitecustomize.py")):
+            return d
+        for old_key in [k for k in _pyshim_cache if k[1] and not os.path.isdir(k[1])]:
+            shutil.rmtree(_pyshim_cache.pop(old_key), ignore_errors=True)
+        d = tempfile.mkdtemp(prefix="gvs5h_pyshim_")
+        baked_literal = json.dumps(json.dumps({"from": list(from_roots), "to": str(iso_to)}))
+        Path(d, "sitecustomize.py").write_text(
+            _PYSHIM_SRC.replace("__DEFAULT_MAP_JSON__", baked_literal),
+            encoding="utf-8",
+        )
+        _pyshim_cache[key] = d
+        return d
+
+
+def _sub_host_paths_in_cmd(cmd: str, host_spellings: list[str], iso_s: str) -> str:
+    """Point host workdir paths in a shell command at the sandbox, even when quotes split them (`"$HOME/Code"/proj/*.py`).
+
+    Only the path itself is swapped and its delimiter quotes are kept in order, so globs, variables and `$(...)`
+    behind it still expand, at any nesting (`bash -c`, heredocs, redirects), including folder names with quotes or `$`.
+    """
+    quote = r"""\\?["']"""
+    gap_nc = f"(?:{quote})*"
+    for p in host_spellings:
+        if p.startswith(('"$HOME"', '"${HOME}"')):
+            continue
+        units = re.findall(r"\$\{HOME\}|\$HOME|.", p)
+        has_q = any(u in ('"', "'") for u in units)
+        gap = f"({gap_nc}?)" if has_q else gap_nc
+
+        def _unit_pat(u: str) -> str:
+            if u.isalnum() or len(u) > 1:
+                return re.escape(u)
+            if u == "'":
+                # How a literal ' is spelled inside '...' (POSIX, shlex.quote), also inside single- or double-quoted `bash -c`
+                spelled = ["'\\''", "'\"'\"'", "\\'", "'"]
+                spelled += [x.replace("'", "'\"'\"'") for x in spelled] + [x.replace("'", "'\\''") for x in spelled]
+                pats = (
+                    [r"'(?:\\)+''", r"""'(?:\\)+"'(?:\\)+"'"""]
+                    + [re.escape(x) for x in sorted(set(spelled) - {"'"}, key=len, reverse=True)]
+                    + [r"(?:\\)+'", re.escape("'")]
+                )
+                return "(?:" + "|".join(pats) + ")"
+            if u == '"':
+                return r"""(?:\\+)?["]"""
+            return r"(?:\\+)?" + re.escape(u)
+
+        path = gap.join(_unit_pat(u) for u in units)
+        if has_q:
+            cmd = re.sub(
+                rf"(?<![\w./-])((?:-[A-Za-z][\w-]*|file://)?)({path})(?!{gap_nc}[\w.-])",
+                lambda m: m.group(1) + iso_s + "".join(g for g in m.groups()[2:] if g),
+                cmd,
+            )
+        else:
+            cmd = re.sub(
+                rf"(?<![\w./-])((?:-[A-Za-z][\w-]*|file://)?)({path})(?!{gap_nc}[\w.-])",
+                lambda m: m.group(1) + iso_s + "".join(re.findall(quote, m.group(2))),
+                cmd,
+            )
+    return cmd
+
+
+def _is_shell_data(prefix: str, *, readers: str | None = None) -> bool:
+    """True when what follows `prefix` in a shell command is only text to its command (`printf 'X`, `cat > f <<EOF`)."""
+    if readers is None:
+        readers = r"echo|printf|cat|tee|[ef]?grep|rg|sed|awk|perl|python[\d.]*|node|jq|git|diff|cmp|test|\[\[?"
+    # Drop finished quotes, comments, substitutions and heredocs; unwrap quoted executables ("grep", "/Shared Tools/bin/python").
+    def _skel(m: re.Match[str]) -> str:
+        if m.group("rest") is not None:
+            return "\n" if re.search(r"\|\s*(?:\S*/)?\w*sh\b", m.group("rest")) else '"'
+        tok = m.group(0)
+        if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ("'", '"'):
+            inner = tok[1:-1]
+            is_s_arg = bool(re.search(r"(?:-[iv0]*S|--split-string)(?:=|\s+)?$", prefix[: m.start()]))
+            if is_s_arg and inner and "`" not in inner and "$(" not in inner and "\n" not in inner:
+                inner_unq = inner.replace('\\"', '"') if tok[0] == '"' else inner
+                # Keep compound quoted assignments (`APP_NAME="My Project"`, `PYTHONPATH=/SHIM:"src:vendor packages"`)
+                # as single tokens, and preserve single-token `-S'python3'` or trailing `-S '"-u"'` flags!
+                sub_toks = [
+                    m_t.group(0)
+                    for m_t in re.finditer(
+                        r'(?:[A-Za-z_]\w*=(?:"[^"]*"|\'[^\']*\'|[^\s"\'])+|"[^"]*"|\'[^\']*\'|\S+)',
+                        inner_unq,
+                    )
+                ]
+                idx_t = 0
+                while idx_t < len(sub_toks):
+                    t_cur = sub_toks[idx_t]
+                    t_unq = (
+                        t_cur[1:-1]
+                        if len(t_cur) >= 2 and t_cur[0] == t_cur[-1] and t_cur[0] in ("'", '"')
+                        else t_cur
+                    )
+                    if re.fullmatch(r"-\w*[uCP]", t_unq):
+                        if idx_t + 1 < len(sub_toks):
+                            idx_t += 2
+                        else:
+                            return " " + t_unq
+                    elif t_unq.startswith("-") or re.match(r"^[A-Za-z_]\w*=", t_unq):
+                        idx_t += 1
+                    else:
+                        cmd_base = t_unq.rsplit("/", 1)[-1]
+                        if re.fullmatch(rf"(?:{readers})", cmd_base):
+                            return " __Q__/" + cmd_base
+                        if cmd_base == "env":
+                            return " __Q__/env"
+                        return " _"
+                return " -"
+            if inner and not re.search(r"""[\s;&|()"'\\`]""", inner):
+                return inner
+            if inner and "`" not in inner and "$(" not in inner and "\n" not in inner:
+                if re.match(r"^[A-Za-z_]\w*=", inner):
+                    return inner.split("=", 1)[0] + "=_"
+                if "=" not in inner:
+                    base = inner.rsplit("/", 1)[-1]
+                    if re.fullmatch(rf"(?:env|{readers})", base):
+                        return "__Q__/" + base
+        return "_"
+
+    toks = (
+        r"""\\[\s\S]|(?<!\S)\#[^\n]*|'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\$\([^()]*\)|`[^`]*`"""
+        r"""|(?<!<)<<-?[ \t]*(["']?)([A-Za-z_]\w*)\1[^\n]*\n(?:.*\n)*?[ \t]*\2(?=\n)"""
+        r"""|(?<!<)<<-?[ \t]*["']?[A-Za-z_]\w*["']?(?P<rest>[^\n]*)\n"""
+    )
+    env_wrap = r"(?:[^\s=]*/)?env(?:\s+(?:-\w*[uCP]\s+\S+|-\S*|\w+=\S*))*+"
+    lead_no_env = r"\s*(?:(?:if|then|elif|else|while|until|do|time|!|\{|command|nohup|nice(?:\s+-n\s+\S+)?|exec|\w+=\S*)\s+)*"
+
+    def _seg_owns_env(sk_before: str) -> bool:
+        seg = re.split(r"""[;&|\n()"']""", re.split(r"\$\(|`", sk_before)[-1])[-1]
+        return bool(re.fullmatch(rf"{lead_no_env}{env_wrap}\s*", seg))
+
+    # Inside an unclosed `env -S "...` span, drop the opening quote and unescape `\"`. Finished tokens are masked first
+    # (Gemini R24 B1) and only `env` owns `-S` so `rg -S` / `grep -E -S` / `git log -S` stay quoted (Gemini R25 B2).
+    masked = re.sub(toks, lambda m: "_" * len(m.group(0)), prefix)
+    m_open_s = re.search(r"""(?:^|[\s;&|()])(?P<flag>(?:-[iv0]*S|--split-string)(?:=|\s+)?)"[^"]*$""", masked)
+    if m_open_s and _seg_owns_env(re.sub(toks, _skel, prefix[: m_open_s.start("flag")])):
+        q_at = masked.index('"', m_open_s.start("flag"))
+        prefix = prefix[:q_at].rstrip("=") + " " + prefix[q_at + 1 :].replace('\\"', '"')
+
+    skeleton = re.sub(toks, _skel, prefix)
+    # Any remaining `-S '` / `--split-string='` quote owned by `env` is unclosed (we are INSIDE `env -S '...'`),
+    # so drop its quote boundary to keep `env -S` flags/assignments attached to the command inside `-S` (Astra R22 #1)!
+    skeleton = re.sub(
+        r"""(?:^|[\s;&|()])(?P<flag>(?:-[iv0]*S|--split-string)(?:=|\s+)?)(?P<q>['"])""",
+        lambda m: (
+            m.group(0)[: m.start("flag") - m.start()] + m.group("flag").rstrip("=") + " "
+            if _seg_owns_env(skeleton[: m.start("flag")])
+            else m.group(0)
+        ),
+        skeleton,
+    )
+    # Inside `$(` commands start over; otherwise each open quote belongs to the last command before it.
+    levels = re.split(r"[\"']", re.split(r"\$\(|`", skeleton)[-1])
+    lead = rf"\s*(?:(?:if|then|elif|else|while|until|do|time|!|\{{|command|nohup|nice(?:\s+-n\s+\S+)?|exec|\w+=\S*|{env_wrap})\s+)*(?:[^\s=]*/)?"
+    return any(re.match(rf"{lead}(?:{readers})(?=\s|$)", re.split(r"[;&|\n()]", lvl)[-1]) for lvl in levels)
+
+
+def _keep_pyshim_in_cmd(cmd: str, shim_dir: str) -> str:
+    """`PYTHONPATH=x cmd` / `export PYTHONPATH=x` replaces the inherited value, so put the shim back in front of it.
+
+    Applies wherever the assignment sits (`if`, `timeout 60 env`, `bash -euo pipefail -c '...'`): a missed one silently
+    verifies the host's code. An empty assignment gets the shim alone: a trailing `:` would add the cwd to sys.path.
+    """
+    # `x="PYTHONPATH=src"` / `x="PYTHONPATH=vendor packages"` / `x+="..."` / `a[0]="..."` only store text,
+    # while `--split-string='PYTHONPATH=...'` / `make test RUN="PYTHONPATH=. python ..."` / `eval "$C"` execute!
+    def _is_plain_var_literal(s: str, start: int) -> bool:
+        m_v = re.search(r"""(?:^|[\s;&|()'"])([A-Za-z_]\w*(?:\[[^\]]*\])?)\+?=(['"])$""", s[:start])
+        if not m_v:
+            return False
+        qch = m_v.group(2)
+        lit_pat = r'PYTHONPATH=(?:\\[\s\S]|[^"\\\n])*"' if qch == '"' else r"PYTHONPATH=[^'\n]*'"
+        m_lit = re.match(lit_pat, s[start:])
+        if not m_lit:
+            return False
+        var_base = m_v.group(1).split("[", 1)[0]
+        ref = rf"""['"]?\$\{{?{re.escape(var_base)}(?!\w)"""
+        sh_c = r"\b\w*sh\s+(?:[-+]o\s+\S+\s+|[-+]\S+\s+(?:pipefail\s+)?)*-\w*c(?:\s+--)?\s*"
+        # `env $x python` / `env A=1 "$x" python` / `export "$x"` set PYTHONPATH from the literal, so only options and
+        # assignments may sit before it: in `env LC_ALL=C grep "$x"` it is grep's argument (Opus R26 + Astra R26 #1).
+        word = r"""(?:"[^"]*"|'[^']*'|[^\s"';&|()])+"""
+        env_exec = rf"""\benv\s+(?:(?:-\w*[uCP]\s+{word}|(?=["']?(?:-(?![iv0]*S|-split)|\w+=)){word})\s+)*+(?:-[iv0]*S\s*|--split-string[=\s]\s*)?"""
+        exports = r"\b(?:export|declare|typeset)\s+(?:(?:-\w+|\w+=\S*)\s+)*+"
+        if re.search(rf"(?:\b(?:eval|source)\s+|{sh_c}|{env_exec}|{exports}){ref}", s):
+            return False
+        runs = r"""\s(?:\\?['"])?(?:\S*/|(?:python[\d.]*|pytest|py\.test|coverage|tox|nox|uv|poetry|pdm|hatch|pipenv|make|env|\w*sh)(?=\\?[\s'"&|;)]|$))"""
+        if not re.search(runs, m_lit.group(0)):
+            return True
+        # A stored command is text only if it is never exported and every use is a grep/rg/test/[ argument
+        # (reusing `_is_shell_data` so `LC_ALL=C grep`, `{ grep; }`, `/usr/bin/grep`, `env -S "grep -Fq"` all agree!).
+        if re.search(rf"\b(?:export|declare|typeset)\s[^;&|\n]*\b{re.escape(var_base)}\b", s):
+            return False
+        uses = [u.start() for u in re.finditer(ref, s)]
+        return bool(uses) and all(_is_shell_data(s[:u], readers=r"[ef]?grep|rg|test|\[\[?") for u in uses)
+
+    out = re.sub(
+        r"""(?<![\w$-])PYTHONPATH=((?:""|'')?(?=[\s;&|)]|$))?""",
+        lambda m: m.group(0)
+        if (_is_plain_var_literal(cmd, m.start()) or _is_shell_data(cmd[: m.start()]))
+        else "PYTHONPATH=" + shim_dir + ("" if m.group(1) is not None else os.pathsep),
+        cmd,
+    )
+    # `env -i`, `env -`, `env -u PYTHONPATH`, `env -i -S"..."`, and `unset PYTHONPATH` drop the inherited shim, so restore it
+    gap = r"(?:[ \t]|\\\n)+"
+    tok_q = r"""(?:"(?:\\.|[^"\\])*"|'[^']*'|[^\s"'])+"""
+    tok_q_opt = r"""(?:"(?:\\.|[^"\\])*"|'[^']*'|[^\s"'])*"""
+    q_opt_u = rf"""(?:"-\w*[uCP]"|'-\w*[uCP]'|-\w*[uCP]){gap}{tok_q}"""
+    q_opt_o = rf"""(?:"-(?!(?:[iv0]*|-)?S|-split-string\b)[^"]*"|'-(?!(?:[iv0]*|-)?S|-split-string\b)[^']*'|-(?!(?:[iv0]*|-)?S|-split-string\b){tok_q_opt})"""
+    opt_flag = rf"(?:{q_opt_u}|{q_opt_o})"
+    drops = r"""\s(?:-|-\w*i\w*|--ignore-environment|["']?-\w*u["']?\s*["']?PYTHONPATH["']?|--unset=["']?PYTHONPATH["']?)(?=$|\s|["'])"""
+    drops_s = r"""(?:^|\s|["'])(?:-|-\w*i\w*|--ignore-environment|["']?-\w*u["']?\s*["']?PYTHONPATH["']?|--unset=["']?PYTHONPATH["']?)(?=$|\s|["'])"""
+    env_cmd = r"""(?:"(?:[^"\\`\n]*/)?env"|'(?:[^'\n]*/)?env'|(?<![\w.$-])env)"""
+    # `env -i -S"python t.py"`, `env -S '-u' PYTHONPATH ...`, `env -S "-u \"PYTHONPATH\"" ...`, `env -S '-i' '-u' FOO ...`
+    s_arg_tok = r"""(?:"(?:\\.|[^"\\])*"|'[^']*'|[^\s"'&|;()]+)"""
+    s_pat = re.compile(
+        rf"""(?P<pre>{env_cmd}(?:{gap}{opt_flag})*{gap}(?:-[iv0]*S|--split-string)(?:=|{gap})?)(?P<sarg>{s_arg_tok})(?P<after_opts>(?:{gap}{opt_flag})*)"""
+    )
+    lead_pat = re.compile(
+        rf"""\s*(?:(?:["']?-\w*[uCP]["']?\s+{tok_q}|(?:"-(?:\\.|[^"\\])*"|'-[^']*'|-{tok_q_opt}))(?:\s+|$))*"""
+    )
+    split_u_pat = re.compile(rf"""({gap}{tok_q})((?:{gap}{opt_flag})*)""")
+    rebuilt: list[str] = []
+    pos = 0
+    while True:
+        m = s_pat.search(out, pos)
+        if not m:
+            rebuilt.append(out[pos:])
+            break
+        rebuilt.append(out[pos : m.start()])
+        end_pos = m.end()
+        if _is_shell_data(out[: m.start()]):
+            rebuilt.append(m.group(0))
+            pos = end_pos
+            continue
+        pre = m.group("pre")
+        sarg = m.group("sarg")
+        after_opts = m.group("after_opts")
+        if len(sarg) >= 2 and sarg[0] == sarg[-1] and sarg[0] in ("'", '"'):
+            q, inner = sarg[0], sarg[1:-1]
+        else:
+            q, inner = "", sarg
+        # Decode escaped quotes inside double-quoted -S while keeping exact index mapping back to `inner`
+        if q == '"':
+            chars: list[str] = []
+            idx_map: list[int] = []
+            i_ch = 0
+            while i_ch < len(inner):
+                if inner[i_ch] == "\\" and i_ch + 1 < len(inner) and inner[i_ch + 1] in ('"', "\\", "$", "`"):
+                    chars.append(inner[i_ch + 1])
+                    idx_map.append(i_ch)
+                    i_ch += 2
+                else:
+                    chars.append(inner[i_ch])
+                    idx_map.append(i_ch)
+                    i_ch += 1
+            idx_map.append(len(inner))
+            work = "".join(chars)
+        else:
+            work = inner
+            idx_map = list(range(len(inner) + 1))
+        lead_m = lead_pat.match(work)
+        lead = lead_m.group(0) if lead_m else ""
+        rest = work[len(lead) :]
+        split_arg = ""
+        more_opts = ""
+        if not rest.strip() and not after_opts and re.search(r"""(?:^|\s)["']?-\w*[uCP]["']?\s*$""", lead):
+            sm = split_u_pat.match(out[end_pos:])
+            if sm:
+                split_arg, more_opts = sm.group(1), sm.group(2)
+                end_pos += sm.end()
+        check_blob = f"{lead}{split_arg}"
+        if not (re.search(drops_s, pre) or re.search(drops_s, check_blob) or re.search(drops_s, after_opts) or re.search(drops_s, more_opts)):
+            rebuilt.append(out[m.start() : end_pos])
+            pos = end_pos
+            continue
+        if rest.strip():
+            if re.match(r"""["']?PYTHONPATH=""", rest):
+                rebuilt.append(out[m.start() : end_pos])
+            else:
+                raw_split = idx_map[len(lead)]
+                rebuilt.append(f"{pre}{q}{inner[:raw_split]}PYTHONPATH={shim_dir} {inner[raw_split:]}{q}{after_opts}")
+            pos = end_pos
+            continue
+        tail = out[end_pos:]
+        if re.match(rf"""{gap}["']?PYTHONPATH=""", tail):
+            rebuilt.append(out[m.start() : end_pos])
+        else:
+            rebuilt.append(f"{pre}{sarg}{after_opts}{split_arg}{more_opts} PYTHONPATH={shim_dir}")
+        pos = end_pos
+    out = "".join(rebuilt)
+    return re.sub(
+        rf"""({env_cmd}(?:{gap}{opt_flag})++(?!{gap}-)(?!{gap}["']?PYTHONPATH=)|(?<![\w.$-])(?:(?:command|builtin){gap})?unset(?:{gap}[\w-]+)*?{gap}PYTHONPATH(?:{gap}\w+)*(?!\w))""",
+        lambda m: m.group(1)
+        if (
+            (not re.match(r"^(?:(?:command|builtin)\s+)?unset\b", m.group(1)) and not re.search(drops, m.group(1)))
+            or _is_shell_data(out[: m.start()])
+        )
+        else (
+            f"{m.group(1)} PYTHONPATH={shim_dir}"
+            if not re.match(r"^(?:(?:command|builtin)\s+)?unset\b", m.group(1))
+            else f"{{ {m.group(1)}; export PYTHONPATH={shim_dir}; }}"
+        ),
+        out,
+    )
+
+
+def _rewrite_isolated_paths_in_text(
+    text: str,
+    host_workdir: Path,
+    isolated_root: Path,
+    *,
+    logical_workdir: Path | None = None,
+) -> str:
+    """Replace whole-segment host workdir path strings (logical, resolved, ~/$HOME, flags) with isolated_root."""
+    out = text
+    iso_s = str(isolated_root.resolve())
+    # Replace longest path first so /private/var/... matches before /var/...
+    for raw_p in _host_path_spellings(host_workdir, *([logical_workdir] if logical_workdir is not None else [])):
+        if raw_p != iso_s and raw_p in out:
+            out = re.sub(_host_path_pattern(raw_p), lambda m: m.group(1) + iso_s, out)
+    return out
+
+
+def _rewrite_isolated_env_and_cmd(
+    cmd: str | None,
+    *,
+    host_workdir: str | Path,
+    isolated_root: str | Path,
+    env: dict[str, str],
+    logical_workdir: str | Path | None = None,
+) -> tuple[str | None, dict[str, str]]:
+    """Rewrite host_workdir references inside shell command/env and inject in-place sys.path remapping shim."""
+    host_p = Path(host_workdir)
+    log_p = Path(logical_workdir) if logical_workdir is not None else Path(os.path.abspath(str(host_workdir)))
+    iso_p = Path(isolated_root).resolve()
+    host_variants = [p for p in _host_path_spellings(host_p, log_p) if p != str(iso_p)]
+    new_cmd = _sub_host_paths_in_cmd(cmd, host_variants, str(iso_p)) if isinstance(cmd, str) else cmd
+    abs_roots = [p for p in host_variants if os.path.isabs(p)]
+    for k, v in list(env.items()):
+        if not v or k in ("GVS5H_REAL_WORKDIR", "GVS5H_LOGICAL_WORKDIR", "GVS5H_SBX_ROOT", "GVS5H_EXTRA_HOST_WORKDIRS", "GVS5H_PATH_MAP", "GVS5H_PYSHIM_DIR"):
+            continue
+        if any(hv in v for hv in host_variants):
+            env[k] = _rewrite_isolated_paths_in_text(v, host_p, iso_p, logical_workdir=log_p)
+    env["GVS5H_PATH_MAP"] = json.dumps({"from": abs_roots, "to": str(iso_p)})
+    shim_dir = _ensure_pyshim_dir(abs_roots, str(iso_p))
+    # Keep empty components: Python reads them as the cwd (`export PYTHONPATH="$PYTHONPATH:/x"` leaves one).
+    cur_pp = env.get("PYTHONPATH", "")
+    pp_parts = [p for p in cur_pp.split(os.pathsep) if p != shim_dir] if cur_pp else []
+    env["PYTHONPATH"] = os.pathsep.join([shim_dir] + pp_parts)
+    env["GVS5H_PYSHIM_DIR"] = shim_dir
+    if isinstance(new_cmd, str):
+        new_cmd = _keep_pyshim_in_cmd(new_cmd, shim_dir)
+    return new_cmd, env
+
+
+def _clone_tree_isolated(
+    src: Path,
+    dst: Path,
+    *,
+    real_workdir: Path | None = None,
+    isolated_root: Path | None = None,
+    logical_workdir: Path | None = None,
+) -> None:
+    """Clone a runtime env dir (venv by pyvenv.cfg or node_modules) privately and rewrite host-pointing symlinks/scripts/.pth."""
+    cloned = False
+    if sys.platform == "darwin":
+        try:
+            cp = subprocess.run(["cp", "-cRp", str(src), str(dst)], capture_output=True, timeout=30)
+            cloned = cp.returncode == 0
+        except Exception:
+            cloned = False
+    if not cloned:
+        try:
+            shutil.copytree(str(src), str(dst), symlinks=True, ignore_dangling_symlinks=True, dirs_exist_ok=True)
+        except Exception:
+            return
+    if real_workdir is None or isolated_root is None or not dst.exists():
+        return
+    host_res = str(real_workdir.resolve())
+    host_raw = str(real_workdir)
+    log_p = logical_workdir if logical_workdir is not None else Path(os.path.abspath(str(real_workdir)))
+    host_log = str(log_p)
+    iso_res = isolated_root.resolve()
+    is_venv = _is_venv_dir(src) or (dst / "pyvenv.cfg").is_file() or (dst / "conda-meta").is_dir()
+    host_roots = tuple(dict.fromkeys(_host_path_spellings(real_workdir, log_p)))
+    # Opus B1 + Gemini #3/#4 + Astra #2: Rewrite absolute symlinks pointing into real/logical workdir,
+    # editable .pth / __editable__*.py / _editable*.py files, AND venv bin/Scripts text files!
+    try:
+        for dirpath, dirnames, filenames in os.walk(dst, followlinks=False):
+            dp = Path(dirpath)
+            for name in list(dirnames) + list(filenames):
+                fp = dp / name
+                if fp.is_symlink():
+                    try:
+                        raw_t = os.readlink(str(fp))
+                        real_t = os.path.realpath(str(fp))
+                    except OSError:
+                        continue
+                    if os.path.isabs(raw_t):
+                        matched_rel: str | None = None
+                        for hr in host_roots:
+                            if not os.path.isabs(hr):
+                                continue
+                            if _is_under(real_t, hr):
+                                matched_rel = os.path.relpath(real_t, hr)
+                                break
+                            if _is_under(raw_t, hr):
+                                matched_rel = os.path.relpath(raw_t, hr)
+                                break
+                        if matched_rel is not None:
+                            rebased = str(iso_res / matched_rel)
+                            try:
+                                fp.unlink()
+                                os.symlink(rebased, str(fp))
+                            except OSError:
+                                pass
+                elif is_venv and fp.is_file() and (
+                    dp.name in ("bin", "Scripts")
+                    or name.endswith(".pth")
+                    or ((name.startswith("__editable__") or name.startswith("_editable")) and name.endswith(".py"))
+                ):
+                    try:
+                        head = fp.read_bytes()[:4096]
+                        if b"\0" in head:
+                            continue
+                        txt = fp.read_text(encoding="utf-8")
+                        if any(hr in txt for hr in host_roots):
+                            fp.write_text(
+                                _rewrite_isolated_paths_in_text(txt, real_workdir, iso_res, logical_workdir=log_p),
+                                encoding="utf-8",
+                            )
+                    except (OSError, UnicodeDecodeError):
+                        pass
+    except OSError:
+        pass
+
+
+def _copy_symlink_isolated(src: Path, dst: Path, real_workdir: Path, sandbox_root: Path) -> None:
+    """Recreate a symlink safely inside the isolated root so writes can never mutate real_workdir."""
+    try:
+        raw_target = os.readlink(str(src))
+        real_target = os.path.realpath(str(src))
+    except OSError:
+        return
+    if _is_under(real_target, str(real_workdir)):
+        if os.path.isabs(raw_target):
+            rel = os.path.relpath(real_target, str(real_workdir))
+            rebased = str(sandbox_root / rel)
+        else:
+            rebased = raw_target
+        try:
+            os.symlink(rebased, str(dst))
+        except OSError:
+            pass
+        return
+    # External symlink: copy regular file privately so it is readable without allowing host mutation
+    try:
+        tp = Path(real_target)
+        if tp.is_file():
+            shutil.copy2(str(tp), str(dst))
+        elif not os.path.isabs(raw_target):
+            os.symlink(raw_target, str(dst))
+    except OSError:
+        pass
+
+
 class WorkerSandbox:
     """Lightweight copy-on-write sandbox directory over a real workspace (~2 ms setup).
 
@@ -126,6 +720,7 @@ class WorkerSandbox:
         output_files: list[str] | None = None,
         tag: str = "wrk",
     ) -> None:
+        self.logical_workdir = Path(os.path.abspath(real_workdir))
         self.real_workdir = Path(os.path.realpath(real_workdir))
         safe_tag = re.sub(r"[^A-Za-z0-9_.-]+", "_", tag)[:24] or "wrk"
         self.root = Path(os.path.realpath(tempfile.mkdtemp(prefix=f"gvs5h_sbx_{safe_tag}_")))
@@ -157,7 +752,107 @@ class WorkerSandbox:
             except OSError:
                 shutil.copy2(str(src), str(dst))
 
+    def _is_small_workspace_for_copy(self, max_files: int = 500, max_bytes: int = 50 * 1024 * 1024) -> bool:
+        """True if real_workdir is small enough to copy cleanly (prevents subprocess symlink writes to source!)."""
+        n_files = 0
+        total_bytes = 0
+        try:
+            for dirpath, dirnames, filenames in os.walk(self.real_workdir, followlinks=False):
+                dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+                for fn in filenames:
+                    n_files += 1
+                    if n_files > max_files:
+                        return False
+                    fp = Path(dirpath) / fn
+                    if fp.is_symlink():
+                        continue
+                    try:
+                        total_bytes += fp.stat().st_size
+                    except OSError:
+                        pass
+                    if total_bytes > max_bytes:
+                        return False
+        except OSError:
+            return False
+        return True
+
+    def _record_baseline_hash(self, dst: Path) -> None:
+        try:
+            st = dst.stat()
+            rel_p = os.path.relpath(str(dst), str(self.root)).replace(os.sep, "/")
+            if st.st_size <= 4 * 1024 * 1024:
+                self._baseline_hashes[rel_p] = hashlib.sha256(dst.read_bytes()).hexdigest()
+            else:
+                self._baseline_hashes[rel_p] = f"stat:{st.st_size}:{st.st_mtime_ns}"
+        except OSError:
+            pass
+
+    def _copy_entry_isolated(self, src: Path, dst: Path) -> None:
+        if (src.name in _RUNTIME_ENV_DIRS or _is_venv_dir(src)) and src.is_dir() and not src.is_symlink():
+            # Opus N2/B1 + Gemini #3/#4 + Astra #2: Clone venv (by pyvenv.cfg) / node_modules privately and rewrite
+            # host-pointing symlinks, editable .pth files, and venv bin scripts!
+            _clone_tree_isolated(
+                src, dst, real_workdir=self.real_workdir, isolated_root=self.root, logical_workdir=self.logical_workdir
+            )
+            return
+        if src.name in SKIP_DIRS:
+            return
+        if src.is_symlink():
+            _copy_symlink_isolated(src, dst, self.real_workdir, self.root)
+            # Gemini #1: If an external symlink was copied as a regular private file, record its baseline hash
+            # so untouched external symlinks are NEVER collected as modified files!
+            if dst.exists() and not dst.is_symlink() and dst.is_file():
+                self._record_baseline_hash(dst)
+            return
+        if src.is_dir():
+            dst.mkdir(parents=True, exist_ok=True)
+            rel_d = os.path.relpath(str(dst), str(self.root)).replace(os.sep, "/")
+            if rel_d and rel_d != ".":
+                self._materialized_dirs.add(rel_d)
+            try:
+                for sub in sorted(src.iterdir(), key=lambda p: p.name):
+                    self._copy_entry_isolated(sub, dst / sub.name)
+            except OSError:
+                pass
+        elif src.is_file():
+            # Astra #2: Copy EVERY workspace file privately (including binary fixtures and >500-file trees!)
+            # so subprocess writes inside the sandbox can NEVER mutate host files.
+            # On macOS APFS, try instant zero-block clonefile (`cp -c`) for large binary blobs before copy2.
+            try:
+                sz = src.stat().st_size
+            except OSError:
+                sz = 0
+            copied = False
+            if sys.platform == "darwin" and sz >= 1024 * 1024:
+                try:
+                    cp = subprocess.run(["cp", "-c", str(src), str(dst)], capture_output=True, timeout=10)
+                    copied = cp.returncode == 0
+                except Exception:
+                    copied = False
+            if not copied:
+                try:
+                    shutil.copy2(str(src), str(dst))
+                    copied = True
+                except OSError:
+                    copied = False
+            if copied:
+                rel_p = os.path.relpath(str(dst), str(self.root)).replace(os.sep, "/")
+                if sz <= 4 * 1024 * 1024:
+                    try:
+                        self._baseline_hashes[rel_p] = hashlib.sha256(dst.read_bytes()).hexdigest()
+                    except OSError:
+                        pass
+                else:
+                    try:
+                        st = dst.stat()
+                        self._baseline_hashes[rel_p] = f"stat:{st.st_size}:{st.st_mtime_ns}"
+                    except OSError:
+                        pass
+
     def _init_overlay(self) -> None:
+        self._baseline_hashes: dict[str, str] = {}
+        # Always use private isolated copies so subprocesses can NEVER mutate real_workdir at any workspace size!
+        self._copied_isolated = True
         try:
             entries = sorted(self.real_workdir.iterdir(), key=lambda p: p.name)
         except OSError:
@@ -166,7 +861,7 @@ class WorkerSandbox:
         for child in entries:
             if child.name == ".git":
                 continue
-            self._overlay_entry(child, self.root / child.name)
+            self._copy_entry_isolated(child, self.root / child.name)
 
         # Pre-materialize directories for expected output_files + common writable top-level dirs
         for rel in self.output_files:
@@ -355,7 +1050,10 @@ class WorkerSandbox:
             if not base.is_dir():
                 continue
             for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
-                dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not (Path(dirpath) / d).is_symlink()]
+                dirnames[:] = [
+                    d for d in dirnames
+                    if d not in SKIP_DIRS and not (Path(dirpath) / d).is_symlink() and not _is_venv_dir(Path(dirpath) / d)
+                ]
                 for fn in filenames:
                     fp = Path(dirpath) / fn
                     if fp.is_symlink() or not fp.is_file():
@@ -363,6 +1061,18 @@ class WorkerSandbox:
                     rel = os.path.relpath(str(fp), str(self.root)).replace(os.sep, "/")
                     if ".git" in Path(rel).parts or rel in self._readonly_seed_files:
                         continue
+                    # Skip unmodified files that were copied verbatim from real_workdir
+                    base_h = getattr(self, "_baseline_hashes", {}).get(rel)
+                    if base_h is not None and rel not in self.touched_files:
+                        try:
+                            if base_h.startswith("stat:"):
+                                st = fp.stat()
+                                if f"stat:{st.st_size}:{st.st_mtime_ns}" == base_h:
+                                    continue
+                            elif hashlib.sha256(fp.read_bytes()).hexdigest() == base_h:
+                                continue
+                        except OSError:
+                            pass
                     real_src = self.real_workdir / rel
                     try:
                         if real_src.exists() and os.path.samefile(str(fp), str(real_src)):
@@ -707,7 +1417,10 @@ _BOARD_TOOL_NAMES = {
 }
 
 
-_PY_WS_PRELUDE = r'''
+# ws.sh() rewrites commands with the very same functions as run_command and verify.
+_PY_WS_PRELUDE = "import os, re\n\n" + "\n\n".join(
+    inspect.getsource(f) for f in (_sub_host_paths_in_cmd, _is_shell_data, _keep_pyshim_in_cmd)
+) + r'''
 import fnmatch as _fnmatch
 import json as _json
 import os as _os
@@ -852,7 +1565,12 @@ class _WS:
         out: list[str] = []
         cap = max(1, min(1000, int(max_entries or 200)))
         for dirpath, dirnames, filenames in _os.walk(base, followlinks=True):
-            dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS)
+            dirnames[:] = sorted(
+                d for d in dirnames
+                if d not in _SKIP_DIRS
+                and not (_Path(dirpath) / d / "pyvenv.cfg").is_file()
+                and not (_Path(dirpath) / d / "conda-meta").is_dir()
+            )
             for fn in sorted(filenames):
                 full = _os.path.join(dirpath, fn)
                 rel = _os.path.relpath(full, str(_SBX_ROOT)).replace(_os.sep, "/")
@@ -871,7 +1589,12 @@ class _WS:
         cap = max(1, min(500, int(max_matches or 60)))
         matches: list[str] = []
         for dirpath, dirnames, filenames in _os.walk(base, followlinks=True):
-            dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS)
+            dirnames[:] = sorted(
+                d for d in dirnames
+                if d not in _SKIP_DIRS
+                and not (_Path(dirpath) / d / "pyvenv.cfg").is_file()
+                and not (_Path(dirpath) / d / "conda-meta").is_dir()
+            )
             for fn in sorted(filenames):
                 if glob and not _fnmatch.fnmatch(fn, glob):
                     continue
@@ -933,15 +1656,50 @@ class _WS:
         return {"path": rel or str(dst), "replacements": count, "lines": len(updated.splitlines())}
 
     def sh(self, cmd: str, timeout: int = 60) -> dict:
+        import re as _re_sh
         import signal as _signal
         import threading as _threading
         import time as _time
 
+        iso_s = str(_SBX_ROOT.resolve())
+        log_wd = _os.environ.get("GVS5H_LOGICAL_WORKDIR", "")
+        host_set = {p.rstrip(_os.sep) for p in (str(_REAL_WORKDIR.resolve()), str(_REAL_WORKDIR), log_wd) if p and p != iso_s}
+        try:
+            for ep in _json.loads(_os.environ.get("GVS5H_EXTRA_HOST_WORKDIRS") or "[]"):
+                if isinstance(ep, str) and ep and ep.rstrip(_os.sep) != iso_s:
+                    host_set.add(ep.rstrip(_os.sep))
+        except Exception:
+            pass
+        home = _os.environ.get("HOME", "")
+        for h in {home.rstrip(_os.sep), _os.path.realpath(home)} if home else ():
+            for p in list(host_set):
+                if p.startswith(h + _os.sep):
+                    tail = p[len(h):]
+                    host_set.update(pre + tail for pre in ("~", "$HOME", "${HOME}", '"$HOME"', '"${HOME}"'))
+        host_cands = sorted(host_set, key=len, reverse=True)
+        eff_cmd = _sub_host_paths_in_cmd(str(cmd or ""), host_cands, iso_s)
+        sh_env = dict(_os.environ)
+        _skip_env = ("GVS5H_REAL_WORKDIR", "GVS5H_LOGICAL_WORKDIR", "GVS5H_SBX_ROOT", "GVS5H_EXTRA_HOST_WORKDIRS", "GVS5H_PATH_MAP", "GVS5H_PYSHIM_DIR")
+        for hp in host_cands:
+            pat = _re_sh.compile(r"(?<![\w./-])((?:-[A-Za-z][\w-]*|file://)?)" + _re_sh.escape(hp) + r"(?![\w.-])")
+            for ek, ev in list(sh_env.items()):
+                if ek not in _skip_env and hp in ev:
+                    sh_env[ek] = pat.sub(lambda m: m.group(1) + iso_s, ev)
+
+        shim = _os.environ.get("GVS5H_PYSHIM_DIR", "")
+        if shim:
+            # Gemini NB: Always ensure shim stays at front of sh_env["PYTHONPATH"] even if script mutated os.environ!
+            cur_pp = sh_env.get("PYTHONPATH", "")
+            pp_parts = [p for p in cur_pp.split(_os.pathsep) if p != shim] if cur_pp else []
+            sh_env["PYTHONPATH"] = _os.pathsep.join([shim] + pp_parts)
+            eff_cmd = _keep_pyshim_in_cmd(eff_cmd, shim)
+
         eff_timeout = max(1, min(240, int(timeout or 60)))
         proc = _subprocess.Popen(
-            cmd,
+            eff_cmd,
             cwd=str(_SBX_ROOT),
             shell=True,
+            env=sh_env,
             stdin=_subprocess.DEVNULL,
             stdout=_subprocess.PIPE,
             stderr=_subprocess.PIPE,
@@ -1149,7 +1907,7 @@ def _sbx_list_files(sbx: WorkerSandbox, args: dict[str, Any]) -> dict[str, Any]:
     items: list[str] = []
     truncated = False
     for dirpath, dirnames, filenames in os.walk(base, followlinks=True):
-        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not _is_venv_dir(Path(dirpath) / d))
         for fn in sorted(filenames):
             full = os.path.join(dirpath, fn)
             rel = os.path.relpath(full, str(sbx.root)).replace(os.sep, "/")
@@ -1182,7 +1940,7 @@ def _sbx_search_text(sbx: WorkerSandbox, args: dict[str, Any]) -> dict[str, Any]
     matches: list[str] = []
     truncated = False
     for dirpath, dirnames, filenames in os.walk(base, followlinks=True):
-        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not _is_venv_dir(Path(dirpath) / d))
         for fn in sorted(filenames):
             if glob_pat and not fnmatch.fnmatch(fn, glob_pat):
                 continue
@@ -1259,6 +2017,9 @@ def _sbx_run_command(
     env = dict(os.environ)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["GVS5H_IN_WORKER_SANDBOX"] = "1"
+    cmd, env = _rewrite_isolated_env_and_cmd(
+        cmd, host_workdir=sbx.real_workdir, isolated_root=sbx.root, env=env, logical_workdir=sbx.logical_workdir
+    )
     sbx._had_subprocesses = True
     res = run_guarded_command(
         cmd,
@@ -1316,8 +2077,13 @@ def _sbx_run_python(
     env["GVS5H_IN_WORKER_SANDBOX"] = "1"
     env["GVS5H_SBX_ROOT"] = str(sbx.root)
     env["GVS5H_REAL_WORKDIR"] = str(sbx.real_workdir)
+    env["GVS5H_LOGICAL_WORKDIR"] = str(sbx.logical_workdir)
+    env["GVS5H_EXTRA_HOST_WORKDIRS"] = json.dumps(_host_path_spellings(sbx.real_workdir, sbx.logical_workdir))
     env["GVS5H_PY_SCRIPT_FILE"] = str(script_file)
     env["GVS5H_PY_STATE_FILE"] = str(state_file)
+    _, env = _rewrite_isolated_env_and_cmd(
+        None, host_workdir=sbx.real_workdir, isolated_root=sbx.root, env=env, logical_workdir=sbx.logical_workdir
+    )
     if readonly:
         env["GVS5H_PY_READONLY"] = "1"
 
@@ -1372,14 +2138,24 @@ def _trim_worker_history(
     msgs: list[dict[str, Any]],
     *,
     tool_specs: list[dict[str, Any]] | None = None,
+    max_tokens: int = 0,
+    live_ctx: int | None = None,
 ) -> list[dict[str, Any]]:
     specs = tool_specs if tool_specs is not None else WORKER_TOOL_SPECS
     cfg = load_config()
-    model_ctx = int((cfg.get("model_ctx") or {}).get(model, 65536))
-    if model_ctx >= 524288:
-        budget = min(int(model_ctx * 0.78), max(PERSISTENT_SOLVER_MAX_TOKENS, 750000))
+    cat = get_catalog(cfg)
+    cat_ctx = cat.ctx_of(model, 0) if cat.get(model) else 0
+    static_ctx = int((cfg.get("model_ctx") or {}).get(model) or cat_ctx or 131072)
+    # Astra #5: Honor live catalog/node context limit (never allow stale presets.json model_ctx to exceed live ctx!)
+    eff_cands = [c for c in (static_ctx, cat_ctx, int(live_ctx or 0)) if c and c > 0]
+    model_ctx = min(eff_cands) if eff_cands else 131072
+    # Physical context hard cap (Astra #5): never emit a prompt that exceeds model_ctx - safety margin!
+    reserve = max(2048, min(int(max_tokens or 0) if max_tokens and max_tokens < model_ctx // 2 else 4096, model_ctx // 3))
+    hard_limit = max(2048, model_ctx - reserve)
+    if model_ctx >= 1048576:
+        budget = min(hard_limit, int(model_ctx * 0.78), max(PERSISTENT_SOLVER_MAX_TOKENS, 750000))
     else:
-        budget = max(8000, int(model_ctx * 0.72))
+        budget = min(hard_limit, max(2048, int(model_ctx * 0.72)))
     if est_prompt_tokens([sys_msg] + msgs, tools=specs) <= budget:
         return list(msgs)
     # Compact older tool outputs first while keeping initial task + recent turns intact
@@ -1389,12 +2165,45 @@ def _trim_worker_history(
             trimmed[i]["content"] = str(trimmed[i]["content"])[:500] + '..."truncated":true}'
     if est_prompt_tokens([sys_msg] + trimmed, tools=specs) <= budget:
         return trimmed
-    # Drop middle turns cleanly on assistant/user boundaries
-    keep_head = trimmed[:1]
-    tail = trimmed[-6:]
-    while tail and tail[0].get("role") == "tool":
-        tail = tail[1:]
-    return keep_head + tail
+    # Drop middle turns cleanly WITHOUT ever duplicating trimmed[0]
+    if len(trimmed) > 7:
+        keep_head = trimmed[:1]
+        tail = trimmed[max(1, len(trimmed) - 6) :]
+        while tail and tail[0].get("role") == "tool":
+            tail = tail[1:]
+        trimmed = keep_head + tail
+    # Progressively shrink recent tail if still above budget
+    while len(trimmed) > 2 and est_prompt_tokens([sys_msg] + trimmed, tools=specs) > budget:
+        trimmed.pop(1)
+        while len(trimmed) > 1 and trimmed[1].get("role") == "tool":
+            trimmed.pop(1)
+    if est_prompt_tokens([sys_msg] + trimmed, tools=specs) <= budget:
+        return trimmed
+    # Compact any huge recent assistant/tool content before slicing initial prompt
+    for i in range(1, len(trimmed)):
+        c = trimmed[i].get("content")
+        if isinstance(c, str) and len(c) > 2000:
+            trimmed[i] = dict(trimmed[i], content=c[:1500] + "\n...[truncated to fit context]")
+    if est_prompt_tokens([sys_msg] + trimmed, tools=specs) <= budget:
+        return trimmed
+    # Still oversized (e.g., single giant prompt): preserve head (60%) + tail (40%) of initial message
+    if trimmed and isinstance(trimmed[0].get("content"), str):
+        overhead = est_prompt_tokens([sys_msg] + trimmed[1:], tools=specs)
+        avail_toks = max(512, budget - overhead - 256)
+        max_chars = int(avail_toks * 2.8)
+        raw = trimmed[0]["content"]
+        if len(raw) > max_chars and max_chars > 240:
+            head_n = int(max_chars * 0.6)
+            tail_n = max(80, max_chars - head_n - 80)
+            trimmed[0] = dict(
+                trimmed[0],
+                content=(
+                    raw[:head_n]
+                    + f"\n\n...[middle {len(raw) - head_n - tail_n} chars omitted to fit {model_ctx}-token context]...\n\n"
+                    + raw[-tail_n:]
+                ),
+            )
+    return trimmed
 
 
 def _sandbox_files_digest(sbx: WorkerSandbox) -> str:
@@ -1494,6 +2303,10 @@ def run_tool_worker(
     max_wakes: int = 1,
     capture_messages: bool = False,
     prior_messages: list[dict[str, Any]] | None = None,
+    run_id: str | None = None,
+    no_substitute: bool = False,
+    total_token_budget: int | None = None,
+    live_ctx: int | None = None,
 ) -> dict[str, Any]:
     """Execute a full agentic tool-calling loop inside `sbx` until the worker finishes, stalls, or cancels."""
     use_python = (tool_mode or "standard").strip().lower() in ("python", "codeact", "py")
@@ -1513,6 +2326,10 @@ def run_tool_worker(
     total_ptok = 0
     peak_ptok = 0
     total_ctok = 0
+    total_decode_s = 0.0
+    last_served_model = model
+    last_served_profile = ""
+    any_served_mismatch = False
     tool_calls_ran = 0
     rounds_ran = 0
     wakes_used = 0
@@ -1534,8 +2351,32 @@ def run_tool_worker(
             cancelled = True
             break
 
+        call_max_tokens = int(max_tokens)
+        if total_token_budget is not None and int(total_token_budget) > 0:
+            rem_budget = int(total_token_budget) - total_ctok
+            if rem_budget < 256:
+                finish_reason = "budget_exhausted"
+                break
+            call_max_tokens = min(call_max_tokens, rem_budget)
+
         rounds_ran = r_idx
-        req_msgs = [sys_msg] + _trim_worker_history(model, sys_msg, msgs, tool_specs=active_specs)
+        req_msgs = [sys_msg] + _trim_worker_history(
+            model, sys_msg, msgs, tool_specs=active_specs, max_tokens=call_max_tokens, live_ctx=live_ctx
+        )
+        if live_ctx and int(live_ctx) > 0:
+            est_p = est_prompt_tokens(req_msgs, tools=active_specs)
+            # Astra #5: Match gateway.py CONTEXT_SAFETY_MARGIN (1024) so est_prompt + max_tokens + 1024 <= live_ctx!
+            avail_out = max(256, int(live_ctx) - est_p - 1024)
+            call_max_tokens = min(call_max_tokens, avail_out)
+        req_hdrs = {
+            "x-session-id": session_id,
+            "x-llm-flow-id": flow_id,
+            "x-client-request-id": f"{flow_id}:r{r_idx}",
+        }
+        if run_id:
+            req_hdrs["X-GVS5H-Run-Id"] = str(run_id)
+        if no_substitute:
+            req_hdrs["X-GVS5H-No-Substitute"] = "1"
         res = gateway_chat_stream(
             model,
             req_msgs,
@@ -1544,12 +2385,10 @@ def run_tool_worker(
             temperature=temperature,
             reasoning_effort=reasoning_effort,
             reasoning_budget_tokens=reasoning_budget_tokens,
-            max_tokens=max_tokens,
-            headers={
-                "x-session-id": session_id,
-                "x-llm-flow-id": flow_id,
-                "x-client-request-id": f"{flow_id}:r{r_idx}",
-            },
+            max_tokens=call_max_tokens,
+            headers=req_hdrs,
+            run_id=run_id,
+            no_substitute=no_substitute,
             cancel_event=cancel_event,
         )
         usage = res.get("usage") or {}
@@ -1557,7 +2396,27 @@ def run_tool_worker(
         total_ptok += cur_ptok
         if cur_ptok > peak_ptok:
             peak_ptok = cur_ptok
-        total_ctok += int(usage.get("completion_tokens") or 0)
+        cur_ctok = int(usage.get("completion_tokens") or 0)
+        if cur_ctok <= 0:
+            # Astra #5: If SSE stream omitted usage metadata, estimate consumed completion tokens so budgets stay bounded!
+            _est_chars = (
+                len(str(res.get("content") or ""))
+                + len(str(res.get("reasoning") or ""))
+                + (len(json.dumps(res.get("tool_calls"))) if res.get("tool_calls") else 0)
+            )
+            if _est_chars > 0:
+                cur_ctok = max(1, _est_chars // 3)
+        total_ctok += cur_ctok
+        call_el = float(res.get("elapsed_s") or 0.0)
+        call_ttft = float(res.get("ttft_s") or 0.0)
+        dec_d = max(0.0, call_el - call_ttft)
+        total_decode_s += dec_d if dec_d > 0.05 else call_el
+        if res.get("served_model"):
+            last_served_model = str(res["served_model"])
+        if res.get("served_profile"):
+            last_served_profile = str(res["served_profile"])
+        if res.get("served_model_mismatch"):
+            any_served_mismatch = True
         finish_reason = res.get("finish_reason")
 
         if res.get("cancelled") or (cancel_event is not None and cancel_event.is_set()):
@@ -1766,12 +2625,17 @@ def run_tool_worker(
         if unlimited and stall_limit > 0:
             if no_mutation_streak == 20 and not nudge_sent:
                 nudge_sent = True
+                mutate_hint = (
+                    "Apply your fix via `run_python` (`ws.write(...)` / `ws.edit(...)`)"
+                    if use_python
+                    else "Apply your fix with `write_file` / `edit_file`"
+                )
                 msgs.append(
                     {
                         "role": "user",
                         "content": (
                             "You have run 20 inspection turns without modifying any workspace file. "
-                            "Apply your fix with `write_file` / `edit_file` now or finish with your final summary."
+                            f"{mutate_hint} now or finish with your final summary."
                         ),
                     }
                 )
@@ -1784,6 +2648,7 @@ def run_tool_worker(
         if not cancelled:
             final_text = f"Reached {rounds_cap} tool rounds ({tool_calls_ran} tool call(s))."
 
+    agg_decode_tps = round(total_ctok / total_decode_s, 2) if (total_ctok > 0 and total_decode_s > 0.05) else None
     result: dict[str, Any] = {
         "content": final_text,
         "files": sbx.collect_modified_files(),
@@ -1797,6 +2662,10 @@ def run_tool_worker(
         "prompt_tokens": total_ptok,
         "peak_prompt_tokens": peak_ptok,
         "completion_tokens": total_ctok,
+        "decode_tps": agg_decode_tps,
+        "served_model": last_served_model,
+        "served_profile": last_served_profile,
+        "served_model_mismatch": any_served_mismatch,
         "elapsed_s": round(time.monotonic() - t0, 3),
     }
     if capture_messages:

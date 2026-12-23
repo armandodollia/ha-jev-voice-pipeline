@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('64k', 'swarm', 'micro', '256k', 'mistral5')]
+    [ValidateSet('1m', '64k', 'swarm', 'micro', '256k', 'mistral5')]
     [string]$Profile,
 
     [int]$TimeoutSeconds = 150
@@ -32,6 +32,11 @@ $StatusUrl  = 'http://127.0.0.1:8080/v1/status'
 $TaskName   = '\HomeStrata'
 
 switch ($Profile) {
+    '1m' {
+        $TargetSlots = 1
+        $TargetCtx   = 1048576
+        $TargetModel = 'qwen4-3080'
+    }
     '256k' {
         $TargetSlots = 1
         $TargetCtx   = 262144
@@ -54,7 +59,7 @@ switch ($Profile) {
     }
     'mistral5' {
         $TargetSlots = 1
-        $TargetCtx   = 262144
+        $TargetCtx   = 1048576
         $TargetModel = 'mistral5-3080'
     }
     default {

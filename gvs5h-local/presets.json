@@ -15,23 +15,25 @@
   },
   "model_ctx": {
     "qwen4-35b-a3b": 1048576,
+    "qwen4-35b-a3b-batch": 1048576,
+    "home-batch": 1048576,
     "qwen4-35b-a3b-swarm": 262144,
     "qwen4-35b-a3b-swarm-32k": 32768,
     "qwen4-35b-a3b-micro": 16384,
     "qwen4-m5-pro": 1048576,
     "qwen4-m5-pro-1m": 1048576,
-    "qwen4-m5-pro-512k": 1048576,
-    "qwen4-m5-pro-swarm": 1048576,
-    "qwen4-m5-pro-micro": 1048576,
-    "qwen4-3080": 65536,
+    "qwen4-m5-pro-512k": 524288,
+    "qwen4-m5-pro-swarm": 65536,
+    "qwen4-m5-pro-micro": 32768,
+    "qwen4-3080": 1048576,
     "qwen4-3080-256k": 262144,
     "qwen4-3080-swarm": 32768,
     "qwen4-3080-micro": 16384,
-    "mistral5-3080": 262144,
-    "mistral5-nano": 1048576,
+    "mistral5-3080": 1048576,
+    "mistral5-nano": 524288,
     "mistral5-nano-1m": 1048576,
     "mistral5-nano-vision": 262144,
-    "muse-glimmer-1.5": 1048576,
+    "muse-glimmer-1.5": 524288,
     "muse-glimmer-1.5-1m": 1048576,
     "muse-glimmer-1.5-swarm": 65536,
     "deepseek-v4.1-flash": 1048576,
@@ -46,6 +48,8 @@
     "muse-glimmer-1.5-1m": 240000,
     "muse-glimmer-1.5-swarm": 32768,
     "deepseek-v4.1-flash": 240000,
+    "qwen4-35b-a3b-batch": 131072,
+    "home-batch": 131072,
     "jev-decision": 1024
   },
   "role_budgets": {
@@ -64,18 +68,20 @@
     "ideation": {
       "low": [4096, 8192],
       "medium": [6144, 10240],
-      "high": [8192, 12288]
+      "high": [8192, 12288],
+      "xhigh": [12288, 16384]
     },
     "worker": {
       "low": [6144, 12288],
       "medium": [8192, 16384],
       "high": [16384, 24576],
-      "xhigh": [24576, 32768]
+      "xhigh": [24576, 40960]
     },
     "finalize": {
       "low": [6144, 12288],
       "medium": [8192, 16384],
-      "high": [16384, 24576]
+      "high": [16384, 24576],
+      "xhigh": [24576, 40960]
     },
     "single": {
       "minimal": [2048, 6144],
@@ -102,7 +108,7 @@
       "max_tokens": 40960
     },
     "gvs5h-nano-swarm32k": {
-      "desc": "Peak-accuracy 100% frontier (80/80 Suite 6): Mistral 5 Nano 95B-A7B GVS5H (4090 1M 2-rd xhigh/max) + PS5-controlled 5-peer 32K adversarial test swarm (4x 3080 32K + 1x M5 Pro 1M)",
+      "desc": "Opt-in / verify-fail escalation frontier board (historical 80/80 Suite 6; post-R3 advisory Suite 4 57/76 in 132.5m vs nano-solo 76/76 in 55.3m): Mistral 5 Nano 95B-A7B GVS5H (4090 1M 2-rd xhigh/max) + 5-peer 32K advisory test swarm",
       "slot_4090": "mistral5-nano",
       "engine": "multiagent",
       "model": "mistral5-nano",
@@ -157,7 +163,7 @@
       "max_tokens": 40960
     },
     "gvs5h-nano-audit": {
-      "desc": "Peak-frontier sequential white-box audit (1-slot 4090): Mistral 5 Nano 1M Coder + 5-peer 32K fuzzing swarm (4x 3080 32K + 1x M5 Pro 1M) + Mistral 5 Nano White-Box Adversarial Code Audit before Round 2",
+      "desc": "Peak-frontier cross-family white-box audit: Mistral 5 Nano 95B Coder (4090 512K/auto-1M) + 4x 3080 32K advisory test swarm + 32K-capped M5 Pro 1M Qwen4 Cross-Family White-Box Auditor (zero 4090 or 3080 swap)",
       "slot_4090": "mistral5-nano",
       "engine": "multiagent",
       "model": "mistral5-nano",
@@ -174,53 +180,88 @@
         "qwen4-3080-swarm",
         "qwen4-3080-swarm",
         "qwen4-3080-swarm",
-        "qwen4-3080-swarm",
-        "qwen4-m5-pro"
+        "qwen4-3080-swarm"
       ],
       "test_board_effort": "medium",
       "test_board_max_tokens": 10240,
       "test_board_grace_s": 20,
       "test_board_decision_model": "jev-decision",
-      "auditor_model": "mistral5-nano",
+      "auditor_policy": "cross_family",
+      "auditor_model": "qwen4-m5-pro",
       "auditor_effort": "high",
       "auditor_max_tokens": 32768,
-      "auditor_max_rounds": 0,
+      "auditor_total_tokens": 32768,
+      "auditor_max_rounds": 6,
       "cutoff_model": "mistral5-nano",
       "uses_m5": true,
       "max_tokens": 40960
     },
     "gvs5h-overnight": {
-      "desc": "Overnight DeepSeek V4.1 Flash 1214 Uncensored (4090 1M, DSpark spec=3, 40/123 t/s): 2-rd xhigh GVS5H + parallel max-ctx Qwen4 test board (M5 Pro 1M + 3080 256K) + PS5 triage + sequential DeepSeek white-box audit",
+      "desc": "Experimental opt-in overnight DeepSeek V4.1 Flash (UD-IQ1_M, text/tool-free lead) + helper fleet (M5 Pro 1M Qwen4 + 3080 Mistral 5 Nano 95B cross-family auditor). Never auto-selected.",
+      "experimental": true,
       "slot_4090": "deepseek-v4.1-flash",
-      "engine": "multiagent",
+      "engine": "lead_fleet",
       "model": "deepseek-v4.1-flash",
+      "plan_model": "deepseek-v4.1-flash",
+      "worker_model": "qwen4-m5-pro",
+      "worker_policy": "non_lead_size_matched",
+      "pin_3080_profile": "mistral5",
+      "pinned_lead_kv": true,
+      "skip_ideation": true,
+      "tool_mode": "none",
+      "escalate_worker_to_lead_on_round": 2,
+      "lead_only_winners": true,
       "max_parallel": 1,
       "parallel_workers": 1,
       "gate_model": null,
+      "plan_effort": "xhigh",
       "mgr_effort": "xhigh",
-      "wrk_effort": "xhigh",
+      "wrk_effort": "high",
+      "worker_effort": "high",
       "worker_max_rounds": 0,
       "use_json_mgr": false,
       "manager_decides_done": true,
       "multi_max_iters": 2,
       "test_board_pool": [
         "qwen4-m5-pro",
-        "qwen4-3080-256k"
+        "mistral5-3080"
       ],
-      "test_board_effort": "medium",
+      "test_board_effort": "high",
       "test_board_max_tokens": 12288,
       "test_board_grace_s": 25,
       "test_board_decision_model": "jev-decision",
-      "auditor_model": "deepseek-v4.1-flash",
+      "auditor_policy": "cross_family",
+      "auditor_model": "mistral5-3080",
       "auditor_effort": "high",
       "auditor_max_tokens": 32768,
-      "auditor_max_rounds": 0,
+      "auditor_total_tokens": 32768,
+      "auditor_max_rounds": 6,
       "cutoff_model": "qwen4-m5-pro",
       "uses_m5": true,
       "max_tokens": 40960
     },
+    "cascade-batch-32": {
+      "desc": "41-arm bulk batch beast: 32x 4090 home-batch (spec=0, int8, 765 t/s short / 806-870 t/s 22-slot clusters) + 1x M5 Pro 1M + 8x 3080 micro",
+      "slot_4090": "qwen4-35b-a3b-batch",
+      "engine": "cascade_pool",
+      "pool_models": [
+        {"model": "qwen4-35b-a3b-batch", "count": "slots"},
+        {"model": "qwen4-m5-pro", "count": 1},
+        {"model": "qwen4-3080-micro", "count": "slots"}
+      ],
+      "max_parallel": 41,
+      "parallel_workers": 1,
+      "gate_model": null,
+      "fast_effort": "medium",
+      "wrk_effort": "high",
+      "heavy_single_first": true,
+      "skip_multiagent": true,
+      "cutoff_model": "qwen4-m5-pro",
+      "uses_m5": true,
+      "max_tokens": 16384
+    },
     "glimmer-solo": {
-      "desc": "Fast 30B dense Heretic NVFP4 solver: Muse Glimmer 1.5 (4090 8x 512K / auto-1M, DFlash-2 spec=16, 105/384 t/s, vision+video, 3.1x fewer thinking tokens than Qwen4) with verify-fail escalation to gvs5h-glimmer-board",
+      "desc": "Fast 30B dense Heretic NVFP4 solver: Muse Glimmer 1.5 (4090 8x 512K / auto-1M, DFlash-2 spec=16, 105/384 t/s, vision+video, Suite 4 75/76 + 76/76 in 17.6-18.7m) with verify-fail escalation to gvs5h-glimmer-board",
       "slot_4090": "muse-glimmer-1.5",
       "engine": "single_retry",
       "model": "muse-glimmer-1.5",
@@ -334,7 +375,7 @@
       "length_retry_max_tokens": 24576
     },
     "home-race": {
-      "desc": "Zero-swap fast 35B race for simple verified single-file tasks: 2x 4090 home + 1x M5 Pro + 2x 3080 64K (fallback -> gvs5h-qwen4-256k-board)",
+      "desc": "Zero-swap fast 35B race for simple verified single-file tasks: 2x 4090 home + 1x M5 Pro + 1x 3080 1M (fallback -> gvs5h-qwen4-256k-board)",
       "slot_4090": "qwen4-35b-a3b",
       "engine": "parallel_race",
       "gate_model": "jev-decision",
@@ -599,7 +640,7 @@
       "max_tokens": 32768
     },
     "daily": {
-      "desc": "Hermes-safe PC-friendly daily batch pool: max 1 of 2 4090 home slots (zero swap) + 1x M5 Pro + 2x 3080 64K + PS5 gate",
+      "desc": "Hermes-safe PC-friendly daily batch pool: 1x 4090 home slot (zero swap) + 1x M5 Pro + 1x 3080 1M + PS5 gate",
       "slot_4090": "qwen4-35b-a3b",
       "engine": "cascade_pool",
       "pool_models": [
@@ -615,13 +656,35 @@
       "mgr_effort": "xhigh",
       "wrk_effort": "medium",
       "use_json_mgr": true,
-      "cutoff_model": "qwen4-3080",
+      "cutoff_model": "qwen4-m5-pro",
+      "uses_m5": true,
+      "max_tokens": 32768,
+      "max_context_chars": 240000
+    },
+    "daily-batch": {
+      "desc": "Concrete Hermes-safe daily batch execution plan (never re-enters mode routing): 1x 4090 home + 1x M5 Pro + 1x 3080 1M",
+      "slot_4090": "qwen4-35b-a3b",
+      "engine": "cascade_pool",
+      "pool_models": [
+        "qwen4-35b-a3b",
+        "qwen4-m5-pro",
+        "qwen4-3080",
+        "qwen4-3080"
+      ],
+      "max_parallel": 4,
+      "parallel_workers": 1,
+      "gate_model": "jev-decision",
+      "fast_effort": "medium",
+      "mgr_effort": "xhigh",
+      "wrk_effort": "medium",
+      "use_json_mgr": true,
+      "cutoff_model": "qwen4-m5-pro",
       "uses_m5": true,
       "max_tokens": 32768,
       "max_context_chars": 240000
     },
     "daily-race": {
-      "desc": "Hermes-safe fast race for simple verified code: max 1 of 2 4090 home slots + 1x M5 Pro + 2x 3080 64K (zero 4090 swap, fallback -> gvs5h-daily)",
+      "desc": "Hermes-safe fast race for simple verified code: 1x 4090 home slot + 1x M5 Pro + 1x 3080 1M (zero 4090 swap, fallback -> gvs5h-daily)",
       "slot_4090": "qwen4-35b-a3b",
       "engine": "parallel_race",
       "gate_model": "jev-decision",
@@ -645,7 +708,7 @@
       "max_context_chars": 240000
     },
     "gvs5h-daily": {
-      "desc": "Hermes-safe faithful GVS5H (zero 4090 swap, max 1 of 2 home slots): 4090 1M GVS5H lead (2-rd) + parallel 3-peer test board (M5 Pro 1M + 2x 3080 64K) + PS5 triage",
+      "desc": "Hermes-safe faithful GVS5H (zero 4090 swap, max 1 of 2 home slots): 4090 1M GVS5H lead (2-rd) + parallel 3-peer test board (M5 Pro 1M + 3080 1M) + PS5 triage",
       "slot_4090": "qwen4-35b-a3b",
       "engine": "multiagent",
       "model": "qwen4-35b-a3b",
@@ -696,7 +759,7 @@
       "max_tokens": 40960
     },
     "daily-board": {
-      "desc": "Hermes-safe explicit 4-peer board (1x 4090 home + 1x M5 Pro + 2x 3080 64K, max 1 of 2 4090 slots, zero swap, PS5 coach + peer cross-test)",
+      "desc": "Hermes-safe explicit 4-peer board (1x 4090 home + 1x M5 Pro + 3080 1M, max 1 of 2 4090 slots, zero swap, PS5 coach + peer cross-test)",
       "slot_4090": "qwen4-35b-a3b",
       "engine": "swarm_board",
       "pool_models": [
@@ -722,7 +785,7 @@
       "max_tokens": 24576
     },
     "gvs5h-offload": {
-      "desc": "4090-gaming/offline faithful GVS5H: M5 Pro 1M GVS5H lead (2-rd) + size-matched 3080 parallel adversarial test board (4x 32K / 2x 64K / 1x 256K) + PS5 triage",
+      "desc": "4090-gaming/offline faithful GVS5H: M5 Pro 1M GVS5H lead (2-rd) + size-matched 3080 parallel adversarial test board (4x 32K / 1x 1M / 1x 256K) + PS5 triage",
       "slot_4090": null,
       "engine": "multiagent",
       "model": "qwen4-m5-pro",
@@ -757,12 +820,12 @@
       "test_board_max_tokens": 10240,
       "test_board_grace_s": 20,
       "test_board_decision_model": "jev-decision",
-      "cutoff_model": "qwen4-3080",
+      "cutoff_model": "qwen4-m5-pro",
       "uses_m5": true,
       "max_tokens": 32768
     },
     "gvs5h-offload-nano": {
-      "desc": "4090-gaming/offline frontier GVS5H (64GB 3080, Strata v0.2.37): Concise NemoChonk Nano 95B Heretic Ultra on RTX 3080 (256K + CPU vision, 2-rd xhigh) + M5 Pro 1M adversarial test board + PS5 triage",
+      "desc": "4090-gaming/offline frontier GVS5H (64GB 3080, Strata v0.2.37): Concise NemoChonk Nano 95B Heretic Compact on RTX 3080 (1M + CPU vision, 50-62 t/s, 2-rd xhigh) + M5 Pro 1M adversarial test board + PS5 triage",
       "slot_4090": null,
       "engine": "multiagent",
       "model": "mistral5-3080",
@@ -787,7 +850,7 @@
       "max_tokens": 32768
     },
     "nano-3080-solo": {
-      "desc": "RTX 3080 64GB standalone frontier solver: Concise NemoChonk Nano 95B Heretic Ultra (Strata v0.2.37 nemochonk, 256K + CPU vision, xhigh), zero 4090 or M5 Pro usage",
+      "desc": "RTX 3080 64GB standalone frontier solver: Concise NemoChonk Nano 95B Heretic Compact (Strata v0.2.37 nemochonk, 1M + CPU vision, 50-62 t/s, xhigh), zero 4090 or M5 Pro usage",
       "slot_4090": null,
       "engine": "single_retry",
       "model": "mistral5-3080",
@@ -851,6 +914,27 @@
       "uses_m5": true,
       "max_tokens": 24576
     },
+    "offload-batch-64k": {
+      "desc": "4090-offline/busy long-context offload batch (>56K chars): 1x M5 Pro 1M + 1x 3080 1M, zero 4090 usage",
+      "slot_4090": null,
+      "engine": "cascade_pool",
+      "pool_models": [
+        "qwen4-m5-pro",
+        "qwen4-3080",
+        "qwen4-3080"
+      ],
+      "max_parallel": 3,
+      "parallel_workers": 1,
+      "gate_model": "jev-decision",
+      "fast_effort": "medium",
+      "heavy_single_first": true,
+      "mgr_effort": "xhigh",
+      "wrk_effort": "medium",
+      "use_json_mgr": true,
+      "cutoff_model": "qwen4-3080",
+      "uses_m5": true,
+      "max_tokens": 32768
+    },
     "3080-micro": {
       "desc": "RTX 3080 micro standalone (8x Strata Qwen4 slots, 16K ctx, cyber cvec), zero 4090 or M5 Pro usage",
       "slot_4090": null,
@@ -896,7 +980,7 @@
       "max_tokens": 16384
     },
     "3080-only": {
-      "desc": "RTX 3080 standalone (2x Strata Qwen4 slots, 64K ctx, cyber cvec), zero 4090 or M5 Pro usage",
+      "desc": "RTX 3080 standalone (1x Strata Qwen4 1M default, cyber cvec), zero 4090 or M5 Pro usage",
       "slot_4090": null,
       "engine": "multiagent_pool",
       "pool_models": [

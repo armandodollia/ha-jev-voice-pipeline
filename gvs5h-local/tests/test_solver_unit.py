@@ -121,6 +121,7 @@ class TestSolverLoops(unittest.TestCase):
                     max_iters=1,
                     apply_on_pass_only=True,
                     task_id="ut_rollback",
+                    cluster_override={"m5_pro": {"available": True, "state": "available"}, "rtx4090": {"available": False}, "rtx3080": {"available": False}, "ps5": {"available": False}},
                 )
             self.assertFalse(res["passed"])
             self.assertEqual(p.read_text(), "ORIG = 1\n")
@@ -188,10 +189,12 @@ class TestSolverLoops(unittest.TestCase):
             "gvs5h-qwen4-256k-board",
             "swarm-board-32k",
             "cascade-fast-22",
+            "cascade-batch-32",
             "cascade-32",
             "cascade-28-32k",
             "cascade-8",
             "daily",
+            "daily-batch",
             "daily-race",
             "gvs5h-daily",
             "gvs5h-daily-256k",
@@ -201,6 +204,7 @@ class TestSolverLoops(unittest.TestCase):
             "nano-3080-solo",
             "offload-batch-16k",
             "offload-batch-32k",
+            "offload-batch-64k",
             "3080-micro",
             "3080-swarm",
             "3080-only",
@@ -212,7 +216,8 @@ class TestSolverLoops(unittest.TestCase):
         self.assertEqual(all_p["cascade-28-32k"]["max_parallel"], 27)
         self.assertEqual(all_p["cascade-8"]["max_parallel"], 7)
         self.assertEqual(all_p["nano-solo"]["fallback_preset"], "gvs5h-nano-swarm32k")
-        self.assertEqual(all_p["gvs5h-nano-audit"]["auditor_model"], "mistral5-nano")
+        self.assertEqual(all_p["gvs5h-nano-audit"]["auditor_model"], "qwen4-m5-pro")
+        self.assertEqual(all_p["gvs5h-nano-audit"]["auditor_policy"], "cross_family")
         self.assertEqual(all_p["3080-only"]["max_parallel"], 2)
         self.assertEqual(all_p["3080-only"]["pool_models"], ["qwen4-3080", "qwen4-3080"])
         self.assertEqual(all_p["3080-swarm"]["max_parallel"], 4)
@@ -220,14 +225,17 @@ class TestSolverLoops(unittest.TestCase):
         self.assertEqual(all_p["3080-swarm"]["cutoff_model"], "qwen4-3080-swarm")
 
     def test_filter_pool_for_prompt_3080_profiles(self) -> None:
-        models = ["qwen4-m5-pro", "qwen4-m5-pro-swarm", "qwen4-m5-pro-micro", "qwen4-3080", "qwen4-3080-swarm"]
+        models = ["qwen4-m5-pro", "qwen4-m5-pro-swarm", "qwen4-m5-pro-micro", "qwen4-3080", "qwen4-3080-256k", "qwen4-3080-swarm"]
         lanes = {"splash_safe_lanes": 3}  # context filtering only, not the M5 lane cap
-        # 70K chars: exceeds 32K threshold (56K -> drops 3080-swarm and m5-pro-micro), fits 64K (115K -> keeps 3080 and m5-pro-swarm)
+        # 70K chars: exceeds 32K threshold (56K -> drops 3080-swarm and m5-pro-micro), fits 64K/256K/1M
         mid = solver._filter_pool_for_prompt(models, "x" * 70000, lanes, "qwen4-m5-pro")
-        self.assertEqual(mid, ["qwen4-m5-pro", "qwen4-m5-pro-swarm", "qwen4-3080"])
-        # 120K chars: exceeds both 64K and 32K profiles
+        self.assertEqual(mid, ["qwen4-m5-pro", "qwen4-m5-pro-swarm", "qwen4-3080", "qwen4-3080-256k"])
+        # 120K chars: exceeds 64K and 32K profiles, keeps 1M and 256K profiles
         big = solver._filter_pool_for_prompt(models, "x" * 120000, lanes, "qwen4-m5-pro")
-        self.assertEqual(big, ["qwen4-m5-pro"])
+        self.assertEqual(big, ["qwen4-m5-pro", "qwen4-3080", "qwen4-3080-256k"])
+        # 600K chars: exceeds 256K too, keeps only 1M models (qwen4-m5-pro and qwen4-3080 1M)
+        huge = solver._filter_pool_for_prompt(models, "x" * 600000, lanes, "qwen4-m5-pro")
+        self.assertEqual(huge, ["qwen4-m5-pro", "qwen4-3080"])
         # 40K chars: fits all
         small = solver._filter_pool_for_prompt(models, "x" * 40000, lanes, "qwen4-m5-pro")
         self.assertEqual(small, models)
