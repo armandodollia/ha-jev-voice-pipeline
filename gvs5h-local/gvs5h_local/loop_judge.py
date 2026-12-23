@@ -64,6 +64,11 @@ def is_stuck(reply: Any) -> bool:
         return False
 
 
+def _is_dense(text: str) -> bool:
+    raw = text.encode("utf-8", errors="replace")
+    return len(zlib.compress(raw)) < DENSE * len(raw)
+
+
 class ThinkingWatch:
     """Shows the thinking of one reply to the judge now and then, in a thread next to the stream.
 
@@ -100,9 +105,7 @@ class ThinkingWatch:
             self.yeses = self.yeses + 1 if yes else 0
             self.next_at = self.thought_chars + (AGAIN if yes else self.every or EVERY)
         elif self.thought_chars >= self.next_at:
-            raw = self._tail.encode("utf-8", errors="replace")
-            dense = len(zlib.compress(raw)) < DENSE * len(raw)
-            if self.every or self.yeses or self.thought_chars >= LONG or dense:
+            if self.every or self.yeses or self.thought_chars >= LONG or _is_dense(self._tail):
                 self._asked = True
                 threading.Thread(target=self._ask, args=(self.judge, self._tail), daemon=True).start()
             else:

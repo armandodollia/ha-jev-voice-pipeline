@@ -123,6 +123,10 @@ class SmallModelsTest(unittest.TestCase):
             for request in ({"schema": schema}, {"schema": {"type": "object", "properties": schema}}):
                 self.assertFalse(both.can_answer(request), schema)
 
+    def test_a_loop_model_of_another_kind_is_refused_right_away(self):
+        with self.assertRaises(KeyError):
+            self.models(loops={"prefix": "Thinking:", "window": 6000, "cutoff": 0.6})
+
     def test_only_the_models_that_are_there(self):
         models = self.models()
         self.assertIsNone(models.loops)

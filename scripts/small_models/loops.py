@@ -14,6 +14,7 @@ class LoopDetector:
     def __init__(self, folder):
         self._model = json.loads((Path(folder) / "model.json").read_text(encoding="utf-8"))
         self.cutoff = self._model["cutoff"]
+        self.probability("")                    # a model of another kind fails here, not in the middle of a reply
 
     def probability(self, text):
         measured = features(text[-self._model["window"]:])

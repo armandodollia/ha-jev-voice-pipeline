@@ -374,7 +374,7 @@ class TestLoopJudgeStreamingBehavior(unittest.TestCase):
         self.assertEqual(len(asked), expected)
 
     def test_the_gateway_says_how_often_its_judge_wants_to_look(self) -> None:
-        text = _prose_of_numbers(40000)
+        text = _prose_of_numbers(43000)
         for every, looks in ((8000, 5), (None, 0), ("8000", 0), (True, 0), (0, 0), (-8000, 0)):
             with self.subTest(every=every), mock.patch.object(
                 gateway, "load_config", return_value={"loop_judge": True, "loop_judge_every": every}
