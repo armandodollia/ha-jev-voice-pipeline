@@ -100,7 +100,7 @@ ANY_NAME = "*"
 SETTINGS = {"name": TEXT, "scan_local": FLAG, "ports": [PORT], "never": TEXTS, "local": MACHINE, "nodes": {ANY_NAME: MACHINE}, "models": {ANY_NAME: MODEL}}
 
 
-def _check(value: Any, rule: Any, where: str = "") -> None:
+def check(value: Any, rule: Any, where: str = "") -> None:
     """Raises ConfigError, so that everything that reads the settings can count on their kind."""
     if isinstance(rule, tuple):
         fits, what = rule
@@ -112,7 +112,7 @@ def _check(value: Any, rule: Any, where: str = "") -> None:
     for key, item in value.items() if isinstance(value, dict) else enumerate(value):
         inner = rule[0] if isinstance(rule, list) else rule.get(ANY_NAME) or rule.get(key)
         if inner is not None and not (item is None and isinstance(value, dict) and isinstance(inner, tuple)):     # null means not set
-            _check(item, inner, f"{where}.{key}" if where else str(key))
+            check(item, inner, f"{where}.{key}" if where else str(key))
 
 
 def load() -> dict[str, Any]:
@@ -126,7 +126,7 @@ def load() -> dict[str, Any]:
     if not isinstance(cfg, dict):
         raise ConfigError(f"{path} must hold a JSON object")
     try:
-        _check(cfg, SETTINGS)
+        check(cfg, SETTINGS)
     except ConfigError as e:
         raise ConfigError(f"{path}: {e}") from None
     for key, kind in (("nodes", dict), ("models", dict), ("never", list), ("ports", list)):
@@ -142,6 +142,23 @@ def write_private(path: Path, text: str) -> None:
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(text)
     os.replace(tmp, path)
+
+
+def read_key(path: Path) -> str:
+    """A key that the user has in a file."""
+    try:
+        key = path.read_text(encoding="utf-8").strip()
+    except UnicodeDecodeError:
+        raise ConfigError(f"{path} is not plain text. Save it as UTF-8") from None
+    if not key:
+        raise ConfigError(f"{path} is empty")
+    return key
+
+
+def make_private(path: Path) -> None:
+    """For a key that was there before. Windows has no such permissions, there the folder of the user protects it."""
+    if os.name == "posix" and path.is_file() and path.stat().st_mode & 0o077:
+        path.chmod(0o600)
 
 
 def save(cfg: dict[str, Any]) -> None:
@@ -163,6 +180,7 @@ def ensure_key(value: str | None = None) -> str:
     key = (value or "").strip() or load_key() or secrets.token_urlsafe(32)
     if key != load_key():
         write_private(key_path(), key + "\n")
+    make_private(key_path())
     return key
 
 

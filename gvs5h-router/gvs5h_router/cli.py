@@ -13,7 +13,7 @@ from typing import Any
 
 import aiohttp
 
-from . import __version__, config, discovery, engines, tailscale
+from . import __version__, config, discovery, engines, gateway_files, setup, tailscale
 from .config import AGENT_PORT, ConfigError
 from .registry import Registry
 from .server import agent_app, serve
@@ -56,13 +56,25 @@ def _print_models(registry: Registry) -> None:
 
 def cmd_init(args: argparse.Namespace) -> int:
     cfg = config.load()
-    key = Path(args.key_file).expanduser().read_text(encoding="utf-8") if args.key_file else None
+    key = config.read_key(Path(args.key_file).expanduser()) if args.key_file else None
     config.ensure_key(key)
     config.save(cfg)
     print(f"Settings: {config.config_path()}\nCluster key: {config.key_path()}")
     _print_models(asyncio.run(_registry(cfg)))
     print("\nNext: start the gateway if this is its machine, or `gvs5h-router agent` if it is another one.")
     return 0
+
+
+def cmd_setup(args: argparse.Namespace) -> int:
+    if args.server_key_file and not args.server:
+        raise ConfigError("--server-key-file needs --server, to know which server the key is for")
+    scripts = gateway_files.find(Path(args.gateway).expanduser())
+    try:
+        return asyncio.run(setup.run(scripts, server=args.server, server_key_file=args.server_key_file, port=args.port,
+                                     ask=input if sys.stdin.isatty() else None))
+    except (EOFError, KeyboardInterrupt, asyncio.CancelledError):
+        print("\nStopped.")
+        return 1
 
 
 def cmd_models(_: argparse.Namespace) -> int:
@@ -203,7 +215,7 @@ def _add_node(args: argparse.Namespace, cfg: dict[str, Any], target: str) -> int
         print(f"{foreign} {NOT_YOURS}", file=sys.stderr)
         return 1
     if args.key_file and not config.load_key():
-        config.ensure_key(Path(args.key_file).expanduser().read_text(encoding="utf-8"))
+        config.ensure_key(config.read_key(Path(args.key_file).expanduser()))
     host = peer.host if peer else target
     name = config.slug(args.name or (peer.name if peer else (target if target[0].isdigit() else target.split(".")[0])))
     before = cfg["nodes"].get(name, {})
@@ -262,7 +274,7 @@ def _bind(value: str | None) -> list[str]:
 
 
 def cmd_agent(args: argparse.Namespace) -> int:
-    config.ensure_key(Path(args.key_file).expanduser().read_text(encoding="utf-8") if args.key_file else None)
+    config.ensure_key(config.read_key(Path(args.key_file).expanduser()) if args.key_file else None)
     port = args.port or AGENT_PORT
     app = agent_app(config.load(), config.load_key())
     hosts = _bind(args.host)
@@ -314,6 +326,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--version", action="version", version=__version__)
     p.add_argument("-v", "--verbose", action="store_true")
     sub = p.add_subparsers(dest="command", required=True)
+    s = sub.add_parser("setup", help="set up the gateway on this machine and get a first answer")
+    s.add_argument("--server", help="port or address of your model server, if it isn't found by itself")
+    s.add_argument("--server-key-file", help="file with the key of that server, if it wants one (use it with --server)")
+    s.add_argument("--port", type=int, help=f"port for the gateway (default {gateway_files.DEFAULT_PORT})")
+    s.add_argument("--gateway", default=".", help="folder of the cloned repo (default: the current one)")
+    s.set_defaults(run=cmd_setup)
     s = sub.add_parser("init", help="create the settings and key, and list this machine's models")
     s.add_argument("--key-file", help="use the cluster key from another machine")
     s.set_defaults(run=cmd_init)

@@ -33,8 +33,8 @@ class Home:
 
 
 class Base(Home, unittest.IsolatedAsyncioTestCase):
-    async def fake(self, f):
-        await f.start()
+    async def fake(self, f, port=None):
+        await f.start(port)
         self.addAsyncCleanup(f.server.close)
         return f
 

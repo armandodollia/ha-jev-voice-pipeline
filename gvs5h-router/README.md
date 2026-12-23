@@ -4,7 +4,7 @@
 
 ## Quick start on one machine
 
-Start a local chat model in Ollama, llama.cpp, LM Studio, vLLM or [another supported server](#which-servers-it-finds). You need Python 3.11 or newer, Git and curl. These commands use Bash on macOS or Linux. In Git Bash on Windows, use `python` for `python3`, `.venv/Scripts/activate` for `.venv/bin/activate` and `$(pwd -W)` for `$PWD`.
+Start a local chat model in Ollama, llama.cpp, LM Studio, vLLM or [another supported server](#which-servers-it-finds). You need Python 3.11 or newer and Git. These commands use Bash on macOS or Linux. In Git Bash on Windows, use `python` for `python3`, `.venv/Scripts/activate` for `.venv/bin/activate` and `$(pwd -W)` for `$PWD`.
 
 > **Before you run the solver**
 >
@@ -18,36 +18,28 @@ cd ha-jev-voice-pipeline
 python3 -m venv .venv
 source .venv/bin/activate
 pip install ./gvs5h-router
-gvs5h-router init
+gvs5h-router setup
 ```
 
-`init` writes `cluster.json`, creates a `cluster.key` for other machines and lists the models it finds. The smallest `cluster.json` is `{}`. If your model is missing, edit the file at the path `init` printed. For example, `{"local":{"ports":[9000]}}` checks only port 9000. Run `gvs5h-router models` and look for a row marked `chat`.
+`setup` finds the model server and starts the gateway once to get a first answer from it. If that works, it writes the gateway's settings and key. Then it prints the command that starts the gateway for good, and the address and key file for your apps. These settings keep the gateway on this computer and use only the models it finds.
 
-Create a separate key for apps and start the gateway. These settings keep it on this computer and use only the models it finds.
+If `setup` finds no server, it asks for the port or address. You can also pass it with `--server 9000`, plus `--server-key-file <file>` if the server wants a key. If port 8090 is taken, pick another one for the gateway with `--port` and use it below too. You can run `setup` again at any time. It keeps your settings and key.
+
+Now start the gateway and leave it running.
 
 ```bash
-umask 077
-mkdir -p scripts/secrets
-python -c 'import secrets; print(secrets.token_urlsafe(32))' > scripts/secrets/gateway-key.txt
-echo '{"only_added_machines":true,"host":"127.0.0.1"}' > scripts/config.json
 python scripts/gateway.py
 ```
 
-### Get an answer
+### Connect an app
 
-Leave the gateway running. In a second terminal, start in the cloned repo and run the following.
+Use `http://127.0.0.1:8090/v1` as the address, the text in `scripts/secrets/gateway-key.txt` as the key and `auto` as the model. For the solver, open a second terminal in the cloned repo and run the following.
 
 ```bash
 source .venv/bin/activate
 export GVS5H_GATEWAY_BASE=http://127.0.0.1:8090/v1
 export GVS5H_GATEWAY_KEY_FILE="$PWD/scripts/secrets/gateway-key.txt"
-curl -sS "$GVS5H_GATEWAY_BASE/chat/completions" \
-  -H "Authorization: Bearer $(cat "$GVS5H_GATEWAY_KEY_FILE")" \
-  -H 'Content-Type: application/json' \
-  -d '{"model":"auto","messages":[{"role":"user","content":"Say hello."}]}'
 ```
-
-Look for the answer in `choices[0].message.content`. If the gateway is still finding models, wait a few seconds and try again.
 
 ### Run the solver
 
@@ -93,7 +85,7 @@ Keep `host` set to `127.0.0.1` if only local apps need the gateway. It can still
 
 ### On the other machine
 
-If the server listens only on localhost, run the agent there. Copy `cluster.key` from the path printed by `init` on the gateway machine into the current directory on this machine. With uv installed, run the following.
+If the server listens only on localhost, run the agent there. Copy `cluster.key` from the gateway machine (it's in the [settings folder](#settings)) into the current directory on this machine. With uv installed, run the following.
 
 ```bash
 uv tool install "git+https://github.com/armandodollia/ha-jev-voice-pipeline#subdirectory=gvs5h-router"
@@ -204,8 +196,9 @@ The gateway and agent forward tool calls. The client decides whether to run them
 - Rate a model with `tier` from 1 to 5. Higher is better.
 - Set `context` to the server's actual token limit if discovery misses it. The gateway otherwise assumes up to 4,096 tokens. For Ollama, set `OLLAMA_CONTEXT_LENGTH` on the server too.
 - Fill in missing `tools`, `slots` or `modalities` under `models`. Use `drop_params` to omit fields a server rejects, e.g. `["reasoning_effort"]`.
+- `gvs5h-router setup --server <port or address>` adds a server on this machine to `local.engines` for you.
 - Add extra ports under `ports`. A nonempty `local.ports` list replaces the defaults on this machine.
-- For a server that needs a key, set `local.engines` on the machine running it. Use the base URL without `/v1` and supply the key file path.
+- For a server that needs a key, add `--server-key-file <file>` to that command. On a machine that runs the agent, set `local.engines` yourself, with the base URL without `/v1` and the key file path.
 
 ## Limits
 
