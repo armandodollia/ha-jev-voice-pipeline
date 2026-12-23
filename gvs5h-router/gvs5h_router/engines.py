@@ -58,7 +58,7 @@ class EngineInfo:
     engine: str
     url: str
     version: str = ""
-    state: str = "ready"                  # ready | loading | needs_key
+    state: str = "ready"                  # ready | loading | needs_key | unclear
     models: list[ModelInfo] = field(default_factory=list)
     note: str = ""
 
@@ -88,7 +88,8 @@ class Probe:
     def __init__(self, session: aiohttp.ClientSession, url: str, api_key: str = "", timeout: float = 5.0) -> None:
         self.session, self.url, self.api_key = session, url.rstrip("/"), api_key
         self.timeout, self.give_up_at = timeout, time.monotonic() + 3 * timeout      # for one request, and for all of them
-        self.timed_out = False
+        self.unanswered: set[str] = set()
+        self.slow = False                     # whether that was because something took too long
         self._cache: dict[str, asyncio.Task[Reply]] = {}
 
     async def get(self, path: str) -> Reply:
@@ -118,7 +119,8 @@ class Probe:
                     data = None
                 return Reply(r.status, data, r.headers.get("Server", ""))
         except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError) as e:     # ValueError: a key with a line break
-            self.timed_out = self.timed_out or isinstance(e, asyncio.TimeoutError)
+            self.unanswered.add(path)
+            self.slow = self.slow or isinstance(e, asyncio.TimeoutError)
             return Reply()
 
 
@@ -183,7 +185,8 @@ async def _detect_ollama(p: Probe) -> EngineInfo | None:
     version, tags = await asyncio.gather(p.get("/api/version"), p.get("/api/tags"))
     listed = tags.obj().get("models")
     if not version.obj().get("version") or not isinstance(listed, list):
-        return None
+        # Not a server that only looks like Ollama, but one that has a problem.
+        return EngineInfo("ollama", p.url, state="unclear") if version.obj().get("version") and tags.status >= 500 else None
     running = {str(m.get("name")): m for m in _dicts((await p.get("/api/ps")).obj().get("models"))}
     # Models with a remote_host run in Ollama's cloud: a prompt sent to them would leave the machine.
     local = [m for m in _dicts(listed) if m.get("name") and not m.get("remote_host")]
@@ -387,20 +390,22 @@ async def _detect_openai(p: Probe) -> EngineInfo | None:
 # Most specific first. The generic check matches nearly everything, so it has to stay last.
 DETECTORS = (_detect_basalt, _detect_ollama, _detect_strata, _detect_splash, _detect_llamacpp,
              _detect_lmstudio, _detect_openai)
+# Without an answer from these the generic check is not to be trusted. It would list Ollama's cloud models as local ones.
+TELLING = {"/api/version", "/api/tags", "/v1/status", "/status", "/props", "/api/v1/models", "/api/v0/models"}
 
 
 async def look(session: aiohttp.ClientSession, url: str, api_key: str = "", timeout: float = 5.0) -> tuple[EngineInfo | None, bool]:
     """What is running at `url`, or None when it is not a model server (or is one of our own services). And whether something
     took too long to answer. Then parts may be missing. Some engines answer little else while they generate."""
     p = Probe(session, url, api_key, timeout)
-    return await _identify(p), p.timed_out
+    return await _identify(p), p.slow
 
 
 def with_details(new: EngineInfo, old: EngineInfo) -> EngineInfo:
     """`new` as an engine showed itself that was too slow to tell everything. What it left out is taken from `old`."""
+    if new.engine != old.engine:
+        return new
     before = {m.backend_id: m for m in old.models}
-    if new.engine != old.engine:              # it was only recognized by what did answer
-        return old if before.keys() == {m.backend_id for m in new.models} else new
     return replace(new, version=new.version or old.version, models=[
         replace(m, **{k: v for k, v in vars(before[m.backend_id]).items() if getattr(m, k) in (None, "", ["text"])})
         if m.backend_id in before else m for m in new.models])
@@ -408,7 +413,7 @@ def with_details(new: EngineInfo, old: EngineInfo) -> EngineInfo:
 
 async def _identify(p: Probe) -> EngineInfo | None:
     health, models = await asyncio.gather(p.get("/health"), p.get("/v1/models"))
-    if not health.status and not models.status and p.timed_out:
+    if not health.status and not models.status and p.slow:
         return None                           # it won't answer the rest either
     if health.obj().get("service") == AGENT_SERVICE:
         return None
@@ -418,6 +423,8 @@ async def _identify(p: Probe) -> EngineInfo | None:
         except Exception:                     # one odd reply must not hide the other engines and machines
             log.exception("%s: %s failed", p.url, detect.__name__)
             continue
+        if found is not None and detect is _detect_openai and p.unanswered & TELLING:
+            return EngineInfo("unknown", p.url, state="unclear", note="did not say what it is")
         if found is not None:
             return found
     looks_like_openai = isinstance(models.data, dict) and "error" in models.data

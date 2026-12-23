@@ -285,6 +285,39 @@ class AgentTest(Base):
                     await reg.refresh()
                     self.assertEqual({k: ep.model.context for k, ep in reg.endpoints.items()}, before, path)
 
+    async def test_a_stalled_engine_is_never_taken_for_a_generic_one(self):
+        """Ollama's /v1/models has its cloud models too, and doesn't say so."""
+        openai = lambda *names: {"/v1/models": {"object": "list", "data": [{"id": n, "object": "model", "owned_by": "library"} for n in names]}}
+        ollama = fakes.ollama({"big:cloud": {"remote": "https://ollama.com"}, "a:8b": {}})
+        ollama.replies.update(openai("big:cloud", "a:8b"))
+        for fake, paths in ((ollama, ("/api/tags", "/api/version")), (fakes.lmstudio(), ("/api/v1/models",)), (fakes.strata(), ("/v1/status",)), (fakes.splash(), ("/status",))):
+            engine = await self.fake(fake)
+            c = await self.router(engine)
+            reg = c.server.app[REGISTRY]
+            seen = lambda: {k: (ep.engine, ep.model.context) for k, ep in reg.endpoints.items()}
+            before = seen()
+            self.assertTrue(before)
+            for path in paths:
+                with mock.patch.object(engines.look, "__defaults__", ("", 0.2)):
+                    for hangs, models in (((path,), before), ((path,), {}), ((), before)):
+                        engine.hangs = hangs
+                        await reg.refresh()
+                        self.assertEqual(seen(), models, path)
+                    engine.hangs = (path,)
+                    first_look = (await self.router(engine)).server.app[REGISTRY]
+                    self.assertEqual(first_look.endpoints, {}, path)
+                    engine.hangs = ()
+
+    async def test_a_broken_answer_does_not_show_cloud_models_either(self):
+        engine = await self.fake(fakes.ollama({"big:cloud": {"remote": "https://ollama.com"}, "a:8b": {}}))
+        listing = {"/v1/models": {"object": "list", "data": [{"id": n, "object": "model"} for n in ("big:cloud", "a:8b")]}}
+        for breaks, changed in ((("/api/tags",), {}), (("/api/version",), {}), ((), {"/api/tags": (500, {"error": "database is locked"})})):
+            engine.breaks, own = breaks, dict(engine.replies)
+            engine.replies.update({**listing, **changed})
+            reg = (await self.router(engine)).server.app[REGISTRY]
+            self.assertEqual(reg.endpoints, {}, (breaks, changed))
+            engine.replies = own
+
     async def test_an_agent_that_takes_over_a_slow_engine_lists_it_once(self):
         engine = await self.fake(fakes.ollama({"a:8b": {}}))
         engine.hangs = ("/health",)

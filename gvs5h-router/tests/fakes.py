@@ -60,6 +60,7 @@ class Fake:
         self.die_mid_stream = False
         self.unknown_status = 404
         self.hangs: Any = ()                  # paths that take forever, or ALL
+        self.breaks: Any = ()                 # paths on which the connection is cut
         app = web.Application()
         app.router.add_route("*", "/{tail:.*}", self.handle)
         self.server = TestServer(app)
@@ -80,6 +81,8 @@ class Fake:
         self.paths.append(request.path)
         if request.path in self.hangs:
             await asyncio.sleep(60)
+        if request.path in self.breaks and request.transport:
+            request.transport.abort()
         if self.key and request.path != "/health" and request.headers.get("Authorization") != f"Bearer {self.key}":
             return web.json_response({"error": {"message": "bad key"}}, status=401)
         if request.method == "POST" and request.path.startswith("/v1/"):

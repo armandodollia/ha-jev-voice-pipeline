@@ -435,19 +435,23 @@ class LoopGuard:
             yield reply.ending()
 
     async def _read(self, up, reply, judge):
-        """Feeds `reply` and yields the complete lines, until it ends or loops."""
+        """Feeds `reply` and yields the complete lines, until it ends or loops. Half an event whose data goes over several
+        lines is kept until the rest is there, because it can't be taken back."""
+        held = b""
         watch = _Watch(judge, self.judge_every)
         chunks = up.content.iter_any()
         try:
             async for chunk in chunks:
-                lines = reply.feed(chunk)
+                lines = held + reply.feed(chunk)
+                held = _begun(lines) if reply.data else b""
                 if not reply.loop and not reply.ended and watch.stuck(reply):
                     reply.loop = "thinking, the same points in other words"
                 if reply.loop:
-                    lines = await self._whole_events(chunks, lines, reply)
-                yield lines
-                if reply.loop:
+                    yield await self._whole_events(chunks, lines, reply)
                     return
+                yield lines[:len(lines) - len(held)]
+            if held:
+                yield held
         finally:
             watch.close()
 

@@ -361,6 +361,14 @@ class Guard(unittest.IsolatedAsyncioTestCase):
                     self.assertIn(event.decode().strip(), text)
                     self.assertEqual((len(self.engine.bodies), text.count('"finish_reason": "'), text.count(f'"finish_reason": "{finish}"')), (1, 1, 1), text[-200:])
 
+    async def test_half_an_event_is_not_sent_before_it_is_known_to_loop(self):
+        event = b'data: {"choices": [{"index": 0,\ndata: "delta": {"reasoning_content": "' + LOOP.encode() + b'"}}]}\n\n'
+        for at in (5, 40, 60, len(event) - 20):
+            text = await self.ask(Raw([event[:at], event[at:]]), GOOD, stream=True)
+            self.assertEqual((self.joined(text, "content"), len(self.engine.bodies)), ("the answer", 2))
+            text = await self.ask(Raw([b"id: 1\n" + event[:at]]), stream=True)
+            self.assertEqual(text.encode(), b"id: 1\n" + event[:at])
+
     async def test_a_named_end_behind_a_loop_is_given_once(self):
         event = b"event: done\ndata: [DONE]\n\n"
         for at in range(1, len(event) - 1):
