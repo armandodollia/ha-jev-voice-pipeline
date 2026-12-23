@@ -148,8 +148,8 @@ class Registry:
         self._rebuild()
 
     async def refresh(self) -> None:
+        """Ask every machine. What one of them serves can be used as soon as it answers."""
         await asyncio.gather(*(self._refresh_node(n) for n in self.nodes.values()))
-        self._rebuild()
         self.looked.set()
 
     async def _refresh_node(self, node: Node) -> None:
@@ -170,6 +170,7 @@ class Registry:
             node.misses += 1
             if node.misses >= MISSES_BEFORE_OFFLINE or not node.engines or node.error:
                 node.online, node.engines = False, []
+        self._rebuild()
 
     async def _look_at(self, node: Node) -> tuple[dict[str, Any], list[EngineInfo]]:
         cfg = node.config

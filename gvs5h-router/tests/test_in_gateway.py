@@ -7,6 +7,7 @@ from unittest import mock
 from aiohttp import web
 
 from gvs5h_router import config, in_gateway, tailscale
+from gvs5h_router.registry import Registry
 from gvs5h_router.server import REGISTRY
 
 from . import fakes
@@ -94,9 +95,27 @@ class InGatewayTest(Base):
         with self.assertLogs("gvs5h_router", "INFO"):
             await self.client(app)
             self.assertEqual(app[REGISTRY].endpoints, {})
-            await in_gateway.ready(app)
+            await in_gateway.ready(app, 30)          # Windows takes 2 seconds to notice a closed port
         self.assertEqual(len(in_gateway.catalog(app)["models"]), 3)
-        self.assertLess(time.monotonic() - started, 2)
+        self.assertLess(time.monotonic() - started, 20)
+
+    async def test_a_machine_that_does_not_answer_holds_no_other_back(self):
+        look_at = Registry._look_at
+
+        async def barn_sleeps(registry, node):
+            if node.name == "barn":
+                await asyncio.sleep(60)
+            return await look_at(registry, node)
+
+        app = web.Application()
+        in_gateway.attach(app, interval=3600)
+        with mock.patch.object(Registry, "_look_at", barn_sleeps):
+            await self.client(app)
+            for _ in range(200):
+                if in_gateway.rows(app):
+                    break
+                await asyncio.sleep(0.05)
+        self.assertEqual([m["id"] for m in in_gateway.rows(app)], ["gemma:27b@attic"])
 
     async def test_they_do_not_wait_forever(self):
         app = web.Application()
