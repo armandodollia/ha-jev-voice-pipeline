@@ -1,4 +1,5 @@
 import asyncio
+import itertools
 import json
 import os
 import tempfile
@@ -284,6 +285,42 @@ class AgentTest(Base):
                     engine.hangs = (path,)
                     await reg.refresh()
                     self.assertEqual({k: ep.model.context for k, ep in reg.endpoints.items()}, before, path)
+
+    async def test_what_an_engine_leaves_out_is_as_it_was(self):
+        """Every part of every engine, slow or cut off, one at a time."""
+        ollama = fakes.ollama({"nomic:latest": {"caps": ["embedding"]}, "a:8b": {"caps": ["completion", "tools", "vision"], "parameters": "num_ctx 16384"},
+                               "b:8b": {"parameters": "num_ctx 2048"}}, running={"a:8b": 4096})
+        for fake in (ollama, fakes.lmstudio(), fakes.basalt(), fakes.strata(), fakes.splash(), fakes.llama_router(),
+                     fakes.llamacpp(n_ctx=2048, busy=1, vision=True), fakes.openai_like("vllm", "org/m-7B", extra={"max_model_len": 65536})):
+            engine = await self.fake(fake)
+            reg = (await self.router(engine)).server.app[REGISTRY]
+            seen = lambda: [(e.engine, e.version, [{**vars(m), "unsaid": ()} for m in e.models]) for e in reg.nodes["me"].engines]
+            before = seen()
+            self.assertTrue(before[0][2])
+            with mock.patch.object(engines.look, "__defaults__", ("", 0.2)):
+                for path, how in itertools.product(sorted(set(engine.paths)), ("hangs", "breaks")):
+                    setattr(engine, how, (path,))
+                    await reg.refresh()
+                    self.assertEqual(seen(), before, (path, how))
+                    setattr(engine, how, ())
+                    await reg.refresh()
+
+    async def test_what_a_slow_engine_does_say_counts(self):
+        engine = await self.fake(fakes.ollama({"a:8b": {}, "b:8b": {}}, running={"a:8b": 4096}))
+        cloud = fakes.ollama({"big:cloud": {"remote": "https://ollama.com"}}).replies
+        reg = (await self.router(engine)).server.app[REGISTRY]
+        with mock.patch.object(engines.look, "__defaults__", ("", 0.2)):
+            engine.hangs, engine.replies["/api/ps"] = ("/api/show",), {"models": []}
+            await reg.refresh()
+            self.assertEqual({k: ep.model.loaded for k, ep in reg.endpoints.items()}, {"a:8b@me": False, "b:8b@me": False})
+            for empty in ({"models": []}, cloud["/api/tags"]):
+                whole, engine.replies = engine.replies, {**engine.replies, "/api/tags": empty}
+                engine.hangs = ("/health",)
+                await reg.refresh()
+                self.assertEqual(reg.endpoints, {}, empty)
+                engine.replies, engine.hangs = whole, ()
+                await reg.refresh()
+                self.assertEqual(len(reg.endpoints), 2)
 
     async def test_a_stalled_engine_is_never_taken_for_a_generic_one(self):
         """Ollama's /v1/models has its cloud models too, and doesn't say so."""

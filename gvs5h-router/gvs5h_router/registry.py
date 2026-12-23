@@ -155,7 +155,7 @@ class Registry:
         facts: dict[str, Any] = {}
         node.error = ""
         before = {e.url: e for e in node.engines}
-        self._memory.slow -= before.keys()
+        self._memory.unsure -= before.keys()
         try:
             facts, found = await self._look_at(node)
         except discovery.AgentError as e:
@@ -163,12 +163,11 @@ class Registry:
         except Exception:                         # whatever one machine sends, the others go on
             log.exception("%s could not be read", node.name)
         awake = bool(found or node.local or facts)
-        slow = self._memory.slow
         # One lost poll is not an outage, neither for a machine nor for one of its engines that is too busy to list its models.
-        gone = before.keys() - {e.url for e in found if e.models} - node.missed
-        kept = [] if node.error else [before[url] for url in before if url in gone and (url in slow or not awake)]
+        gone = before.keys() - {e.url for e in found if e.state != "unclear"} - node.missed
+        kept = [] if node.error else [before[url] for url in before if url in gone and (url in self._memory.unsure or not awake)]
         node.missed = {e.url for e in kept}
-        node.engines = kept + [with_details(e, before[e.url]) if e.url in slow and e.url in before else e
+        node.engines = kept + [with_details(e, before[e.url]) if e.url in before else e
                                for e in found if e.url not in node.missed and not self._skipped(e)]
         node.online = awake or bool(kept)
         if awake:

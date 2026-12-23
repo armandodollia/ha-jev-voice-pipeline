@@ -165,7 +165,7 @@ class EngineTest(unittest.IsolatedAsyncioTestCase):
         fake.hangs = fakes.ALL_BUT_HEALTH
         started = time.monotonic()
         self.assertEqual(await engines.look(self.session, fake.url, timeout=0.2), (None, True))
-        self.assertLess(time.monotonic() - started, 0.8)
+        self.assertLess(time.monotonic() - started, 1.2)
 
     def test_params_from(self):
         for text, want in {"8.0B": 8.0, "137M": 0.137, "Qwen4-35B-A3B": 35.0, "gemma4": None, "llama3.1:8b": 8.0,

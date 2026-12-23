@@ -26,12 +26,12 @@ class AgentError(RuntimeError):
 
 
 class PortMemory:
-    """What the last look at each port showed: `slow` has those that took too long to answer. Ports that answered but were
-    not model servers are skipped for a while, so other services are not probed every refresh."""
+    """What the last look at each port showed: `unsure` has those that left an answer out. Ports that did answer but were not
+    model servers are skipped for a while, so other services are not probed every refresh."""
 
     def __init__(self) -> None:
         self._until: dict[str, float] = {}
-        self.slow: set[str] = set()
+        self.unsure: set[str] = set()
 
     def skip(self, url: str) -> bool:
         return self._until.get(url, 0.0) > time.monotonic()
@@ -40,8 +40,8 @@ class PortMemory:
         self._until[url] = time.monotonic() + NOT_AN_ENGINE_TTL_S
 
     async def look(self, session: aiohttp.ClientSession, url: str, api_key: str = "") -> EngineInfo | None:
-        found, slow = await engines.look(session, url, api_key)
-        (self.slow.add if slow else self.slow.discard)(url.rstrip("/"))
+        found, unsure = await engines.look(session, url, api_key)
+        (self.unsure.add if unsure else self.unsure.discard)(url.rstrip("/"))
         return found
 
 
@@ -68,10 +68,10 @@ async def scan_ports(session: aiohttp.ClientSession, host: str, ports: list[int]
         if memory.skip(url):
             return None
         if not await port_open(host, port, connect_timeout):
-            memory.slow.discard(url)
+            memory.unsure.discard(url)
             return None
         found = await memory.look(session, url)
-        if found is None and url not in memory.slow:
+        if found is None and url not in memory.unsure:
             memory.remember(url)
         return found
 

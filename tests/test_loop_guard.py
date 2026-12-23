@@ -1,6 +1,7 @@
 """A model that repeats itself without end is stopped and asked again. Every other reply passes through unchanged."""
 import asyncio
 import gc
+import itertools
 import json
 from pathlib import Path
 import random
@@ -368,6 +369,74 @@ class Guard(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((self.joined(text, "content"), len(self.engine.bodies)), ("the answer", 2))
             text = await self.ask(Raw([b"id: 1\n" + event[:at]]), stream=True)
             self.assertEqual(text.encode(), b"id: 1\n" + event[:at])
+
+    async def test_a_second_try_that_breaks_off_leaves_no_half_event(self):
+        event = b'data: {"choices": [{"index": 0,\ndata: "delta": {"content": "the answer"}}]}'
+        for at in range(1, len(event) + 1, 3):
+            text = await self.ask(think(LOOP), Raw([event[:at]]), stream=True)
+            self.assertEqual((text.count("the answer"), text.count('"length"'), '"index": 0,\n' in text), (at == len(event), 1, at == len(event)))
+
+    def fed(self, pieces, stream, **kwargs):
+        """What a client gets of a reply that comes in just these pieces, and what is sent to the engine after it."""
+        sent = []
+
+        def send(body):
+            sent.append(body)
+            raise ConnectionError
+        up = SimpleNamespace(status=200, content_type="text/event-stream", content=SimpleNamespace(iter_any=pieces), close=lambda: None)
+        guard = loop_guard.LoopGuard({"stream": stream}, send, lambda body: {**body, "again": True}, lambda what: None, **kwargs)
+
+        async def client():
+            return b"".join([c async for c in guard.chunks(up)]) if stream else await guard.read(up)
+        return asyncio.create_task(client()), sent
+
+    async def test_an_error_that_began_before_the_judge_answered_is_whole(self):
+        error = b'data: {"error":\ndata: {"message": "out of memory"}}\n\n'
+        for stream in (True, False):
+            said, asked = asyncio.Event(), []
+
+            async def judge(text):
+                asked.append(text)
+                await (said.wait() if len(asked) == 2 else asyncio.sleep(0))
+                return True
+
+            async def pieces():
+                for d in think(CIRCLES[:9400], 400):
+                    yield b"data: " + json.dumps({"choices": [{"index": 0, "delta": d}]}).encode() + b"\n\n"
+                    await asyncio.sleep(0.001)
+                yield error[:16]
+                said.set()
+                await asyncio.sleep(0.01)
+                yield error[16:23]
+                yield error[23:]
+            task, sent = self.fed(pieces, stream, judge=judge)
+            if stream:
+                self.assertIn(error, await task)
+                self.assertEqual(sent, [])
+            else:                                     # asks again as the client wrote it
+                with self.assertRaises(ConnectionError):
+                    await task
+                self.assertEqual(sent, [{"stream": False}])
+            self.assertEqual(len(asked), 2)
+
+    async def test_a_client_that_leaves_while_the_rest_of_an_event_arrives_is_not_asked_for_again(self):
+        for stream, turns in itertools.product((True, False), range(5)):
+            arrives = asyncio.get_running_loop().create_future()
+
+            async def pieces():
+                yield self.LOOPING + b'data: {"cho'
+                yield await arrives
+            task, sent = self.fed(pieces, stream)
+            await asyncio.sleep(0.01)
+            arrives.set_result(b'ices": []}\n\n')
+            for _ in range(turns):                    # it may leave when the piece was read, but nobody has looked at it
+                await asyncio.sleep(0)
+            if task.done() or sent:
+                continue
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            self.assertEqual(sent, [])
 
     async def test_a_named_end_behind_a_loop_is_given_once(self):
         event = b"event: done\ndata: [DONE]\n\n"

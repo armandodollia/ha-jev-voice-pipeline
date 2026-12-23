@@ -169,13 +169,11 @@ def _before_done(lines):
     return b"\n".join(takewhile(lambda line: not _is_done(line), lines.split(b"\n")))
 
 
-def _is_whole(line):
-    """Whether a line without a line end lost nothing."""
-    name, _, value = line.partition(b":")
-    try:
-        return _is_done(line) or name == b"data" and json.loads(value) is not None
-    except ValueError:
-        return False
+def _is_whole(event):
+    """Whether an event without its end lost nothing."""
+    lines = (line.partition(b":") for line in event.splitlines())
+    data = b"".join(value.strip() for name, _, value in lines if name == b"data")
+    return data == b"[DONE]" or _json(data) is not None
 
 
 def _has_problem(event):
@@ -198,7 +196,8 @@ class _Reply:
 
     def __init__(self, rebuild=False):
         self.rebuild, self.rest = rebuild, b""
-        self.data = b""                               # what there is of an event whose data goes over several lines
+        self.data = b""                               # what there is of an event whose data goes over several lines,
+        self.held = b""                               # and its lines, because they can't be taken back
         self.tails = {THINKING: "", ANSWER: ""}
         self.unchecked = self.thought = 0
         self.answering, self.kept, self.loop = False, True, ""
@@ -206,7 +205,7 @@ class _Reply:
         self.top, self.choice, self.texts = {}, {}, {}
 
     def feed(self, chunk):
-        """Returns the lines that are complete now."""
+        """Returns the lines that are complete now, up to an event of which only a part is there."""
         lines, newline, self.rest = (self.rest + chunk).rpartition(b"\n")
         limit = None
         for line in lines.split(b"\n") if newline else ():
@@ -216,7 +215,9 @@ class _Reply:
             self.unchecked = 0
             if period := repeats(self.tails[limit], limit):
                 self.loop = f"{'thinking' if limit == THINKING else 'answer'}, the same {period} characters over and over"
-        return lines + newline
+        lines = self.held + lines + newline
+        self.held = _begun(lines) if self.data else b""
+        return lines[:len(lines) - len(self.held)]
 
     @property
     def ended(self):
@@ -236,6 +237,8 @@ class _Reply:
                 self._fail()
         elif value == b"[DONE]":
             self.done = True
+            self.odd = self.odd or bool(self.data)
+            self.data = b""
         elif value:
             event = _json(self.data + value)
             if event is None and self.data and (event := _json(value)) is not None:
@@ -346,6 +349,18 @@ def _begun(lines):
     return event
 
 
+async def _within(seconds, work):
+    """Waits for `work`, but not longer than this. On Python 3.10 `wait_for` can miss that the client left."""
+    task = asyncio.ensure_future(work)
+    try:
+        await asyncio.wait({task}, timeout=seconds)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    if not task.cancelled():
+        task.result()
+
+
 async def _late_error(chunks, begun, rest):
     """What follows of the event that `begun`, if the engine says in it that it failed. `rest` was read already."""
     text = begun + rest
@@ -355,7 +370,7 @@ async def _late_error(chunks, begun, rest):
         while not _event_end(text) and any(map(_says_something, text.splitlines())):
             text += await anext(chunks)
     try:
-        await asyncio.wait_for(read_on(), END_OF_EVENT)
+        await _within(END_OF_EVENT, read_on())
     except (StopAsyncIteration, *BROKEN):
         pass                                          # that was all of it
     end = _event_end(text)
@@ -411,8 +426,8 @@ class LoopGuard:
         reply = _Reply()
         async for lines in self._lines(up, reply, self.judge):
             yield lines
-        if reply.rest and not reply.loop:
-            yield reply.rest
+        if (rest := reply.held + reply.rest) and not reply.loop:
+            yield rest
         if reply.loop and reply.kept:
             yield TRYING_AGAIN
             if (again := await self._ask_again()) is not None:
@@ -427,42 +442,36 @@ class LoopGuard:
                     pass                              # ended below
                 finally:
                     again.close()
-                if not reply.loop and not reply.done and _is_whole(rest := reply.rest):
-                    reply.feed(b"\n")
-                    yield _before_done(rest)
+                if not reply.loop and not reply.done and _is_whole(reply.held + reply.rest):
+                    yield _before_done(reply.feed(b"\n"))
             yield reply.ending()
         elif reply.loop:
             yield reply.ending()
 
     async def _read(self, up, reply, judge):
-        """Feeds `reply` and yields the complete lines, until it ends or loops. Half an event whose data goes over several
-        lines is kept until the rest is there, because it can't be taken back."""
-        held = b""
+        """Feeds `reply` and yields the complete lines, until it ends or loops."""
         watch = _Watch(judge, self.judge_every)
         chunks = up.content.iter_any()
         try:
             async for chunk in chunks:
-                lines = held + reply.feed(chunk)
-                held = _begun(lines) if reply.data else b""
+                lines = reply.feed(chunk)
                 if not reply.loop and not reply.ended and watch.stuck(reply):
                     reply.loop = "thinking, the same points in other words"
                 if reply.loop:
                     yield await self._whole_events(chunks, lines, reply)
                     return
-                yield lines[:len(lines) - len(held)]
-            if held:
-                yield held
+                yield lines
         finally:
             watch.close()
 
     @staticmethod
     async def _whole_events(chunks, lines, reply):
         """`lines` of a reply that is stopped here, with an error that was still on its way and without half an event."""
-        begun = _begun(lines)
+        begun = _begun(lines + reply.held)
         if error := await _late_error(chunks, begun, reply.rest):
             reply.rest = b""
             return lines + reply.feed(error + b"\n\n")
-        return lines[:len(lines) - len(begun)] if reply.data else lines
+        return lines
 
     async def _lines(self, up, reply, judge=None, last=False):
         """The lines for a streaming client. Those in which a loop is seen are held back when the model can be asked again."""
