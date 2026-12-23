@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .board import SwarmBoard, evaluate_smolswarm_trajectory, write_trajectories_jsonl
+from . import served
 from .gateway import (
     GatewayLeaseConflictError,
     LeaseKeeper,
@@ -4643,6 +4644,9 @@ def solve_plan_fanout(
     if not _is_model_available(eff_lead, cluster):
         eff_lead = _pick_live_model(eff_lead, cluster)
 
+    served_solo = served.auto_preset(load_config(), "task")
+    lead_preset = served_solo or ("gvs5h-overnight" if cat.tier_4090_of(eff_lead) == "deepseek" else "nano-solo")
+
     norm_outputs = [normalize_rel_path(p) for p in (output_files or []) if p and p.strip()]
     originals = _snapshot_originals(workdir, norm_outputs) if norm_outputs else {}
     # Astra #2: Capture original digests BEFORE Phase 1 planning (including when output_files is omitted!)
@@ -4731,7 +4735,7 @@ def solve_plan_fanout(
         res = solve_task(
             task=task,
             workdir=workdir,
-            preset="gvs5h-overnight" if cat.tier_4090_of(eff_lead) == "deepseek" else "nano-solo",
+            preset=lead_preset,
             output_files=norm_outputs,
             context_files=context_files,
             verify_cmd=verify_cmd,
@@ -4803,7 +4807,7 @@ def solve_plan_fanout(
                 else raw_trusted
             )
             # Gemini B2: Use a lightweight zero-gate single-worker preset (never mbp-1m with PS5 gate + 32K cap)
-            leaf_preset = "nano-solo" if cat.node_of(slot_m) == "rtx4090" else "nano-3080-solo"
+            leaf_preset = served_solo or ("nano-solo" if cat.node_of(slot_m) == "rtx4090" else "nano-3080-solo")
             return solve_task(
                 task=sub_prompt,
                 workdir=stage_dir,
@@ -4887,7 +4891,7 @@ def solve_plan_fanout(
             rescue = solve_task(
                 task=rescue_prompt,
                 workdir=stage_dir,
-                preset="gvs5h-overnight" if cat.tier_4090_of(eff_lead) == "deepseek" else "nano-solo",
+                preset=lead_preset,
                 output_files=norm_outputs,
                 context_files=context_files,
                 verify_cmd=staged_verify_cmd,
@@ -4957,6 +4961,8 @@ def _cluster_availability(min_mac_free_pct: int | None = None) -> dict[str, Any]
     """Unified offline-aware availability probe (uses local fetch_monitor_state + check_mac_resources)."""
     from . import gateway as _gw
 
+    if served.discovered(cfg := load_config()):
+        return served.cluster(cfg)
     mac_ok, mac_info = check_mac_resources(min_mac_free_pct)
     if _gw.direct_splash_forced():
         _gw._HOME_GATEWAY_OFFLINE_UNTIL = time.monotonic() + 30.0
@@ -5195,13 +5201,7 @@ def solve_task(
     # Astra B7 / #3 / #4 + Gemini #2A: If routing marked unavailable, ANY zero-4090 preset (pool_models or single-model)
     # has no eligible non-4090 helper, OR EVERY cluster node is unavailable, return zero-call failure!
     zero_4090_empty = _zero_4090_preset_unavailable(preset_name, pcfg, pool_models, cluster, slot_model_override)
-    if (route_info and route_info.get("unavailable")) or zero_4090_empty or (
-        isinstance(cluster, dict)
-        and all(
-            n in cluster and not bool((cluster.get(n) or {}).get("available", True))
-            for n in ("rtx4090", "rtx3080", "m5_pro")
-        )
-    ):
+    if (route_info and route_info.get("unavailable")) or zero_4090_empty or served.nothing_available(cluster):
         return {
             "task_id": tid_raw,
             "passed": False,
@@ -6370,13 +6370,7 @@ def solve_batch(
 
     # Astra B7 / #3 / #4: Explicit zero-call per-item failure when routing marked unavailable OR all nodes are offline!
     # Check BEFORE any secondary PS5 classify_work_ps5 call so unavailable batches send zero network requests.
-    if (route_info and route_info.get("unavailable")) or (
-        isinstance(cluster, dict)
-        and all(
-            n in cluster and not bool((cluster.get(n) or {}).get("available", True))
-            for n in ("rtx4090", "rtx3080", "m5_pro")
-        )
-    ):
+    if (route_info and route_info.get("unavailable")) or served.nothing_available(cluster):
         unavail_results = [
             {
                 "task_id": str(it.get("id") or it.get("task_id") or f"task_{i + 1}"),
@@ -6903,6 +6897,8 @@ def solve_batch(
                     r3_def = cat.default_model_for_node("rtx3080")
                     if r3_def:
                         promo_order.append(r3_def)
+                if served.discovered(cfg_now := load_config()):
+                    promo_order = served.chat_models(cfg_now)
                 promoted = next(
                     (
                         m_c
@@ -7061,7 +7057,7 @@ def solve_batch(
 
     # Optional Wave-Boundary Cross-Family Escalation (Wave 1 -> Wave 2 Glimmer -> Wave 3 Nano capped!)
     wave_history: list[dict[str, Any]] = []
-    if wave_escalate and not (cancel_event and cancel_event.is_set()):
+    if wave_escalate and not served.discovered(load_config()) and not (cancel_event and cancel_event.is_set()):
         abort_w, abort_reason = _should_abort_wave_escalation(results)
         if abort_w:
             wave_history.append({"wave": 2, "skipped": True, "reason": abort_reason})

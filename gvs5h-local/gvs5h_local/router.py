@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+from . import served
 from .gateway import fetch_cluster_availability, gateway_decision
 from .presets import get_catalog, load_config
 from .routing_core import (
@@ -2009,6 +2010,9 @@ def explain_route(
     sticky_4090_tier: str | None = None,
 ) -> dict[str, Any]:
     """Read-only dry-run explanation of how Auto/Daily would route a prompt."""
+    if served.discovered(cfg := load_config()):
+        cls = classify_work_ps5(prompt_text, has_verify_cmd=has_verify_cmd, use_remote=False)
+        return {"classification": cls, "route": served.route(cfg, mode, cls, needs_vision=needs_vision)}
     eff_cluster = cluster if cluster is not None else fetch_cluster_availability()
     ps5_avail = bool((eff_cluster.get("ps5") or {}).get("available", True))
     use_ps5 = ps5_avail and _cluster_can_accept_mode(
@@ -2127,9 +2131,8 @@ def resolve_task_preset(
     norm = (preset or "auto").strip()
     if norm not in ("auto", "daily"):
         return norm, None
-    served = _served_auto_preset("task")
-    if served:
-        return served, None
+    if picked := served.auto_preset(load_config(), "task"):
+        return picked, None
     eff_cluster = cluster if cluster is not None else fetch_cluster_availability()
     ps5_avail = bool((eff_cluster.get("ps5") or {}).get("available", True))
     eff_prompt_chars = prompt_chars or len(task_text or "")
@@ -2151,16 +2154,6 @@ def resolve_task_preset(
         task_count=1,
     )
     return route["solve_preset"], route
-
-
-def _served_auto_preset(kind: str) -> str | None:
-    """The preset the gateway picked for auto/daily, or None to use the hardware routing below.
-
-    Gateways that discover their models (gvs5h-router) serve "auto_presets": {"task": ..., "batch": ...}.
-    """
-    cfg = load_config()
-    name = (cfg.get("auto_presets") or {}).get(kind)
-    return name if name in (cfg.get("presets") or {}) else None
 
 
 def _estimate_item_prompt_chars(item: dict[str, Any], default_workdir: str | None = None) -> int:
@@ -2204,9 +2197,8 @@ def resolve_batch_preset(
     norm = (preset or "auto").strip()
     if norm not in ("auto", "daily"):
         return norm, None
-    served = _served_auto_preset("batch")
-    if served:
-        return served, None
+    if picked := served.auto_preset(load_config(), "batch"):
+        return picked, None
     eff_cluster = cluster if cluster is not None else fetch_cluster_availability()
     items = list(tasks or [])
     item_chars: list[int] = []

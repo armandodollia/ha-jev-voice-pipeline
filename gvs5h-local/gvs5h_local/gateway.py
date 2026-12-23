@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import queue
 import re
 import socket
 import subprocess
@@ -13,9 +12,9 @@ import threading
 import time
 import urllib.error
 import urllib.request
-import zlib
 from typing import Any, Callable
 
+from . import loop_judge, served
 from .presets import get_catalog, load_config
 from .routing_core import (
     CONTEXT_SAFETY_MARGIN,
@@ -764,6 +763,8 @@ def fetch_cluster_availability(
 ) -> dict[str, Any]:
     """Poll /monitor/state + local Mac memory_pressure; auto-detect offline direct-local Splash."""
     global _HOME_GATEWAY_OFFLINE_UNTIL
+    if served.discovered(cfg := load_config()):
+        return served.cluster(cfg)
     mac_ok, mac_info = check_mac_resources(min_mac_free_pct)
     if direct_splash_forced():
         _HOME_GATEWAY_OFFLINE_UNTIL = time.monotonic() + 30.0
@@ -878,62 +879,8 @@ def trim_repetition_tail(text: str, period: int) -> str:
     return text[:end].rstrip()
 
 
-# --- thinking that goes in circles in other words, judged by the decision model ---
-# The question and the limits are those of the gateway's scripts/loop_guard.py, which leaves solver runs to this check.
-LOOP_JUDGE_WINDOW = 6000
-LOOP_JUDGE_DENSE = 0.28
-LOOP_JUDGE_LONG = 50000
-LOOP_JUDGE_EVERY = 25000
-LOOP_JUDGE_AGAIN = 3000
-LOOP_JUDGE_SURE = 0.85
-LOOP_JUDGE_CIRCLES = "going in circles"
 LOOP_JUDGE_TIMEOUT_S = 3.0
-LOOP_JUDGE_INSTRUCTIONS = "The context is the last part of what a language model wrote while it works on a task."
-LOOP_JUDGE_SCHEMA: dict[str, Any] = {
-    "new_info": {
-        "type": "boolean",
-        "description": "Does the second half contain new facts, steps or results that the first half does not?",
-    },
-    "state": {
-        "type": "enum",
-        "description": "What is the model doing in this text?",
-        "choices": [
-            LOOP_JUDGE_CIRCLES,
-            "making progress",
-            "repeating the same text",
-            "writing code, data or edits",
-        ],
-    },
-}
-GATEWAY_TRIES_AGAIN = ": the model was repeating itself"  # the comment the gateway sends before its second try
 _LOOP_JUDGE_BUSY = threading.Lock()
-
-
-def loop_judge_question(text: str) -> dict[str, Any]:
-    """Build the POST /v1/decision payload asking whether thinking is going in circles."""
-    return {
-        "model": "jev-decision",
-        "instructions": LOOP_JUDGE_INSTRUCTIONS,
-        "schema": LOOP_JUDGE_SCHEMA,
-        "contexts": [text],
-    }
-
-
-def loop_judge_is_stuck(reply: Any) -> bool:
-    """Return True iff the decision reply reports new_info=false and state='going in circles' at >=0.85."""
-    try:
-        fields = reply["results"][0]["fields"]
-        new_f = fields["new_info"]
-        state_f = fields["state"]
-        if new_f["value"] is not False or state_f["value"] != LOOP_JUDGE_CIRCLES:
-            return False
-        p_new = new_f["probability"]
-        p_state = state_f["probability"]
-        if isinstance(p_new, bool) or isinstance(p_state, bool):
-            return False
-        return float(min(p_new, p_state)) >= LOOP_JUDGE_SURE
-    except (KeyError, IndexError, TypeError, ValueError):
-        return False
 
 
 def loop_judge_enabled() -> bool:
@@ -957,7 +904,7 @@ def judge_thinking_via_gateway(text: str, *, timeout: float = LOOP_JUDGE_TIMEOUT
     try:
         req = urllib.request.Request(
             f"{gateway_base_url()}/decision",
-            data=json.dumps(loop_judge_question(text)).encode("utf-8"),
+            data=json.dumps(loop_judge.question(text)).encode("utf-8"),
             headers={
                 "Content-Type": "application/json",
                 "Authorization": f"Bearer {gateway_api_key()}",
@@ -966,76 +913,25 @@ def judge_thinking_via_gateway(text: str, *, timeout: float = LOOP_JUDGE_TIMEOUT
             },
         )
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.status == 200 and loop_judge_is_stuck(json.loads(resp.read()))
+            return resp.status == 200 and loop_judge.is_stuck(json.loads(resp.read()))
     except Exception:
         return False
     finally:
         _LOOP_JUDGE_BUSY.release()
 
 
-class _ThinkingLoopWatch:
-    """Shows the thinking of one reply to the judge now and then, in a thread next to the stream.
-
-    The stream never waits for it. Two yeses in a row, LOOP_JUDGE_AGAIN characters apart, count as stuck. A yes that
-    arrives once the answer has started or the reply has ended is ignored.
-    """
-
-    def __init__(self, judge: Callable[[str], bool] | None) -> None:
-        self.judge = judge
-        self.yeses = 0
-        self.next_at = LOOP_JUDGE_WINDOW
-        self.thought_chars = 0
-        self._tail = ""
-        self._answers: queue.SimpleQueue[bool] = queue.SimpleQueue()
-        self._asked = False
-
-    def stop(self) -> None:
-        self.judge = None
-
-    def feed_reasoning(self, chunk: str) -> bool:
-        """Take in more thinking. Returns True once the model is stuck."""
-        if self.judge is None:
-            return False
-        self._tail = (self._tail + chunk)[-LOOP_JUDGE_WINDOW:]
-        self.thought_chars += len(chunk)
-        if self._asked:
-            try:
-                yes = self._answers.get_nowait()
-            except queue.Empty:
-                return False
-            self._asked = False
-            self.yeses = self.yeses + 1 if yes else 0
-            self.next_at = self.thought_chars + (LOOP_JUDGE_AGAIN if yes else LOOP_JUDGE_EVERY)
-        elif self.thought_chars >= self.next_at:
-            raw = self._tail.encode("utf-8", errors="replace")
-            dense = len(zlib.compress(raw)) < LOOP_JUDGE_DENSE * len(raw)
-            if self.yeses or self.thought_chars >= LOOP_JUDGE_LONG or dense:
-                self._asked = True
-                threading.Thread(target=self._ask, args=(self.judge, self._tail), daemon=True).start()
-            else:
-                self.next_at = self.thought_chars + LOOP_JUDGE_WINDOW // 3
-        return self.yeses >= 2
-
-    def _ask(self, judge: Callable[[str], bool], text: str) -> None:
-        try:
-            yes = bool(judge(text))
-        except Exception:
-            yes = False
-        self._answers.put(yes)
-
-
 def _make_thinking_watch(
-    loop_judge: Callable[[str], bool] | bool | None,
+    judge: Callable[[str], bool] | bool | None,
     *,
     is_direct: bool,
     loop_retried: bool,
-) -> _ThinkingLoopWatch:
+) -> loop_judge.ThinkingWatch:
     """The watch for one attempt. A second try is never judged, so a wrong yes costs one more try at most."""
-    if callable(loop_judge) and not loop_retried:
-        return _ThinkingLoopWatch(loop_judge)
-    if loop_judge is False or loop_retried or is_direct or not (loop_judge or loop_judge_enabled()):
-        return _ThinkingLoopWatch(None)
-    return _ThinkingLoopWatch(judge_thinking_via_gateway)
+    if callable(judge) and not loop_retried:
+        return loop_judge.ThinkingWatch(judge)
+    if judge is False or loop_retried or is_direct or not (judge or loop_judge_enabled()):
+        return loop_judge.ThinkingWatch(None)
+    return loop_judge.ThinkingWatch(judge_thinking_via_gateway)
 
 
 def _apply_model_sampling_defaults(
@@ -1090,7 +986,7 @@ def gateway_chat(
     wall_timeout: int = 1800,
     attempts: int = 3,
     meta: dict[str, Any] | None = None,
-    loop_judge: Callable[[str], bool] | bool | None = None,
+    judge: Callable[[str], bool] | bool | None = None,
 ) -> str:
     """SSE streaming call to the home gateway with safe max_tokens and immediate socket close on abort."""
     if cancel_event is not None and cancel_event.is_set():
@@ -1166,7 +1062,7 @@ def gateway_chat(
         resp = None
         cancel_done: threading.Event | None = None
         watch = _make_thinking_watch(
-            loop_judge,
+            judge,
             is_direct=is_direct,
             loop_retried=loop_retried,
         )
@@ -1193,7 +1089,7 @@ def gateway_chat(
                 if not line:
                     continue
                 if line.startswith(":"):
-                    if line.startswith(GATEWAY_TRIES_AGAIN):
+                    if line.startswith(loop_judge.GATEWAY_TRIES_AGAIN):
                         reasoning_tail = ""
                         watch.stop()
                     continue
@@ -1443,7 +1339,7 @@ def gateway_chat_stream(
     chunk_timeout: int = 300,
     wall_timeout: int = 1800,
     attempts: int = 2,
-    loop_judge: Callable[[str], bool] | bool | None = None,
+    judge: Callable[[str], bool] | bool | None = None,
 ) -> dict[str, Any]:
     """SSE streaming call to the home gateway supporting OpenAI tools, reasoning_content, and live callbacks."""
     cur_max = safe_max_tokens(model, messages, role_cap=max_tokens, tools=tools)
@@ -1524,7 +1420,7 @@ def gateway_chat_stream(
         resp = None
         cancel_done_s: threading.Event | None = None
         watch_s = _make_thinking_watch(
-            loop_judge,
+            judge,
             is_direct=is_direct,
             loop_retried=loop_retried,
         )
@@ -1609,7 +1505,7 @@ def gateway_chat_stream(
                     if not line:
                         continue
                     if line.startswith(":"):
-                        if line.startswith(GATEWAY_TRIES_AGAIN):
+                        if line.startswith(loop_judge.GATEWAY_TRIES_AGAIN):
                             reasoning_tail = ""
                             watch_s.stop()
                         continue

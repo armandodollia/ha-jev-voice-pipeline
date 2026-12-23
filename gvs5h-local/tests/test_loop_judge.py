@@ -1,4 +1,4 @@
-"""Tests for the optional Tier-2 decision-model thinking loop judge in gvs5h_local.gateway."""
+"""Tests for the optional Tier-2 decision-model thinking loop judge in gvs5h_local.loop_judge and gateway."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ import urllib.request
 from pathlib import Path
 from unittest import mock
 
-from gvs5h_local import gateway
+from gvs5h_local import gateway, loop_judge
 
 WORDS = "alpha beta gamma delta epsilon zeta eta theta iota kappa".split()
 PARAGRAPH = (
@@ -89,7 +89,7 @@ class _SlowFakeSSEResponse:
 
 class TestLoopJudgeHelpers(unittest.TestCase):
     def test_question_matches_gateway_loop_guard_contract(self) -> None:
-        q = gateway.loop_judge_question("sample thinking")
+        q = loop_judge.question("sample thinking")
         self.assertEqual(q["model"], "jev-decision")
         self.assertEqual(
             q["instructions"],
@@ -116,8 +116,8 @@ class TestLoopJudgeHelpers(unittest.TestCase):
                 ]
             }
 
-        self.assertTrue(gateway.loop_judge_is_stuck(ans(False, 0.97, "going in circles", 0.90)))
-        self.assertTrue(gateway.loop_judge_is_stuck(ans(False, 0.85, "going in circles", 0.85)))
+        self.assertTrue(loop_judge.is_stuck(ans(False, 0.97, "going in circles", 0.90)))
+        self.assertTrue(loop_judge.is_stuck(ans(False, 0.85, "going in circles", 0.85)))
         for nope in (
             ans(False, 0.97, "going in circles", 0.84),
             ans(False, 0.84, "going in circles", 0.97),
@@ -132,7 +132,7 @@ class TestLoopJudgeHelpers(unittest.TestCase):
             [],
             None,
         ):
-            self.assertFalse(gateway.loop_judge_is_stuck(nope), f"unexpected True for {nope!r}")
+            self.assertFalse(loop_judge.is_stuck(nope), f"unexpected True for {nope!r}")
 
     def test_off_unless_the_presets_or_the_environment_turn_it_on(self) -> None:
         for env, shared, direct, expected in (
@@ -163,12 +163,12 @@ class TestLoopJudgeHelpers(unittest.TestCase):
                 limits.update({n.id: v.value for n, v in zip(names, values)
                                if isinstance(n, ast.Name) and isinstance(v, ast.Constant)})
         for name in ("WINDOW", "DENSE", "LONG", "EVERY", "AGAIN", "SURE", "CIRCLES"):
-            self.assertEqual(getattr(gateway, f"LOOP_JUDGE_{name}"), limits[name], name)
+            self.assertEqual(getattr(loop_judge, name), limits[name], name)
         scope = {"CIRCLES": limits["CIRCLES"]}
         ask = next(n for n in guard.body if isinstance(n, ast.FunctionDef) and n.name == "question")
         exec(compile(ast.Module([ask], []), str(guard_path), "exec"), scope)
-        self.assertEqual(gateway.loop_judge_question("text"), scope["question"]("text"))
-        self.assertIn(gateway.GATEWAY_TRIES_AGAIN, guard_path.read_text(encoding="utf-8"))
+        self.assertEqual(loop_judge.question("text"), scope["question"]("text"))
+        self.assertIn(loop_judge.GATEWAY_TRIES_AGAIN, guard_path.read_text(encoding="utf-8"))
 
 
 class TestLoopJudgeStreamingBehavior(unittest.TestCase):
@@ -211,7 +211,7 @@ class TestLoopJudgeStreamingBehavior(unittest.TestCase):
                 attempts=attempts,
                 run_id=run_id,
                 meta=meta,
-                loop_judge=judge,
+                judge=judge,
             )
         return out, meta, sent_bodies, sent_headers, resps
 
@@ -223,7 +223,7 @@ class TestLoopJudgeStreamingBehavior(unittest.TestCase):
         self.assertEqual(out, "the answer")
         self.assertEqual(len(bodies), 2)
         self.assertEqual(len(asked), 2)
-        self.assertTrue(all(len(t) == gateway.LOOP_JUDGE_WINDOW for t in asked))
+        self.assertTrue(all(len(t) == loop_judge.WINDOW for t in asked))
         self.assertTrue(resps[0].closed)
         self.assertEqual(bodies[0]["temperature"], 0.2)
         self.assertGreaterEqual(bodies[1]["temperature"], 0.9)
@@ -255,7 +255,7 @@ class TestLoopJudgeStreamingBehavior(unittest.TestCase):
                 temperature=0.2,
                 attempts=2,
                 run_id="run-stream-1",
-                loop_judge=judge,
+                judge=judge,
             )
         self.assertEqual(res["content"], "clean answer")
         self.assertFalse(res["loop_detected"])
@@ -297,7 +297,7 @@ class TestLoopJudgeStreamingBehavior(unittest.TestCase):
                 attempts=2,
                 on_reasoning_delta=thought_chunks.append,
                 on_content_delta=content_chunks.append,
-                loop_judge=judge,
+                judge=judge,
             )
         self.assertEqual(calls["n"], 1)
         self.assertEqual(len(asked), 2)
@@ -342,7 +342,7 @@ class TestLoopJudgeStreamingBehavior(unittest.TestCase):
         deltas = [*_think(_prose_of_numbers(n), size=400), *_say("done")]
         out, _, _, _, _ = self._run_chat([_sse_deltas(deltas)], judge=judge, delay_s=0.0002)
         self.assertEqual(out, "done")
-        expected = 1 + (n - gateway.LOOP_JUDGE_LONG) // gateway.LOOP_JUDGE_EVERY
+        expected = 1 + (n - loop_judge.LONG) // loop_judge.EVERY
         self.assertEqual(len(asked), expected)
 
     def test_second_try_is_never_judged(self) -> None:

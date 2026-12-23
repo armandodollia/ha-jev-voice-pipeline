@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from . import served
 from .gateway import check_gateway_health, check_mac_resources
 from .presets import list_presets, load_config, presets_path
 from .router import explain_route
@@ -32,8 +33,9 @@ def main_presets(argv: list[str] | None = None) -> None:
     }
     if not args.no_health:
         out["gateway"] = check_gateway_health()
-        ok, mac = check_mac_resources()
-        out["mac_m5"] = {"ok": ok, **mac}
+        if not served.discovered(cfg):
+            ok, mac = check_mac_resources()
+            out["mac_m5"] = {"ok": ok, **mac}
 
     if args.json:
         print(json.dumps(out, indent=2))
@@ -46,11 +48,11 @@ def main_presets(argv: list[str] | None = None) -> None:
         print(f"  {name:15s}  [4090={slot}, par={par}]  {spec.get('desc', '')}")
     if not args.no_health:
         gw = out["gateway"]
-        mac = out["mac_m5"]
         print(f"\nGateway: {'OK' if gw.get('healthy') else 'UNREACHABLE'} ({gw.get('gateway_base')})")
         if gw.get("models"):
             print(f"Models:  {', '.join(gw['models'])}")
-        print(f"Mac M5:  ok={mac.get('ok')} free={mac.get('free_pct')}% splash_ready={mac.get('splash_ready')}")
+        if mac := out.get("mac_m5"):
+            print(f"Mac M5:  ok={mac.get('ok')} free={mac.get('free_pct')}% splash_ready={mac.get('splash_ready')}")
 
 
 def _guard_no_recursive_worker(cmd_name: str) -> None:
