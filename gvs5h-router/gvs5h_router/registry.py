@@ -16,7 +16,7 @@ import aiohttp
 
 from . import discovery
 from .config import AGENT_PORT, DEFAULT_PORTS, engine_key, local_node_name, slug
-from .engines import EngineInfo, ModelInfo, with_details
+from .engines import EngineInfo, ModelInfo, settled
 
 log = logging.getLogger("gvs5h_router")
 
@@ -167,8 +167,7 @@ class Registry:
         gone = before.keys() - {e.url for e in found if e.state != "unclear"} - node.missed
         kept = [] if node.error else [before[url] for url in before if url in gone and (url in self._memory.unsure or not awake)]
         node.missed = {e.url for e in kept}
-        node.engines = kept + [with_details(e, before[e.url]) if e.url in before else e
-                               for e in found if e.url not in node.missed and not self._skipped(e)]
+        node.engines = kept + [settled(e, before.get(e.url)) for e in found if e.url not in node.missed and not self._skipped(e)]
         node.online = awake or bool(kept)
         if awake:
             node.facts = {**facts, **({"memory_gb": node.config["memory_gb"]} if node.config.get("memory_gb") else {})}

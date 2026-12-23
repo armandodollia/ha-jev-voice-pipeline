@@ -372,12 +372,12 @@ class Guard(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(text.encode(), b"id: 1\n" + event[:at])
 
     async def test_a_very_long_event_is_read_quickly(self):
-        for middle in (b" ", b'{"token": "x", "logprob": -0.1},'):
-            lines = [b"data: " + line + b"\n" for line in (b'{"choices": [{"index": 0, "delta": {"content": "x"}}], "top": [', *[middle] * 19998, b"{}]}")]
+        for middle in ([b" "] * 2, [b'{"token": "x", "logprob": -0.1},'] * 2, [b'{"token": {"text": "x"}', b"},"]):
+            lines = [b"data: " + line + b"\n" for line in (b'{"choices": [{"index": 0, "delta": {"content": "x"}}], "top": [', *middle * 9999, b"{}]}")]
             reply, started = loop_guard._Reply(), time.monotonic()
             got = [reply.feed(line) for line in (*lines, b"\n")]
             self.assertLess(time.monotonic() - started, 2)
-            self.assertEqual((b"".join(got), got.count(b""), reply.failed), (b"".join(lines) + b"\n", 19999, False))
+            self.assertEqual((b"".join(got), any(got[:-1]), reply.odd), (b"".join(lines) + b"\n", False, False))
 
     async def test_a_second_try_that_breaks_off_leaves_no_half_event(self):
         event = b'data: {"choices": [{"index": 0,\ndata: "delta": {"content": "the answer"}}]}'

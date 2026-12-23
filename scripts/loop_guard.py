@@ -231,8 +231,10 @@ class _Reply:
         name, _, value = line.partition(b":")
         value = value.strip()
         if not line:
-            self.odd = self.odd or bool(self.data)    # the event is over, and its data never made sense
-            self.data = b""
+            event, self.data = self.data and _json(self.data), b""
+            if event:
+                return self._event(event)
+            self.odd = self.odd or event is None      # the event is over, and its data never made sense
         elif name != b"data":
             if not (name in (b"", b"id", b"retry") or name == b"event" and value in (b"", b"message")):
                 self._fail()
@@ -241,11 +243,8 @@ class _Reply:
             self.odd = self.odd or bool(self.data)
             self.data = b""
         elif value:
-            data = self.data + value
-            event = _json(data) if not data.startswith(b"{") or data.endswith(b"}") else None
-            if event is None and self.data and (event := _json(value)) is not None:
-                self.odd = True                       # this one is fine, but the one before never made sense
-            if event is not None:
+            if (event := _json(value)) is not None:
+                self.odd = self.odd or bool(self.data)      # this one is fine, but the one before never made sense
                 self.data = b""
                 return self._event(event)
             self.data += value
@@ -449,7 +448,7 @@ class LoopGuard:
                 finally:
                     again.close()
                 if not reply.loop and not reply.done and _is_whole(reply.held + reply.rest):
-                    yield _before_done(reply.feed(b"\n"))
+                    yield _before_done(reply.feed(b"\n\n"))
             yield reply.ending()
         elif reply.loop:
             yield reply.ending()

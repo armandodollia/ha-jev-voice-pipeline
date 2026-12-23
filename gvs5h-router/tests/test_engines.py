@@ -17,7 +17,8 @@ class EngineTest(unittest.IsolatedAsyncioTestCase):
     async def identify(self, fake, key=""):
         await fake.start()
         self.addAsyncCleanup(fake.server.close)
-        return (await engines.look(self.session, fake.url, key))[0]
+        found = (await engines.look(self.session, fake.url, key))[0]
+        return found and engines.settled(found, None)
 
     async def test_every_engine_is_recognised(self):
         cases = {
@@ -129,7 +130,7 @@ class EngineTest(unittest.IsolatedAsyncioTestCase):
                 for v in variants(value):
                     for detect in engines.DETECTORS:
                         found = await detect(Replies({**replies, path: v}))
-                        for m in found.models if found else ():
+                        for m in engines.settled(found, None).models if found else ():
                             for name, kind in kinds.items():
                                 self.assertIsInstance(getattr(m, name), kind, (detect.__name__, path, v, name))
                             self.assertTrue(all(isinstance(x, str) for x in m.modalities))

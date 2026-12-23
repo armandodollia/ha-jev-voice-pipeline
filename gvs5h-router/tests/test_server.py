@@ -282,7 +282,7 @@ class AgentTest(Base):
                      fakes.llamacpp(n_ctx=2048, busy=1, vision=True), fakes.openai_like("vllm", "org/m-7B", extra={"max_model_len": 65536})):
             engine = await self.fake(fake)
             reg = (await self.router(engine)).server.app[REGISTRY]
-            seen = lambda: [(e.engine, e.version, [{**vars(m), "unsaid": ()} for m in e.models]) for e in reg.nodes["me"].engines]
+            seen = lambda: [(e.engine, e.version, e.models) for e in reg.nodes["me"].engines]
             before = seen()
             self.assertTrue(before[0][2])
             with mock.patch.object(engines.look, "__defaults__", ("", 0.2)):
@@ -310,11 +310,23 @@ class AgentTest(Base):
         lmstudio, refused = fakes.lmstudio(), ollama(8192)
         lmstudio.replies["/api/v0/models"] = {"data": [{"id": "acme/coder-14b", "type": "llm", "state": "loaded", "loaded_context_length": 16384}]}
         refused.replies["/api/ps"] = (403, {})
+        tools_now = fakes.lmstudio()
+        tools_now.replies["/api/v0/models"] = {"data": [{"id": "acme/coder-14b", "type": "llm", "state": "loaded", "capabilities": ["tool_use"]}]}
+        no_tools = fakes.lmstudio()
+        no_tools.replies["/api/v1/models"]["models"][0]["capabilities"]["trained_for_tool_use"] = False
+        kept_props = fakes.llamacpp(slots=8)
+        kept_props.replies["/props"] = (403, {})
+        refused_health = fakes.basalt()
+        refused_health.replies["/v1/models"]["data"][0].pop("status")
+        refused_health.replies["/health"] = (403, {})
         for old, new, path, name, want in (
                 (fakes.llamacpp(n_ctx=8192), fakes.llamacpp(n_ctx=2048, slots=3), "/props", "Tiny-1.7B-Q4_0@me", {"context": 2048, "slots": 3}),
                 (fakes.llamacpp(n_ctx=2048), fakes.llamacpp(n_ctx=8192), "/props", "Tiny-1.7B-Q4_0@me", {"context": 8192, "slots": 2}),
                 (fakes.basalt(), basalt, "/slots", "home@me", {"loaded": False, "busy": 0}),
                 (fakes.basalt(), no_status, "/slots", "home@me", {"loaded": False, "busy": 0}),
+                (fakes.basalt(), refused_health, "/metrics", "home@me", {"loaded": True, "busy": 1}),
+                (fakes.llamacpp(slots=8), kept_props, "/slots", "Tiny-1.7B-Q4_0@me", {"slots": 8}),
+                (no_tools, tools_now, "/api/v1/models", "coder-14b@me", {"tools": True}),
                 (fakes.llamacpp(slots=8), no_slots, "/props", "Tiny-1.7B-Q4_0@me", {"slots": 8}),
                 (fakes.lmstudio(), lmstudio, "/api/v1/models", "coder-14b@me", {"context": 16384, "slots": 4, "tools": True}),
                 (ollama(8192), ollama(2048), "/api/ps", "a:8b@me", {"context": 2048, "loaded": False}),
@@ -357,6 +369,11 @@ class AgentTest(Base):
         cuts = lambda what: lambda: setattr(engine, "breaks", what)
         await self.polls({"ports": [engine.port]}, (cuts(fakes.ALL), ["m-7B@pc"]), (lambda: None, []), (cuts(()), ["m-7B@pc"]))
 
+    async def test_an_engine_that_hides_its_list_gets_no_made_up_model(self):
+        engine = await self.fake(fakes.splash())
+        engine.replies["/v1/models"] = (401, {"error": {"message": "bad key"}})
+        self.assertEqual((await self.router(engine)).server.app[REGISTRY].endpoints, {})
+
     async def test_a_service_that_wants_a_login_is_left_alone(self):
         other = await self.fake(fakes.Fake({"/v1/models": (401, {"message": "log in first"})}))
         other.unknown_status = 401
@@ -393,7 +410,7 @@ class AgentTest(Base):
         names = "gpt-oss:120b-cloud", "glm:cloud", "own/helper:latest", "a:8b"
         ollama = fakes.ollama({**{n: {"remote": "https://ollama.com"} for n in names[:3]}, "a:8b": {}})
         engine = await self.fake(ollama)
-        engine.replies["/v1/models"] = {"object": "list", "data": [{"id": n, "object": "model", "owned_by": "library"} for n in names]}
+        engine.replies["/v1/models"] = {"object": "list", "data": [{"id": n, "object": "model", "owned_by": n.split("/")[0] if "/" in n else "library"} for n in names]}
         own = dict(engine.replies)
         for paths, status, models in ((("/api/version",), 503, ["a:8b@me"]), (("/api/version",), 429, ["a:8b@me"]), (("/api/version",), 404, ["a:8b@me"]), (("/api/version",), 501, ["a:8b@me"]), (("/api/tags",), 429, []),
                                       (("/api/tags",), 500, []), (("/api/version", "/api/tags"), 502, []), (("/api/version", "/api/tags"), 429, []),
@@ -402,6 +419,8 @@ class AgentTest(Base):
             engine.replies = {**own, **{path: (status, {"error": "no"}) for path in paths}}
             reg = (await self.router(engine)).server.app[REGISTRY]
             self.assertEqual(sorted(reg.endpoints), models, (paths, status))
+        engine.replies = {"/v1/models": {"object": "list", "data": [{"id": "own/helper:latest", "object": "model", "owned_by": "own"}]}}
+        self.assertEqual((await self.router(engine)).server.app[REGISTRY].endpoints, {})
         engine.replies = own
         for path, models in (("/api/version", ["a:8b@me"]), ("/api/tags", [])):
             engine.breaks = (path,)
