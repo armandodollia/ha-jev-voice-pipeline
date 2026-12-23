@@ -18,6 +18,7 @@ print(json.dumps({{"passed": res["passed"], "unavailable": bool(res.get("unavail
 """
 BATCH = """
 import tempfile
+from pathlib import Path
 from gvs5h_local.solver import solve_batch
 tasks = []
 for i in range(3):
@@ -59,6 +60,7 @@ class TestServedOnly(unittest.TestCase):
     def test_batch_moves_a_big_item_to_a_served_model_with_room(self):
         gateway, res, elsewhere = self.run_solver(BATCH.format(words=20000))
         self.assertEqual(res["preset"], "batch")
+        self.assertEqual(res["models"]["t2"], FAST)
         self.assertFalse(res["unavailable"])
         self.assertGreater(res["calls"], 0)
         self.assert_only_served(gateway, elsewhere)
