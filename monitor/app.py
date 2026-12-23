@@ -46,6 +46,13 @@ GATEWAY_INSECURE = os.environ.get("GATEWAY_INSECURE", "0") == "1"
 DEMO_MODE = os.environ.get("LLM_MONITOR_DEMO", "0") == "1"
 VAPID_SUBJECT = os.environ.get("VAPID_SUBJECT", "mailto:alerts@home-llm.local")
 
+# Samples, alerts and the text of requests are kept this long. The other request numbers stay.
+KEEP_S = 7 * 86400
+# An error message can quote the prompt, so it counts as text too.
+TEXT_COLUMNS = ("prompt_preview", "response_preview", "error")
+HAS_TEXT = "(" + " OR ".join(f"{column} <> ''" for column in TEXT_COLUMNS) + ")"
+CLEAR_TEXT = ", ".join(f"{column} = ''" for column in TEXT_COLUMNS)
+
 WINDOW_SECONDS = {
     "15m": 900,
     "1h": 3600,
@@ -266,6 +273,16 @@ def normalize_splash(raw: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def request_ts(item: dict[str, Any]) -> float:
+    return float(item.get("finished_at") or item.get("started_at") or time.time())
+
+
+def without_old_text(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The gateway sends its last requests again on every poll, however old they are."""
+    cutoff = time.time() - KEEP_S
+    return [item if request_ts(item) >= cutoff else {**item, **dict.fromkeys(TEXT_COLUMNS, "")} for item in items]
+
+
 class UsageStore:
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
@@ -273,14 +290,17 @@ class UsageStore:
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        self._old_text_in_files = True  # The last run may have stopped before its checkpoint.
         self._init_schema()
+        self._forget_before(time.time() - KEEP_S)
 
     def _init_schema(self) -> None:
         with self._lock:
             self._conn.executescript(
-                """
+                f"""
                 PRAGMA journal_mode=WAL;
                 PRAGMA synchronous=NORMAL;
+                PRAGMA secure_delete=ON;
                 CREATE TABLE IF NOT EXISTS samples (
                     ts REAL PRIMARY KEY,
                     agg_tok_s REAL NOT NULL DEFAULT 0,
@@ -322,6 +342,7 @@ class UsageStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_requests_ts ON requests(ts DESC);
                 CREATE INDEX IF NOT EXISTS idx_requests_model_ts ON requests(model, ts DESC);
+                CREATE INDEX IF NOT EXISTS idx_requests_text_ts ON requests(ts) WHERE {HAS_TEXT};
                 CREATE TABLE IF NOT EXISTS push_subscriptions (
                     endpoint TEXT PRIMARY KEY,
                     p256dh TEXT NOT NULL,
@@ -405,9 +426,26 @@ class UsageStore:
                     s3080_act,
                 ),
             )
-            cutoff = ts - 7 * 86400
-            self._conn.execute("DELETE FROM samples WHERE ts < ?", (cutoff,))
             self._conn.commit()
+        self._forget_before(ts - KEEP_S)
+
+    def _forget_before(self, cutoff: float) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM samples WHERE ts < ?", (cutoff,))
+            alerts = self._conn.execute("DELETE FROM alert_events WHERE ts < ?", (cutoff,))
+            requests = self._conn.execute(f"UPDATE requests SET {CLEAR_TEXT} WHERE ts < ? AND {HAS_TEXT}", (cutoff,))
+            self._conn.commit()
+            self._old_text_in_files |= bool(alerts.rowcount or requests.rowcount)
+            if self._old_text_in_files:
+                # Until a checkpoint, the old text is still in the database file or its log.
+                # Don't wait for another reader, the next sample tries again.
+                timeout_ms = self._conn.execute("PRAGMA busy_timeout").fetchone()[0]
+                self._conn.execute("PRAGMA busy_timeout = 0")
+                try:
+                    busy = self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
+                finally:
+                    self._conn.execute(f"PRAGMA busy_timeout = {timeout_ms}")
+                self._old_text_in_files = bool(busy)
 
     def record_requests(self, items: list[dict[str, Any]]) -> None:
         if not items:
@@ -417,7 +455,8 @@ class UsageStore:
                 req_id = str(item.get("id") or "")
                 if not req_id:
                     continue
-                ts = float(item.get("finished_at") or item.get("started_at") or time.time())
+                ts = request_ts(item)
+                # Writing the same request on every poll would leave copies of its text in the file.
                 self._conn.execute(
                     """
                     INSERT OR REPLACE INTO requests (
@@ -425,7 +464,8 @@ class UsageStore:
                         stream, status_code, ok, error, duration_s, ttft_s,
                         prompt_tokens, completion_tokens, reasoning_tokens, tok_s,
                         session_id, prompt_preview, response_preview
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    WHERE NOT EXISTS (SELECT 1 FROM requests WHERE id = ? AND ts = ?)
                     """,
                     (
                         req_id,
@@ -449,6 +489,8 @@ class UsageStore:
                         str(item.get("session_id") or ""),
                         str(item.get("prompt_preview") or "")[:360],
                         str(item.get("response_preview") or "")[:360],
+                        req_id,
+                        ts,
                     ),
                 )
             self._conn.commit()
@@ -633,7 +675,6 @@ class UsageStore:
                 "INSERT INTO alert_events (ts, alert_key, severity, title, body) VALUES (?, ?, ?, ?, ?)",
                 (now, alert_key, severity, title[:160], body[:400]),
             )
-            self._conn.execute("DELETE FROM alert_events WHERE ts < ?", (now - 30 * 86400,))
             self._conn.commit()
 
     def get_recent_alerts(self, limit: int = 12) -> list[dict[str, Any]]:
@@ -644,7 +685,7 @@ class UsageStore:
             ).fetchall()
             return [dict(r) for r in rows]
 
-    def get_recent_error_summary(self, window_s: float = 300.0) -> tuple[int, str, str]:
+    def get_recent_error_summary(self, window_s: float = 300.0) -> tuple[int, str, int]:
         cutoff = time.time() - window_s
         with self._lock:
             row = self._conn.execute(
@@ -653,16 +694,14 @@ class UsageStore:
             ).fetchone()
             cnt = int(row["cnt"] or 0) if row else 0
             if cnt == 0:
-                return 0, "", ""
+                return 0, "", 0
             latest = self._conn.execute(
-                "SELECT model, error, status_code FROM requests WHERE ts >= ? AND ok = 0 ORDER BY ts DESC LIMIT 1",
+                "SELECT model, status_code FROM requests WHERE ts >= ? AND ok = 0 ORDER BY ts DESC LIMIT 1",
                 (cutoff,),
             ).fetchone()
             if not latest:
-                return cnt, "", ""
-            model = str(latest["model"] or "unknown")
-            err = str(latest["error"] or f"HTTP {latest['status_code']}" or "error")
-            return cnt, model, err[:100]
+                return cnt, "", 0
+            return cnt, str(latest["model"] or "unknown"), int(latest["status_code"] or 0)
 
 
 class PushManager:
@@ -1003,7 +1042,7 @@ class AlertEngine:
                     now_mono=now_mono,
                 )
 
-            err_cnt, err_model, err_msg = self.store.get_recent_error_summary(300.0)
+            err_cnt, err_model, err_status = self.store.get_recent_error_summary(300.0)
             self._eval_rule(
                 "error_burst",
                 breached=err_cnt >= 3,
@@ -1013,7 +1052,8 @@ class AlertEngine:
                 cooldown_s=900.0,
                 severity="warn",
                 title=f"LLM Request Errors ({err_cnt} in 5m)",
-                body=f"Latest failure on {err_model}: {err_msg}",
+                # Alerts outlive the request, so they don't quote its error message.
+                body=f"Latest failure on {err_model}: HTTP {err_status}. The monitor shows the message.",
                 recover_title="LLM Request Errors Cleared",
                 recover_body="No failed requests in the last 5 minutes.",
                 now_mono=now_mono,
@@ -1242,7 +1282,7 @@ class MonitorHub:
                 },
                 "nodes": mon.get("nodes") or {},
                 "inflight": mon.get("inflight") or [],
-                "recent": mon.get("recent") or [],
+                "recent": without_old_text(mon.get("recent") or []),
             }
             # Fallback direct Splash poll if gateway couldn't reach M5 Pro
             if not (snap["nodes"].get("m5pro") or {}).get("ok") and splash_key:
