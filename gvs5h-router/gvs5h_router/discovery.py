@@ -26,8 +26,8 @@ class AgentError(RuntimeError):
 
 
 class PortMemory:
-    """What the last look at each port showed: `unsure` has those that left an answer out. Ports that did answer but were not
-    model servers are skipped for a while, so other services are not probed every refresh."""
+    """What the last look at each port showed: `unsure` has those that left an answer out. Ports that answered everything but
+    were not model servers are skipped for a while, so other services are not probed every refresh."""
 
     def __init__(self) -> None:
         self._until: dict[str, float] = {}

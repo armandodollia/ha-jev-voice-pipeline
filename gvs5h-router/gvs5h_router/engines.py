@@ -90,14 +90,8 @@ class Probe:
     def __init__(self, session: aiohttp.ClientSession, url: str, api_key: str = "", timeout: float = 5.0) -> None:
         self.session, self.url, self.api_key = session, url.rstrip("/"), api_key
         self.timeout, self.give_up_at = timeout, time.monotonic() + 3 * timeout      # for one request, and for all of them
-        self.unanswered: set[str] = set()
-        self.answered = self.slow = False     # whether anything was answered, and whether something took too long
+        self.incomplete = self.slow = False   # whether an answer is missing, and whether that took too long
         self._cache: dict[str, asyncio.Task[Reply]] = {}
-
-    @property
-    def incomplete(self) -> bool:
-        """Whether a server that is there left something out."""
-        return self.slow or self.answered and bool(self.unanswered)
 
     async def get(self, path: str) -> Reply:
         if path not in self._cache:
@@ -124,14 +118,11 @@ class Probe:
                     data = json.loads(raw)
                 except ValueError:
                     data = None
-                self.answered = True
                 reply = Reply(r.status, data, r.headers.get("Server", ""))
-                if _silent(reply):
-                    self.unanswered.add(path)
+                self.incomplete = self.incomplete or _silent(reply) and r.status not in (401, 403)      # those stay as they are
                 return reply
         except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError) as e:     # ValueError: a key with a line break
-            self.unanswered.add(path)
-            self.slow = self.slow or isinstance(e, asyncio.TimeoutError)
+            self.incomplete, self.slow = True, self.slow or isinstance(e, asyncio.TimeoutError)
             return Reply()
 
 
@@ -424,8 +415,10 @@ async def _detect_openai(p: Probe) -> EngineInfo | None:
 # Most specific first. The generic check matches nearly everything, so it has to stay last.
 DETECTORS = (_detect_basalt, _detect_ollama, _detect_strata, _detect_splash, _detect_llamacpp,
              _detect_lmstudio, _detect_openai)
-# Without an answer from these the generic check is not to be trusted. It would list Ollama's cloud models as local ones.
-TELLING = {"/api/version", "/api/tags", "/v1/status", "/status", "/props", "/api/v1/models", "/api/v0/models"}
+# Without an answer from these, a server that does not say itself what it is may be any engine. As a generic one Ollama
+# would have its cloud models listed as local ones.
+TELLING = ("/api/version", "/api/tags", "/v1/status", "/status", "/props", "/api/v1/models", "/api/v0/models")
+NAMELESS = ("openai", "mlx")
 
 
 async def look(session: aiohttp.ClientSession, url: str, api_key: str = "", timeout: float = 5.0) -> tuple[EngineInfo | None, bool]:
@@ -464,7 +457,7 @@ async def _identify(p: Probe) -> EngineInfo | None:
         except Exception:                     # one odd reply must not hide the other engines and machines
             log.exception("%s: %s failed", p.url, detect.__name__)
             continue
-        if found is not None and detect is _detect_openai and p.unanswered & TELLING:
+        if found is not None and found.engine in NAMELESS and any([_silent(await p.get(path)) for path in TELLING]):
             return EngineInfo("unknown", p.url, state="unclear", note="did not say what it is")
         if found is not None:
             return found

@@ -215,9 +215,10 @@ class _Reply:
             self.unchecked = 0
             if period := repeats(self.tails[limit], limit):
                 self.loop = f"{'thinking' if limit == THINKING else 'answer'}, the same {period} characters over and over"
-        lines = self.held + lines + newline
-        self.held = _begun(lines) if self.data else b""
-        return lines[:len(lines) - len(self.held)]
+        lines += newline
+        whole = _whole_until(lines, bool(self.held)) if self.data else len(lines)
+        ready, self.held = (self.held + lines[:whole], lines[whole:]) if whole else (b"", self.held + lines)
+        return ready
 
     @property
     def ended(self):
@@ -341,12 +342,15 @@ def _event_end(text):
     return 0
 
 
-def _begun(lines):
-    """The start of an event at the end of `lines`."""
-    event = b""
+def _whole_until(lines, begun=False):
+    """Where the last event that ends in `lines` does, or 0. `begun` says that they go on with one."""
+    end = at = 0
     for line in lines.splitlines(keepends=True):
-        event = b"" if _event_end(event + line) else event + line
-    return event
+        at += len(line)
+        begun = begun or _says_something(line)
+        if begun and not line.strip():
+            end, begun = at, False
+    return end
 
 
 async def _within(seconds, work):
@@ -467,7 +471,7 @@ class LoopGuard:
     @staticmethod
     async def _whole_events(chunks, lines, reply):
         """`lines` of a reply that is stopped here, with an error that was still on its way and without half an event."""
-        begun = _begun(lines + reply.held)
+        begun = (lines + reply.held)[_whole_until(lines + reply.held):]
         if error := await _late_error(chunks, begun, reply.rest):
             reply.rest = b""
             return lines + reply.feed(error + b"\n\n")

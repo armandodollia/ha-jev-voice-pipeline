@@ -343,6 +343,24 @@ class AgentTest(Base):
                 await reg.refresh()
                 self.assertEqual(len(reg.endpoints), 2)
 
+    async def test_an_engine_that_says_what_it_is_needs_no_other_answers(self):
+        engine = await self.fake(fakes.openai_like("vllm", "org/m-7B"))
+        engine.breaks = ("/props", "/status", "/api/version")
+        self.assertEqual(len((await self.router(engine)).server.app[REGISTRY].endpoints), 1)
+
+    async def test_an_engine_that_restarts_behind_an_open_port_comes_back_at_once(self):
+        engine = await self.fake(fakes.openai_like("vllm", "org/m-7B"))
+        cuts = lambda what: lambda: setattr(engine, "breaks", what)
+        await self.polls({"ports": [engine.port]}, (cuts(fakes.ALL), ["m-7B@pc"]), (lambda: None, []), (cuts(()), ["m-7B@pc"]))
+
+    async def test_a_service_that_wants_a_login_is_left_alone(self):
+        other = await self.fake(fakes.Fake({"/v1/models": (401, {"message": "log in first"})}))
+        other.unknown_status = 401
+        reg = (await self.router(other)).server.app[REGISTRY]
+        asked = len(other.paths)
+        await reg.refresh()
+        self.assertEqual(len(other.paths), asked)
+
     async def test_a_stalled_engine_is_never_taken_for_a_generic_one(self):
         """Ollama's /v1/models has its cloud models too, and doesn't say so."""
         openai = lambda *names: {"/v1/models": {"object": "list", "data": [{"id": n, "object": "model", "owned_by": "library"} for n in names]}}
