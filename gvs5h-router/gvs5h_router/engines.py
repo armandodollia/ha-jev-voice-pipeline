@@ -23,7 +23,6 @@ PROTOCOL = 1
 MAX_METADATA = 8 * 1024 * 1024
 
 _PARAMS_RE = re.compile(r"(?<![a-z0-9.])(\d+(?:\.\d+)?)\s?([bm])(?![a-z0-9])", re.I)
-_CLOUD_RE = re.compile(r":(?:.*-)?cloud$")      # how Ollama names what runs in its cloud
 _EMBED_RE = re.compile(r"embed|(?:^|[/_-])(?:bge|e5|gte)-|rerank", re.I)
 
 
@@ -119,7 +118,7 @@ class Probe:
                 except ValueError:
                     data = None
                 reply = Reply(r.status, data, r.headers.get("Server", ""))
-                self.incomplete = self.incomplete or _silent(reply) and r.status not in (401, 403)      # those stay as they are
+                self.incomplete = self.incomplete or _silent(reply)
                 return reply
         except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError) as e:     # ValueError: a key with a line break
             self.incomplete, self.slow = True, self.slow or isinstance(e, asyncio.TimeoutError)
@@ -127,8 +126,13 @@ class Probe:
 
 
 def _silent(reply: Reply) -> bool:
-    """Whether the server did not say what it was asked. With a 404 or 501 it says that there is no such thing."""
-    return reply.status in (0, 401, 403, 408, 429) or reply.status >= 500 and reply.status != 501
+    """Whether the server may answer this another time. With a 501 it says that it never will."""
+    return reply.status in (0, 408, 429) or reply.status >= 500 and reply.status != 501
+
+
+def _hidden(reply: Reply) -> bool:
+    """Whether there may be something here that the server did not show."""
+    return _silent(reply) or reply.status in (401, 403)
 
 
 def _lacks(reply: Reply, *fields: str) -> tuple[str, ...]:
@@ -240,7 +244,8 @@ async def _detect_ollama(p: Probe) -> EngineInfo | None:
 
 async def _detect_lmstudio(p: Probe) -> EngineInfo | None:
     # LM Studio answers unknown paths with 200 and an error body, so the shape has to match.
-    listed = (await p.get("/api/v1/models")).obj().get("models")
+    current = await p.get("/api/v1/models")
+    listed = current.obj().get("models")
     if isinstance(listed, list) and all(isinstance(m, dict) and m.get("key") for m in listed):
         models = []
         for m in listed:
@@ -272,6 +277,7 @@ async def _detect_lmstudio(p: Probe) -> EngineInfo | None:
         modalities=["text", "image"] if m.get("type") == "vlm" else ["text"],
         tools=True if "tool_use" in _list(m.get("capabilities")) else None,
         params_b=params_from(str(m["id"])), quant=str(m.get("quantization") or ""), family=str(m.get("arch") or ""),
+        unsaid=_lacks(current, "slots", "tools"),
     ) for m in old])
 
 
@@ -398,6 +404,8 @@ async def _detect_openai(p: Probe) -> EngineInfo | None:
     items = _openai_items(reply)
     if not items and not isinstance(reply.obj().get("data"), list):
         return None
+    if _owned_by(items, "library"):
+        return EngineInfo("ollama", p.url, state="unclear", note="does not say which models run in its cloud")
     engine, version = "openai", ""
     if _owned_by(items, "vllm"):
         engine, version = "vllm", str((await p.get("/version")).obj().get("version") or "")
@@ -405,8 +413,6 @@ async def _detect_openai(p: Probe) -> EngineInfo | None:
         engine = "sglang"
     elif "BaseHTTP" in reply.server and all(set(m) <= {"id", "object", "created"} for m in items):
         engine = "mlx"
-    else:
-        items = [m for m in items if not _CLOUD_RE.search(str(m["id"]))]
     return EngineInfo(engine, p.url, version, models=[ModelInfo(
         backend_id=str(m["id"]), kind=_kind(str(m["id"])),
         # vLLM and SGLang load at start-up. mlx_lm.server lists its whole download cache instead.
@@ -461,7 +467,7 @@ async def _identify(p: Probe) -> EngineInfo | None:
         except Exception:                     # one odd reply must not hide the other engines and machines
             log.exception("%s: %s failed", p.url, detect.__name__)
             continue
-        if found is not None and found.engine in NAMELESS and any([_silent(await p.get(path)) for path in TELLING]):
+        if found is not None and found.engine in NAMELESS and any([_hidden(await p.get(path)) for path in TELLING]):
             return EngineInfo("unknown", p.url, state="unclear", note="did not say what it is")
         if found is not None:
             return found

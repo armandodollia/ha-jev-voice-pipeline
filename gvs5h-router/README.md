@@ -22,6 +22,8 @@ It runs on macOS, Linux and Windows with Python 3.11 or newer.
 
 It looks at the usual ports (11434, 1234, 8000, 8080 and a few more) and recognises a server by its replies, not its port. Ollama cloud models are left out, since a prompt sent to them leaves your machine.
 
+A server that gives errors or asks for a login where others say what they are is shown as `unclear`, and its models aren't used. The same goes for an Ollama that only lets `/v1` through, because its list there doesn't say which models run in the cloud.
+
 ## Set up
 
 **1. The gateway**
