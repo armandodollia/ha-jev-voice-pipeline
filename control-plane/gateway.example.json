@@ -17,5 +17,5 @@
   "basalt_alt_cooldown_sec": 180,
   "hermes_clients": ["hermes-pc"],
   "loop_guard": true,
-  "loop_judge": false
+  "small_models": ""
 }

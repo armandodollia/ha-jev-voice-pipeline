@@ -1,5 +1,6 @@
 """Who answers a /v1/decision request: the decision machine, or the small models in the gateway."""
 import asyncio
+import json
 from pathlib import Path
 import sys
 import unittest
@@ -104,6 +105,17 @@ class SmallModelsInGateway(unittest.IsolatedAsyncioTestCase):
         client = await self.start(small=None)
         self.assertEqual(await self.ask(client, question("x")), (200, "ps5"))
         self.assertEqual(self.asked, [{**question("x")}])
+
+    async def test_a_question_of_the_guard_is_never_cut_off_and_a_late_yes_is_a_no(self):
+        """PS5LM can crash when a request to it is cut off."""
+        yes = json.dumps({"results": [{"fields": {"new_info": {"value": False, "probability": 1}, "state": {"value": "going in circles", "probability": 1}}}]})
+        for takes, stuck in ((0, True), (0.2, False)):
+            async def answer(_app, _payload, timeout):
+                self.assertGreaterEqual(timeout.total, 60)
+                await asyncio.sleep(takes)
+                return 200, yes
+            with mock.patch.multiple(gateway, ask_decision_model=answer, JUDGE_SECONDS=0.1):
+                self.assertIs(await gateway.thinks_in_circles({}, "x"), stuck)
 
     async def test_the_judge_is_on_by_itself_only_with_a_small_loop_model(self):
         loops, no_loops = Small(), Small()

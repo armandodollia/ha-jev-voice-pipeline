@@ -4,7 +4,7 @@ from pathlib import Path
 
 from .encoder import Encoder
 from .loops import LoopDetector
-from .tasks import TaskClassifier
+from .tasks import YES_NO, TaskClassifier
 
 SURE = 0.85             # what callers of the loop question take for a yes, see loop_guard.py
 CIRCLES, PROGRESS = "going in circles", "making progress"
@@ -21,6 +21,14 @@ def _choices(field):
     return field.get("choices") or field.get("enum") if isinstance(field, dict) else None
 
 
+def _takes(field, answers):
+    """Whether each of `answers` is one that `field` asks for."""
+    choices = _choices(field)
+    if answers == YES_NO:
+        return isinstance(field, dict) and not choices and field.get("type", "boolean") == "boolean"
+    return isinstance(choices, list) and all(answer in choices for answer in answers)
+
+
 class SmallModels:
     """The models found in `folder`. Either may be missing."""
 
@@ -30,20 +38,17 @@ class SmallModels:
         self.tasks = TaskClassifier(load(folder / "tasks")) if (folder / "tasks").is_dir() else None
         self._turn = asyncio.Lock()     # one at a time, so they never take more than a few processor cores
 
-    async def goes_in_circles(self, thinking):
-        async with self._turn:
-            return await asyncio.to_thread(self.loops.probability, thinking) >= self.loops.cutoff
-
     def can_answer(self, request):
         fields = _fields(request)
         if self.asks_about_loops(request):
             return self.loops is not None
-        return bool(fields) and self.tasks is not None and fields.keys() <= self.tasks.questions
+        heads = self.tasks.heads if self.tasks else {}
+        return bool(fields) and all(name in heads and _takes(field, heads[name]) for name, field in fields.items())
 
     @staticmethod
     def asks_about_loops(request):
         fields = _fields(request)
-        return fields.keys() == LOOP_QUESTION and CIRCLES in (_choices(fields["state"]) or ())
+        return fields.keys() == LOOP_QUESTION and _takes(fields["new_info"], YES_NO) and _takes(fields["state"], [CIRCLES, PROGRESS])
 
     async def answer(self, request):
         """The reply to a request that `can_answer`."""

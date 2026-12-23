@@ -32,7 +32,7 @@ async def _idle(_app):
 class LoopGuardInGateway(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.seen, self.loops, self.left, self.reply = [], 0, 0, {"content": "fine", "reasoning_content": "hm"}
-        self.hang, self.fails, self.code = False, False, 500
+        self.hang, self.fails, self.no_stream, self.code = False, False, False, 500
         self.crashes = self.circles = 0
         engine = web.Application()
         engine.router.add_get("/v1/models", lambda _: web.json_response({"data": []}))
@@ -72,6 +72,8 @@ class LoopGuardInGateway(unittest.IsolatedAsyncioTestCase):
         body = await request.json()
         self.seen.append(body)
         looping = len(self.seen) <= self.loops
+        if self.no_stream and body.get("stream"):
+            return web.json_response({"error": "unsupported stream_options"}, status=500)
         if self.fails:
             error = json.dumps({"error": {"message": "out of memory", "type": "server_error"}})       # Basalt gives no code
             return web.Response(text=f"data: {error}\n\n", content_type="text/event-stream") if body.get("stream") else web.Response(text=error, status=self.code)
@@ -178,7 +180,7 @@ class LoopGuardInGateway(unittest.IsolatedAsyncioTestCase):
 
     async def test_solver_runs_and_unusual_requests_are_left_alone(self):
         self.loops = 99
-        for headers, body in (({"X-GVS5H-Run-Id": "r1"}, {}), ({}, {"n": 2}), ({}, {"logprobs": True})):
+        for headers, body in (({"X-GVS5H-Run-Id": "r1"}, {}), ({"X-GVS5H-Loop-Guard": "client"}, {}), ({}, {"n": 2}), ({}, {"logprobs": True})):
             for stream in (False, True):
                 self.seen.clear()
                 text = await (await self.ask(gateway.QWEN4_MODEL, headers, stream=stream, **body)).text()
@@ -207,6 +209,21 @@ class LoopGuardInGateway(unittest.IsolatedAsyncioTestCase):
         r = await self.ask(gateway.QWEN4_3080_MODEL)
         self.assertEqual((r.status, json.loads(await r.text())["error"]["message"]), (500, "out of memory"))
         self.assertEqual(len(self.app["gw_breaker"][gateway.QWEN4_3080_MODEL]), 1)
+
+    async def test_an_engine_that_cannot_stream_works_as_before(self):
+        self.no_stream = True
+        for model in self.MODELS.values():
+            self.app["gw_breaker"] = {}
+            r = await self.ask(model)
+            self.assertEqual((r.status, (await r.json())["choices"][0]["message"]["content"], self.app["gw_breaker"]), (200, "fine", {}))
+
+    async def test_an_engine_that_is_down_counts_as_failed_once(self):
+        self.no_stream = self.fails = True
+        for on in (True, False):
+            self.app["gw_breaker"] = {}
+            with mock.patch.object(gateway, "LOOP_GUARD", on):
+                self.assertEqual((await self.ask(gateway.QWEN4_3080_MODEL)).status, 500)
+            self.assertEqual(len(self.app["gw_breaker"][gateway.QWEN4_3080_MODEL]), 1)
 
     async def test_a_refusal_does_not_clear_the_failures_before_it(self):
         self.fails, self.code = True, 400
@@ -279,7 +296,7 @@ class LoopGuardInGateway(unittest.IsolatedAsyncioTestCase):
         """Its question makes a voice command that comes at the same time wait."""
         self.assertFalse(gateway.LOOP_JUDGE)
         example = json.loads((Path(gateway.__file__).parents[1] / "control-plane/gateway.example.json").read_text())
-        self.assertFalse(example["loop_judge"])
+        self.assertFalse(example.get("loop_judge") or example["small_models"])
 
     async def test_each_loop_is_logged(self):
         self.loops = 2

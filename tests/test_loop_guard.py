@@ -170,11 +170,24 @@ class Guard(unittest.IsolatedAsyncioTestCase):
                     b'data: {"choices": [{"index": 0, "delta": {"content": "a"}, "logprobs": {"content": [{"token": "a"}]}}]}\n\n',
                     b'data: {"choices": [{"index": 0,\ndata: "delta": {"content": "on two lines"}}]}\n\n', b'data: {"choices": [{"in\n\n',
                     b'data: ["x"]\n\n', b'data: {"choices": ["x"]}\n\n', b'data: {"choices": [{"delta": "x"}]}\n\n', b'data: {"choices": "x"}\n\n',
-                    b'event: error\ndata: {"message": "too long"}\n\n', b'{"error": "no event at all"}\n'):
+                    b'event: error\ndata: {"message": "too long"}\n\n', b'{"error": "no event at all"}\n',
+                    b'data: {"object": "error", "type": "BadRequestError", "message": "too long", "code": 400}\n\n',
+                    b'data: {"choices": [], "object": "error"}\n\n', b'data: {"detail": "too long"}\n\n',
+                    b'data: {"choices": [{"index": 0, "text": "hello"}]}\n\n'):
             for status in (200, 400, 503):
                 got = await self.ask([*think("a"), odd], web.json_response({"own": "reply"}, status=status))
                 self.assertEqual((got[0], got[1], json.loads(got[2])), (status, "application/json", {"own": "reply"}), odd)
                 self.assertEqual(self.engine.bodies[1], self.body)
+
+    async def test_a_stream_that_never_says_how_it_ended_is_not_trusted(self):
+        end = web.Response(body=b"data: [DONE]\n\n", content_type="text/event-stream")
+        got = await self.ask(end, web.json_response({"own": "reply"}, status=400))
+        self.assertEqual((got[0], json.loads(got[2])), (400, {"own": "reply"}))
+
+    async def test_an_engine_that_cannot_stream_gets_the_request_as_it_was(self):
+        for status in (400, 422, 500, 501):
+            got = await self.ask(web.json_response({"error": "unsupported stream_options"}, status=status), web.json_response({"own": "reply"}))
+            self.assertEqual((got[0], json.loads(got[2]), self.engine.bodies[1]), (200, {"own": "reply"}, self.body))
 
     async def rebuilt(self, *events, end=b"data: [DONE]\n\n"):
         lines = b"".join(b"data: " + json.dumps(e).encode() + b"\n\n" for e in events)
@@ -247,8 +260,13 @@ class Guard(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(self.engine.bodies), 2)
 
     async def test_errors_come_back_as_they_are(self):
-        r = await self.ask(web.json_response({"error": {"message": "bad"}}, status=400))
-        self.assertEqual((r[0], r[1], json.loads(r[2])), (400, "application/json", {"error": {"message": "bad"}}))
+        for again in ({}, {"retry": None}, {"stream": True}):
+            bad = [web.json_response({"error": {"message": "bad"}}, status=400) for _ in range(2)]
+            r = await self.ask(*bad, **again)
+            self.assertEqual(json.loads(r if again.get("stream") else r[2]), {"error": {"message": "bad"}})
+            self.assertEqual(len(self.engine.bodies), 1 if again else 2)
+            if not again.get("stream"):
+                self.assertEqual(r[:2], (400, "application/json"))
 
     async def test_engine_that_answers_without_streaming(self):
         r = await self.ask(web.json_response({"choices": [{"message": {"content": "x"}}]}))
@@ -347,6 +365,29 @@ class Guard(unittest.IsolatedAsyncioTestCase):
             with mock.patch(f"{__name__}.Engine", Breaks):
                 text = await self.ask(think(LOOP), stream=True)
                 self.assertEqual((self.joined(text, "content"), self.finish(text)), ("half", ["length"]))
+
+    async def test_a_second_try_always_ends_as_a_stream_should(self):
+        """Whatever it broke off with: half an event, no line end, or no [DONE]."""
+        half = b'data: {"choices": [{"index": 0, "delta": {"content": "half"}}]}\n\n'
+        stop = b'data: {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}'
+        for tail, finish in ((b'data: {"choices":[', "length"), (b"data: [DO", "length"), (b"dat", "length"), (stop + b"\n\ndata: [DONE]", "stop"),
+                             (stop, "stop"), (stop + b"\n", "stop"), (stop + b"\n\n", "stop"), (stop + b"\n\ndata: [DONE]\n\n", "stop")):
+            for cut in (False, True):
+                class Breaks(Engine):
+                    async def chat(self, request):
+                        if not self.bodies:
+                            return await super().chat(request)
+                        self.bodies.append(await request.json())
+                        out = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+                        await out.prepare(request)
+                        await out.write(half + tail)
+                        if cut:
+                            await asyncio.sleep(0.05)
+                            request.transport.abort()
+                        return out
+                with self.subTest(tail=tail, cut=cut), mock.patch(f"{__name__}.Engine", Breaks):
+                    text = await self.ask(think(LOOP), stream=True)
+                    self.assertEqual((self.joined(text, "content"), self.finish(text), text.count("[DONE]")), ("half", [finish], 1))
 
     async def test_a_loop_in_the_arguments_of_a_tool_is_ended(self):
         call = [{"tool_calls": [{"index": 0, "function": {"arguments": PARAGRAPH}}]} for _ in range(400)]

@@ -968,18 +968,24 @@ def second_try(body, model, cat):
     return out
 
 
+JUDGE_SECONDS = 3
+
+
 async def thinks_in_circles(app, text):
-    """Asks the decision model. The guard takes an error, or no answer within 3 s, for a no."""
-    status, reply = await ask_decision_model(app, question(text), timeout=ClientTimeout(total=3))
-    return status == 200 and is_stuck(json.loads(reply))
+    """Asks the decision model. An answer that comes late is a no, but the question is not cut off, because PS5LM can
+    crash on that. The guard takes an error for a no."""
+    asked = time.monotonic()
+    status, reply = await ask_decision_model(app, question(text), timeout=ClientTimeout(total=120))
+    return status == 200 and time.monotonic() - asked < JUDGE_SECONDS and is_stuck(json.loads(reply))
 
 
 def loop_guard_for(request, body, send, model):
-    """Watches the reply to `body` for a model that repeats itself. The solver watches its own runs, so those are left
-    alone. So are replies that cannot be put together again: several choices, token probabilities, and plain ones with
+    """Watches the reply to `body` for a model that repeats itself. The solver does that for its own requests, so those are
+    left alone. So are replies that cannot be put together again: several choices, token probabilities, and plain ones with
     tools, because engines treat an unfinished call differently in a stream."""
     headers = getattr(request, "headers", {})
-    watch = LOOP_GUARD and not (headers.get("X-GVS5H-Run-Id", "").strip() or (body.get("n") or 1) != 1 or body.get("logprobs")
+    solver = headers.get("X-GVS5H-Run-Id", "").strip() or headers.get("X-GVS5H-Loop-Guard") == "client"
+    watch = LOOP_GUARD and not (solver or (body.get("n") or 1) != 1 or body.get("logprobs")
                                 or body.get("tools") and not body.get("stream"))
     cat = _get_live_catalog(request.app)
     return LoopGuard(body, send, (lambda b: second_try(b, model, cat)) if watch else None,
@@ -1011,7 +1017,7 @@ async def proxy(request, url, body, headers=None, response_headers=None):
                 upstream_replied = not guard.rebuilds(up)
                 if tel is not None:
                     tel["status_code"] = up.status
-                if up.status >= 500:
+                if up.status >= 500 and upstream_replied:
                     _record_gw_upstream_error(request.app, served_mid_for_brk)
                 elif 200 <= up.status < 400 and upstream_replied:
                     _record_gw_upstream_success(request.app, served_mid_for_brk)

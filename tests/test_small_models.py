@@ -14,7 +14,8 @@ import loop_guard  # noqa: E402
 from small_models import SmallModels  # noqa: E402
 
 LOOPS = {"prefix": "Thinking:\n", "window": 6000, "cutoff": 0.6}
-TASKS = {"heads": {"hard_coding": ["no", "yes"], "work_type": ["quick_chat", "research", "single_code"], "ui_visual": ["no", "yes"]},
+WORK = ["quick_chat", "research", "single_code"]
+TASKS = {"heads": {"hard_coding": ["no", "yes"], "work_type": WORK, "ui_visual": ["no", "yes"]},
          "use": ["hard_coding", "work_type"], "temperature": {"work_type": 1.0}, "cutoff": {"hard_coding": 0.3},
          "chars_from_start": 20, "chars_from_end": 10}
 
@@ -54,15 +55,14 @@ class SmallModelsTest(unittest.TestCase):
             FakeEncoder.outputs = {"loops": [logit(sure)]}
             reply = {"results": self.ask(models, loop_guard.question("x" * 9000))}
             self.assertIs(loop_guard.is_stuck(reply), stuck, sure)
-            self.assertIs(asyncio.run(models.goes_in_circles("x")), stuck)
         self.assertEqual(FakeEncoder.seen[0], "Thinking:\n" + "x" * 6000)
 
     def test_task_questions_in_both_notations(self):
         models = self.models(tasks=TASKS)
         FakeEncoder.outputs = {"tasks": [logit(0.6), 0.0, 0.0, 3.0, 0.0, 5.0, 0.0]}
-        plain = {"schema": {"hard_coding": {"type": "boolean"}, "work_type": {"type": "enum", "choices": ["quick_chat", "research"]}},
+        plain = {"schema": {"hard_coding": {"type": "boolean"}, "work_type": {"type": "enum", "choices": [*WORK, "other"]}},
                  "contexts": ["a", "b"]}
-        nested = {"schema": {"type": "object", "properties": {"work_type": {"type": "string", "enum": ["quick_chat"]}}}, "contexts": ["a"]}
+        nested = {"schema": {"type": "object", "properties": {"work_type": {"type": "string", "enum": WORK}}}, "contexts": ["a"]}
         first, second = self.ask(models, plain)
         self.assertEqual(first, second)
         self.assertIs(first["fields"]["hard_coding"]["value"], True)            # 0.4 is over this question's cutoff
@@ -73,13 +73,13 @@ class SmallModelsTest(unittest.TestCase):
     def test_a_question_the_model_is_not_good_at_is_left_open(self):
         models = self.models(tasks=TASKS)
         FakeEncoder.outputs = {"tasks": [0.0] * 7}
-        fields = self.ask(models, {"schema": {"work_type": {"choices": ["research"]}, "ui_visual": {}}, "contexts": ["a"]})[0]["fields"]
+        fields = self.ask(models, {"schema": {"work_type": {"choices": WORK}, "ui_visual": {}}, "contexts": ["a"]})[0]["fields"]
         self.assertEqual(fields.keys(), {"work_type"})
 
     def test_a_long_prompt_keeps_its_start_and_end(self):
         models = self.models(tasks=TASKS)
         FakeEncoder.outputs = {"tasks": [0.0] * 7}
-        self.ask(models, {"schema": {"work_type": {"choices": ["research"]}}, "contexts": ["s" * 50 + "e" * 50]})
+        self.ask(models, {"schema": {"work_type": {"choices": WORK}}, "contexts": ["s" * 50 + "e" * 50]})
         self.assertEqual(FakeEncoder.seen, ["s" * 20 + "\n[...]\n" + "e" * 10])
 
     def test_everything_else_is_left_to_the_decision_model(self):
@@ -88,6 +88,15 @@ class SmallModelsTest(unittest.TestCase):
         for schema in (None, {}, [], {"answer": {"type": "boolean"}}, {"work_type": {}, "room": {}},
                        {"type": "object", "properties": {}}, {"new_info": {}, "state": {"choices": ["on", "off"]}}):
             self.assertFalse(both.can_answer({"schema": schema, "contexts": ["x"]}), schema)
+
+    def test_it_never_gives_an_answer_that_was_not_asked_for(self):
+        both, loops = self.models(loops=LOOPS, tasks=TASKS), loop_guard.question("x")["schema"]
+        for schema in ({"work_type": {"choices": ["quick_chat", "single_code"]}}, {"work_type": {"type": "string"}}, {"work_type": None},
+                       {"work_type": {"type": "boolean"}}, {"hard_coding": {"choices": ["easy", "hard"]}}, {"hard_coding": {"type": "string"}},
+                       {**loops, "state": {"choices": ["going in circles", "waiting"]}}, {**loops, "new_info": {"type": "string"}},
+                       {**loops, "new_info": {"choices": ["old", "new"]}}, {**loops, "state": {"choices": "going in circles, making progress"}}):
+            for request in ({"schema": schema}, {"schema": {"type": "object", "properties": schema}}):
+                self.assertFalse(both.can_answer(request), schema)
 
     def test_only_the_models_that_are_there(self):
         models = self.models()
