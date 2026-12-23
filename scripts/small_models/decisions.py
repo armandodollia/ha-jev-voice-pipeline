@@ -42,8 +42,10 @@ class SmallModels:
         fields = _fields(request)
         if self.asks_about_loops(request):
             return self.loops is not None
-        heads = self.tasks.heads if self.tasks else {}
-        return bool(fields) and all(name in heads and _takes(field, heads[name]) for name, field in fields.items())
+        if self.tasks is None or not fields.keys() & set(self.tasks.use):
+            return False
+        heads = self.tasks.heads
+        return all(name in heads and _takes(field, heads[name]) for name, field in fields.items())
 
     @staticmethod
     def asks_about_loops(request):

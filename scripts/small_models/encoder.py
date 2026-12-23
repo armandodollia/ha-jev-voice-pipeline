@@ -3,6 +3,11 @@ import json
 from pathlib import Path
 
 
+def shortened(ids, limit, from_start):
+    """At most `limit` tokens: the first `from_start` and the last ones."""
+    return ids if len(ids) <= limit else ids[:from_start] + ids[len(ids) - (limit - from_start):]
+
+
 class Encoder:
     """`settings` is model.json: `max_tokens`, and how many of them come from the start of a text that is too long."""
 
@@ -25,10 +30,7 @@ class Encoder:
         self._session = onnxruntime.InferenceSession(str(folder / "model.onnx"), options, providers=["CPUExecutionProvider"])
 
     def __call__(self, text):
-        ids = self._tokenizer.encode(text).ids
-        limit, start = self.settings["max_tokens"], self.settings["tokens_from_start"]
-        if len(ids) > limit:
-            ids = ids[:start] + ids[len(ids) - (limit - start):]
+        ids = shortened(self._tokenizer.encode(text).ids, self.settings["max_tokens"], self.settings["tokens_from_start"])
         batch = self._numpy.array([ids], dtype=self._numpy.int64)
         out = self._session.run(None, {"input_ids": batch, "attention_mask": self._numpy.ones_like(batch)})[0]
         return [float(value) for value in self._numpy.ravel(out)]

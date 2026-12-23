@@ -203,6 +203,16 @@ class AddedMachines(GatewayCase):
                 r = await self.ask(c, "gemma:27b@attic", **extra)
                 self.assertEqual((await r.json())["choices"][0]["message"]["content"], "plain")
 
+    async def test_an_engine_that_refuses_the_gateways_key_is_not_reported_as_the_clients_key(self):
+        engine = await self.start(fakes.ollama({"gemma:27b": {}}))
+        self.save(attic={"host": "127.0.0.1", "ports": [engine.port], "agent_port": 9})
+        c = await self.gateway(1)
+
+        async def refuses(request):
+            return web.json_response({}, status=400 if (await request.json()).get("stream") else 401)
+        engine.infer = refuses
+        self.assertEqual((await self.ask(c, "gemma:27b@attic")).status, 502)
+
     async def test_a_plain_reply_that_breaks_off_is_taken_over_by_another_machine(self):
         a, b = [await self.start(fakes.ollama({"gemma:27b": {}})) for _ in range(2)]
         self.save(attic={"host": "127.0.0.1", "ports": [a.port], "agent_port": 9}, barn={"host": "127.0.0.1", "ports": [b.port], "agent_port": 9})

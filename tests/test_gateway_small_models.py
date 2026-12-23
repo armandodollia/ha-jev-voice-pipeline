@@ -84,6 +84,15 @@ class SmallModelsInGateway(unittest.IsolatedAsyncioTestCase):
                 client = await self.start(small=Small(), machine_status=status)
                 self.assertEqual(await self.ask(client, TASK), (200, "small-models"))
                 self.assertEqual((await self.ask(client, OTHER))[0], status or 500)
+                self.assertEqual(self.rewarm.call_count, 2 if status else 0, "only a machine that was asked needs it")
+
+    async def test_nobody_waits_long_for_a_machine_that_is_off_when_the_small_model_can_answer(self):
+        """The solver gives a decision 5 seconds."""
+        client = await self.start(small=Small())
+        with mock.patch.object(client.server.app["session"], "post", side_effect=TimeoutError) as post:
+            self.assertEqual(await self.ask(client, TASK), (200, "small-models"))
+            await self.ask(client, OTHER)
+        self.assertEqual([call.kwargs["timeout"].sock_connect for call in post.call_args_list], [1, 5])
 
     async def test_routing_uses_the_small_model_when_the_machine_is_away(self):
         for small, source, hard in ((Small(), "small-models", True), (None, "fallback", False)):
@@ -110,8 +119,8 @@ class SmallModelsInGateway(unittest.IsolatedAsyncioTestCase):
         """PS5LM can crash when a request to it is cut off."""
         yes = json.dumps({"results": [{"fields": {"new_info": {"value": False, "probability": 1}, "state": {"value": "going in circles", "probability": 1}}}]})
         for takes, stuck in ((0, True), (0.2, False)):
-            async def answer(_app, _payload, timeout):
-                self.assertGreaterEqual(timeout.total, 60)
+            async def answer(_app, _payload, seconds):
+                self.assertGreaterEqual(seconds, 60)
                 await asyncio.sleep(takes)
                 return 200, yes
             with mock.patch.multiple(gateway, ask_decision_model=answer, JUDGE_SECONDS=0.1):
@@ -124,6 +133,8 @@ class SmallModelsInGateway(unittest.IsolatedAsyncioTestCase):
                                    (False, loops, False), (True, None, True)):
             with self.subTest(setting=setting, small=small), mock.patch.object(gateway, "LOOP_JUDGE", setting):
                 self.assertIs(gateway.judges_loops({"small_models": small}), on)
+                with mock.patch.object(gateway, "LOOP_GUARD", False):
+                    self.assertFalse(gateway.judges_loops({"small_models": small}))
 
     async def test_the_solver_is_told_when_to_judge_its_own_runs(self):
         small = Small()

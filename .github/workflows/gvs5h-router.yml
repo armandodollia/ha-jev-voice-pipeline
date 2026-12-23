@@ -35,7 +35,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install aiohttp==3.14.5
+      - run: pip install aiohttp==3.14.5 ./gvs5h-local
       # One process per file, because each test file changes the settings of the gateway module.
       - run: for t in tests/test_*.py; do echo "$t"; python -m unittest -b "$t" || failed=1; done; exit ${failed:-0}
       - run: python -m unittest -b tests.test_served_auto_presets tests.test_served_only tests.test_loop_judge

@@ -286,6 +286,8 @@ def check_mac_resources(min_free_pct: int | None = None) -> tuple[bool, dict[str
     cfg = load_config()
     threshold = int(min_free_pct if min_free_pct is not None else cfg.get("min_mac_free_pct", 15))
     info: dict[str, Any] = {"free_pct": None, "min_free_pct": threshold, "splash_ready": None}
+    if served.discovered(cfg):
+        return False, info      # this Mac isn't one of that gateway's machines
     if sys.platform != "darwin":
         return True, info
     try:
@@ -931,12 +933,12 @@ def _make_thinking_watch(
     judge: Callable[[str], bool] | bool | None,
     *,
     is_direct: bool,
-    loop_retried: bool,
+    may_retry: bool,
 ) -> loop_judge.ThinkingWatch:
-    """The watch for one attempt. A second try is never judged, so a wrong yes costs one more try at most."""
-    if callable(judge) and not loop_retried:
+    """The watch for one attempt. Without another one left it is not judged, so a wrong yes costs one more try at most."""
+    if callable(judge) and may_retry:
         return loop_judge.ThinkingWatch(judge)
-    if judge is False or loop_retried or is_direct or not (judge or loop_judge_enabled()):
+    if judge is False or not may_retry or is_direct or not (judge or loop_judge_enabled()):
         return loop_judge.ThinkingWatch(None)
     return loop_judge.ThinkingWatch(judge_thinking_via_gateway)
 
@@ -1072,7 +1074,7 @@ def gateway_chat(
         watch = _make_thinking_watch(
             judge,
             is_direct=is_direct,
-            loop_retried=loop_retried,
+            may_retry=not loop_retried and attempt + 1 < attempts_limit,
         )
 
         served_model_hdr = ""
@@ -1428,7 +1430,7 @@ def gateway_chat_stream(
         watch_s = _make_thinking_watch(
             judge,
             is_direct=is_direct,
-            loop_retried=loop_retried,
+            may_retry=not loop_retried and attempt + 1 < attempts_limit,
         )
 
         def _merge_tool_calls(tc_list: list[dict[str, Any]]) -> None:

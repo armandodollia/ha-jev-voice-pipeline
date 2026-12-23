@@ -12,6 +12,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import loop_guard  # noqa: E402
 from small_models import SmallModels  # noqa: E402
+from small_models.encoder import shortened  # noqa: E402
 
 LOOPS = {"prefix": "Thinking:\n", "window": 6000, "cutoff": 0.6}
 WORK = ["quick_chat", "research", "single_code"]
@@ -57,6 +58,11 @@ class SmallModelsTest(unittest.TestCase):
             self.assertIs(loop_guard.is_stuck(reply), stuck, sure)
         self.assertEqual(FakeEncoder.seen[0], "Thinking:\n" + "x" * 6000)
 
+    def test_a_long_text_keeps_its_start_and_its_end(self):
+        ids = list(range(10))
+        for limit, start, kept in ((10, 3, ids), (4, 1, [0, 7, 8, 9]), (4, 0, [6, 7, 8, 9]), (4, 4, [0, 1, 2, 3])):
+            self.assertEqual(shortened(ids, limit, start), kept, (limit, start))
+
     def test_task_questions_in_both_notations(self):
         models = self.models(tasks=TASKS)
         FakeEncoder.outputs = {"tasks": [logit(0.6), 0.0, 0.0, 3.0, 0.0, 5.0, 0.0]}
@@ -91,7 +97,7 @@ class SmallModelsTest(unittest.TestCase):
 
     def test_it_never_gives_an_answer_that_was_not_asked_for(self):
         both, loops = self.models(loops=LOOPS, tasks=TASKS), loop_guard.question("x")["schema"]
-        for schema in ({"work_type": {"choices": ["quick_chat", "single_code"]}}, {"work_type": {"type": "string"}}, {"work_type": None},
+        for schema in ({"ui_visual": {"type": "boolean"}}, {"work_type": {"choices": ["quick_chat", "single_code"]}}, {"work_type": {"type": "string"}}, {"work_type": None},
                        {"work_type": {"type": "boolean"}}, {"hard_coding": {"choices": ["easy", "hard"]}}, {"hard_coding": {"type": "string"}},
                        {**loops, "state": {"choices": ["going in circles", "waiting"]}}, {**loops, "new_info": {"type": "string"}},
                        {**loops, "new_info": {"choices": ["old", "new"]}}, {**loops, "state": {"choices": "going in circles, making progress"}}):

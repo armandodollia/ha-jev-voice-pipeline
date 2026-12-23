@@ -702,6 +702,7 @@ scripts/
   gateway.py                      authenticated gateway (gvs5h-auto, gvs5h-daily, /v1/gvs5h/{catalog,route,lease,presets}, 3080/M5 coordinators, /monitor/state, /v1/audio/*)
   gvs5h_routing.py                shared pure-Python capability catalog & unified routing core (mirrored with gvs5h-local)
   loop_guard.py                   stops a model that repeats itself and asks it again
+  small_models/                   two tiny models for small decisions, run by the gateway itself (optional)
   ha_payload.py                   rebuilds live HA decision payload (gateway re-warm and eval)
   strata-serve.ps1                launches local Basalt or Strata external tier
   install-worker.ps1              worker PC installer

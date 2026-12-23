@@ -183,6 +183,20 @@ print(json.dumps({t.name: t.description for t in asyncio.run(mcp.list_tools())})
         for name in ("overnight", "daily", "4090", "M5", "Hermes", "wave"):
             self.assertNotIn(name, " ".join(res.values()))
 
+    def test_this_mac_is_not_looked_at(self):
+        """Its Splash belongs to the home cluster."""
+        gateway = ServedGateway(served_config())
+        self.addCleanup(gateway.close)
+        proc, elsewhere = run_against(gateway, """
+from gvs5h_local import acp_bridge as b
+from gvs5h_local.gateway import check_mac_resources
+assert check_mac_resources()[0] is False
+sys.argv = ["gvs5h-acp", "--check"]
+b.main()
+""")
+        self.assertEqual(proc.returncode, 0, proc.stderr[-2000:])
+        self.assertEqual((elsewhere, set(json.loads(proc.stdout))), ([], {"gateway", "presets"}))
+
     def test_presets_command(self):
         gateway = ServedGateway(served_config())
         self.addCleanup(gateway.close)

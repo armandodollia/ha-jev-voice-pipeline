@@ -12,7 +12,7 @@ class TaskClassifier:
     def __init__(self, encoder):
         self._encoder = encoder
         self._settings = encoder.settings
-        self.heads = self._settings["heads"]
+        self.heads, self.use = self._settings["heads"], self._settings["use"]
 
     def _clip(self, text):
         """The start and the end, so that a question after a long paste is not lost."""
@@ -31,6 +31,6 @@ class TaskClassifier:
             best = max(range(len(choices)), key=shares.__getitem__)
             if choices == YES_NO:
                 best = int(shares[1] >= self._settings["cutoff"].get(question, 0.5))
-            if question in self._settings["use"]:
+            if question in self.use:
                 out[question] = (choices[best], shares[best])
         return out

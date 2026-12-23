@@ -2930,12 +2930,13 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
             )
             stream_extra_kwargs: dict[str, Any] = {}
             round_temp = 0.2
+            if loop_retries:
+                stream_extra_kwargs["judge"] = False      # the next yes would end the turn
             if loop_retry_nudge:
                 loop_retry_nudge = False
                 round_temp = 1.0
                 stream_extra_kwargs["top_p"] = 0.95
                 stream_extra_kwargs["presence_penalty"] = 0.5
-                stream_extra_kwargs["judge"] = False
                 req_messages = req_messages + [
                     {
                         "role": "user",
@@ -3535,8 +3536,11 @@ def main() -> None:
 
     if "--check" in sys.argv:
         gw = check_gateway_health()
-        ok, mac = check_mac_resources()
-        print(json.dumps({"gateway": gw, "mac_m5": {"ok": ok, **mac}, "presets": [k for k, _ in preset_options()]}, indent=2))
+        out = {"gateway": gw}
+        if not served.discovered(load_config()):
+            ok, mac = check_mac_resources()
+            out["mac_m5"] = {"ok": ok, **mac}
+        print(json.dumps({**out, "presets": [k for k, _ in preset_options()]}, indent=2))
         return
 
     for raw_line in sys.stdin:

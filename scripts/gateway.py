@@ -933,26 +933,29 @@ def load_small_models():
 
 
 def judges_loops(app):
+    if not LOOP_GUARD:
+        return False
     small = app.get("small_models")
     return bool(small and small.loops) if LOOP_JUDGE is None else bool(LOOP_JUDGE)
 
 
-async def ask_decision_model(app, payload, **options):
+async def ask_decision_model(app, payload, seconds=1800):
     """(status, reply bytes) of a /v1/decision request, then an HA re-warm. The small models take the questions about
     loops, so those never keep the decision machine busy, and the ones they know when that machine doesn't answer."""
     small = app.get("small_models")
     small = small if small and small.can_answer(payload) else None
     if small and (ONLY_ADDED or small.asks_about_loops(payload)):
         return 200, json.dumps(await small.answer(payload)).encode()
+    timeout = ClientTimeout(total=seconds, sock_connect=1 if small else 5)      # a machine that is off doesn't refuse, it stays silent
     try:
-        async with app["session"].post(f"{DECISION}/v1/decision", json=payload, headers={"X-Gateway-Forwarded": "1"}, **options) as r:
-            if r.status < 500 or not small:
-                return r.status, await r.read()
+        async with app["session"].post(f"{DECISION}/v1/decision", json=payload, headers={"X-Gateway-Forwarded": "1"}, timeout=timeout) as r:
+            status, reply = r.status, await r.read()
+        schedule_rewarm(app)
+        if status < 500 or not small:
+            return status, reply
     except (ClientError, OSError, TimeoutError):
         if not small:
             raise
-    finally:
-        schedule_rewarm(app)
     return 200, json.dumps(await small.answer(payload)).encode()
 
 
@@ -975,7 +978,7 @@ async def thinks_in_circles(app, text):
     """Asks the decision model. An answer that comes late is a no, but the question is not cut off, because PS5LM can
     crash on that. The guard takes an error for a no."""
     asked = time.monotonic()
-    status, reply = await ask_decision_model(app, question(text), timeout=ClientTimeout(total=120))
+    status, reply = await ask_decision_model(app, question(text), seconds=120)
     return status == 200 and time.monotonic() - asked < JUDGE_SECONDS and is_stuck(json.loads(reply))
 
 
@@ -2608,7 +2611,7 @@ async def _ps5_classify_unified(app, user_text):
         "contexts": [user_text[:2500]],
     }
     try:
-        status, reply = await ask_decision_model(app, payload, timeout=ClientTimeout(total=3.0))
+        status, reply = await ask_decision_model(app, payload, seconds=3)
         if status != 200:
             return {
                 "is_trivial": False, "hard_coding": False, "hard_prob": 0.0,

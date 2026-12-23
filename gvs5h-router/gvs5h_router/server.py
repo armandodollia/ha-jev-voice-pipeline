@@ -213,6 +213,10 @@ async def infer(request: web.Request) -> web.StreamResponse:
         finally:
             ep.state.inflight += 1
 
+    def should_move_on(status: int) -> bool:
+        """A refused key is one between us and that machine, so the client must not take it for its own."""
+        return status in RETRY_STATUS and (status in (401, 403) or not is_last())
+
     while choices:
         ep = choices[0]
         tried.append(ep.key)
@@ -225,12 +229,12 @@ async def infer(request: web.Request) -> web.StreamResponse:
             send, outgoing_body = _sender(registry, ep, request.path), _backend_body(body, ep, prompt_tokens)
             guard = request[GUARD](outgoing_body, send) if GUARD in request and request.path == "/v1/chat/completions" else None
             async with send(guard.body if guard else outgoing_body) as up:
-                if up.status in RETRY_STATUS and (up.status in (401, 403) or not is_last()):
+                if should_move_on(up.status):
                     result = up
                 else:
                     result = await _relay(request, up, headers, guard)
                 # A plain reply that is read as a stream only shows its status at the end, and nothing was sent on yet.
-                if not (result is up or guard and not guard.streams and result.status in RETRY_STATUS and not is_last()):
+                if not (result is up or guard and not guard.streams and should_move_on(result.status)):
                     if result.status < 400:
                         ep.state.cool_until = 0.0
                     log.info("%s %s -> %s %d %.1fs", request.method, body.get("model"), ep.id, result.status,
