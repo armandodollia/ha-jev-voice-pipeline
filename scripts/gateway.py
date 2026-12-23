@@ -72,6 +72,9 @@ try:
 except ImportError:
     added_machines = None
 
+import chats  # noqa: E402
+from chats import text_of  # noqa: E402
+import failing_checks  # noqa: E402
 from loop_guard import LoopGuard, is_stuck, let_finish, question  # noqa: E402
 
 # One key per machine (2026-11-18): secrets\gateway-key.txt is "desktop" (PC, MacBook); every
@@ -344,14 +347,6 @@ def err(status, message, etype="unavailable"):
     return web.json_response({"error": {"message": message, "type": etype, "code": status}}, status=status)
 
 
-def text_of(content):
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        return "\n".join(p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text")
-    return ""
-
-
 def est_tokens(messages):
     return inspect_request_media_and_tokens(messages).total_prompt_tokens
 
@@ -387,6 +382,12 @@ def extract_session_id(request):
     except Exception:
         pass
     return ""
+
+
+def chat_ids(request, messages):
+    """The ID that the client sends, else those from what the chat says, the latest first. Hermes, for example, sends none."""
+    sent = extract_session_id(request)
+    return [sent] if sent else chats.ids(messages, request.get("client"))
 
 
 def prompt_preview_chat(body):
@@ -2590,6 +2591,8 @@ def _last_user_text(body):
     return ""
 
 
+DIFFICULTIES = ("trivial", "standard", "frontier", "extreme")
+STRONGER_AFTER_FAILURES = 3        # of the same check in one job
 HARD_CODING_QUESTION = (
     "Is this a hard coding task that needs deep thought: a complex algorithm, a concurrency or memory-ordering problem, "
     "reverse engineering, a subtle bug spread over several files, or a large multi-file refactor? "
@@ -2674,6 +2677,26 @@ async def _ps5_classify_unified(app, user_text):
             "multi_file": False, "ui_visual": False, "difficulty": "standard",
             "source": "fallback",
         }
+
+
+def _remembered_judgement(aff, job):
+    """How hard the job was judged before, in the words of _ps5_classify_unified, or None."""
+    if not isinstance(aff, dict) or aff.get("job") != job or "diff" not in aff:
+        return None
+    return {"difficulty": aff["diff"], "hard_coding": aff["hard"], "hard_prob": aff["hc_prob"], "ui_visual": aff["ui_vis"], "source": "job"}
+
+
+async def _judge_in_job(app, said, job_text, known):
+    """A short reply such as "go on" is at least as hard as the job it belongs to."""
+    if said == job_text:
+        return await _ps5_classify_unified(app, said)
+
+    async def of_job():
+        return known or await _ps5_classify_unified(app, job_text)
+
+    both = await asyncio.gather(of_job(), _ps5_classify_unified(app, said))
+    harder = max(both, key=lambda found: (DIFFICULTIES.index(found["difficulty"]), found["hard_prob"]))
+    return {**harder, "ui_visual": any(found["ui_visual"] for found in both)}
 
 
 async def _ps5_hard_coding(app, user_text):
@@ -2813,17 +2836,22 @@ def _request_has_image(body):
 def _get_session_affinity(app, session_id: str, scope_key):
     if not session_id or not hasattr(app, "get"):
         return None
-    aff = app.setdefault("session_affinity", {})
+    aff = app.get("session_affinity") or {}
     now = time.monotonic()
-    # Prune expired entries lazily
-    if len(aff) > 512:
-        for k in [kk for kk, vv in aff.items() if now - float(vv.get("ts") or 0) > SESSION_AFFINITY_TTL_SEC]:
-            aff.pop(k, None)
     key = (session_id, bool(scope_key) if isinstance(scope_key, bool) else str(scope_key))
     rec = aff.get(key)
     if rec and (now - float(rec.get("ts") or 0)) <= SESSION_AFFINITY_TTL_SEC:
         return rec
     return None
+
+
+def _remembered_chat(app, request, messages, scope_key):
+    """What the last request of this chat left, or None."""
+    if request is None:
+        return None
+    if not (chats.has_reply(messages) or extract_session_id(request)):
+        return None                          # a new chat, so what is known is from another one that opened with the same words
+    return next(filter(None, (_get_session_affinity(app, chat, scope_key) for chat in chat_ids(request, messages))), None)
 
 
 def _set_session_affinity(
@@ -2833,7 +2861,8 @@ def _set_session_affinity(
     *,
     model: str,
     promoted_model: str | None = None,
-    user_text: str | None = None,
+    said: str | None = None,
+    job: str | None = None,
     diff: str | None = None,
     hard: bool | None = None,
     hc_prob: float | None = None,
@@ -2842,14 +2871,20 @@ def _set_session_affinity(
     if not session_id or not hasattr(app, "get"):
         return
     aff = app.setdefault("session_affinity", {})
+    if len(aff) > 512:
+        now = time.monotonic()
+        for old in [k for k, v in aff.items() if now - float(v.get("ts") or 0) > SESSION_AFFINITY_TTL_SEC]:
+            del aff[old]
     key = (session_id, bool(scope_key) if isinstance(scope_key, bool) else str(scope_key))
     rec = {
         "model": model,
         "promoted_model": promoted_model,
         "ts": time.monotonic(),
     }
-    if user_text is not None:
-        rec["user_text"] = user_text
+    if said is not None:
+        rec["said"] = said
+    if job is not None:
+        rec["job"] = job
     if diff is not None:
         rec["diff"] = diff
     if hard is not None:
@@ -2922,6 +2957,8 @@ def _cluster_from_probes(b4090, m5, s3080, cat):
 
 async def resolve_gvs5h_auto_detailed(app, body, *, allow_apex=True, request=None, persist_affinity=False):
     """Unified catalog-driven cluster router (shared with gvs5h-local via gvs5h_routing.select_route)."""
+    if not isinstance(body.get("messages"), list):
+        body["messages"] = []
     cat = _get_live_catalog(app)
     fp = inspect_request_media_and_tokens(
         body.get("messages") or [],
@@ -2931,13 +2968,15 @@ async def resolve_gvs5h_auto_detailed(app, body, *, allow_apex=True, request=Non
     user_text = _last_user_text(body)
     explicit_m, explicit_kw = detect_explicit_model_request(user_text, cat) if allow_apex else (None, None)
 
-    sid = extract_session_id(request) if request is not None else ""
+    msgs_list = body["messages"]
+    job_text, job_start = chats.job(msgs_list)
+    said, job = chats.fingerprint(user_text), chats.fingerprint(job_text)
+    sid = next(iter(chat_ids(request, msgs_list)), "") if request is not None else ""
     req_run_id = request.headers.get("X-GVS5H-Run-Id", "").strip() if (request is not None and hasattr(request, "headers")) else ""
-    aff = _get_session_affinity(app, sid, allow_apex)
+    aff = _remembered_chat(app, request, msgs_list, allow_apex)
     sess_model = aff.get("model") if isinstance(aff, dict) else None
     sess_promoted = aff.get("promoted_model") if isinstance(aff, dict) else None
 
-    msgs_list = body.get("messages") or []
     is_tool_continuation = (
         isinstance(msgs_list, list)
         and bool(msgs_list)
@@ -2947,9 +2986,10 @@ async def resolve_gvs5h_auto_detailed(app, body, *, allow_apex=True, request=Non
     can_reuse_turn_cls = (
         is_tool_continuation
         and isinstance(aff, dict)
-        and aff.get("user_text") == user_text
+        and (aff.get("said"), aff.get("job")) == (said, job)
         and "diff" in aff
     )
+    job_before = _remembered_judgement(aff, job)
 
     use_legacy_ps5 = (
         getattr(_ps5_classify_auto, "__module__", "") != __name__
@@ -2995,7 +3035,7 @@ async def resolve_gvs5h_auto_detailed(app, body, *, allow_apex=True, request=Non
             src_tag = str(cls.get("source") or "ps5")
         else:
             cls_u, b4090, m5, s3080 = await asyncio.gather(
-                _ps5_classify_unified(app, user_text),
+                _judge_in_job(app, user_text, job_text, job_before),
                 _probe_basalt_live(app),
                 _probe_m5_live(app),
                 _probe_3080_live(app),
@@ -3017,14 +3057,16 @@ async def resolve_gvs5h_auto_detailed(app, body, *, allow_apex=True, request=Non
         ui_vis = False
         src_tag = "daily"
 
+    if explicit_m:                           # a model the user names says nothing about how hard the job is
+        judged = {k: aff[k] for k in ("diff", "hard", "hc_prob", "ui_vis")} if job_before else {}
+    else:
+        judged = {"diff": diff, "hard": hard, "hc_prob": hc_prob, "ui_vis": ui_vis}
+    body["_gvs5h_turn_cls"] = {"said": said, "job": job, **judged}
+    # Not part of what is remembered: after the check passes, the job is as hard as it was judged.
+    if allow_apex and not explicit_m and (failures := failing_checks.most(msgs_list[job_start:], STRONGER_AFTER_FAILURES)) >= STRONGER_AFTER_FAILURES:
+        hard, diff, hc_prob = True, "frontier", 1.0
+        src_tag += f" same_check_failed_{failures}x"
     body["_gvs5h_hard"] = hard
-    body["_gvs5h_turn_cls"] = {
-        "user_text": user_text,
-        "diff": diff,
-        "hard": hard,
-        "hc_prob": hc_prob,
-        "ui_vis": ui_vis,
-    }
     cluster = _cluster_from_probes(b4090, m5, s3080, cat)
     leases = _prune_leases(app) if hasattr(app, "get") else {}
 
@@ -3062,11 +3104,7 @@ async def resolve_gvs5h_auto_detailed(app, body, *, allow_apex=True, request=Non
             allow_apex,
             model=dec.base_model or dec.model,
             promoted_model=dec.model if dec.promotion_applied else None,
-            user_text=user_text,
-            diff=diff,
-            hard=hard,
-            hc_prob=hc_prob,
-            ui_vis=ui_vis,
+            **body["_gvs5h_turn_cls"],
         )
     reason = f"ps5({src_tag}) {dec.reason}"
     return dec.model, reason, dec
@@ -3185,6 +3223,8 @@ async def chat(request):
             mid, models_map = str(body.get("model") or "auto"), [row["id"] for row in added_machines.rows(request.app)]
         names = f"choose one of: {', '.join(models_map)}" if models_map else "no model was found yet"
         return err(404, f"unknown model {mid!r}; {names}", "invalid_request_error")
+    if not isinstance(body.get("messages"), list):
+        return err(400, "messages must be a list", "invalid_request_error")
     routed_from = None
     allow_apex_scope = None
     hard = False
@@ -3216,11 +3256,11 @@ async def chat(request):
         tools=body.get("tools"),
         requested_max_tokens=body.get("max_tokens") or body.get("max_completion_tokens"),
     )
-    sid = extract_session_id(request)
+    sid = next(iter(chat_ids(request, body.get("messages"))), "")
     # Catalog-driven context & vision promotion for direct requests (auto already ran resolve_context_promotion!)
     if not routed_from:
         direct_scope = f"direct:{direct_base_mid}"
-        aff = _get_session_affinity(request.app, sid, direct_scope)
+        aff = _remembered_chat(request.app, request, body.get("messages"), direct_scope)
         prev_prom = aff.get("promoted_model") if isinstance(aff, dict) else None
         prom_mid, prom_why = resolve_context_promotion(cat, mid, fp, prev_promoted_model=prev_prom)
         if prom_mid != mid and prom_mid in models_map:
@@ -3275,18 +3315,13 @@ async def chat(request):
                 tel["status_code"] = resp.status
             if resp.status < 400 and sid:
                 if routed_from and route_dec is not None:
-                    tc = turn_cls if isinstance(turn_cls, dict) else {}
                     _set_session_affinity(
                         request.app,
                         sid,
                         allow_apex_scope,
                         model=route_dec.base_model or mid,
                         promoted_model=route_dec.model if route_dec.promotion_applied else None,
-                        user_text=tc.get("user_text"),
-                        diff=tc.get("diff"),
-                        hard=tc.get("hard"),
-                        hc_prob=tc.get("hc_prob"),
-                        ui_vis=tc.get("ui_vis"),
+                        **(turn_cls or {}),
                     )
                 elif direct_base_mid:
                     _set_session_affinity(

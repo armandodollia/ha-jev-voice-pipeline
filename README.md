@@ -61,7 +61,7 @@ flowchart LR
 
 | Piece | What it does | Port |
 |---|---|---|
-| **Model gateway** (`scripts/gateway.py` + `scripts/gvs5h_routing.py` + `scripts/loop_guard.py` + `control-plane/cluster_catalog.json`) | Authenticated OpenAI endpoint backed by a single declarative capability catalog and shared routing engine: self-adapting `gvs5h-auto` (single-call PS5 `P>=0.80`, modality/tool aware, 420K/360K hysteresis promotion, >220K vision overflow), `gvs5h-daily`, `/v1/gvs5h/{presets,catalog,route,lease}` (409 lease conflict protection), `X-GVS5H-Served-Model` / `X-GVS5H-Served-Profile` headers, 5-profile `Strata3080Coordinator` (slot-capped + 45s dwell guard), `SplashM5Coordinator`, Desktop `:8089/status` polling, `/v1/audio/*` proxy, gaming hold queue, HA cache re-warm, and 4-node `/monitor/state` | 8090 (`tsdproxy` HTTPS 443) |
+| **Model gateway** (`scripts/gateway.py` + `scripts/gvs5h_routing.py` + `scripts/chats.py` + `scripts/failing_checks.py` + `scripts/loop_guard.py` + `control-plane/cluster_catalog.json`) | Authenticated OpenAI endpoint backed by a single declarative capability catalog and shared routing engine: self-adapting `gvs5h-auto` (single-call PS5 `P>=0.80`, modality/tool aware, 420K/360K hysteresis promotion, >220K vision overflow), `gvs5h-daily`, `/v1/gvs5h/{presets,catalog,route,lease}` (409 lease conflict protection), `X-GVS5H-Served-Model` / `X-GVS5H-Served-Profile` headers, 5-profile `Strata3080Coordinator` (slot-capped + 45s dwell guard), `SplashM5Coordinator`, Desktop `:8089/status` polling, `/v1/audio/*` proxy, gaming hold queue, HA cache re-warm, and 4-node `/monitor/state` | 8090 (`tsdproxy` HTTPS 443) |
 | **Router & decision profile** (`scripts/router.py`, `scripts/decision_profile.py`) | Owns public LLM/decision/Wyoming ports, routes `/v1/decision` to PS5 first (4090 fallback), applies tuned E4B voice profile and transcript normalizer, exposes `/stats`, and sends Wake-on-LAN | 8079 (control), 8082 (decision), 8088 (LLM), 18182 (decision profile) |
 | **Monitoring PWA** (`monitor/`) | Dockerized live 4-node telemetry dashboard, SQLite usage history, responsive wide/foldable layout, and debounced Web Push alerts | 8080 (`tsdproxy` HTTPS 443) |
 | **Big-model engines** (`basalt_ada`, Strata, Splash) | Serve Qwen4 35B-A3B (`22` unified slots up to 1M on 4090, `1x 1M` on M5 Pro, `1x 1M` / `1x 256K` / `4x 32K` / `8x 16K` on 3080), Muse Glimmer 1.5 30B (`8x 512K` / `1x 1M` / `22x 64K` on 4090), Mistral 5 Nano 95B (`1x 512K` fast / `1x 1M` auto-promoted / `1x 256K` vision on 4090, plus `1x 1M` Compact + CPU vision on 64GB 3080), and DeepSeek V4.1 Flash 1214 (`1x 1M` DSpark `spec: 3` overnight on 4090) | 8081 (4090), 8080 (3080), 8095/8096 (M5 Pro) |
@@ -502,13 +502,24 @@ If your 24 GB card does not have 64 GB of system RAM for a big MoE tier, you can
 
 ## 6. Model Gateway
 
-[`scripts/gateway.py`](scripts/gateway.py) serves an OpenAI-compatible API on `0.0.0.0:8090` by default. It reads `config.json` beside the script. For the Linux control plane, copy [gateway.example.json](control-plane/gateway.example.json) there and edit the backend URLs. When updating a deployed gateway, copy `loop_guard.py` alongside `gateway.py` and `gvs5h_routing.py`.
+[`scripts/gateway.py`](scripts/gateway.py) serves an OpenAI-compatible API on `0.0.0.0:8090` by default. It reads `config.json` beside the script. For the Linux control plane, copy [gateway.example.json](control-plane/gateway.example.json) there and edit the backend URLs. When updating a deployed gateway, copy `gateway.py`, `gvs5h_routing.py`, `loop_guard.py`, `chats.py` and `failing_checks.py` together.
 
 ### Use your own machines
 
 `gvs5h-router setup` gets a gateway running on your own hardware ([quick start](gvs5h-router/README.md#quick-start-on-one-machine)). It finds your model server, gets a first answer through the gateway, then writes the settings and key. It sets `"only_added_machines": true`, so the gateway looks for local model servers and checks machines you add with `gvs5h-router nodes add`. It lists chat models as `model@machine` at `GET /v1/models` and builds solver presets from them. Ask for `auto` to favor a stronger model or `auto-fast` to favor a smaller one. Use the full ID to pick a specific machine.
 
 To [add machines to the home cluster](gvs5h-router/README.md#if-the-gateway-already-serves-its-own-models), leave `only_added_machines` at its default of `false`. Ask for added models by name. The home aliases below still use the home catalog.
+
+### Which model a chat gets
+
+`gvs5h-auto` picks a model for the first message and keeps the chat on it for up to 30 minutes between messages, so the model doesn't have to read the chat again.
+
+- The gateway knows a chat by the ID its client sends (such as `x-session-id`), or by the messages in the chat if it sends none. Hermes needs no setting for this.
+- A short reply (up to 60 characters, such as "yes, go on") counts as at least as hard as the job it belongs to.
+- A chat moves to a stronger model when a new message is judged as hard coding, or when the same command has failed three times in the job without passing in between. It moves only if a stronger model is free and DeepSeek would not have to be unloaded for it. It never moves to DeepSeek by itself.
+- A chat leaves its model when that model can't take the request, for example because its PC is off or the chat no longer fits. A chat that was sent to another PC can come back once the 4090 is idle.
+
+`gvs5h-daily` keeps its model the same way but never moves up.
 
 ### Repeating answers and thinking
 
@@ -721,6 +732,7 @@ scripts/
   normalize.py / specialize_payload.py  decision transcript normalizer and prompt profiles
   gateway.py                      authenticated gateway (gvs5h-auto, gvs5h-daily, /v1/gvs5h/{catalog,route,lease,presets}, 3080/M5 coordinators, /monitor/state, /v1/audio/*)
   gvs5h_routing.py                shared pure-Python capability catalog & unified routing core (mirrored with gvs5h-local)
+  chats.py, failing_checks.py     which chat and job a request belongs to, and whether the same check keeps failing in it
   loop_guard.py                   checks for repeated text and can retry a chat request once
   small_models/                   CPU inference for optional loop and task models (weights are downloaded separately)
   ha_payload.py                   rebuilds live HA decision payload (gateway re-warm and eval)

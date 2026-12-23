@@ -1300,6 +1300,7 @@ def select_route(
     hard_coding = diff in ("frontier", "extreme")
 
     # 3. Check session affinity (reuse session model ONLY if every routing & capacity invariant holds)
+    stay, needs_upgrade, offload_recovered = None, False, False
     if (
         not explicit_id
         and req.session_model
@@ -1319,7 +1320,7 @@ def select_route(
                 s_tools_ok = (not fp.has_tools) or bool(s_rec.get("supports_tools", True))
                 s_overnight_ok = (not s_rec.get("overnight_only")) or req.allow_extreme
                 s_daily_ok = req.allow_apex or not (int(s_rec.get("rank") or 1) >= 4 or s_rec.get("preserve_warm"))
-                # Drop temporary offload affinity once the primary 4090 comes back online and idle
+                # A chat that was sent elsewhere may go back once the primary 4090 is online and idle
                 r4_st = cluster.get("rtx4090") or {}
                 offload_recovered = (
                     s_node in ("rtx3080", "m5_pro")
@@ -1356,15 +1357,13 @@ def select_route(
                     and s_tools_ok
                     and s_overnight_ok
                     and s_daily_ok
-                    and not offload_recovered
                     and not s_swap_blocked
                     and not s_unknown_blocked
                     and not s_cb_open
-                    and not needs_upgrade
                     and not lease_conflict
                 ):
                     eff = _pick_effort(catalog, s_cid_p, hard_coding, req.requested_effort)
-                    return RouteDecision(
+                    stay = RouteDecision(
                         model=s_cid_p,
                         base_model=s_cid,
                         profile=catalog.profile_of(s_cid_p),
@@ -1375,6 +1374,8 @@ def select_route(
                         promotion_applied=prom_why,
                         warnings=warnings,
                     )
+                    if not (needs_upgrade or offload_recovered):
+                        return stay
 
     # 4. Evaluate every candidate model from the catalog (zero hardcoded model IDs!)
     candidates: list[dict[str, Any]] = []
@@ -1475,7 +1476,8 @@ def select_route(
                 preserve_penalty -= 6.0
 
         # Multi-slot saturation check on same profile
-        if eff_same_profile and slots_tot > 0 and slots_act >= slots_tot and not is_explicit:
+        full = eff_same_profile and 0 < slots_tot <= slots_act
+        if full and not is_explicit:
             queue_s = 12.0
         else:
             queue_s = (slots_act / max(1, slots_tot)) * 2.0 if eff_same_profile else 0.0
@@ -1555,12 +1557,16 @@ def select_route(
                 "exp_time_s": round(exp_time_s, 2),
                 "swap_s": round(swap_s, 2),
                 "warm": eff_same_profile and warm_loaded,
+                # Whether a chat can move here: no queue, no failing model, and no overnight model that would have to be unloaded
+                "free": not (full or t_stat.get("circuit_open") or (needs_swap and warm_rec and warm_rec.get("overnight_only"))),
                 "promotion": prom_why,
                 "circuit_open": bool(t_stat.get("circuit_open")),
             }
         )
 
     if not candidates:
+        if stay:
+            return stay
         fallback_m = catalog.default_model_for_node("rtx4090") or "qwen4-35b-a3b"
         warnings.append("no_eligible_live_candidate")
         return RouteDecision(
@@ -1578,6 +1584,14 @@ def select_route(
 
     candidates.sort(key=lambda c: (-c["score"], c["exp_time_s"], c["model"]))
     best = candidates[0]
+    if stay:
+        # A chat that moves loses its prompt cache, so it moves only to a stronger model that is free, or back to the 4090
+        rank_now = catalog.rank_of(stay.model)
+        stronger = [c for c in candidates if needs_upgrade and c["rank"] > rank_now and c["free"]]
+        if stronger:
+            best = stronger[0]
+        elif not (offload_recovered and best["node"] == "rtx4090" and best["rank"] >= rank_now and best["free"]):
+            return stay
     eff = _pick_effort(catalog, best["model"], hard_coding, req.requested_effort)
     reason_parts = [
         f"diff={diff}",
