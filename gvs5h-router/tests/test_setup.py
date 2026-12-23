@@ -272,7 +272,7 @@ class SetupTest(Checkout, Base):
         taken = socket.socket()                              # bound, but nobody listens, so a connection to it fails
         self.addCleanup(taken.close)
         taken.bind(("127.0.0.1", 0))
-        for host, port in (("[::1]", self.port), ("no such host", self.port), ("a" * 80, self.port), ("127.0.0.1", taken.getsockname()[1])):
+        for host, port in (("192.0.2.1", self.port), ("no such host", self.port), ("a" * 80, self.port), ("127.0.0.1", taken.getsockname()[1])):
             self.port, text = port, json.dumps({"only_added_machines": True, "host": host})
             self.settings.write_text(text)
             with self.assertRaisesRegex(config.ConfigError, "cannot listen", msg=host):
