@@ -277,7 +277,7 @@ async def _detect_lmstudio(p: Probe) -> EngineInfo | None:
 
 
 def _busy(slots: Reply) -> int | None:
-    if _hidden(slots):
+    if _silent(slots):
         return None
     return sum(1 for s in _dicts(slots.data) if s.get("is_processing")) if slots.status == 200 else 0
 

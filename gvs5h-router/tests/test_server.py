@@ -319,7 +319,10 @@ class AgentTest(Base):
         refused_health = fakes.basalt()
         refused_health.replies["/v1/models"]["data"][0].pop("status")
         refused_health.replies["/health"] = (403, {})
+        refused_slots = fakes.llamacpp(busy=1)
+        refused_slots.replies["/slots"] = (403, {})
         for old, new, path, name, want in (
+                (fakes.llamacpp(busy=1), refused_slots, "/health", "Tiny-1.7B-Q4_0@me", {"slots": 2, "busy": 0}),
                 (fakes.llamacpp(n_ctx=8192), fakes.llamacpp(n_ctx=2048, slots=3), "/props", "Tiny-1.7B-Q4_0@me", {"context": 2048, "slots": 3}),
                 (fakes.llamacpp(n_ctx=2048), fakes.llamacpp(n_ctx=8192), "/props", "Tiny-1.7B-Q4_0@me", {"context": 8192, "slots": 2}),
                 (fakes.basalt(), basalt, "/slots", "home@me", {"loaded": False, "busy": 0}),
