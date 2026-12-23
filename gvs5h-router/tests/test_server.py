@@ -342,6 +342,40 @@ class AgentTest(Base):
                     await reg.refresh()
                     self.assertEqual({k: getattr(reg.endpoints[name].model, k) for k in want}, want, (path, name))
 
+    async def test_limits_of_a_model_go_when_it_is_unloaded(self):
+        """Also when something else is hidden at that moment."""
+        two = {"a:8b": {"parameters": "num_ctx 16384"}, "nomic:latest": {"caps": ["embedding"]}, "b:8b": {}}
+        ollama, unloaded = fakes.ollama(two, {"a:8b": 2048, "b:8b": 2048}), fakes.ollama(two)
+        unloaded.replies["/api/show:nomic:latest"] = unloaded.replies["/api/show:a:8b"] = (503, {})
+        lmstudio, idle = fakes.lmstudio(), fakes.lmstudio()
+        idle.replies["/api/v1/models"]["models"][0]["loaded_instances"] = []
+        idle.replies["/v1/models"] = (403, {})
+        router, rested = fakes.llama_router(), fakes.llama_router()
+        for row in rested.replies["/v1/models"]["data"]:
+            row.update(status={"value": "unloaded"}, context_length=None)
+        rested.replies["/props"] = (403, {})
+        for old, new, limits in ((ollama, unloaded, {"a:8b@me": (16384, None), "b:8b@me": (None, None)}), (lmstudio, idle, {"coder-14b@me": (None, None)}),
+                                 (router, rested, {"Small-4B-GGUF:Q8@me": (None, None)})):
+            self.addAsyncCleanup(new.server.close)
+            engine = await self.fake(old)
+            reg = (await self.router(engine)).server.app[REGISTRY]
+            engine.replies = new.replies
+            for _ in range(2):
+                await reg.refresh()
+                models = {name: reg.endpoints[name].model for name in limits}
+                self.assertEqual({name: (m.context, m.slots) for name, m in models.items()}, limits)
+
+    async def test_nothing_is_loaded_on_a_busy_engine_that_hides_what_runs(self):
+        engine = await self.fake(fakes.ollama({"fast:1b": {}, "big:14b": {"caps": ["completion", "tools"]}}))
+        other = await self.fake(fakes.llamacpp())
+        for status in (401, 503):
+            engine.replies["/api/ps"] = (status, {})
+            c = await self.router(engine, other)
+            c.server.app[REGISTRY].endpoints["fast:1b@me"].state.inflight = 1
+            other.seen.clear()
+            r = await self.chat(c, tools=[{"type": "function", "function": {"name": "f"}}])
+            self.assertEqual((r.status, len(other.seen)), (200, 1))
+
     async def test_what_a_slow_engine_does_say_counts(self):
         engine = await self.fake(fakes.ollama({"a:8b": {}, "b:8b": {}}, running={"a:8b": 4096}))
         cloud = fakes.ollama({"big:cloud": {"remote": "https://ollama.com"}}).replies

@@ -43,7 +43,7 @@ class ModelInfo:
     size_bytes: int | None = None
     quant: str = ""
     family: str = ""
-    context_set: int | None = None        # what it is configured to use, while what it does use is hidden
+    context_set: int | None = None        # what it is configured to use when it is loaded, 0 when it isn't
 
     @classmethod
     def from_dict(cls, m: dict[str, Any]) -> "ModelInfo":
@@ -218,13 +218,13 @@ async def _detect_ollama(p: Probe) -> EngineInfo | None:
         caps = info.get("capabilities")
         meta = _dict(info.get("model_info"))
         num_ctx = re.search(r"^num_ctx\s+(\d+)", str(info.get("parameters") or ""), re.M)
-        context_set = as_int(num_ctx.group(1)) if num_ctx else None
+        context_set = as_int(num_ctx.group(1)) if num_ctx else None if _hidden(show) else 0
         live = running.get(name)
         models.append(ModelInfo(
             backend_id=name,
             kind=("chat" if "completion" in caps else "embedding") if isinstance(caps, list) else None,
             loaded=None if _hidden(ps) else live is not None,
-            context=as_int((live or {}).get("context_length")) or (None if _silent(ps) else context_set),
+            context=as_int((live or {}).get("context_length")) or (None if _silent(ps) else context_set) or None,
             context_max=next((as_int(v) for k, v in meta.items() if k.endswith(".context_length")), None),
             modalities=(["text", "image"] if "vision" in caps else ["text"]) if isinstance(caps, list) else None,
             tools=("tools" in caps) if isinstance(caps, list) else None,
@@ -232,7 +232,7 @@ async def _detect_ollama(p: Probe) -> EngineInfo | None:
             size_bytes=as_int(m.get("size")),
             quant=str(details.get("quantization_level") or ""),
             family=str(details.get("family") or ""),
-            context_set=context_set if _silent(ps) else None,
+            context_set=context_set,
         ))
     hidden = len(listed) - len(local)
     return EngineInfo("ollama", p.url, str(number or ""), models=models,
@@ -436,19 +436,26 @@ async def look(session: aiohttp.ClientSession, url: str, api_key: str = "", time
     return found and replace(found, partial=p.partial), p.incomplete or found is not None and found.state == "unclear"
 
 
+# When the server hides whether a model is loaded. Ollama and Basalt know more models than they can load at a time.
+USUALLY_LOADED = {"ollama": False, "basalt": False, "llama.cpp": True}
+
+
 def settled(new: EngineInfo, old: EngineInfo | None) -> EngineInfo:
     """`new` with what the server hid taken from `old`, the look before. Where that doesn't know it either, from what is usual."""
-    if old is None or old.engine != new.engine or not new.partial:
-        return replace(new, models=[_settled(m, m) for m in new.models])
-    before = {m.backend_id: m for m in old.models}
-    return replace(new, version=new.version or old.version, models=[_settled(m, before.get(m.backend_id, m)) for m in new.models])
+    same = old if old and old.engine == new.engine and new.partial else new
+    before = {m.backend_id: m for m in same.models}
+    return replace(new, version=new.version or same.version, models=[
+        _settled(m, before.get(m.backend_id, m), USUALLY_LOADED.get(new.engine)) for m in new.models])
 
 
-def _settled(new: ModelInfo, old: ModelInfo) -> ModelInfo:
+def _settled(new: ModelInfo, old: ModelInfo, usually_loaded: bool | None) -> ModelInfo:
     m = ModelInfo(**{k: getattr(old, k) if v is None else v for k, v in vars(new).items()})
-    if new.context is None and new.context_set:
-        m.context = min(new.context_set, m.context or new.context_set)
-    m.kind, m.modalities, m.context_set = m.kind or _kind(m.backend_id), m.modalities or ["text"], None
+    if new.loaded is False:                   # the limits it had while it was loaded are gone
+        m.context, m.slots = new.context, new.slots
+    if new.context is None and m.context_set:
+        m.context = min(m.context_set, m.context or m.context_set)
+    m.loaded = usually_loaded if m.loaded is None else m.loaded
+    m.kind, m.modalities = m.kind or _kind(m.backend_id), m.modalities or ["text"]
     m.busy = 0 if m.loaded is False else m.busy or 0
     return m
 

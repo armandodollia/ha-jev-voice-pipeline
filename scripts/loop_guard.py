@@ -20,6 +20,7 @@ because every client goes through here and some answers repeat for good reason, 
 """
 import asyncio
 import json
+import re
 import zlib
 from contextlib import aclosing
 from itertools import takewhile
@@ -160,6 +161,12 @@ def _json(data):
         return None
 
 
+def _opens(line):
+    """How many more braces a line of JSON opens than it closes."""
+    code = re.sub(rb'"(?:[^"\\]|\\.)*"', b"", line)
+    return code.count(b"{") - code.count(b"}")
+
+
 def _is_done(line):
     name, _, value = line.partition(b":")
     return name == b"data" and value.strip() == b"[DONE]"
@@ -197,7 +204,8 @@ class _Reply:
     def __init__(self, rebuild=False):
         self.rebuild, self.rest = rebuild, b""
         self.data = b""                               # what there is of an event whose data goes over several lines,
-        self.held = b""                               # and its lines, because they can't be taken back
+        self.held = b""                               # its lines, because they can't be taken back,
+        self.open = 0                                 # and the braces that are open in it
         self.tails = {THINKING: "", ANSWER: ""}
         self.unchecked = self.thought = 0
         self.answering, self.kept, self.loop = False, True, ""
@@ -231,10 +239,8 @@ class _Reply:
         name, _, value = line.partition(b":")
         value = value.strip()
         if not line:
-            event, self.data = self.data and _json(self.data), b""
-            if event:
-                return self._event(event)
-            self.odd = self.odd or event is None      # the event is over, and its data never made sense
+            self.odd = self.odd or bool(self.data)    # the event is over, and its data never made sense
+            self.data = b""
         elif name != b"data":
             if not (name in (b"", b"id", b"retry") or name == b"event" and value in (b"", b"message")):
                 self._fail()
@@ -248,7 +254,11 @@ class _Reply:
                 self.odd = self.odd or bool(self.data)      # this one is fine, but the one before never made sense
                 self.data = b""
                 return self._event(event)
+            self.open = _opens(value) + (self.open if self.data else 0)
             self.data += value
+            if not self.open and (event := _json(self.data)) is not None:
+                self.data = b""
+                return self._event(event)
             if not self.data.startswith(b"{"):
                 self.data = b""
                 self._fail()                          # words, not a piece of the reply
@@ -449,7 +459,7 @@ class LoopGuard:
                 finally:
                     again.close()
                 if not reply.loop and not reply.done and _is_whole(reply.held + reply.rest):
-                    yield _before_done(reply.feed(b"\n\n"))
+                    yield _before_done(reply.feed(b"\n"))
             yield reply.ending()
         elif reply.loop:
             yield reply.ending()
