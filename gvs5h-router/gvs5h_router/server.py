@@ -203,9 +203,7 @@ async def infer(request: web.Request) -> web.StreamResponse:
         started = time.monotonic()
         try:
             send, outgoing_body = _sender(registry, ep, request.path), _backend_body(body, ep, prompt_tokens)
-            # Engines differ in how they stream tool calls, so a plain request with tools is sent as it came.
-            watched = GUARD in request and request.path == "/v1/chat/completions" and (body.get("stream") or not body.get("tools"))
-            guard = request[GUARD](outgoing_body, send) if watched else None
+            guard = request[GUARD](outgoing_body, send) if GUARD in request and request.path == "/v1/chat/completions" else None
             async with send(guard.body if guard else outgoing_body) as up:
                 last = i == len(choices) - 1
                 if up.status in RETRY_STATUS and (not last or up.status in (401, 403)):

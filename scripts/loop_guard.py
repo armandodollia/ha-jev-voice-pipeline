@@ -2,7 +2,8 @@
 
 What the client gets when a reply loops:
   - a plain reply: only the second try. The engine is asked to stream, so the loop is seen while it happens, and the
-    client still gets one JSON reply;
+    client still gets one JSON reply. That is only done for text. When anything else shows up in the stream, such as an
+    error, the request is sent again as the client wrote it, and the engine's own reply is passed on;
   - a streamed reply that has only sent thinking so far: a comment line, then the second try in the same stream;
   - a streamed reply whose answer has started: that cannot be taken back, so the stream ends there.
 A reply that ends early says finish_reason "length", like any reply that was cut off. Clients know that value. OpenCode
@@ -121,21 +122,20 @@ def _strings(value):
 
 def _keep(target, values):
     """Some engines send a field again without a value in later events. That must not replace the real one."""
-    target.update({k: v for k, v in values.items() if v is not None and not (v in ("", [], {}) and target.get(k))})
+    target.update({k: v for k, v in values.items() if v is not None and not (v in ("", {}) and target.get(k))})
 
 
 class _Reply:
     """Reads one streamed reply. `answering` is set once text or a tool call came, `loop` once it repeats itself.
-    `kept` stays true until the client was sent part of the answer."""
+    `kept` stays true until the client was sent part of the answer. `odd` is set when more than text came."""
 
     def __init__(self):
         self.rest = b""
         self.tails = {THINKING: "", ANSWER: ""}
         self.unchecked = self.thought = 0
         self.answering, self.kept, self.loop = False, True, ""
-        self.done, self.error = False, None
-        self.top, self.choice, self.texts, self.message = {}, {}, {}, {}
-        self.calls, self.open_calls = [], {}          # all tool calls, and the one each index stands for now
+        self.done = self.odd = False
+        self.top, self.choice, self.texts = {}, {}, {}
 
     def feed(self, chunk):
         """Returns the lines that are complete now."""
@@ -165,17 +165,15 @@ class _Reply:
             return None
         if not isinstance(event, dict):
             return None
-        if event.get("error"):
-            self.error = event
+        self.odd = self.odd or bool(event.get("error"))
         _keep(self.top, {k: v for k, v in event.items() if k != "choices" and not (k in ("id", "created") and self.top.get(k))})
         choices = event.get("choices")
         choice = choices[0] if isinstance(choices, list) and choices else None
         if not isinstance(choice, dict):
             return None
-        _keep(self.choice, {k: v for k, v in choice.items() if k not in ("delta", "message")})
+        _keep(self.choice, {k: v for k, v in choice.items() if k != "delta"})
+        self.odd = self.odd or "message" in choice
         delta = choice.get("delta")
-        if delta is None and not (self.texts or self.calls):
-            delta = choice.get("message")             # the whole reply in one event
         return self._delta(delta) if isinstance(delta, dict) else None
 
     def _delta(self, delta):
@@ -183,16 +181,15 @@ class _Reply:
         answer = _strings(delta.get("content"))
         for key, value in delta.items():
             if key == "tool_calls" and isinstance(value, list):
-                for position, call in enumerate(value):
+                for call in value:
                     if isinstance(call, dict):
-                        answer += self._tool_call(call, position)
+                        function = call.get("function")
+                        answer += _strings(function.get("arguments")) if isinstance(function, dict) else ""
                         self.answering = True
-            elif isinstance(value, str) and key != "role":
+            if not isinstance(value, str):
+                self.odd = self.odd or bool(value)
+            elif key != "role":
                 self.texts.setdefault(key, []).append(value)
-            elif isinstance(value, list) and isinstance(self.message.get(key), list):
-                self.message[key] += value
-            else:
-                _keep(self.message, {key: value})
         self.answering = self.answering or bool(answer)
         limit = ANSWER if answer else THINKING
         if text := answer or thinking:
@@ -202,31 +199,10 @@ class _Reply:
             return limit
         return None
 
-    def _tool_call(self, delta, position):
-        """Adds a piece of a tool call. Not every engine numbers its calls, so a new id with a name starts a new one."""
-        function = delta.get("function") if isinstance(delta.get("function"), dict) else {}
-        name, arguments = _strings(function.get("name")), function.get("arguments")
-        if isinstance(arguments, (dict, list)):
-            arguments = json.dumps(arguments)
-        arguments = _strings(arguments)
-        index = delta.get("index") if isinstance(delta.get("index"), int) else position
-        call = self.open_calls.get(index)
-        if call is None or name and delta.get("id") and call.get("id") not in (None, "", delta["id"]):
-            call = self.open_calls[index] = {"function": {"name": "", "arguments": ""}}
-            self.calls.append(call)
-        _keep(call, {k: v for k, v in delta.items() if k not in ("index", "function")})
-        call["function"]["name"] += name
-        call["function"]["arguments"] += arguments
-        return arguments
-
     def as_json(self):
         """The whole reply, in the form the engine gives when it is not asked to stream."""
-        message = {"role": "assistant", "content": ""}
-        _keep(message, self.message)
-        _keep(message, {key: "".join(pieces) for key, pieces in self.texts.items()})
-        if self.calls:
-            message["content"] = message["content"] or None
-            message["tool_calls"] = self.calls
+        texts = {key: "".join(pieces) for key, pieces in self.texts.items()}
+        message = {"role": "assistant", **texts, "content": texts.get("content") or None}
         choice = {"index": 0, "finish_reason": None, **self.choice, "message": message}
         if self.loop:
             choice["finish_reason"] = "length"
@@ -249,7 +225,7 @@ class LoopGuard:
 
     def __init__(self, body, send, retry, on_loop, judge=None):
         self.send, self.retry, self.on_loop, self.judge = send, retry, on_loop, judge
-        self.body = body
+        self.body = self.asked = body
         self.streams = bool(body.get("stream"))       # whether the client wants a stream
         if retry and not self.streams:
             self.body = {**body, "stream": True, "stream_options": {"include_usage": True}}
@@ -338,10 +314,11 @@ class LoopGuard:
                 second = reply
             finally:
                 again.close()
-            reply = reply if second.error else second
-        if reply.error:
-            code = reply.error["error"].get("code") if isinstance(reply.error["error"], dict) else None
-            return code if isinstance(code, int) and 400 <= code < 600 else 500, "application/json", json.dumps(reply.error).encode()
+            reply = reply if second.odd else second
+        elif reply.odd and not reply.loop:
+            up.close()                                # some engines only take one request at a time
+            async with self.send(self.asked) as own:
+                return own.status, own.content_type, await own.read()
         return 200, "application/json", json.dumps(reply.as_json()).encode()
 
     async def _collect(self, up, judge=None):
@@ -354,6 +331,6 @@ class LoopGuard:
         reply.feed(b"\n")                             # the last event may come without a line end
         if reply.loop:
             self._stop(up, reply)
-        elif not (reply.done or reply.error or reply.choice.get("finish_reason")):
+        elif not (reply.done or reply.odd or reply.choice.get("finish_reason")):
             raise ServerDisconnectedError()
         return reply

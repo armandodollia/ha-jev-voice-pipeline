@@ -152,19 +152,23 @@ class Guard(unittest.IsolatedAsyncioTestCase):
     # --- plain replies ---
 
     async def test_plain_reply_has_the_shape_the_engine_gives(self):
-        calls = [{"tool_calls": [{"index": 0, "id": "a", "type": "function", "function": {"name": "f"}}]},
-                 {"tool_calls": [{"index": 0, "function": {"arguments": '{"x"'}}]}, {"tool_calls": [{"index": 0, "function": {"arguments": ":1}"}}]},
-                 {"tool_calls": [{"index": 1, "id": "b", "type": "function", "function": {"name": "g", "arguments": "{}"}}]}]
-        status, kind, data = await self.ask([{"role": "assistant", "content": ""}, *think("hm"), *calls])
+        status, kind, data = await self.ask([{"role": "assistant", "content": ""}, *think("hm"), *say("the answer", 4)])
         self.assertEqual((status, kind), (200, "application/json"))
         self.assertEqual(json.loads(data), {
             "id": "c1", "object": "chat.completion", "created": 1, "model": "m", "timings": {"predicted_per_second": 5}, "usage": {"completion_tokens": 7},
-            "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
-                "role": "assistant", "content": None, "reasoning_content": "hm", "tool_calls": [
-                    {"id": "a", "type": "function", "function": {"name": "f", "arguments": '{"x":1}'}},
-                    {"id": "b", "type": "function", "function": {"name": "g", "arguments": "{}"}}]}}]})
+            "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "the answer", "reasoning_content": "hm"}}]})
         self.assertEqual((self.engine.bodies[0]["stream"], self.engine.bodies[0]["stream_options"]), (True, {"include_usage": True}))
         self.assertNotIn("stream", self.body)
+
+    async def test_a_stream_with_more_than_text_is_replaced_by_the_engines_own_plain_reply(self):
+        """Only the engine knows what a plain reply looks like after an error, or with parts that are not text."""
+        call = {"index": 0, "id": "a", "function": {"name": "f", "arguments": '{"x'}}
+        for odd in ({"tool_calls": [call]}, {"annotations": [{"url": "x"}]}, {"x": {"k": 1}}, b'data: {"error": {"message": "too long"}}\n\n',
+                    b'data: {"choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}}]}\n\n'):
+            for status in (200, 400, 503):
+                got = await self.ask([*think("a"), odd], web.json_response({"own": "reply"}, status=status))
+                self.assertEqual((got[0], got[1], json.loads(got[2])), (status, "application/json", {"own": "reply"}), odd)
+                self.assertEqual(self.engine.bodies[1], self.body)
 
     async def rebuilt(self, *events, end=b"data: [DONE]\n\n"):
         lines = b"".join(b"data: " + json.dumps(e).encode() + b"\n\n" for e in events)
@@ -177,31 +181,12 @@ class Guard(unittest.IsolatedAsyncioTestCase):
         def event(finish=None, **delta):
             return {"id": "c1", "model": "m", "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
 
-        def call(name=None, arguments=None, **rest):
-            return {**rest, "function": {k: v for k, v in (("name", name), ("arguments", arguments)) if v is not None}}
-        whole = {"type": "function", "function": {"name": "read", "arguments": '{"x": 1}'}}
         with self.subTest("empty values never replace real ones"):
-            got = await self.rebuilt({**event(role="assistant", tool_calls=[call("read", '{"x"', index=0, id="a", type="function")]), "usage": {"n": 7}},
-                                     {**event("tool_calls", role="", tool_calls=[call("", ": 1}", index=0, id="", type="")]), "model": "", "usage": {}},
-                                     event(""))
+            got = await self.rebuilt({**event(role="assistant", content="hi", annotations=[]), "usage": {"n": 7}},
+                                     {**event("stop", role="", content=""), "model": "", "usage": {}}, event(""))
             choice = got["choices"][0]
-            self.assertEqual((got["model"], got["usage"], choice["finish_reason"], choice["message"]["role"]), ("m", {"n": 7}, "tool_calls", "assistant"))
-            self.assertEqual(choice["message"]["tool_calls"], [{"id": "a", **whole}])
-        with self.subTest("lists stay lists"):
-            message = (await self.rebuilt(event(content="hi", annotations=[], notes=["a", "b"]), event("stop", notes=["c"])))["choices"][0]["message"]
-            self.assertEqual((message["annotations"], message["notes"], message["content"]), ([], ["a", "b", "c"], "hi"))
-        with self.subTest("calls that are not numbered"):
-            for extra in ({}, {"index": None}, {"index": 0}):
-                got = await self.rebuilt(event(tool_calls=[call("read", '{"x"', id="a", type="function", **extra)]), event(tool_calls=[call(arguments=": 1}", **extra)]),
-                                         event("tool_calls", tool_calls=[call("read", {"x": 1}, id="b", type="function", **extra)]))
-                self.assertEqual(got["choices"][0]["message"]["tool_calls"], [{"id": "a", **whole}, {"id": "b", **whole}], extra)
-        with self.subTest("a field that changes its type"):
-            for values in (({"k": 1}, "s"), ("s", {"k": 1}), (["l"], "s"), ("s", ["l"])):
-                got = await self.rebuilt(event(content="hi", x=values[0]), event("stop", x=values[1]))
-                self.assertEqual(got["choices"][0]["message"]["content"], "hi")
-        with self.subTest("whole messages"):
-            got = await self.rebuilt({"choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}]})
-            self.assertEqual(got["choices"][0]["message"]["content"], "hi")
+            self.assertEqual((got["model"], got["usage"], choice["finish_reason"], choice["message"]), (
+                "m", {"n": 7}, "stop", {"role": "assistant", "content": "hi"}))
         with self.subTest("no line end after the last event"):
             got = await self.rebuilt(event(content="hi"), end=b"data: " + json.dumps(event("stop")).encode())
             self.assertEqual((got["choices"][0]["finish_reason"], got["choices"][0]["message"]["content"]), ("stop", "hi"))
@@ -211,13 +196,12 @@ class Guard(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.joined(text, "content"), "x")
 
     async def test_plain_text_reply_and_empty_reply(self):
-        for deltas, content in ((GOOD, "the answer"), ([{"role": "assistant"}], "")):
+        for deltas, content in ((GOOD, "the answer"), ([{"role": "assistant", "content": ""}, *think("hm")], None), ([{"role": "assistant"}], None)):
             _, _, data = await self.ask(deltas)
             self.assertEqual(json.loads(data)["choices"][0]["message"]["content"], content)
 
     async def test_plain_loop_is_asked_again(self):
-        for first in (think(LOOP), say(LOOP), [{"tool_calls": [{"index": 0, "id": "a", "function": {"name": "f", "arguments": ""}}]}, *(
-                {"tool_calls": [{"index": 0, "function": {"arguments": PARAGRAPH}}]} for _ in range(400))]):
+        for first in (think(LOOP), say(LOOP)):
             status, _, data = await self.ask(first, GOOD)
             reply = json.loads(data)
             self.assertEqual((status, reply["id"], reply["choices"][0]["message"]["content"]), (200, "c2", "the answer"))
@@ -246,14 +230,12 @@ class Guard(unittest.IsolatedAsyncioTestCase):
         for second in (think(LOOP), web.json_response({"error": "busy"}, status=503), [b'data: {"error": {"message": "out of memory"}}\n\n']):
             status, _, data = await self.ask(think(LOOP), second)
             choice = json.loads(data)["choices"][0]
-            self.assertEqual((status, choice["finish_reason"], choice["message"]["content"]), (200, "length", ""))
+            self.assertEqual((status, choice["finish_reason"], choice["message"]["content"]), (200, "length", None))
             self.assertEqual(len(self.engine.bodies), 2)
 
     async def test_errors_come_back_as_they_are(self):
         r = await self.ask(web.json_response({"error": {"message": "bad"}}, status=400))
         self.assertEqual((r[0], r[1], json.loads(r[2])), (400, "application/json", {"error": {"message": "bad"}}))
-        r = await self.ask([*think("a"), b'data: {"error": {"message": "out of memory", "code": 500}}\n\n'])
-        self.assertEqual((r[0], json.loads(r[2])), (500, {"error": {"message": "out of memory", "code": 500}}))
 
     async def test_engine_that_answers_without_streaming(self):
         r = await self.ask(web.json_response({"choices": [{"message": {"content": "x"}}]}))
@@ -315,6 +297,11 @@ class Guard(unittest.IsolatedAsyncioTestCase):
         call = {"tool_calls": [{"index": 0, "id": "a", "type": "function", "function": {"name": "f", "arguments": "{}"}}]}
         text = await self.ask([call, *think(LOOP)], stream=True)
         self.assertEqual((self.finish(text), len(self.engine.bodies)), (["length"], 1))
+
+    async def test_a_loop_in_the_arguments_of_a_tool_is_ended(self):
+        call = [{"tool_calls": [{"index": 0, "function": {"arguments": PARAGRAPH}}]} for _ in range(400)]
+        text = await self.ask(call, stream=True)
+        self.assertEqual((self.finish(text), len(self.engine.bodies), len(self.loops)), (["length"], 1, 1))
 
     async def test_a_reply_that_ended_by_itself_is_left_alone(self):
         whole = [b"data: " + json.dumps({"choices": [{"index": 0, "delta": {"reasoning_content": LOOP}, "finish_reason": "length"}]}).encode() + b"\n\n"]

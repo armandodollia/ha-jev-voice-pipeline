@@ -38,6 +38,8 @@ jobs:
       - run: pip install aiohttp==3.14.5
       # One process per file, because each test file changes the settings of the gateway module.
       - run: for t in tests/test_*.py; do echo "$t"; python -m unittest -b "$t" || failed=1; done; exit ${failed:-0}
+      - run: python -m unittest -b tests/test_served_auto_presets.py
+        working-directory: gvs5h-local
 
   private-data:
     runs-on: ubuntu-latest

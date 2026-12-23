@@ -915,8 +915,6 @@ def second_try(body, model, cat):
     out = {**body, "temperature": at_least("temperature", 0.9, 0.6)}
     if cat.supports_penalties(model):
         out["presence_penalty"] = at_least("presence_penalty", 0.5, 0.0)
-    for refused in cat.refused_params_of(model):
-        out.pop(refused, None)
     return out
 
 
@@ -932,9 +930,11 @@ async def thinks_in_circles(app, text):
 
 def loop_guard_for(request, body, send, model):
     """Watches the reply to `body` for a model that repeats itself. The solver watches its own runs, so those are left
-    alone, and so are replies with several choices or token probabilities, which cannot be put together again."""
+    alone. So are replies that cannot be put together again: several choices, token probabilities, and plain ones with
+    tools, because engines treat an unfinished call differently in a stream."""
     headers = getattr(request, "headers", {})
-    watch = LOOP_GUARD and not (headers.get("X-GVS5H-Run-Id", "").strip() or (body.get("n") or 1) != 1 or body.get("logprobs"))
+    watch = LOOP_GUARD and not (headers.get("X-GVS5H-Run-Id", "").strip() or (body.get("n") or 1) != 1 or body.get("logprobs")
+                                or body.get("tools") and not body.get("stream"))
     cat = _get_live_catalog(request.app)
     return LoopGuard(body, send, (lambda b: second_try(b, model, cat)) if watch else None,
                      lambda what: log(f"[{request.get('client')}] {model}: stopped a loop ({what})"),

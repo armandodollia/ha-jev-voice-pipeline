@@ -73,7 +73,7 @@ class LoopGuardInGateway(unittest.IsolatedAsyncioTestCase):
         self.seen.append(body)
         looping = len(self.seen) <= self.loops
         if self.fails:
-            error = json.dumps({"error": {"message": "out of memory", "code": self.code}})
+            error = json.dumps({"error": {"message": "out of memory", "type": "server_error"}})       # Basalt gives no code
             return web.Response(text=f"data: {error}\n\n", content_type="text/event-stream") if body.get("stream") else web.Response(text=error, status=self.code)
         head = {"id": "x", "created": 5, "model": body["model"]}
         tail = {"usage": {"prompt_tokens": 3, "completion_tokens": 7, "total_tokens": 10}, "timings": {"predicted_per_second": 50.0}}
@@ -122,7 +122,8 @@ class LoopGuardInGateway(unittest.IsolatedAsyncioTestCase):
     MODELS = {"4090": gateway.QWEN4_MODEL, "4090 alt": gateway.DEEPSEEK_V41_MODEL, "3080": gateway.QWEN4_3080_MODEL, "m5": gateway.QWEN4_M5_MODEL} if gateway else {}
 
     async def test_normal_replies_are_the_same_as_without_the_guard(self):
-        for reply in ({"content": "fine", "reasoning_content": "hm"}, {"content": "héllo ✓"}, {"reasoning_content": "hm", "tool_calls": [TOOL_CALL, TOOL_CALL]}):
+        for reply in ({"content": "fine", "reasoning_content": "hm"}, {"content": "héllo ✓"}, {"reasoning_content": "hm", "tool_calls": [TOOL_CALL, TOOL_CALL]},
+                      {"reasoning_content": "hm"}, {}):
             for model in self.MODELS.values():
                 for body in ({}, {"stream": True}, {"stream": True, "stream_options": {"include_usage": True}}, {"tools": []}):
                     self.reply = reply
@@ -136,6 +137,14 @@ class LoopGuardInGateway(unittest.IsolatedAsyncioTestCase):
                             got.append((r.status, headers, data if body.get("stream") else json.loads(data), recent))
                     with self.subTest(model=model, body=body, reply=reply):
                         self.assertEqual(got[0], got[1])
+
+    async def test_a_plain_request_with_tools_reaches_the_engine_unchanged(self):
+        """Basalt leaves an unfinished call out of a plain reply, but not out of a stream. OpenCode's and other agents'
+        tools must not run with half of their arguments."""
+        for model in (gateway.QWEN4_MODEL, gateway.QWEN4_3080_MODEL, gateway.QWEN4_M5_MODEL):
+            self.seen.clear()
+            r = await self.ask(model, tools=[{"type": "function", "function": {"name": "f"}}])
+            self.assertEqual((r.status, [bool(b.get("stream")) for b in self.seen]), (200, [False]), (model, await r.text()))
 
     async def test_streamed_requests_reach_the_engine_unchanged(self):
         for on in (True, False):
@@ -196,7 +205,7 @@ class LoopGuardInGateway(unittest.IsolatedAsyncioTestCase):
     async def test_an_engine_that_fails_after_its_reply_started_counts_as_failed(self):
         self.fails = True
         r = await self.ask(gateway.QWEN4_3080_MODEL)
-        self.assertEqual((r.status, (await r.json())["error"]["message"]), (500, "out of memory"))
+        self.assertEqual((r.status, json.loads(await r.text())["error"]["message"]), (500, "out of memory"))
         self.assertEqual(len(self.app["gw_breaker"][gateway.QWEN4_3080_MODEL]), 1)
 
     async def test_a_refusal_does_not_clear_the_failures_before_it(self):
@@ -255,6 +264,16 @@ class LoopGuardInGateway(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((r.status, len(self.seen), "fine" in text), (200, tries, True))
                     self.assertEqual(bool(self.asked), case != "off")
                     self.assertEqual(warmed, len(self.asked))
+
+    async def test_it_starts_as_it_is_deployed(self):
+        with mock.patch.object(gateway.web, "run_app") as run:
+            gateway.main()
+        options = run.call_args.kwargs
+        self.assertEqual((options["host"], options["port"], options["handler_cancellation"]), ("0.0.0.0", 8090, True))
+        self.assertEqual({name for name in ("desktop_status_task", "payload_task") if name in self.app}, {"desktop_status_task", "payload_task"})
+        routes = {(r.method, r.resource.canonical) for r in self.app.router.routes()}
+        self.assertLessEqual({("POST", "/v1/chat/completions"), ("*", "/v1/audio/{tail}"), ("POST", "/v1/decision")}, routes)
+        self.assertNotIn(("POST", "/v1/embeddings"), routes, "only there with the package")
 
     def test_the_decision_model_is_only_asked_when_the_config_says_so(self):
         """Its question makes a voice command that comes at the same time wait."""

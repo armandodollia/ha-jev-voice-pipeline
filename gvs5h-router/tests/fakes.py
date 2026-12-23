@@ -85,6 +85,9 @@ class Fake:
             return web.json_response({"data": [{"embedding": [0.1]}]})
         text = f"hello from {self.port}"
         if not body.get("stream"):
+            if self.die_mid_stream:
+                assert request.transport is not None
+                request.transport.abort()
             return web.json_response({"model": body["model"], "choices": [{"message": {"content": text}}]})
         out = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
         await out.prepare(request)

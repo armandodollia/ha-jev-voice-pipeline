@@ -216,8 +216,8 @@ class AddedMachines(GatewayCase):
         first.die_mid_stream = True
         c = await self.gateway(2)
         r = await self.ask(c, "small")
-        self.assertEqual((r.status, r.headers["X-GVS5H-Served-Node"], len(first.seen)), (200, "barn", 1))
-        self.assertEqual((await self.ask(c, "small@attic")).status, 500, "nothing else has this one")
+        self.assertEqual((r.status, r.headers["X-GVS5H-Served-Node"], len(first.seen)), (200, "barn", 2))
+        self.assertEqual((await self.ask(c, "small@attic")).status, 502, "nothing else has this one")
 
     async def test_embeddings_go_to_added_machines_only(self):
         engine = await self.start(fakes.ollama({"embed:1b": {"caps": ["embedding"]}}))

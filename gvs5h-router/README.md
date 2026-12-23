@@ -100,7 +100,7 @@ To give an app its own key, put one in `scripts/secrets/keys/<name>.txt`. Delete
 
 Sometimes a model gets stuck and writes the same text until it runs out of room. The gateway stops it and asks once more, with settings that make repetition less likely.
 
-- If the app wants the reply in one piece, it only sees the second try. On added machines, a plain request with tools is left alone, because servers differ in how they stream tool calls.
+- If the app wants the reply in one piece, it only sees the second try. A plain request with tools is left alone, because servers treat an unfinished tool call differently in a stream.
 - If the reply is streamed and the model was still thinking, the second try follows in the same stream.
 - If the answer had already started, it can't be taken back. The stream ends with `finish_reason: "length"`, like any reply that was cut off.
 
