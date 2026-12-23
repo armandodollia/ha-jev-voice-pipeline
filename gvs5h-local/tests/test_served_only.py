@@ -232,6 +232,7 @@ b.main()
         self.assertEqual(proc.returncode, 0, proc.stderr[-2000:])
         self.assertIn("solo", proc.stdout)
         self.assertNotIn("Mac M5", proc.stdout)
+        self.assertNotIn("4090", proc.stdout)
         self.assertEqual(elsewhere, [])
 
     def test_no_model_yet_says_so_and_recovers(self):

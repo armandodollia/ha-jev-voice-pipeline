@@ -3179,7 +3179,10 @@ async def chat(request):
     if not m:
         if found := added_model(request, body.get("model")):
             return await added_machine_chat(request, body, found)
-        return err(404, f"unknown model {mid!r}; choose one of: {', '.join(models_map)}", "invalid_request_error")
+        if ONLY_ADDED:
+            mid, models_map = str(body.get("model") or "auto"), [row["id"] for row in added_machines.rows(request.app)]
+        names = f"choose one of: {', '.join(models_map)}" if models_map else "no model was found yet"
+        return err(404, f"unknown model {mid!r}; {names}", "invalid_request_error")
     routed_from = None
     allow_apex_scope = None
     hard = False

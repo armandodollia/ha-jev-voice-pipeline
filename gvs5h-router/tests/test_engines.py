@@ -38,13 +38,14 @@ class EngineTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_ollama_uses_the_running_context_not_the_trained_maximum(self):
         found = await self.identify(fakes.ollama(
-            {"on:8b": {"caps": ["completion", "tools", "vision"]}, "off:8b": {}, "set:8b": {"parameters": "stop x\nnum_ctx 16384"}},
-            running={"on:8b": 4096}))
+            {"on:8b": {"caps": ["completion", "tools", "vision"]}, "off:8b": {}, "set:8b": {"parameters": "stop x\nnum_ctx 16384"},
+             "less:8b": {"parameters": "num_ctx 2048"}}, running={"on:8b": 4096, "less:8b": 8192}))
         by = {m.backend_id: m for m in found.models}
         self.assertEqual((by["on:8b"].context, by["on:8b"].context_max, by["on:8b"].loaded), (4096, 131072, True))
         self.assertEqual((by["on:8b"].tools, by["on:8b"].modalities), (True, ["text", "image"]))
         self.assertEqual((by["off:8b"].context, by["off:8b"].loaded, by["off:8b"].tools), (None, False, False))
         self.assertEqual(by["set:8b"].context, 16384)
+        self.assertEqual(by["less:8b"].context, 2048, "the next request makes Ollama load it with that")
 
     async def test_ollama_cloud_models_are_hidden(self):
         found = await self.identify(fakes.ollama({"big:cloud": {"remote": "https://ollama.com"}, "a:8b": {}}))

@@ -54,6 +54,8 @@ class RankTest(unittest.TestCase):
             rank([ep("cold", loaded=False, engine_busy=1)], Need())
         asked = ep("cold", url="http://gpu", tier=5, loaded=False, inflight=1, engine_busy=1)
         self.assertEqual(first([ep("tiny", url="http://gpu", engine_busy=1), asked]), "tiny", "a request for it doesn't mean that it gets loaded")
+        asked = ep("cold", url="http://gpu", tier=5, loaded=False, inflight=1)
+        self.assertEqual(first([ep("tiny", url="http://gpu", inflight=1), asked]), "tiny")
         self.assertEqual(rank([busy, cold], Need(tools=True), now=False)[0], [cold], "presets are for later, too")
 
     def test_a_model_too_big_for_the_machine_is_only_used_by_name(self):
@@ -93,6 +95,7 @@ class RankTest(unittest.TestCase):
 
     def test_spread_prefers_the_idle_copy(self):
         self.assertEqual(spread([ep("m", "a", inflight=1), ep("m", "b")])[0].node, "b")
+        self.assertEqual(spread([ep("m", "a", engine_busy=1), ep("m", "b")])[0].node, "b", "with requests of others")
 
     def test_need_counts_text_images_and_tools(self):
         need = need_of({"messages": [{"role": "user", "content": [{"type": "text", "text": "x" * 320},

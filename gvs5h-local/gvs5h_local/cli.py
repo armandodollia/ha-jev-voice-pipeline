@@ -43,9 +43,9 @@ def main_presets(argv: list[str] | None = None) -> None:
 
     print(f"Default preset: {out['default_preset']} (source={out['presets_source']})\n")
     for name, spec in presets.items():
-        slot = spec.get("slot_4090") or "none"
+        slot = "" if served.discovered(cfg) else f"4090={spec.get('slot_4090') or 'none'}, "
         par = spec.get("max_parallel", 1)
-        print(f"  {name:15s}  [4090={slot}, par={par}]  {spec.get('desc', '')}")
+        print(f"  {name:15s}  [{slot}par={par}]  {spec.get('desc', '')}")
     if not args.no_health:
         gw = out["gateway"]
         print(f"\nGateway: {'OK' if gw.get('healthy') else 'UNREACHABLE'} ({gw.get('gateway_base')})")

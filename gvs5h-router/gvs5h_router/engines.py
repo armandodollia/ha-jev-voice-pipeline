@@ -225,7 +225,7 @@ async def _detect_ollama(p: Probe) -> EngineInfo | None:
             backend_id=name,
             kind=("chat" if "completion" in caps else "embedding") if isinstance(caps, list) else None,
             loaded=None if _hidden(ps) else live is not None,
-            context=as_int((live or {}).get("context_length")) or None,
+            context=as_int((live or {}).get("context_length")),
             context_max=next((as_int(v) for k, v in meta.items() if k.endswith(".context_length")), None),
             modalities=(["text", "image"] if "vision" in caps else ["text"]) if isinstance(caps, list) else None,
             tools=("tools" in caps) if isinstance(caps, list) else None,

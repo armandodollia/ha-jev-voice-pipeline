@@ -336,6 +336,17 @@ class OnlyAddedMachines(GatewayCase):
         self.assertEqual(sorted((await (await c.get("/v1/gvs5h/catalog")).json())["models"]), ["big:27b@attic", "small:4b@me"])
         self.assertEqual(presets["catalog"]["models"].keys(), {"big:27b@attic", "small:4b@me"})
 
+    async def test_an_unknown_model_gets_the_names_there_are(self):
+        self.save()
+        c = await self.gateway()
+        for model in ("auto", "nope"):
+            r = await self.ask(c, model)
+            self.assertEqual((r.status, (await r.json())["error"]["message"]), (404, f"unknown model '{model}'; no model was found yet"))
+        engine = await self.start(fakes.ollama({"small:4b": {}}))
+        self.save(attic={"host": "127.0.0.1", "ports": [engine.port], "agent_port": 9})
+        r = await self.ask(await self.gateway(1), "nope")
+        self.assertEqual((r.status, (await r.json())["error"]["message"]), (404, "unknown model 'nope'; choose one of: small:4b@attic"))
+
     async def test_an_engine_that_cannot_stream_is_not_given_up_for_that(self):
         engine = await self.start(fakes.ollama({"big:70b": {"params": "70B"}}, {"big:70b": 8192}))
         small = await self.start(fakes.ollama({"small:1b": {"params": "1B"}}, {"small:1b": 8192}))
