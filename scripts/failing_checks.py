@@ -3,12 +3,12 @@ from collections import defaultdict
 from itertools import takewhile
 import json
 import re
+import shlex
 
 from chats import text_of
 
-FROM_FOLDER = re.compile(r"^\s*cd\s+(\"[^\"]*\"|'[^']*'|\S+)\s*(&&|;)\s*")
-SHORTENED = re.compile(r"\s*(2>&1)?\s*\|\s*(tail|head)\b[^|;&]*$")
-EXIT_CODE = re.compile(r"\bexit(?:ed with)?(?: code)?:? (-?\d+)\b", re.I)
+SHOWS_A_PART = re.compile(r"(tail|head)( +[-+=\w]+)*")
+EXIT_CODE = re.compile(r"^(?:(?:command|process) )?exit(?:ed with)? (?:code|status):? (-?\d+)\b", re.I | re.M)
 SAYS_FAILED = re.compile(
     r"\b[1-9]\d* (failed|failures?|errors?)\b|^(FAILED|--- FAIL:)|^Traceback \(most recent call last\)"
     r"|\berror(\[\w+\]| \w+)?: |^npm (error|ERR!)", re.M)
@@ -22,27 +22,31 @@ def _json(text):
 
 
 def _check(call):
-    """(command without the parts that only change where it runs or how much it shows, whether its exit code is hidden)"""
+    """(what tells this command from others, whether its exit code is hidden), or nothing for a call that runs no command.
+    How much of the output it shows makes no difference. Everything else does, also spaces, because they can matter."""
     function = call.get("function")
     arguments = function.get("arguments") if isinstance(function, dict) else None
     arguments = _json(arguments) if isinstance(arguments, str) else arguments
-    command = (arguments.get("command") or arguments.get("cmd")) if isinstance(arguments, dict) else None
+    if not isinstance(arguments, dict):
+        return None
+    command = arguments.get("command") or arguments.get("cmd")
     if isinstance(command, list):
-        command = " ".join(map(str, command))
+        command = shlex.join(map(str, command))
     if not isinstance(command, str):
         return None
-    whole = FROM_FOLDER.sub("", command)
-    check = SHORTENED.sub("", whole)
-    return " ".join(check.split()), check != whole
+    run, _, last = command.rpartition("|")
+    hidden = not run.endswith("|") and SHOWS_A_PART.fullmatch(last.strip()) is not None
+    run = (run.rstrip().removesuffix("2>&1") if hidden else command).strip()
+    return run and ((run, str(arguments.get("workdir") or arguments.get("cwd") or "")), hidden)
 
 
 def _failed(output, hidden_exit_code):
     result = _json(output)
-    if isinstance(result, dict) and isinstance(result.get("exit_code"), int):
+    if isinstance(result, dict) and type(result.get("exit_code")) is int:
         code, output = result["exit_code"], str(result.get("output") or "")
     else:
-        found = EXIT_CODE.search(output)
-        code = int(found[1]) if found else None
+        codes = EXIT_CODE.findall(output)
+        code = int(codes[-1]) if codes else None
     if code or (code == 0 and not hidden_exit_code):
         return bool(code)
     return bool(SAYS_FAILED.search(output))
@@ -57,8 +61,8 @@ def most(messages, runs=1):
             continue
         calls = message.get("tool_calls")
         for call in calls if isinstance(calls, list) else []:
-            if isinstance(call, dict) and (check := _check(call)):
-                checks[str(call.get("id"))] = check
+            if isinstance(call, dict) and call.get("id") and (check := _check(call)):
+                checks[str(call["id"])] = check
         if message.get("role") == "tool" and (check := checks.get(str(message.get("tool_call_id")))):
             command, hidden = check
             outputs[command].append((message.get("content"), hidden))

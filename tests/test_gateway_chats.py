@@ -87,6 +87,22 @@ class Chats(unittest.IsolatedAsyncioTestCase):
         await self.route(user(TASK))
         self.assertNotIn("session_affinity", self.reason)
 
+    async def test_two_chats_that_open_with_the_same_words_do_not_mix(self):
+        self.difficulty[TASK] = "frontier"
+        await self.route(user(TASK))
+        first = [user(TASK), {"role": "assistant", "content": "Started."}, user("go on")]
+        self.assertEqual(await self.route(*first), NANO)
+        self.difficulty[TASK] = "trivial"
+        await self.route(user(TASK))                                   # the second chat opens
+        await self.route(user(TASK), SAID, user("go on"))
+        self.on_4090.update(warm_model=NANO, slots_total=1)
+        self.assertEqual(await self.route(*first, SAID, user("and the next one")), NANO)
+        self.assertTrue(self.decision.hard_coding)
+
+    async def test_messages_that_are_no_list_do_not_break_it(self):
+        for messages in ({"role": "user", "content": "hi"}, "hi", None):
+            await gateway.resolve_gvs5h_auto_detailed(self.app, {"messages": messages}, request=Request(self.app, "hermes", {}))
+
     async def test_another_client_with_the_same_words_has_its_own_chat(self):
         await self.route(user(TASK))
         await self.route(user(TASK), SAID, user(OTHER_TASK), client="laptop")
@@ -124,6 +140,19 @@ class Chats(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.decision.hard_coding)
         self.assertCountEqual(self.asked(), [TASK, "yes, go on"])
 
+    async def test_a_short_reply_keeps_the_job_visual(self):
+        self.judge.side_effect = lambda _app, text: {**judged("standard"), "ui_visual": text == TASK}
+        with mock.patch.object(gateway, "select_route", wraps=gateway.select_route) as select:
+            await self.route(user(TASK))
+            await self.route(user(TASK), SAID, user("yes, go on"))
+        self.assertEqual([call.args[0].ui_visual for call in select.call_args_list], [True, True])
+
+    async def test_a_tool_step_after_a_new_job_with_the_same_reply_is_judged_again(self):
+        self.difficulty[OTHER_TASK] = "frontier"
+        await self.route(user(TASK), SAID, user("go on"))
+        await self.route(user(TASK), SAID, user(OTHER_TASK), SAID, user("go on"), *failed(1))
+        self.assertTrue(self.decision.hard_coding)
+
     async def test_a_new_job_is_judged_by_itself(self):
         self.difficulty[TASK] = "frontier"
         await self.route(user(TASK))
@@ -135,6 +164,16 @@ class Chats(unittest.IsolatedAsyncioTestCase):
         self.assertIn("explicit", self.reason)
         await self.route(user("Use DeepSeek for this one please, " + TASK), SAID, user("go on"))
         self.assertNotIn("explicit", self.reason)
+        self.assertFalse(self.decision.hard_coding)                    # naming a strong model does not make the job hard
+
+    async def test_naming_a_model_does_not_change_how_hard_the_job_is(self):
+        self.difficulty[TASK] = "frontier"
+        await self.route(user(TASK))
+        named = [user(TASK), SAID, user("use qwen4-35b-a3b")]
+        await self.route(*named)
+        self.assertIn("explicit", self.reason)
+        await self.route(*named, SAID, user("go on"))
+        self.assertTrue(self.decision.hard_coding)
 
     # Moving up
 
@@ -159,6 +198,10 @@ class Chats(unittest.IsolatedAsyncioTestCase):
         await self.route(user(TASK))
         self.assertEqual(await self.route(user(TASK), *failed(2), SAID, user("still failing"), *failed(1)), NANO)
 
+    async def test_failures_count_in_a_job_of_only_short_messages(self):
+        await self.route(user("Fix the tests"))
+        self.assertEqual(await self.route(user("Fix the tests"), *failed(2), SAID, user("still failing"), *failed(1)), NANO)
+
     async def test_the_daily_name_never_moves_up(self):
         await self.route(user(TASK), allow_apex=False)
         self.assertEqual(await self.route(user(TASK), *failed(5), allow_apex=False), SMALL)
@@ -169,6 +212,28 @@ class Chats(unittest.IsolatedAsyncioTestCase):
         self.on_4090.update(slots_active=1)
         self.assertEqual(await self.route(user(TASK), *failed(3)), SMALL)
         self.assertIn("session_affinity", self.reason)
+
+    async def test_it_does_not_wait_for_a_stronger_model_that_is_full(self):
+        self.on_4090.update(available=False)
+        m5 = await self.route(user(TASK))
+        self.on_4090.update(available=True, warm_model=NANO, slots_total=1, slots_active=1)
+        self.assertEqual(await self.route(user(TASK), *failed(3)), m5)
+        self.on_4090.update(slots_active=0)
+        self.assertEqual(await self.route(user(TASK), *failed(3)), NANO)
+
+    async def test_a_chat_on_a_strong_3080_model_does_not_go_back_to_a_weaker_one(self):
+        self.on_4090.update(available=False)
+        self.on_3080 = {"available": True, "model": "mistral5-3080", "loaded": True, "slots_total": 1, "slots_active": 0}
+        self.difficulty[TASK] = "frontier"
+        self.assertEqual(await self.route(user(TASK)), "mistral5-3080")
+        self.on_4090.update(available=True)
+        self.assertEqual(await self.route(user(TASK), SAID, user(OTHER_TASK)), "mistral5-3080")
+
+    async def test_a_chat_sent_to_another_pc_goes_back_when_the_4090_is_idle(self):
+        self.on_4090.update(available=False)
+        self.assertNotEqual(await self.route(user(TASK)), SMALL)
+        self.on_4090.update(available=True)
+        self.assertEqual(await self.route(user(TASK), SAID, user(OTHER_TASK)), SMALL)
 
     async def test_it_does_not_go_to_deepseek_by_itself(self):
         await self.route(user(TASK))

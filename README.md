@@ -502,7 +502,7 @@ If your 24 GB card does not have 64 GB of system RAM for a big MoE tier, you can
 
 ## 6. Model Gateway
 
-[`scripts/gateway.py`](scripts/gateway.py) serves an OpenAI-compatible API on `0.0.0.0:8090` by default. It reads `config.json` beside the script. For the Linux control plane, copy [gateway.example.json](control-plane/gateway.example.json) there and edit the backend URLs. When updating a deployed gateway, copy `loop_guard.py` alongside `gateway.py` and `gvs5h_routing.py`.
+[`scripts/gateway.py`](scripts/gateway.py) serves an OpenAI-compatible API on `0.0.0.0:8090` by default. It reads `config.json` beside the script. For the Linux control plane, copy [gateway.example.json](control-plane/gateway.example.json) there and edit the backend URLs. When updating a deployed gateway, copy `gateway.py`, `gvs5h_routing.py`, `loop_guard.py`, `chats.py` and `failing_checks.py` together.
 
 ### Use your own machines
 
@@ -516,8 +516,8 @@ To [add machines to the home cluster](gvs5h-router/README.md#if-the-gateway-alre
 
 - The gateway knows a chat by the ID its client sends (such as `x-session-id`), or by how the chat opens if it sends none. Hermes needs no setting for this.
 - A short reply (up to 60 characters, such as "yes, go on") counts as at least as hard as the job it belongs to.
-- A chat moves to a stronger model when a new message is judged as hard coding, or when the same command has failed three times in the job without passing in between. It moves only if a stronger model is available. It never moves to DeepSeek by itself.
-- A chat leaves its model when that model can't take the request, for example because its PC is off or the chat no longer fits. A chat that was sent to another PC comes back once the 4090 is idle.
+- A chat moves to a stronger model when a new message is judged as hard coding, or when the same command has failed three times in the job without passing in between. It moves only if a stronger model is free. It never moves to DeepSeek by itself.
+- A chat leaves its model when that model can't take the request, for example because its PC is off or the chat no longer fits. A chat that was sent to another PC can come back once the 4090 is idle.
 
 `gvs5h-daily` keeps its model the same way but never moves up.
 

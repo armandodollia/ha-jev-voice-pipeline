@@ -1300,7 +1300,7 @@ def select_route(
     hard_coding = diff in ("frontier", "extreme")
 
     # 3. Check session affinity (reuse session model ONLY if every routing & capacity invariant holds)
-    stay = None
+    stay, needs_upgrade, offload_recovered = None, False, False
     if (
         not explicit_id
         and req.session_model
@@ -1320,7 +1320,7 @@ def select_route(
                 s_tools_ok = (not fp.has_tools) or bool(s_rec.get("supports_tools", True))
                 s_overnight_ok = (not s_rec.get("overnight_only")) or req.allow_extreme
                 s_daily_ok = req.allow_apex or not (int(s_rec.get("rank") or 1) >= 4 or s_rec.get("preserve_warm"))
-                # Drop temporary offload affinity once the primary 4090 comes back online and idle
+                # A chat that was sent elsewhere may go back once the primary 4090 is online and idle
                 r4_st = cluster.get("rtx4090") or {}
                 offload_recovered = (
                     s_node in ("rtx3080", "m5_pro")
@@ -1357,7 +1357,6 @@ def select_route(
                     and s_tools_ok
                     and s_overnight_ok
                     and s_daily_ok
-                    and not offload_recovered
                     and not s_swap_blocked
                     and not s_unknown_blocked
                     and not s_cb_open
@@ -1375,7 +1374,7 @@ def select_route(
                         promotion_applied=prom_why,
                         warnings=warnings,
                     )
-                    if not needs_upgrade:
+                    if not (needs_upgrade or offload_recovered):
                         return stay
 
     # 4. Evaluate every candidate model from the catalog (zero hardcoded model IDs!)
@@ -1557,6 +1556,7 @@ def select_route(
                 "exp_time_s": round(exp_time_s, 2),
                 "swap_s": round(swap_s, 2),
                 "warm": eff_same_profile and warm_loaded,
+                "full": eff_same_profile and 0 < slots_tot <= slots_act,
                 "promotion": prom_why,
                 "circuit_open": bool(t_stat.get("circuit_open")),
             }
@@ -1582,9 +1582,14 @@ def select_route(
 
     candidates.sort(key=lambda c: (-c["score"], c["exp_time_s"], c["model"]))
     best = candidates[0]
-    # A chat that moves loses its prompt cache, so it moves only to a stronger model
-    if stay and best["rank"] <= catalog.rank_of(stay.model):
-        return stay
+    if stay:
+        # A chat that moves loses its prompt cache, so it moves only to a stronger model that is free, or back to the 4090
+        rank_now = catalog.rank_of(stay.model)
+        stronger = [c for c in candidates if needs_upgrade and c["rank"] > rank_now and not c["full"]]
+        if stronger:
+            best = stronger[0]
+        elif not (offload_recovered and best["node"] == "rtx4090" and best["rank"] >= rank_now and not best["full"]):
+            return stay
     eff = _pick_effort(catalog, best["model"], hard_coding, req.requested_effort)
     reason_parts = [
         f"diff={diff}",

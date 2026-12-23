@@ -18,34 +18,38 @@ def said(text="Done."):
     return {"role": "assistant", "content": text}
 
 
+def ids(*messages, client="hermes"):
+    return chats.ids_from_opening(list(messages), client)
+
+
 class WhichChat(unittest.TestCase):
-    def test_the_id_stays_the_same_while_the_chat_grows(self):
-        start = [SYSTEM, user(TASK)]
-        self.assertEqual(chats.id_from_opening(start, "hermes"),
-                         chats.id_from_opening(start + [said(), user("go on"), said()], "hermes"))
+    def test_the_first_reply_makes_the_id_certain_and_it_stays(self):
+        opening = ids(SYSTEM, user(TASK))
+        replied = ids(SYSTEM, user(TASK), said())
+        self.assertEqual(len(opening), 1)
+        self.assertEqual(replied[1:], opening)
+        self.assertEqual(ids(SYSTEM, user(TASK), said(), user("go on"), said("Yes.")), replied)
+
+    def test_the_same_words_with_another_reply_are_another_chat(self):
+        call = {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "function": {"name": "t", "arguments": "{}"}}]}
+        other_call = {**call, "tool_calls": [{**call["tool_calls"][0], "id": "c2"}]}
+        self.assertEqual(len({ids(user(TASK), reply)[0] for reply in (said(), said("No."), call, other_call)}), 4)
 
     def test_another_task_system_prompt_or_client_is_another_chat(self):
-        ids = {chats.id_from_opening([SYSTEM, user(TASK)], "hermes"),
-               chats.id_from_opening([SYSTEM, user("Another task")], "hermes"),
-               chats.id_from_opening([{"role": "system", "content": "You are a helper."}, user(TASK)], "hermes"),
-               chats.id_from_opening([SYSTEM, user(TASK)], "laptop")}
-        self.assertEqual(len(ids), 4)
+        helper = {"role": "system", "content": "You are a helper."}
+        self.assertEqual(len({ids(SYSTEM, user(TASK))[0], ids(SYSTEM, user("Another task"))[0], ids(helper, user(TASK))[0],
+                              ids(SYSTEM, user(TASK), client="laptop")[0]}), 4)
 
     def test_the_id_does_not_show_the_text(self):
-        self.assertNotIn("Rust", chats.id_from_opening([user(TASK)], "hermes"))
+        self.assertNotIn("Rust", ids(user(TASK))[0])
 
     def test_text_in_parts_is_the_same_text(self):
-        self.assertEqual(chats.id_from_opening([user(TASK)], "a"),
-                         chats.id_from_opening([user([{"type": "text", "text": TASK}])], "a"))
+        for content in ([{"type": "text", "text": TASK}], [{"type": "input_text", "text": TASK}], [TASK]):
+            self.assertEqual(ids(user(TASK)), ids(user(content)), content)
 
     def test_no_id_without_a_user_message(self):
-        for messages in ([], [SYSTEM], [user("")], None, ["odd"]):
-            self.assertEqual(chats.id_from_opening(messages, "hermes"), "")
-
-    def test_only_a_chat_with_a_reply_goes_on(self):
-        self.assertFalse(chats.goes_on([SYSTEM, user(TASK)]))
-        self.assertTrue(chats.goes_on([SYSTEM, user(TASK), said(), user("go on")]))
-        self.assertFalse(chats.goes_on(None))
+        for messages in ([], [SYSTEM], [user("")], None, ["odd"], {"role": "user"}):
+            self.assertEqual(chats.ids_from_opening(messages, "hermes"), [])
 
 
 class WhichJob(unittest.TestCase):
@@ -57,8 +61,8 @@ class WhichJob(unittest.TestCase):
         other = "Now write the documentation for the scheduler and explain each public function in it."
         self.assertEqual(chats.job([user(TASK), said(), user(other)]), (other, 2))
 
-    def test_a_chat_with_only_short_messages_uses_the_last_one(self):
-        self.assertEqual(chats.job([user("hi"), said("Hello"), user("how are you")]), ("how are you", 2))
+    def test_a_chat_with_only_short_messages_is_one_job(self):
+        self.assertEqual(chats.job([user("Fix the tests"), said(), user("still failing")]), ("Fix the tests", 0))
 
     def test_empty_messages_and_odd_ones_do_not_count(self):
         self.assertEqual(chats.job([user(TASK), said(), user("")]), (TASK, 0))

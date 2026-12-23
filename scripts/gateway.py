@@ -382,9 +382,10 @@ def extract_session_id(request):
     return ""
 
 
-def chat_id(request, messages):
-    """The ID that the client sends, else one from how the chat opens. Hermes, for example, sends none."""
-    return extract_session_id(request) or chats.id_from_opening(messages, request.get("client"))
+def chat_ids(request, messages):
+    """The ID that the client sends, else those from how the chat opens. Hermes, for example, sends none."""
+    sent = extract_session_id(request)
+    return [sent] if sent else chats.ids_from_opening(messages, request.get("client"))
 
 
 def prompt_preview_chat(body):
@@ -2692,7 +2693,8 @@ async def _judge_in_job(app, said, job_text, known):
         return known or await _ps5_classify_unified(app, job_text)
 
     both = await asyncio.gather(of_job(), _ps5_classify_unified(app, said))
-    return max(both, key=lambda found: (DIFFICULTIES.index(found["difficulty"]), found["hard_prob"]))
+    harder = max(both, key=lambda found: (DIFFICULTIES.index(found["difficulty"]), found["hard_prob"]))
+    return {**harder, "ui_visual": any(found["ui_visual"] for found in both)}
 
 
 async def _ps5_hard_coding(app, user_text):
@@ -2832,12 +2834,8 @@ def _request_has_image(body):
 def _get_session_affinity(app, session_id: str, scope_key):
     if not session_id or not hasattr(app, "get"):
         return None
-    aff = app.setdefault("session_affinity", {})
+    aff = app.get("session_affinity") or {}
     now = time.monotonic()
-    # Prune expired entries lazily
-    if len(aff) > 512:
-        for k in [kk for kk, vv in aff.items() if now - float(vv.get("ts") or 0) > SESSION_AFFINITY_TTL_SEC]:
-            aff.pop(k, None)
     key = (session_id, bool(scope_key) if isinstance(scope_key, bool) else str(scope_key))
     rec = aff.get(key)
     if rec and (now - float(rec.get("ts") or 0)) <= SESSION_AFFINITY_TTL_SEC:
@@ -2846,10 +2844,13 @@ def _get_session_affinity(app, session_id: str, scope_key):
 
 
 def _remembered_chat(app, request, messages, scope_key):
-    """What the last request of this chat left, or None. A new chat may open with the same words as an earlier one."""
-    if request is None or not (extract_session_id(request) or chats.goes_on(messages)):
+    """What the last request of this chat left, or None."""
+    if request is None:
         return None
-    return _get_session_affinity(app, chat_id(request, messages), scope_key)
+    ids = chat_ids(request, messages)
+    if len(ids) == 1 and not extract_session_id(request):
+        return None                          # no reply yet, so what is known is from another chat that opened with the same words
+    return next(filter(None, (_get_session_affinity(app, chat, scope_key) for chat in ids)), None)
 
 
 def _set_session_affinity(
@@ -2869,6 +2870,10 @@ def _set_session_affinity(
     if not session_id or not hasattr(app, "get"):
         return
     aff = app.setdefault("session_affinity", {})
+    if len(aff) > 512:
+        now = time.monotonic()
+        for old in [k for k, v in aff.items() if now - float(v.get("ts") or 0) > SESSION_AFFINITY_TTL_SEC]:
+            del aff[old]
     key = (session_id, bool(scope_key) if isinstance(scope_key, bool) else str(scope_key))
     rec = {
         "model": model,
@@ -2960,10 +2965,10 @@ async def resolve_gvs5h_auto_detailed(app, body, *, allow_apex=True, request=Non
     user_text = _last_user_text(body)
     explicit_m, explicit_kw = detect_explicit_model_request(user_text, cat) if allow_apex else (None, None)
 
-    msgs_list = body.get("messages") or []
+    msgs_list = body.get("messages") if isinstance(body.get("messages"), list) else []
     job_text, job_start = chats.job(msgs_list)
     said, job = chats.fingerprint(user_text), chats.fingerprint(job_text)
-    sid = chat_id(request, msgs_list) if request is not None else ""
+    sid = next(iter(chat_ids(request, msgs_list)), "") if request is not None else ""
     req_run_id = request.headers.get("X-GVS5H-Run-Id", "").strip() if (request is not None and hasattr(request, "headers")) else ""
     aff = _remembered_chat(app, request, msgs_list, allow_apex)
     sess_model = aff.get("model") if isinstance(aff, dict) else None
@@ -2978,9 +2983,10 @@ async def resolve_gvs5h_auto_detailed(app, body, *, allow_apex=True, request=Non
     can_reuse_turn_cls = (
         is_tool_continuation
         and isinstance(aff, dict)
-        and aff.get("said") == said
+        and (aff.get("said"), aff.get("job")) == (said, job)
         and "diff" in aff
     )
+    job_before = _remembered_judgement(aff, job)
 
     use_legacy_ps5 = (
         getattr(_ps5_classify_auto, "__module__", "") != __name__
@@ -3026,7 +3032,7 @@ async def resolve_gvs5h_auto_detailed(app, body, *, allow_apex=True, request=Non
             src_tag = str(cls.get("source") or "ps5")
         else:
             cls_u, b4090, m5, s3080 = await asyncio.gather(
-                _judge_in_job(app, user_text, job_text, _remembered_judgement(aff, job)),
+                _judge_in_job(app, user_text, job_text, job_before),
                 _probe_basalt_live(app),
                 _probe_m5_live(app),
                 _probe_3080_live(app),
@@ -3048,14 +3054,11 @@ async def resolve_gvs5h_auto_detailed(app, body, *, allow_apex=True, request=Non
         ui_vis = False
         src_tag = "daily"
 
-    body["_gvs5h_turn_cls"] = {
-        "said": said,
-        "job": job,
-        "diff": diff,
-        "hard": hard,
-        "hc_prob": hc_prob,
-        "ui_vis": ui_vis,
-    }
+    if explicit_m:                           # a model the user names says nothing about how hard the job is
+        judged = {k: aff[k] for k in ("diff", "hard", "hc_prob", "ui_vis")} if job_before else {}
+    else:
+        judged = {"diff": diff, "hard": hard, "hc_prob": hc_prob, "ui_vis": ui_vis}
+    body["_gvs5h_turn_cls"] = {"said": said, "job": job, **judged}
     # Not part of what is remembered: after the check passes, the job is as hard as it was judged.
     if allow_apex and not explicit_m and (failures := failing_checks.most(msgs_list[job_start:], STRONGER_AFTER_FAILURES)) >= STRONGER_AFTER_FAILURES:
         hard, diff, hc_prob = True, "frontier", 1.0
@@ -3248,7 +3251,7 @@ async def chat(request):
         tools=body.get("tools"),
         requested_max_tokens=body.get("max_tokens") or body.get("max_completion_tokens"),
     )
-    sid = chat_id(request, body.get("messages"))
+    sid = next(iter(chat_ids(request, body.get("messages"))), "")
     # Catalog-driven context & vision promotion for direct requests (auto already ran resolve_context_promotion!)
     if not routed_from:
         direct_scope = f"direct:{direct_base_mid}"

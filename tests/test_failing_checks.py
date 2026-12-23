@@ -1,6 +1,7 @@
 """The same check that fails again and again within one job."""
 import json
 import sys
+import time
 from pathlib import Path
 import unittest
 from unittest import mock
@@ -40,9 +41,29 @@ class FailingChecks(unittest.TestCase):
         """Looking around makes many commands fail once. That is no sign of trouble."""
         self.assertEqual(self.most(run("ls /a", FAILED), run("which magick", FAILED), run("git status", FAILED)), 1)
 
-    def test_a_check_counts_as_the_same_from_another_folder_or_through_tail(self):
-        self.assertEqual(self.most(run("cd /repo && pytest -q 2>&1 | tail -20", FAILED), run("pytest  -q", FAILED),
-                                   run("pytest -q | tail -5", FAILED)), 3)
+    def test_how_much_of_the_output_is_shown_makes_no_difference(self):
+        self.assertEqual(self.most(run("pytest -q 2>&1 | tail -20", FAILED), run("pytest -q", FAILED), run("pytest -q | head -n 5", FAILED)), 3)
+
+    def test_the_folder_and_the_spaces_tell_checks_apart(self):
+        self.assertEqual(self.most(run("cd /a && pytest", FAILED), run("cd /b && pytest", FAILED)), 1)
+        self.assertEqual(self.most(run("grep 'a  b' x", FAILED), run("grep 'a b' x", FAILED)), 1)
+        self.assertEqual(self.most(run(["test", "a b"], FAILED), run(["test", "a", "b"], FAILED)), 1)
+        for name in ("workdir", "cwd"):
+            self.assertEqual(self.most(*[("bash", {"command": "pytest", name: folder}, FAILED) for folder in ("/a", "/b")]), 1)
+
+    def test_only_a_real_pipe_at_the_end_is_left_out(self):
+        for one, other in (("echo 'a | tail -1'", "echo 'a | tail -2'"), ("false || tail -1", "false || tail -2"),
+                           ("a | tail -1\nb", "a | tail -1\nc"), ("ls | grep x", "ls | grep y")):
+            self.assertEqual(self.most(run(one, FAILED), run(other, FAILED)), 1, one)
+
+    def test_an_empty_command_is_no_check(self):
+        self.assertEqual(self.most(run("  ", FAILED), run(" | tail -3", FAILED)), 0)
+
+    def test_a_long_command_takes_no_time(self):
+        for command in ("echo " + " " * 50_000 + "done", "a | tail" + " -1" * 20_000 + "!"):
+            started = time.perf_counter()
+            self.most(run(command, FAILED))
+            self.assertLess(time.perf_counter() - started, 1)
 
     def test_other_tests_are_another_check(self):
         self.assertEqual(self.most(run("pytest tests/a.py", FAILED), run("pytest tests/b.py", FAILED)), 1)
@@ -51,9 +72,10 @@ class FailingChecks(unittest.TestCase):
         """OpenCode sends only the text that a command printed."""
         for text in ("=== 2 failed, 5 passed in 0.3s ===", "FAILED tests/a.py::test_x - AssertionError",
                      "Traceback (most recent call last):\n  File", "src/a.ts(1,5): error TS2349: not callable", "npm error code 1",
-                     "error[E0308]: mismatched types", "--- FAIL: TestX (0.00s)", "Exit code: 1\nno output"):
+                     "error[E0308]: mismatched types", "exit status 1", "Process exited with code 2",
+                     "expected exit code 0, got 1\n1 failed\nExit code: 1", "FAIL: a\nAssertionError: 1 != 0 : Exit code: 0\nFAILED (failures=1)", "--- FAIL: TestX (0.00s)", "Exit code: 1\nno output"):
             self.assertEqual(self.most(run("check", text), run("check", text)), 2, text)
-        for text in ("5 passed in 0.3s", "0 failed, 5 passed", "0 errors", "no error found", "Exit code: 0", ""):
+        for text in ("5 passed in 0.3s", "0 failed, 5 passed", "0 errors", "no error found", "test_exit (wants exit code 1) PASSED\nExit code: 0", "checked 'exit 1'\n10 passed", "Exit code: 0", ""):
             self.assertEqual(self.most(run("check", text)), 0, text)
 
     def test_a_pipe_hides_the_exit_code_so_the_output_is_read(self):
@@ -79,6 +101,9 @@ class FailingChecks(unittest.TestCase):
                {"role": "tool", "tool_call_id": "c", "content": [{"type": "text", "text": "Exit code: 1"}]}]
         self.assertEqual(failing_checks.most(odd), 1)
         self.assertEqual(failing_checks.most(None), 0)
+        without_id = {"role": "assistant", "tool_calls": [{"function": {"arguments": '{"command": "pytest"}'}}]}
+        self.assertEqual(failing_checks.most([without_id, {"role": "tool", "content": "Exit code: 1"}]), 0)
+        self.assertEqual(self.most(run("pytest", {"output": "2 failed", "exit_code": False})), 1)
 
 
 if __name__ == "__main__":
