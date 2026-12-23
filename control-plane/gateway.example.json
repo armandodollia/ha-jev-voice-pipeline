@@ -1,4 +1,7 @@
 {
+  "host": "0.0.0.0",
+  "port": 8090,
+  "only_added_machines": false,
   "desktop_status_url": "http://192.168.1.10:8089/status",
   "strata_url": "http://192.168.1.10:8081",
   "strata_3080_url": "http://192.168.1.20:8080",
@@ -15,5 +18,8 @@
   "hold_max_hours": 4,
   "hold_keepalive_sec": 15,
   "basalt_alt_cooldown_sec": 180,
-  "hermes_clients": ["hermes-pc"]
+  "hermes_clients": ["hermes-pc"],
+  "loop_guard": true,
+  "loop_judge": null,
+  "small_models": ""
 }

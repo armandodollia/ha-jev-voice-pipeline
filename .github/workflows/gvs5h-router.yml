@@ -1,0 +1,56 @@
+name: gvs5h-router
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ["3.11", "3.14"]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: gvs5h-router
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: pip install .
+      - run: python -m unittest discover -s tests -t . -b
+      - run: gvs5h-router service agent
+
+  gateway:
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.12"]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: pip install aiohttp==3.14.5
+      - run: pip install ./gvs5h-local
+        if: matrix.python != '3.10'      # the solver needs 3.11
+      # One process per file, because each test file changes the settings of the gateway module.
+      - run: for t in tests/test_*.py; do echo "$t"; python -m unittest -b "$t" || failed=1; done; exit ${failed:-0}
+      - if: matrix.python != '3.10'
+        run: python -m unittest -b tests.test_served_auto_presets tests.test_served_only tests.test_loop_judge
+        working-directory: gvs5h-local
+
+  private-data:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: No real Tailscale names or addresses
+        run: python3 .github/check_private_data.py

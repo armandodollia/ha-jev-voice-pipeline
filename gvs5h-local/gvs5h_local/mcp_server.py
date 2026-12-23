@@ -8,6 +8,7 @@ from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 
+from . import served
 from .gateway import check_gateway_health, check_mac_resources
 from .presets import get_catalog, list_presets, load_config, presets_path
 from .router import explain_route
@@ -17,6 +18,8 @@ from .solver import solve_batch, solve_task
 def _dynamic_presets_description() -> str:
     try:
         names = ", ".join(sorted(list_presets().keys()))
+        if served.discovered(load_config()):
+            return f"List the presets ({names}) and models of the gateway, and check that it answers."
         models = ", ".join(sorted(m for m, r in get_catalog().all_models().items() if r.get("kind") != "auto"))
         return (
             "List available local GVS5H modes (auto, daily, gvs5h-overnight) and active presets "
@@ -26,15 +29,31 @@ def _dynamic_presets_description() -> str:
         return "List available local GVS5H presets along with live gateway health and M5 Pro status."
 
 
-mcp = MCPServer(
-    name="gvs5h-local",
-    instructions=(
+def _description(tool: str, home: str) -> str:
+    try:
+        return served.TOOL_HELP[tool] if served.discovered(load_config()) else home
+    except Exception:
+        return home
+
+
+def _instructions() -> str:
+    try:
+        if served.discovered(load_config()):
+            return (
+                "Local GVS5H fresh-context solver on the models of the user's own machines. Use gvs5h_presets to see "
+                "the presets and models, gvs5h_solve for one verified task, and gvs5h_batch for many independent ones."
+            )
+    except Exception:
+        pass
+    return (
         "Local multi-machine GVS5H fresh-context solver backed by your self-adapting capability catalog "
         "(RTX 4090 Basalt, Apple M5 Pro Splash, PS5 jev-decision, RTX 3080 Strata). "
         "Use gvs5h_presets to inspect live health, models, and presets; gvs5h_solve for one verified task; "
         "and gvs5h_batch to drain independent tasks in parallel without mid-batch 4090 swaps."
-    ),
-)
+    )
+
+
+mcp = MCPServer(name="gvs5h-local", instructions=_instructions())
 
 
 @mcp.tool(
@@ -61,14 +80,16 @@ def tool_gvs5h_presets(check_health: bool = True) -> dict[str, Any]:
     }
     if check_health:
         out["gateway"] = check_gateway_health()
-        ok, mac = check_mac_resources()
-        out["mac_m5"] = {"ok": ok, **mac}
+        if not served.discovered(cfg):
+            ok, mac = check_mac_resources()
+            out["mac_m5"] = {"ok": ok, **mac}
     return out
 
 
 @mcp.tool(
     name="gvs5h_solve",
-    description=(
+    description=_description(
+        "gvs5h_solve",
         "Solve one self-contained coding, assembly, or verification task using the local GVS5H "
         "fresh-context loop across live cluster GPUs. Provide output_files and verify_cmd whenever possible "
         "so the loop retries with real compiler/test feedback until exit code 0. Primary modes: auto "
@@ -104,7 +125,8 @@ def tool_gvs5h_solve(
 
 @mcp.tool(
     name="gvs5h_batch",
-    description=(
+    description=_description(
+        "gvs5h_batch",
         "Run a batch of independent tasks in parallel across the preset's GPU slot pool (preset='auto' "
         "picks the optimal catalog-sized pool with auto-offload and optional wave escalation; preset='daily' "
         "uses the Hermes-safe zero-swap pool). Each item needs: id, task, and optional workdir, non-overlapping "

@@ -2,6 +2,8 @@
 
 [Benchmarks](docs/BENCHMARKS.md) · [Tool-Mode Benchmarks](docs/benchmarks-programmatic-tools.md) · [Choose an Engine](#choose-an-engine) · [Quick Start](#1-install-on-the-pc) · [Multi-Machine Cluster](#5-multi-machine-cluster) · [Model Gateway](#6-model-gateway) · [GVS5H Local & Skills](#7-gvs5h-local-auto-orchestrator-and-skills) · [Clients](#8-clients-opencode-t3-code-hermes)
 
+Already running Ollama, llama.cpp, LM Studio or vLLM? Follow the [one-machine gateway quick start](gvs5h-router/README.md#quick-start-on-one-machine) to get a first answer, try the solver and add other machines. You can use your own hardware without any of the machines below.
+
 Run a local AI, voice, and multi-agent batch stack across an always-on Linux/Steam Deck control plane, a thin RTX 4090 gaming PC, an RTX 3080 Strata worker, an Apple M5 Pro MacBook Pro, and a dedicated PlayStation 5 `PS5LM` decision node. Wire it into Home Assistant Assist, a Pebble watch (Wristotle + Rebble ASR), a live 4-node telemetry PWA (`monitor/`), and coding agents (OpenCode, T3 Code, Hermes, and `gvs5h-local`) over Tailscale. On both Windows gaming PCs, VRAM and game supervisors unload models automatically when a game or Apollo stream starts so GPUs stay responsive without driver resets.
 
 ## Current 5-Node Stack (December 2026)
@@ -59,13 +61,13 @@ flowchart LR
 
 | Piece | What it does | Port |
 |---|---|---|
-| **Model gateway** (`scripts/gateway.py` + `scripts/gvs5h_routing.py` + `control-plane/cluster_catalog.json`) | Authenticated OpenAI endpoint backed by a single declarative capability catalog and shared routing engine: self-adapting `gvs5h-auto` (single-call PS5 `P>=0.80`, modality/tool aware, 420K/360K hysteresis promotion, >220K vision overflow), `gvs5h-daily`, `/v1/gvs5h/{presets,catalog,route,lease}` (409 lease conflict protection), `X-GVS5H-Served-Model` / `X-GVS5H-Served-Profile` headers, 5-profile `Strata3080Coordinator` (slot-capped + 45s dwell guard), `SplashM5Coordinator`, Desktop `:8089/status` polling, `/v1/audio/*` proxy, gaming hold queue, HA cache re-warm, and 4-node `/monitor/state` | 8090 (`tsdproxy` HTTPS 443) |
+| **Model gateway** (`scripts/gateway.py` + `scripts/gvs5h_routing.py` + `scripts/loop_guard.py` + `control-plane/cluster_catalog.json`) | Authenticated OpenAI endpoint backed by a single declarative capability catalog and shared routing engine: self-adapting `gvs5h-auto` (single-call PS5 `P>=0.80`, modality/tool aware, 420K/360K hysteresis promotion, >220K vision overflow), `gvs5h-daily`, `/v1/gvs5h/{presets,catalog,route,lease}` (409 lease conflict protection), `X-GVS5H-Served-Model` / `X-GVS5H-Served-Profile` headers, 5-profile `Strata3080Coordinator` (slot-capped + 45s dwell guard), `SplashM5Coordinator`, Desktop `:8089/status` polling, `/v1/audio/*` proxy, gaming hold queue, HA cache re-warm, and 4-node `/monitor/state` | 8090 (`tsdproxy` HTTPS 443) |
 | **Router & decision profile** (`scripts/router.py`, `scripts/decision_profile.py`) | Owns public LLM/decision/Wyoming ports, routes `/v1/decision` to PS5 first (4090 fallback), applies tuned E4B voice profile and transcript normalizer, exposes `/stats`, and sends Wake-on-LAN | 8079 (control), 8082 (decision), 8088 (LLM), 18182 (decision profile) |
 | **Monitoring PWA** (`monitor/`) | Dockerized live 4-node telemetry dashboard, SQLite usage history, responsive wide/foldable layout, and debounced Web Push alerts | 8080 (`tsdproxy` HTTPS 443) |
 | **Big-model engines** (`basalt_ada`, Strata, Splash) | Serve Qwen4 35B-A3B (`22` unified slots up to 1M on 4090, `1x 1M` on M5 Pro, `1x 1M` / `1x 256K` / `4x 32K` / `8x 16K` on 3080), Muse Glimmer 1.5 30B (`8x 512K` / `1x 1M` / `22x 64K` on 4090), Mistral 5 Nano 95B (`1x 512K` fast / `1x 1M` auto-promoted / `1x 256K` vision on 4090, plus `1x 1M` Compact + CPU vision on 64GB 3080), and DeepSeek V4.1 Flash 1214 (`1x 1M` DSpark `spec: 3` overnight on 4090) | 8081 (4090), 8080 (3080), 8095/8096 (M5 Pro) |
 | **VRAM & game supervisors** (`scripts/homellm.ps1`, `scripts/status-server.py`, `engines/strata-3080/game-watch-3080.ps1`) | Unload models immediately on game/stream start, guard against idle-unload/swap counter straddles, and serve `:8089/status` to the control plane | 8089 |
 | **Voice & watch relays** (`scripts/stt_http.py`, `scripts/speech_api.py`, `scripts/ha_relay.py`, `scripts/rebble_asr_server.py`) | Wyoming Whisper/Piper on control plane, OpenAI `/v1/audio/*`, Wristotle Assist relay, and Rebble-ASR Speex dictation server for Pebble | 10300 (STT), 10200 (TTS), 10310 (HTTP audio), 10320 (HA relay, HTTPS 8443), 10330 (Rebble ASR, HTTPS 8447) |
-| **GVS5H local orchestrator & skills** (`gvs5h-local/`, `skills/`) | Multi-machine solver (MCP + CLI + native T3 Code ACP), 31/27/7-arm context autoscaling, COW worker sandboxes with `run_python` programmatic tool-calling, instant cancel/steering, PS5 `tooling_domain` and `tool_mode` routing, and 5 reusable agent skills | stdio (MCP / ACP) |
+| **GVS5H local orchestrator & skills** (`gvs5h-local/`, `skills/`) | Multi-machine solver (MCP + CLI + native T3 Code ACP), 31/27/7-arm context autoscaling, temporary worker directories with `run_python`, instant cancel/steering, PS5 `tooling_domain` and `tool_mode` routing, and 5 reusable agent skills | stdio (MCP / ACP) |
 
 ---
 
@@ -500,7 +502,26 @@ If your 24 GB card does not have 64 GB of system RAM for a big MoE tier, you can
 
 ## 6. Model Gateway
 
-`scripts/gateway.py` runs on the always-on Linux control plane (`0.0.0.0:8090`, published over Tailscale HTTPS at `https://llm-api.your-tailnet.ts.net` via `tsdproxy`) and exposes one authenticated OpenAI-compatible API in front of all four compute nodes plus `/v1/audio/*` and `/monitor/state`. Configure backend URLs via `control-plane/gateway.example.json` or `GATEWAY_*` environment variables.
+[`scripts/gateway.py`](scripts/gateway.py) serves an OpenAI-compatible API on `0.0.0.0:8090` by default. It reads `config.json` beside the script. For the Linux control plane, copy [gateway.example.json](control-plane/gateway.example.json) there and edit the backend URLs. When updating a deployed gateway, copy `loop_guard.py` alongside `gateway.py` and `gvs5h_routing.py`.
+
+### Use your own machines
+
+The [quick start](gvs5h-router/README.md#quick-start-on-one-machine) uses `"only_added_machines": true`. The gateway looks for local model servers and checks machines you add with `gvs5h-router nodes add`. It lists chat models as `model@machine` at `GET /v1/models` and builds solver presets from them. Ask for `auto` to favor a stronger model or `auto-fast` to favor a smaller one. Use the full ID to pick a specific machine.
+
+To [add machines to the home cluster](gvs5h-router/README.md#if-the-gateway-already-serves-its-own-models), leave `only_added_machines` at its default of `false`. Ask for added models by name. The home aliases below still use the home catalog.
+
+### Repeating answers and thinking
+
+The [loop guard](scripts/loop_guard.py) is on by default. It stops exact repetition after at least 2,000 characters of thinking or 16,000 characters of answer text. The gateway can retry once at a temperature of at least 0.9. Once a client has received answer text in a stream, the gateway ends a loop with `finish_reason: "length"`. It skips solver calls, multiple choices, `logprobs` and non-streaming requests with tools. Set `"loop_guard": false` to turn off both gateway checks.
+
+The optional judge also catches thinking that repeats the same points in different words. It needs two positive results at least 3,000 characters apart. Leave `loop_judge` unset or `null` to enable it only when a local loop model loads. Set it to `false` to disable judging or `true` to allow the decision server at `decision_url` to judge when there's no local model. A busy PS5 can delay voice commands.
+
+### Small decision models
+
+Set `small_models` to the parent folder of either or both models. The gateway runs them on its CPU. The trained weights are unpublished and aren't in this repo. See the [folder layout and dependencies](gvs5h-router/README.md#optional-decision-models) to use your own.
+
+- `loops/` checks thinking every 6,000 characters, with a follow-up after 3,000 more if it suspects a loop. It needs no extra packages.
+- `tasks/` answers supported questions about prompts, such as whether a request involves difficult coding. It takes over if the decision server is unreachable, returns a 5xx error or hasn't answered in two seconds. With `only_added_machines`, supported decision requests go straight to the local model.
 
 ### Current Gateway Model Aliases
 
@@ -525,18 +546,13 @@ If your 24 GB card does not have 64 GB of system RAM for a big MoE tier, you can
 
 ### Reasoning effort by task
 
-`gvs5h-auto` picks the reasoning effort so clients don't have to:
+On the home cluster, `gvs5h-auto` asks the decision model whether the prompt is trivial, involves a difficult coding task or asks for visual work. The default confidence threshold for `hard_coding` is 0.80 (`ps5_swap_confidence_min`). The gateway takes the normal and hard-task effort levels from the [catalog](control-plane/cluster_catalog.json). A client that asks for `none`, `off`, `minimal` or `low` keeps it on normal tasks. `gvs5h-daily` skips classification.
 
-- While it classifies the prompt, the gateway also asks the PS5 decision model one yes/no question: is this a hard coding task (debugging, multi-file changes, algorithms, writing a non-trivial program)? A yes with probability of at least 0.7, or a match on a short regex for obvious cases, marks the request as hard.
-- Hard coding gets `xhigh` on the 4090 (Basalt) and the M5 Pro. The 3080 stays at `high`.
-- Everything else gets `high`. A client that asks for `none`, `off`, `minimal` or `low` keeps it.
-- `gvs5h-daily` never classifies, so it always runs at `high`. Requests that name a Qwen4 model directly have `xhigh` clamped to `high` (`clamp_reasoning_effort`).
-
-The classifier answered 18 of 18 test prompts correctly in about 0.5 s, running in parallel with the routing call. On Basalt 0.7.3, `xhigh` scored 87/108 on the coding bench against 80/108 for `high` ([benchmarks](docs/BENCHMARKS.md#codeagent-v3-on-basalt-073-december-2026)). Tests: `tests/test_gateway_effort.py`.
+On Basalt 0.7.3, `xhigh` scored 87/108 on the coding bench against 80/108 for `high` ([benchmarks](docs/BENCHMARKS.md#codeagent-v3-on-basalt-073-december-2026)). Tests: `tests/test_gateway_effort.py`.
 
 ### Hardening and Operational Features
 
-- **Parallel connection pool & instant disconnect cleanup:** `gateway.py` runs `aiohttp` with `handler_cancellation=True`, `TCPConnector(limit=100, limit_per_host=0)`, one pre-reply retry on stale keep-alive resets, and immediate upstream `up.close()` on client disconnect so Basalt, Strata, and Splash abort queued swaps and generation immediately.
+- The gateway closes active generation requests when clients disconnect. It gives outstanding decision calls up to 30 seconds more to finish because interrupting a call can crash PS5LM.
 - **Drain-then-swap coordinators (`Strata3080Coordinator`, `SplashM5Coordinator`):** concurrent calls on the active profile never serialize. A request for another profile drains in-flight calls to zero before running a single swap (`switch-strata-3080.ps1` over SSH for 3080, `POST :8096/switch` for M5 Pro).
 - **Gaming hold queue (`HOLD_MAX_HOURS` = 4 h):** while the 4090 is gaming, prompts up to `STRATA_3080_PROMPT_BUDGET` (~900K tokens) offload to `qwen4-3080` if available. Larger requests stay open with keepalives every 15 s until Basalt returns without loading anything on the gaming GPU.
 - **Per-machine API keys & `/v1/audio/*` passthrough:** every LLM/decision/monitor call requires `Authorization: Bearer <key>` (`secrets/gateway-key.txt` + `secrets/keys/<label>.txt`, re-read per request). `/v1/audio/*` proxies directly to local `stt_http.py` (`127.0.0.1:10310`) for watch dictation.
@@ -547,22 +563,27 @@ The classifier answered 18 of 18 test prompts correctly in about 0.5 s, running 
 
 ## 7. `gvs5h-local` Auto Orchestrator and Skills
 
-[`gvs5h-local/`](gvs5h-local/README.md) is a standalone Python package (`pip install -e ./gvs5h-local`) that turns the 4-node cluster into a verified local coding and batch solver exposed simultaneously as:
+[The solver](gvs5h-local/README.md) writes code and runs your verification command. It can retry with the output from a failed check.
 
-- **MCP server (`gvs5h-mcp`):** tools `gvs5h_presets`, `gvs5h_solve`, and `gvs5h_batch` for T3 Code, Claude, Codex, OpenCode, and Hermes.
-- **Native T3 Code ACP provider (`gvs5h-acp`):** exposes a 3-mode dropdown (**`auto`**, **`daily`**, and **`gvs5h-overnight`**) with workspace tools (including `ps5lm_watch` to pause the PS5LM auto-restart before gaming), live progress streaming, persistent sessions, and zero cloud tokens. See [`clients/t3-code-gvs5h.example.json`](clients/t3-code-gvs5h.example.json).
-- **CLI (`gvs5h-solve`, `gvs5h-batch`, `gvs5h-presets`):** resumable JSONL wave execution with checkpoints and deterministic local `verify_cmd` gates.
+> **Before you run the solver**
+>
+> The CLI, MCP server and T3 Code ACP bridge can run model-written code on the machine running the solver, even if the model is remote. There's no container or OS sandbox. Temporary worker folders and command timeouts don't stop code from accessing files or environment variables available to your account. Use a VM, a container or a separate user without access to your personal files or credentials.
 
-Key capabilities:
+From the repo root, install with `pip install -e ./gvs5h-local` in a Python 3.11 or newer virtual environment. [Connect it to the gateway](gvs5h-local/README.md#connect-to-the-gateway) and check `gvs5h-presets` before running a task.
+
+- `gvs5h-solve` runs one task. `gvs5h-batch` runs independent tasks from JSON or JSONL and prints results only after the whole batch finishes. Use `--checkpoint progress.jsonl` to track completed tasks and resume.
+- `gvs5h-mcp` provides `gvs5h_presets`, `gvs5h_solve` and `gvs5h_batch`. [T3 Code](clients/t3-code-gvs5h.example.json) can use `gvs5h-acp` for chat and workspace tools.
+
+With only added machines, the solver uses the gateway's catalog. `auto` selects `solo` for one task and `batch` for many. If another eligible server is available, select `team` to have peers write tests. The solver [checks its own runs for loops](gvs5h-local/README.md#loop-judge). Set `GVS5H_LOOP_JUDGE=1` or `0` to override the top-level `loop_judge` setting in the returned presets.
+
+### Home cluster features
 
 - **Context autoscaling (41 / 31 / 27 / 7 arms):** in `auto` mode, `gvs5h_batch` inspects prompt + `context_files` sizes and picks **`cascade-batch-32`** (41 arms: `32x 4090 home-batch spec=0 + 1x M5 Pro + 8x 3080 16K` at `minimal` effort with no gate, for verified bulk waves with tools off), **`cascade-fast-22`** (31 arms: `22x 4090 32K + 1x M5 Pro + 8x 3080 16K` at `minimal` effort with no gate, for zero-swap verified batches with tools off and `<= 20K` chars), **`cascade-32`** (same pool at `medium` with the PS5 gate, for unverified compact batches), **`cascade-28-32k`** (27 arms: `22x 4090 32K + 1x M5 Pro + 4x 3080 32K`, `<= 56K` chars or tools on), or **`cascade-8`** (`6x 4090 256K + 1x M5 Pro`, `> 56K` chars). The M5 Pro is capped at 1 lane (`m5_max_lanes: 1`, gated by Splash's own memory governor instead of macOS free %) and slow nodes escalate their wave tail to the 4090. Slot counts come from the [4090 slot count sweep](docs/BENCHMARKS.md#4090-slot-count-sweep), automatically stripping any gaming GPU.
 - **Auto Frontier 95B Mistral 5 Nano escalation & shared SwarmBoard:** in `auto` mode, hard coding/reasoning tasks flagged by PS5 (`needs_apex=true`) swap the RTX 4090 to **Mistral 5 Nano 95B-A7B** (`mistral5-nano`, 1M ctx, `xhigh`/`max`): **`nano-solo`** (verified **76/76 = 100%** solo on Suite 4 Hardcore, auto-escalates to **`gvs5h-nano-swarm32k`** on verify failure), **`gvs5h-nano-swarm32k`** (`1x mistral5-nano` manager + `4x 3080 32K` + `1x M5 Pro` test board, **80/80 = 100%** on Suite 6 Frontier Extreme matching Opus 5.5 high and Sonnet 5.5 high), **`gvs5h-nano-board`** (`1x mistral5-nano` lead + `M5 Pro` + `3080-256k` for >120K-char prompts), and **`gvs5h-nano-audit`** (1-slot sequential white-box Mistral 5 Nano adversarial auditor). Full unified swarm & cluster report and shareable chart live in [`docs/SWARM_BENCHMARKS.md`](docs/SWARM_BENCHMARKS.md) (runnable SwarmBoard suites in [`eval/swarm_board/README.md`](eval/swarm_board/README.md)).
-- **Shared presets from the control plane:** the Deck gateway serves `presets.json` (`/v1/gvs5h/presets`), and every machine's `gvs5h-local` fetches and caches it, so pools, the auto batch table (`auto_batch`) and lane caps change in one file. Each machine falls back to its cached or local copy when the Deck is down or you're away.
-- **Offline direct-local Splash fallback:** when away from home (or with `GVS5H_DIRECT_SPLASH=1` / `GVS5H_OFFLINE=1`), `gvs5h-local` and `gvs5h-acp` automatically switch to `127.0.0.1:8095` + `:8096/switch` (`mbp-1m`, `1x 1M`) with zero PS5 stalls or profile swaps.
+- The home gateway serves shared presets at `/v1/gvs5h/presets`. If it's unavailable, the solver tries cached presets and then local ones. With a local Splash key, it can [use Splash directly](gvs5h-local/README.md#direct-local-splash).
 - **`daily` mode:** Hermes-safe daily driver (`daily`, `daily-race`, `gvs5h-daily`, `gvs5h-daily-256k`, `daily-board`) that never swaps the 4090 off `home` and caps itself to at most 1 of the 2 `home` slots so Hermes always keeps a free slot while parallel exploration/testing runs on M5 Pro and 3080.
 - **`gvs5h-overnight` mode (DeepSeek V4.1 Flash 1214 + max-context helpers):** explicit overnight deep-work mode pairing `deepseek-v4.1-flash` (RTX 4090, 1M ctx, 2-rd `xhigh` manager/worker + sequential `high` white-box auditor) with full max-context Qwen4 helper subagents on the other machines (`qwen4-m5-pro` 1M on Apple M5 Pro and `qwen4-3080-256k` 256K on RTX 3080) for `swarm_explore`, parallel test boards, cutoff summaries, and session compaction, plus PS5 `jev-decision` (4K) triage/watchdog. Every machine stays locked to its maximum context window with zero profile swaps on the 3080 or M5 Pro.
-- **COW worker sandboxes:** tool-calling workers run inside an isolated copy-on-write sandbox (`.git` hidden, binaries zero-copy linked, passing edits copied back cleanly).
-- **`run_python` programmatic tool-calling:** one tool that runs a Python script with a pre-imported `ws` helper (`ws.files`, `ws.grep`, `ws.read`, `ws.read_bytes`, `ws.write`, `ws.edit`, `ws.sh`), so a worker can batch reads, filtering, edits, and verification into 1 or 2 rounds. `swarm_explore` scouts get a version with `ws.write` and `ws.edit` disabled. Raw `open()` writes and shell redirects are not blocked, so treat the sandbox as protection against mistakes, not a security boundary.
+- Tool workers edit temporary workspace copies. The `run_python` tool provides a `ws` helper for file operations and shell commands. Disabling `ws.write` and `ws.edit` for scouts still leaves Python and shell access.
 - **PS5 `tool_mode` auto-routing:** `GVS5H_WORKER_TOOLS=auto` (default) picks `none` (single-shot, which unlocks 31-arm `cascade-fast-22` / `cascade-32` on compact batches), `python` (`run_python`, used uniformly across all 3 Qwen4 nodes: 4090, 3080, and M5 Pro Splash `CodeAgent-v3`), or `standard` (`list_files`, `search_text`, `read_file`, `write_file`, `edit_file`, `run_command`). Set `0`, `standard`, or `python` to force a mode.
 - **Instant steering and cancel (<500 ms):** cancels active solves, races, and verification subprocesses and force-closes upstream gateway sockets so GPU slots free immediately.
 - **PS5 `tooling_domain` discovery:** the same PS5 `/v1/decision` pass per task or batch has workers reuse native host libraries and repo helper scripts instead of hand-rolling standard primitives.
@@ -592,10 +613,10 @@ For self-contained prompts, `none` used 8x to 12.5x fewer prompt tokens than eit
 
 ### Included Agent Skills (`skills/`)
 
-Five canonical, hardware-generalized skills ship in [`skills/`](skills/) for use in T3 Code, Claude, Codex, OpenCode, or Hermes:
+The [agent skills](skills/) include examples for the home cluster. Check `gvs5h-presets` for the models and presets your gateway serves.
 
 - [`skills/local-gvs5h/SKILL.md`](skills/local-gvs5h/SKILL.md): quick routing, mode, and slot-limit reference for `gvs5h-local`.
-- [`skills/gvs5h-swarm/SKILL.md`](skills/gvs5h-swarm/SKILL.md): Hermes routing guide that keeps routine chat single-agent on `gvs5h-auto` and invokes `gvs5h_local` MCP tools (`gvs5h_presets`, `gvs5h_solve`, `gvs5h_batch`) only when multi-GPU verification or parallel batches help.
+- [`skills/gvs5h-swarm/SKILL.md`](skills/gvs5h-swarm/SKILL.md): Hermes routing guide that keeps routine chat single-agent and invokes `gvs5h_local` MCP tools (`gvs5h_presets`, `gvs5h_solve`, `gvs5h_batch`) only when multi-GPU verification or parallel batches help.
 - [`skills/local-gpu-batch/SKILL.md`](skills/local-gpu-batch/SKILL.md) (+ `references/patterns.md`): 4-stage local GPU wave playbook (deterministic pass first, fast-fail `--max-iters 2` to `3`, live execution probes, daemonized wave driver, batched `nano-solo` / `gvs5h-nano-swarm32k` hard-queue escalation).
 - [`skills/hybrid-gpu-cloud-batch/SKILL.md`](skills/hybrid-gpu-cloud-batch/SKILL.md) (+ `references/shard-patterns.md`): combine up to 31 local GPU arms with multi-provider cloud `delegate_task` shards with zero file/git collisions.
 - [`skills/rea-firmware-map/SKILL.md`](skills/rea-firmware-map/SKILL.md) (+ `references/bootstrap-and-ledgers.md`, `references/gpu-rebuild-and-verify.md`): end-to-end embedded firmware reverse engineering, byte-exact source rebuild, and Unicorn behavioral verification backed by `local-gpu-batch`.
@@ -662,6 +683,9 @@ Games and streams hold back model loads (`noLoadsDuringActivity`) and trigger im
 
 | Symptom | Cause / Fix |
 |---|---|
+| `auto` returns 404 or the solver says there are no models | Check `gvs5h-router models` for a chat model. Set `local.ports` in [cluster.json](gvs5h-router/README.md#settings) if needed. Allow about 30 seconds for the next poll. |
+| Solver lists home presets instead of `solo` and `batch` | Check `only_added_machines`, `GVS5H_GATEWAY_BASE` (including `/v1`) and `GVS5H_GATEWAY_KEY_FILE`. Unset `GVS5H_PRESETS_FILE` to allow remote presets. |
+| `gvs5h-batch` is quiet | Results print at the end. Follow the JSONL file specified with `--checkpoint` for progress. |
 | HA Wyoming spins or Assist hangs at STT | Windows created a **Block** firewall rule for Python. Re-run `install.ps1 -SkipBuild -SkipModels` |
 | Every LLM call fails after ~16 s with empty server logs | Windows created a **Block** rule for `llama-server.exe`. Re-run `install.ps1 -SkipBuild -SkipModels` |
 | "Unexpected error during intent recognition" | On HA 2026.9+, switch from *Local LLMs* to *Local OpenAI LLM* (step 3.2) |
@@ -672,7 +696,7 @@ Games and streams hold back model loads (`noLoadsDuringActivity`) and trigger im
 | Strata/Basalt tier skips for 15 min | `HomeLLM Strata` needs an active logged-on user session plus healthy worker STT/decisions (`remoteStt`, `remoteDecision`). Check `logs\strata-serve.log` |
 | Basalt loads then immediately unloads | Supervisor is counting Basalt's VRAM as another app. Ensure `external.processMatch` matches your Basalt path and config filename |
 | Basalt returns "unknown model" | Apply `basalt\patches\0001-any-model-name.patch` (re-apply after `git pull`) or set `backendModel` in `gateway.models` |
-| Basalt 256K Swift slow on chat switch (~38 s) | Enable `conversation-cache-disk-direct: true` on the direct-parking build ([basalt-ada.md](docs/engines/basalt-ada.md#6-256k-swift-context-on-64-gb-ram-direct-nvme-parking)) |
+| Basalt 256K Swift slow on chat switch (~38 s) | Enable `conversation-cache-disk-direct: true` on the direct-parking build ([basalt-ada.md](docs/engines/basalt-ada.md#6-historical-note-256k-swift-context-on-64-gb-ram-direct-nvme-parking-pre-0100)) |
 | `qwen4-m5-pro` returns 503 or Host error | Check the MacBook is awake, `launchctl print gui/$(id -u)/com.user.splash-m5` is running, and `--allowed-host` matches the URL host in `config.json` |
 | Gateway answers 503 "isn't loaded" | `requireTier`/`requireModel`/`healthCheck` failed and `whenDown` is `"fail"`. Pick another model or enable `"hold"` |
 | Agent request hangs while gaming | Expected with `whenDown: "hold"` (`HOLD` in `logs\gateway.log`). Raise client timeout above `hold.maxHours` (`15300` s) |
@@ -697,6 +721,8 @@ scripts/
   normalize.py / specialize_payload.py  decision transcript normalizer and prompt profiles
   gateway.py                      authenticated gateway (gvs5h-auto, gvs5h-daily, /v1/gvs5h/{catalog,route,lease,presets}, 3080/M5 coordinators, /monitor/state, /v1/audio/*)
   gvs5h_routing.py                shared pure-Python capability catalog & unified routing core (mirrored with gvs5h-local)
+  loop_guard.py                   checks for repeated text and can retry a chat request once
+  small_models/                   CPU inference for optional loop and task models (weights not included)
   ha_payload.py                   rebuilds live HA decision payload (gateway re-warm and eval)
   strata-serve.ps1                launches local Basalt or Strata external tier
   install-worker.ps1              worker PC installer
@@ -708,12 +734,15 @@ scripts/
 control-plane/
   cluster_catalog.json            single declarative capability catalog for all nodes, profiles, modalities, and routing metadata
   router.example.json             always-on Linux control-plane router config
-  gateway.example.json            control-plane gateway backend URL config
+  gateway.example.json            gateway addresses, discovery mode and loop settings
   systemd/*.service               systemd user units for gateway, router, decision, voice relays, PS5LM watcher
   ps5lm-watch/ps5lm_watch.py      PS5LM auto-restart via Payload Manager (pause/resume/status for gaming)
   tsdproxy/*.example.yaml         Tailscale ingress templates (llm-api and llm-monitor)
 monitor/                          Dockerized 4-node telemetry and Web Push alert PWA
-gvs5h-local/                      multi-machine GVS5H auto orchestrator (MCP, CLI, T3 Code ACP, unit tests)
+gvs5h-router/                     local and remote model discovery, machine agent and generated presets
+gvs5h-local/                      coding and batch solver (MCP, CLI, T3 Code ACP)
+  gvs5h_local/served.py           uses the catalog and presets generated by the gateway
+  gvs5h_local/loop_judge.py       checks reasoning during solver runs
 skills/                           local-gvs5h, gvs5h-swarm, local-gpu-batch, hybrid-gpu-cloud-batch, rea-firmware-map
 docs/
   BENCHMARKS.md                   full recorded benchmark tables across all machines
@@ -743,3 +772,7 @@ homeassistant/                    custom_components/homellm_assist/ and homellm.
 - Inspired by Codacus' video [*Can You Run Any LLM in Jev Mode Using llama.cpp?*](https://www.youtube.com/watch?v=bcGO7xre46o) and [thecodacus/llama.cpp `parallel-decision`](https://github.com/thecodacus/llama.cpp/tree/parallel-decision).
 - Big-model engines: [armandodollia/basalt_ada](https://github.com/armandodollia/basalt_ada), [Ex3c4Def/basalt_ada](https://github.com/Ex3c4Def/basalt_ada), [jesdga95/basalt](https://github.com/jesdga95/basalt), [incoai/splash](https://github.com/incoai/splash), [Niko1221/Strata](https://github.com/Niko1221/Strata), and [sangharshadhyeta/Strata-HotRod](https://github.com/sangharshadhyeta/Strata-HotRod).
 - Model license note: Swift 1.5 models use the Swift Open License v1.0 (free for personal use and organizations under US$1M revenue). Check each model card before commercial use.
+
+### License
+
+This repository uses the [Apache License 2.0](LICENSE). Third-party engines and models keep their own licenses. The Basalt code in `basalt/patches/` is MIT-licensed.

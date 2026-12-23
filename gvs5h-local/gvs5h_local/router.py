@@ -7,9 +7,11 @@ import re
 from pathlib import Path
 from typing import Any
 
+from . import served
 from .gateway import fetch_cluster_availability, gateway_decision
-from .presets import get_catalog, load_config
+from .presets import get_catalog, get_preset, load_config
 from .routing_core import (
+    ModelCatalog,
     RouteRequest,
     detect_explicit_model_request,
     inspect_request_media_and_tokens,
@@ -674,6 +676,7 @@ def classify_work_ps5(
     gate_model: str = "jev-decision",
     decision_fn: Any = None,
     use_remote: bool = True,
+    catalog: ModelCatalog | None = None,
 ) -> dict[str, Any]:
     """Classify a prompt/task via PS5 jev-decision (~100ms) into work_type + flags."""
     clean = (prompt_text or "").strip()
@@ -777,7 +780,7 @@ def classify_work_ps5(
         board_mode = "off"
 
     # Model-agnostic explicit directive detection (rejects negations & meta-questions!)
-    cat = get_catalog()
+    cat = catalog or get_catalog()
     explicit_model, explicit_kw = detect_explicit_model_request(clean, cat)
     explicit_tier = cat.tier_4090_of(explicit_model) if explicit_model else None
     explicit_rank = cat.rank_of(explicit_model) if explicit_model else 0
@@ -2009,6 +2012,11 @@ def explain_route(
     sticky_4090_tier: str | None = None,
 ) -> dict[str, Any]:
     """Read-only dry-run explanation of how Auto/Daily would route a prompt."""
+    if served.discovered(cfg := load_config()):
+        if mode not in served.AUTO_NAMES:
+            mode, _ = get_preset(mode, cfg)
+        cls = classify_work_ps5(prompt_text, has_verify_cmd=has_verify_cmd, use_remote=False, catalog=served.catalog(cfg))
+        return {"classification": cls, "route": served.route(cfg, mode, cls, needs_vision=needs_vision)}
     eff_cluster = cluster if cluster is not None else fetch_cluster_availability()
     ps5_avail = bool((eff_cluster.get("ps5") or {}).get("available", True))
     use_ps5 = ps5_avail and _cluster_can_accept_mode(
@@ -2127,6 +2135,8 @@ def resolve_task_preset(
     norm = (preset or "auto").strip()
     if norm not in ("auto", "daily"):
         return norm, None
+    if picked := served.auto_preset(load_config(), "task"):
+        return picked, None
     eff_cluster = cluster if cluster is not None else fetch_cluster_availability()
     ps5_avail = bool((eff_cluster.get("ps5") or {}).get("available", True))
     eff_prompt_chars = prompt_chars or len(task_text or "")
@@ -2191,6 +2201,8 @@ def resolve_batch_preset(
     norm = (preset or "auto").strip()
     if norm not in ("auto", "daily"):
         return norm, None
+    if picked := served.auto_preset(load_config(), "batch"):
+        return picked, None
     eff_cluster = cluster if cluster is not None else fetch_cluster_availability()
     items = list(tasks or [])
     item_chars: list[int] = []

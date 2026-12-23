@@ -53,7 +53,7 @@ For Swift 1.5 or GSQ-RCO IQ3_S / IQ3_XXS files there is no official pack, so con
 
 Start from [`basalt/basalt_blackwell.example.json`](../../basalt/basalt_blackwell.example.json) and replace the `<you>` paths and pack name. It sets alias `home`, int8 KV, 262144 context with 32768 cells resident, `reasoning-effort` none, resident experts, a learned expert profile, and a 50 GB conversation cache on disk. `server.port` must match the tier's LLM port (8081 on an orchestrator). See Basalt's [configuration docs](https://github.com/jesdga95/basalt/blob/main/docs/configuration/index.md) for every key.
 
-- Upstream Basalt does not include the Ada fork's `conversation-cache-disk-direct`. Parking a conversation requires its full state free in RAM first, so on 64 GB long conversations may skip parking (see [basalt-ada.md](basalt-ada.md#6-256k-swift-context-on-64-gb-ram-direct-nvme-parking)). On 96 GB+ RAM this is not an issue.
+- Upstream Basalt does not include the Ada fork's `conversation-cache-disk-direct`. Parking a conversation requires its full state free in RAM first, so on 64 GB long conversations may skip parking (see [basalt-ada.md](basalt-ada.md#6-historical-note-256k-swift-context-on-64-gb-ram-direct-nvme-parking-pre-0100)). On 96 GB+ RAM this is not an issue.
 - Do not bind `host` to `0.0.0.0` without an API key (`--api-key-file <path>`, passed in `strata.basalt.args`). The kit's router and gateway connect on `127.0.0.1`, so local binding is enough.
 
 ## 4. Point the Kit at It

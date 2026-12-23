@@ -10,6 +10,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from . import served
 from .routing_core import ModelCatalog, load_catalog_dict
 
 PACKAGE_ROOT = Path(__file__).resolve().parent.parent
@@ -93,6 +94,8 @@ def get_catalog(cfg: dict[str, Any] | None = None) -> ModelCatalog:
             loaded = load_config()
         except Exception:
             loaded = {}
+    if served.discovered(loaded or {}):
+        return served.catalog(loaded)
     base_dict = load_catalog_dict()
     overlay_models = (loaded or {}).get("models")
     overlay_cat = (loaded or {}).get("catalog")
@@ -194,6 +197,11 @@ def _gateway_key(local: dict[str, Any]) -> str:
         return ""
 
 
+def _is_usable(cfg: Any) -> bool:
+    """Whether a gateway's copy says what to use. One that found its own models may have none at the moment."""
+    return isinstance(cfg, dict) and isinstance(cfg.get("presets"), dict) and bool(cfg["presets"] or served.discovered(cfg))
+
+
 def _fetch_remote(url: str, local: dict[str, Any]) -> dict[str, Any] | None:
     headers = {"Accept": "application/json"}
     key = _gateway_key(local)
@@ -208,7 +216,7 @@ def _fetch_remote(url: str, local: dict[str, Any]) -> dict[str, Any] | None:
             cfg = json.loads(r.read().decode("utf-8"))
     except Exception:
         return None
-    if not isinstance(cfg, dict) or not isinstance(cfg.get("presets"), dict) or not cfg["presets"]:
+    if not _is_usable(cfg):
         return None
     schema_v = cfg.get("schema_version")
     if schema_v is not None:
@@ -235,7 +243,8 @@ def load_config() -> dict[str, Any]:
 
     The shared copy is cached in memory for GVS5H_PRESETS_TTL seconds (default 60) and on disk. When
     the gateway can't be reached, the last copy fetched (memory, then disk) is used, then the local
-    presets.json, and the fetch is retried after 5 minutes.
+    presets.json, and the fetch is retried after 5 minutes. A gateway that has no models yet is asked every time, or
+    5 seconds after it could not be reached.
     """
     local = _read_json(presets_path())
     if os.environ.get("GVS5H_PRESETS_FILE", "").strip():
@@ -249,9 +258,10 @@ def load_config() -> dict[str, Any]:
         if _REMOTE.get("url") and _REMOTE["url"] != url:
             _REMOTE.update(cfg=None, ts=0.0, fail_ts=0.0, url=url)
         cached = _REMOTE["cfg"]
-        if cached is not None and now - _REMOTE["ts"] < ttl:
+        no_models = cached is not None and not cached["presets"]
+        if cached is not None and not no_models and now - _REMOTE["ts"] < ttl:
             return _merge_local(cached, local)
-        if not _REMOTE["fail_ts"] or now - _REMOTE["fail_ts"] >= max(ttl, 300.0):
+        if not _REMOTE["fail_ts"] or now - _REMOTE["fail_ts"] >= (5.0 if no_models else max(ttl, 300.0)):
             remote = _fetch_remote(url, local)
             if remote is not None:
                 _REMOTE.update(cfg=remote, ts=now, fail_ts=0.0, url=url)
@@ -270,11 +280,7 @@ def load_config() -> dict[str, Any]:
     try:
         disk = _read_json(_cache_path())
         disk_url = str(disk.get("_fetched_from_url") or "")
-        if (
-            isinstance(disk.get("presets"), dict)
-            and disk["presets"]
-            and (not disk_url or disk_url == url)
-        ):
+        if _is_usable(disk) and (not disk_url or disk_url == url):
             with _REMOTE_LOCK:
                 if _REMOTE["cfg"] is None:
                     _REMOTE.update(cfg=disk, ts=0.0, url=url)
@@ -289,10 +295,12 @@ def list_presets() -> dict[str, dict[str, Any]]:
     return dict(cfg.get("presets") or {})
 
 
-def get_preset(name: str | None = None) -> tuple[str, dict[str, Any]]:
-    cfg = load_config()
+def get_preset(name: str | None = None, cfg: dict[str, Any] | None = None) -> tuple[str, dict[str, Any]]:
+    cfg = cfg or load_config()
     presets = cfg.get("presets") or {}
     chosen = (name or "").strip() or cfg.get("default_preset", "auto")
+    if served.discovered(cfg) and (chosen in served.AUTO_NAMES or not presets):
+        chosen = served.auto_preset(cfg, "task")
     if chosen == "auto":
         default_p = cfg.get("default_preset", "gvs5h-nano-board")
         chosen = default_p if default_p in presets else "gvs5h-nano-board"

@@ -5,8 +5,9 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "gvs5h-local"
 version = "0.1.0"
-description = "Local multi-machine GVS5H solver MCP server and CLI for RTX 4090 + Apple M5 Pro + RTX 3080"
+description = "GVS5H coding and batch solver for local model servers, with CLI, MCP and ACP interfaces"
 requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
 dependencies = [
     "mcp>=2.0.0",
 ]

@@ -29,6 +29,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any
 
+from . import served
 from .gateway import (
     check_gateway_health,
     check_mac_resources,
@@ -165,11 +166,16 @@ def _notify(sid: str, update: dict[str, Any]) -> None:
 
 def preset_options() -> list[tuple[str, str]]:
     """Return the visible T3 Code dropdown modes (Auto + Daily + DeepSeek 4090-only); legacy presets remain valid aliases."""
+    if served.discovered(load_config()):
+        named = [(name, f"GVS5H · {name}: {p.get('desc') or ''}") for name, p in list_presets().items()]
+        return [("auto", "GVS5H · Auto (the gateway picks)"), *named]
     return list(PRESET_ORDER)
 
 
 def valid_preset_names() -> set[str]:
     """All accepted preset IDs: the visible modes plus every legacy preset in presets.json."""
+    if served.discovered(load_config()):
+        return {*served.AUTO_NAMES, *list_presets()}
     return {k for k, _ in PRESET_ORDER} | set(list_presets().keys())
 
 
@@ -674,7 +680,7 @@ DS_ONLY_EXCLUDED_TOOLS = {"swarm_explore", "triage_task", "ps5lm_watch"}
 
 def _tool_specs_for_preset(preset: str | None) -> list[dict[str, Any]]:
     del preset
-    return TOOL_SPECS
+    return served.tool_specs(TOOL_SPECS) if served.discovered(load_config()) else TOOL_SPECS
 
 
 def _allowed_tmp_roots() -> list[str]:
@@ -1025,6 +1031,8 @@ def _tool_run_command(s: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]
 def _poll_cluster_availability() -> dict[str, Any]:
     from . import gateway as _gw
 
+    if served.discovered(cfg := load_config()):
+        return served.cluster(cfg)
     mac_ok, mac_info = check_mac_resources()
     if _gw.direct_splash_forced():
         _gw._HOME_GATEWAY_OFFLINE_UNTIL = time.monotonic() + 30.0
@@ -1050,6 +1058,9 @@ def _tool_cluster_status(s: dict[str, Any]) -> dict[str, Any]:
     cat = get_catalog()
 
     machines = {
+        name: {"models": [m for m in models if cat.is_node_model(m, name)], **node}
+        for name, node in cluster.items() if node.get("served")
+    } if served.discovered(load_config()) else {
         "rtx_4090_basalt": {
             "models": [m for m in models if cat.is_node_model(m, "rtx4090")],
             "tier_4090": (gw.get("health") or {}).get("tier_4090") if isinstance(gw.get("health"), dict) else None,
@@ -1542,6 +1553,8 @@ def _tool_swarm_explore(sid: str, s: dict[str, Any], tcid: str, args: dict[str, 
         slots = [fallback_4090]
     else:
         slots = [m5_def]
+    if served.discovered(cfg_exp):
+        slots = [m for m in cfg_exp["presets"][served.auto_preset(cfg_exp, "batch")]["pool_models"] if cat.supports_tools(m)] or slots
 
     emit = _make_progress_emitter(sid, tcid, "swarm_explore")
     cancel_ev: threading.Event = s.get("cancel_event") or threading.Event()
@@ -1571,6 +1584,8 @@ def _tool_swarm_explore(sid: str, s: dict[str, Any], tcid: str, args: dict[str, 
                 model = "qwen4-m5-pro"
             elif has_4090:
                 model = (s.get("_turn_route") or {}).get("orchestrator_model") or orchestrator_model_for_preset(s["preset"])
+            elif served.discovered(cfg_exp):
+                model = max(served.chat_models(cfg_exp), key=cat.ctx_of)
 
         use_m5_gate = (model == "qwen4-m5-pro")
         if use_m5_gate:
@@ -1891,6 +1906,38 @@ def _extract_prompt_text(blocks: list[dict[str, Any]] | None) -> str:
     return txt
 
 
+_GUIDELINE_INSPECT = (
+    "1. Quick inspection & running existing commands: use `list_files`, `search_text`, `read_file`, `cluster_status`, or short `run_command` calls. "
+    "Never micro-step through a multi-offset sweep, probe range, or file pagination one `run_command`/`read_file` per LLM round — batch the loop into ONE short Python/shell command.\n"
+)
+_GUIDELINES_AFTER_SOLVING = (
+    "4. Always pass exact `output_files`, relevant `context_files`, and a concrete `verify_cmd` to `gvs5h_solve` / `gvs5h_batch` whenever possible.\n"
+    "5. After a solve passes, report concisely what changed, which files were updated, and the verification result. Keep chat responses crisp.\n"
+    "6. Work autonomously through the user's ENTIRE requested goal until verified end-to-end. Do NOT stop early after an intermediate milestone just to narrate what you plan to do next — invoke the next tool directly in the same turn, and end your turn only when the full goal is verified or you hit a real blocker that requires user input.\n"
+    "7. User instructions, constraints, and rejections ALWAYS override repo docs, investigation reports, and findings on disk. If the user says they do not want an approach (for example, no custom firmware), treat it as strictly off-limits: never propose, keep, or implement support for it, and repeat those hard constraints explicitly inside every `gvs5h_solve`, `gvs5h_batch`, and `swarm_explore` prompt.\n"
+    "8. Keep tool-calling rounds silent: when invoking tools, leave assistant text empty instead of posting repetitive status paragraphs ('I'm reviewing X, then I'll dispatch Y') on every round. Only write visible chat text on real phase milestones or the final verified summary."
+)
+
+
+def _served_system_prompt(cwd: str, model: str) -> str:
+    return (
+        "You are the local GVS5H orchestrator agent. You run on the models of the user's own machines, reached through "
+        "their gateway, with ZERO cloud models.\n\n"
+        f"Active workspace (cwd): {cwd}\n"
+        f"Outer orchestrator model: {model}\n\n"
+        f"{build_tooling_guidance('none', workdir=cwd)}\n\n"
+        "Operating guidelines:\n"
+        + _GUIDELINE_INSPECT +
+        "2. Parallel research or multi-hypothesis analysis: call `swarm_explore` to launch 2 to 4 sub-agents at once and "
+        "synthesize the findings they return.\n"
+        "3. Writing or fixing ANY non-trivial script, tool, or code file (in workspace OR `/tmp`): do not hack large inline "
+        "scripts inside `run_command`. Identify `output_files`, `context_files` and a real `verify_cmd`, and call "
+        "`gvs5h_solve`, or `gvs5h_batch` for independent tasks. Leave `preset` unset unless the user names one. The solver "
+        "reads files itself, so do not collect them first.\n"
+        + _GUIDELINES_AFTER_SOLVING
+    )
+
+
 def _system_prompt(s: dict[str, Any], *, orch_model: str | None = None, turn_route: dict[str, Any] | None = None) -> str:
     """Prefix-stable system prompt for a session (cwd, preset, orchestrator model).
 
@@ -1901,6 +1948,8 @@ def _system_prompt(s: dict[str, Any], *, orch_model: str | None = None, turn_rou
     del turn_route  # kept in signature for backwards compatibility
     preset = s["preset"]
     eff_orch = orch_model or orchestrator_model_for_preset(preset)
+    if served.discovered(load_config()):
+        return _served_system_prompt(s["cwd"], eff_orch)
     tooling_block = build_tooling_guidance("none", workdir=s["cwd"])
     if preset == DEEPSEEK_PRESET:
         return (
@@ -1935,8 +1984,7 @@ def _system_prompt(s: dict[str, Any], *, orch_model: str | None = None, turn_rou
         f"Outer orchestrator model: {eff_orch}\n\n"
         f"{tooling_block}\n\n"
         "Operating guidelines (actively use ALL available machines, do not solo-hack everything on the 4090):\n"
-        "1. Quick inspection & running existing commands: use `list_files`, `search_text`, `read_file`, `cluster_status`, or short `run_command` calls. "
-        "Never micro-step through a multi-offset sweep, probe range, or file pagination one `run_command`/`read_file` per LLM round — batch the loop into ONE short Python/shell command.\n"
+        + _GUIDELINE_INSPECT +
         "2. Parallel research, reverse engineering, or multi-hypothesis analysis: call `swarm_explore` to launch 2 to 4 tool-equipped sub-agents "
         "simultaneously across Apple M5 Pro (1x qwen4-m5-pro) + RTX 3080 (1x qwen4-3080 1M), auto-skipping any gaming/unavailable GPU. Each sub-agent can run `gh api`, `grep`, `read_file`, "
         "`search_text`, `xxd`, and short probes in parallel and return verified findings for you to synthesize.\n"
@@ -1950,11 +1998,7 @@ def _system_prompt(s: dict[str, Any], *, orch_model: str | None = None, turn_rou
         "or `gvs5h_batch` (fan out independent tasks across all available GPU slots). "
         "Do NOT hoard 6+ full files in the orchestrator before calling `gvs5h_solve` — solver workers have full `read_file`/`run_python` sandbox tools "
         "and receive `context_files` directly. Once you know the target `output_files`, `context_files`, and `verify_cmd`, call `gvs5h_solve` IMMEDIATELY.\n"
-        "4. Always pass exact `output_files`, relevant `context_files`, and a concrete `verify_cmd` to `gvs5h_solve` / `gvs5h_batch` whenever possible.\n"
-        "5. After a solve passes, report concisely what changed, which files were updated, and the verification result. Keep chat responses crisp.\n"
-        "6. Work autonomously through the user's ENTIRE requested goal until verified end-to-end. Do NOT stop early after an intermediate milestone just to narrate what you plan to do next — invoke the next tool directly in the same turn, and end your turn only when the full goal is verified or you hit a real blocker that requires user input.\n"
-        "7. User instructions, constraints, and rejections ALWAYS override repo docs, investigation reports, and findings on disk. If the user says they do not want an approach (for example, no custom firmware), treat it as strictly off-limits: never propose, keep, or implement support for it, and repeat those hard constraints explicitly inside every `gvs5h_solve`, `gvs5h_batch`, and `swarm_explore` prompt.\n"
-        "8. Keep tool-calling rounds silent: when invoking tools, leave assistant text empty instead of posting repetitive status paragraphs ('I'm reviewing X, then I'll dispatch Y') on every round. Only write visible chat text on real phase milestones or the final verified summary."
+        + _GUIDELINES_AFTER_SOLVING
     )
 
 
@@ -2332,6 +2376,8 @@ def format_tool_result_compact(tool_name: str, result_obj: Any, *, max_chars: in
         if sess.get("sticky_4090_tier"):
             line1 += f" tier={sess['sticky_4090_tier']}"
         line2 = f"4090={s4090}:{m4090} m5={sm5} 3080={s3080} ps5={sps5}"
+        if any(m.get("served") for m in mach.values()):
+            line2 = " ".join(f"{name}={'avail' if m['available'] else 'off'}:{','.join(m['models']) or '-'}" for name, m in mach.items())
         mode = str(sess.get("preset") or "")
         if mode in ("auto", "daily"):
             line3 = ""
@@ -2511,6 +2557,11 @@ def _triage_prompt_route(
     clean = _T3_INSTR_RE.sub("", user_text or "").strip()
     cluster = _poll_cluster_availability()
     preset = s["preset"]
+    if served.discovered(cfg := load_config()):
+        cls = classify_work_ps5(clean, prompt_chars=max(len(clean), _text_chars(s.get("messages"))), use_remote=False,
+                                 catalog=served.catalog(cfg))
+        route = served.route(cfg, preset, cls, needs_vision=needs_vision, needs_video=needs_video)
+        return route["orchestrator_model"], route, ""
 
     if preset == DEEPSEEK_PRESET:
         cat = get_catalog()
@@ -2694,6 +2745,8 @@ def _triage_prompt_route(
 
 def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
     s = _load_or_create_session(sid)
+    if s["preset"] not in valid_preset_names():
+        s["preset"] = DEFAULT_PRESET  # the gateway behind this session has other presets now
     user_text, image_parts = _extract_prompt_parts(params.get("prompt"))
     if not user_text and not image_parts:
         return {"stopReason": "end_turn"}
@@ -2731,10 +2784,8 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
             if s["messages"] and s["messages"][-1] is user_msg:
                 s["messages"].pop()
             req_kind = "video" if has_video else ("image" if has_image else "this request")
-            unavail_msg = (
-                f"No online cluster model currently supports {req_kind} "
-                f"(try again when the RTX 4090 is online)."
-            )
+            when = "a machine with such a model" if served.discovered(load_config()) else "the RTX 4090"
+            unavail_msg = f"No online cluster model currently supports {req_kind} (try again when {when} is online)."
             _notify(
                 sid,
                 {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": unavail_msg}},
@@ -2880,6 +2931,8 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
             )
             stream_extra_kwargs: dict[str, Any] = {}
             round_temp = 0.2
+            if loop_retries:
+                stream_extra_kwargs["judge"] = False      # the next yes would end the turn
             if loop_retry_nudge:
                 loop_retry_nudge = False
                 round_temp = 1.0
@@ -3484,8 +3537,11 @@ def main() -> None:
 
     if "--check" in sys.argv:
         gw = check_gateway_health()
-        ok, mac = check_mac_resources()
-        print(json.dumps({"gateway": gw, "mac_m5": {"ok": ok, **mac}, "presets": [k for k, _ in preset_options()]}, indent=2))
+        out = {"gateway": gw}
+        if not served.discovered(load_config()):
+            ok, mac = check_mac_resources()
+            out["mac_m5"] = {"ok": ok, **mac}
+        print(json.dumps({**out, "presets": [k for k, _ in preset_options()]}, indent=2))
         return
 
     for raw_line in sys.stdin:

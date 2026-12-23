@@ -39,6 +39,7 @@ import subprocess
 import sys
 import time
 import uuid
+from contextlib import aclosing
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -59,6 +60,18 @@ from gvs5h_routing import (  # noqa: E402
     resolve_context_promotion,
     select_route,
 )
+
+# Optional: models on machines added with `gvs5h-router nodes add`. The package sits next to
+# this file on the control plane and in gvs5h-router/ in the repo. Without it the gateway serves only its own models.
+if (ROOT.parent / "gvs5h-router" / "gvs5h_router").is_dir():
+    sys.path.append(str(ROOT.parent / "gvs5h-router"))
+try:
+    from gvs5h_router import in_gateway as added_machines
+except ImportError:
+    added_machines = None
+
+from loop_guard import LoopGuard, is_stuck, let_finish, question  # noqa: E402
+
 # One key per machine (2026-11-18): secrets\gateway-key.txt is "desktop" (PC, MacBook); every
 # secrets\keys\<label>.txt adds a key named <label>. Delete a file to cut that machine off (read at each request).
 KEY_DIR = ROOT / "secrets" / "keys"
@@ -94,9 +107,15 @@ try:
     _CONF = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
 except Exception:
     _CONF = {}
+# For other people's hardware: no models of its own, only the machines added with `gvs5h-router nodes add` and this one.
+ONLY_ADDED = bool(_CONF.get("only_added_machines", False))
 HOLD_MAX_HOURS = float(_CONF.get("hold_max_hours", 4))        # a held request gives up after this long
 HOLD_KEEPALIVE_SEC = float(_CONF.get("hold_keepalive_sec", 15))
 HOLD_POLL_SEC = 5
+LOOP_GUARD = bool(_CONF.get("loop_guard", True))              # false: never stop a model that repeats itself
+# Whether a decision model may say that a model's thinking goes in circles. Not set: only the small one below may.
+LOOP_JUDGE = _CONF.get("loop_judge")
+SMALL_MODELS = _CONF.get("small_models")                      # folder with the models of small_models/, None: don't use them
 HERMES_CLIENTS = set(_CONF.get("hermes_clients", ["hermes-pc"]))
 BASALT_ALT_COOLDOWN_SEC = float(_CONF.get("basalt_alt_cooldown_sec", 180))  # idle window before Hermes reclaims Basalt
 M5_SPLASH_PROMPT_BUDGET = int(_CONF.get("m5_splash_prompt_budget", 900000))
@@ -126,7 +145,7 @@ def _find_catalog_path() -> Path:
 
 
 _CATALOG_PATH = _find_catalog_path()
-_BASE_CATALOG: ModelCatalog = ModelCatalog.from_file(_CATALOG_PATH)
+_BASE_CATALOG: ModelCatalog = ModelCatalog({"models": {}}) if ONLY_ADDED else ModelCatalog.from_file(_CATALOG_PATH)
 
 
 def _get_live_catalog(app=None) -> ModelCatalog:
@@ -648,6 +667,10 @@ GVS5H_PRESETS_SERVE = os.path.expanduser(
 
 async def gvs5h_presets(request):
     """Shared gvs5h-local presets + live merged catalog in one RTT for every client machine."""
+    if ONLY_ADDED:
+        await added_machines.ready(request.app)
+        cfg = {**loop_judge_settings(request.app), **added_machines.presets(request.app)}
+        return web.json_response(cfg, headers={"Cache-Control": "no-store"})
     try:
         with open(GVS5H_PRESETS_SERVE, encoding="utf-8") as f:
             cfg = json.load(f)
@@ -655,6 +678,8 @@ async def gvs5h_presets(request):
         return err(503, f"gvs5h presets unavailable: {e}", "server")
     if isinstance(cfg, dict):
         cfg = dict(cfg)
+        if request is not None and judges_loops(request.app):
+            cfg = {**loop_judge_settings(request.app), **cfg}
         try:
             cfg["catalog"] = _get_live_catalog(request.app if request is not None else None).to_dict()
         except Exception:
@@ -664,6 +689,9 @@ async def gvs5h_presets(request):
 
 async def gvs5h_catalog(request):
     """Live merged cluster capability catalog (base catalog + live Basalt/Strata/Splash overlays)."""
+    if ONLY_ADDED:
+        await added_machines.ready(request.app)
+        return web.json_response(added_machines.catalog(request.app), headers={"Cache-Control": "no-store"})
     cat = _get_live_catalog(request.app)
     return web.json_response(cat.to_dict(), headers={"Cache-Control": "no-store"})
 
@@ -852,6 +880,11 @@ async def gvs5h_route_explain(request):
         body = await request.json()
     except Exception:
         return err(400, "body must be JSON", "invalid_request_error")
+    if ONLY_ADDED:
+        if not isinstance(body, dict):
+            return err(400, "body must be a JSON object", "invalid_request_error")
+        await added_machines.ready(request.app)
+        return web.json_response(added_machines.explain(request.app, body))
     allow_apex = bool(body.get("allow_apex", True))
     resolved_mid, reason, decision = await resolve_gvs5h_auto_detailed(
         request.app, body, allow_apex=allow_apex, request=request, persist_affinity=False
@@ -874,9 +907,118 @@ async def list_models(request):
     now = int(time.time())
     cat = _get_live_catalog(request.app if request is not None else None)
     models_map = _build_gateway_models(cat)
+    added = added_machines.rows(request.app) if added_machines and request is not None else []
+    if ONLY_ADDED:
+        added = [{"id": mid, "object": "model", "created": now, "owned_by": "home", "name": name} for mid, name in (
+            ("auto", "The strongest model that fits"), ("auto-fast", "The smallest model that fits"))] + added
     return web.json_response({"object": "list", "data": [
         {"id": mid, "object": "model", "created": now, "owned_by": "home", "name": m["name"],
-         "context_length": m["ctx"]} for mid, m in models_map.items()]})
+         "context_length": m["ctx"]} for mid, m in models_map.items()]
+        + added})
+
+
+def load_small_models():
+    """The small decision models, or None. A gateway that can't run them does everything else as usual."""
+    if not SMALL_MODELS:
+        return None
+    try:
+        from small_models import SmallModels
+        small = SmallModels(Path(SMALL_MODELS).expanduser())
+        if small.loops or small.tasks:
+            return small
+        log(f"small models not loaded: no loops/ or tasks/ in {SMALL_MODELS}")
+    except Exception as e:
+        log(f"small models not loaded: {e!r}")
+    return None
+
+
+def judges_loops(app):
+    if not LOOP_GUARD:
+        return False
+    small = app.get("small_models")
+    return bool(small and small.loops) if LOOP_JUDGE is None else bool(LOOP_JUDGE)
+
+
+def judge_every(app):
+    """How often the loop judge can look, in characters. None when that is the decision machine, which has better things to do."""
+    small = app.get("small_models")
+    return small.loops.look_every if small and small.loops else None
+
+
+def loop_judge_settings(app):
+    """For the solver, which watches its own runs, see gvs5h_local/loop_judge.py."""
+    every = judge_every(app)
+    return {"loop_judge": judges_loops(app), **({"loop_judge_every": every} if every else {})}
+
+
+async def _ask_decision_machine(app, payload):
+    async with app["session"].post(f"{DECISION}/v1/decision", json=payload, headers={"X-Gateway-Forwarded": "1"}) as r:
+        status, reply = r.status, await r.read()
+    schedule_rewarm(app)
+    return status, reply
+
+
+SMALL_STEPS_IN = 2           # seconds. The machine takes 0.3, and the solver gives up after 5
+ROUTING_WAITS = 3
+
+
+async def ask_decision_model(app, payload, seconds=None):
+    """(status, reply bytes) of a /v1/decision request, then an HA re-warm. The small models take the questions about
+    loops, so those never keep the decision machine busy, and the ones they know when that machine doesn't answer.
+    After `seconds` this raises TimeoutError, but the machine still gets to finish."""
+    small = app.get("small_models")
+    small = small if small and small.can_answer(payload) else None
+    if small and (ONLY_ADDED or small.asks_about_loops(payload)):
+        return 200, json.dumps(await small.answer(payload)).encode()
+    asked = asyncio.create_task(_ask_decision_machine(app, payload))
+    try:
+        await asyncio.wait({asked}, timeout=SMALL_STEPS_IN if small else seconds)
+    finally:
+        if not asked.done():
+            let_finish(asked)
+    if small and (not asked.done() or asked.exception() or asked.result()[0] >= 500):
+        return 200, json.dumps(await small.answer(payload)).encode()
+    if not asked.done():
+        raise asyncio.TimeoutError
+    return asked.result()
+
+
+def second_try(body, model, cat):
+    """The same request with settings that make repetition less likely, as far as the model takes them."""
+    def at_least(key, floor, default):
+        now = body.get(key)
+        return max(float(now if isinstance(now, (int, float)) else default), floor)
+
+    out = {**body, "temperature": at_least("temperature", 0.9, 0.6)}
+    if cat.supports_penalties(model):
+        out["presence_penalty"] = at_least("presence_penalty", 0.5, 0.0)
+    return out
+
+
+JUDGE_SECONDS = 3
+
+
+async def thinks_in_circles(app, text):
+    """Asks the decision model. An answer that comes late is a no, but the question is not cut off, because PS5LM can
+    crash on that. The guard takes an error for a no."""
+    asked = time.monotonic()
+    status, reply = await ask_decision_model(app, question(text), seconds=120)
+    return status == 200 and time.monotonic() - asked < JUDGE_SECONDS and is_stuck(json.loads(reply))
+
+
+def loop_guard_for(request, body, send, model):
+    """Watches the reply to `body` for a model that repeats itself. The solver does that for its own requests, so those are
+    left alone. So are replies that cannot be put together again: several choices, token probabilities, and plain ones with
+    tools, because engines treat an unfinished call differently in a stream."""
+    headers = getattr(request, "headers", {})
+    solver = headers.get("X-GVS5H-Run-Id", "").strip() or headers.get("X-GVS5H-Loop-Guard") == "client"
+    watch = LOOP_GUARD and not (solver or (body.get("n") or 1) != 1 or body.get("logprobs")
+                                or body.get("tools") and not body.get("stream"))
+    cat = _get_live_catalog(request.app)
+    return LoopGuard(body, send, (lambda b: second_try(b, model, cat)) if watch else None,
+                     lambda what: log(f"[{request.get('client')}] {model}: stopped a loop ({what})"),
+                     (lambda text: thinks_in_circles(request.app, text)) if judges_loops(request.app) else None,
+                     judge_every=judge_every(request.app))
 
 
 async def proxy(request, url, body, headers=None, response_headers=None):
@@ -894,25 +1036,33 @@ async def proxy(request, url, body, headers=None, response_headers=None):
     tel = request.get("telemetry")
     extra_hdrs = {k: str(v) for k, v in (response_headers or {}).items() if v}
     served_mid_for_brk = extra_hdrs.get("X-GVS5H-Served-Model", "")
+    guard = loop_guard_for(request, body, lambda b: session.post(url, json=b, headers=headers), served_mid_for_brk)
     for attempt in (1, 2):
         upstream_replied = False
         try:
-            async with session.post(url, json=body, headers=headers) as up:
-                upstream_replied = True
+            async with guard.send(guard.body) as up:
+                # A plain reply that is read as a stream only counts once it is whole, as it would without the guard.
+                upstream_replied = not guard.rebuilds
                 if tel is not None:
                     tel["status_code"] = up.status
-                if up.status >= 500:
+                if up.status >= 500 and upstream_replied:
                     _record_gw_upstream_error(request.app, served_mid_for_brk)
-                elif 200 <= up.status < 400:
+                elif 200 <= up.status < 400 and upstream_replied:
                     _record_gw_upstream_success(request.app, served_mid_for_brk)
                 try:
                     if not body.get("stream"):
-                        data = await up.read()
+                        status, content_type, data = await guard.read(up)
+                        if guard.rebuilds:
+                            if status >= 500:
+                                _record_gw_upstream_error(request.app, served_mid_for_brk)
+                            elif status < 400:
+                                _record_gw_upstream_success(request.app, served_mid_for_brk)
                         if tel is not None:
+                            tel["status_code"] = status
                             if not tel.get("ttft_s"):
                                 tel["ttft_s"] = round(max(0.0, time.monotonic() - tel["_t0"]), 3)
-                            apply_nonstream_telemetry(tel, data, up.status)
-                        return web.Response(body=data, status=up.status, content_type=up.content_type, headers=extra_hdrs or None)
+                            apply_nonstream_telemetry(tel, data, status)
+                        return web.Response(body=data, status=status, content_type=content_type, headers=extra_hdrs or None)
                     stream_hdrs = {
                         "Content-Type": up.headers.get("Content-Type", "text/event-stream"),
                         "Cache-Control": "no-cache",
@@ -922,10 +1072,11 @@ async def proxy(request, url, body, headers=None, response_headers=None):
                     await resp.prepare(request)
                     tap = StreamTelemetry() if tel is not None else None
                     try:
-                        async for chunk in up.content.iter_any():
-                            await resp.write(chunk)
-                            if tap is not None:
-                                tap.feed(chunk, tel)
+                        async with aclosing(guard.chunks(up)) as chunks:
+                            async for chunk in chunks:
+                                await resp.write(chunk)
+                                if tap is not None:
+                                    tap.feed(chunk, tel)
                     finally:
                         if tap is not None:
                             tap.finalize(tel)
@@ -1368,35 +1519,36 @@ async def hold(request, body, m, t, est, wait_for_alt=False):
         tel["state"] = "running"
     prepare_basalt(body, m)
     res_hold = _reserve_node(request.app, "rtx4090", bm, req_run_id)
+    guard = loop_guard_for(request, body, lambda b: request.app["session"].post(
+        f"{STRATA}/v1/chat/completions", json=b, headers=basalt_session_headers(request) or None), str(m.get("id") or served_m))
     try:
-        async with request.app["session"].post(f"{STRATA}/v1/chat/completions", json=body,
-                                               headers=basalt_session_headers(request) or None) as up:
+        async with guard.send(guard.body) as up:
             if tel is not None:
                 tel["status_code"] = up.status
             tap = StreamTelemetry() if (tel is not None and stream) else None
-            raw_parts = [] if (tel is not None and not stream) else None
-            raw_len = 0
             try:
                 if up.status != 200:
                     log(f"[{client}] after HOLD Basalt answered {up.status}")
-                async for chunk in up.content.iter_any():
-                    await resp.write(chunk)
-                    if tap is not None:
-                        tap.feed(chunk, tel)
-                    elif raw_parts is not None:
+                if stream:
+                    async with aclosing(guard.chunks(up)) as chunks:
+                        async for chunk in chunks:
+                            await resp.write(chunk)
+                            if tap is not None:
+                                tap.feed(chunk, tel)
+                else:
+                    status, _, data = await guard.read(up)
+                    if tel is not None:
+                        tel["status_code"] = status
                         if not tel.get("ttft_s"):
                             tel["ttft_s"] = round(max(0.0, time.monotonic() - tel["_t0"]), 3)
-                        if raw_len < 512 * 1024:
-                            raw_parts.append(chunk)
-                            raw_len += len(chunk)
+                        apply_nonstream_telemetry(tel, data, status)
+                    await resp.write(data)
             except BaseException:
                 up.close()
                 raise
             finally:
                 if tap is not None:
                     tap.finalize(tel)
-                elif raw_parts:
-                    apply_nonstream_telemetry(tel, b"".join(raw_parts), up.status)
     finally:
         _release_reservation(request.app, res_hold)
     await resp.write_eof()
@@ -2306,14 +2458,11 @@ async def jev(request, body, _m):
     if not users:
         return err(400, "send a question", "invalid_request_error")
     req, _ = parse_jev(text_of(users[-1].get("content")))
-    session: ClientSession = request.app["session"]
     t0 = time.time()
-    async with session.post(f"{DECISION}/v1/decision", json=req,
-                            headers={"X-Gateway-Forwarded": "1"}) as up:
-        data = await up.json(content_type=None)
+    _, reply = await ask_decision_model(request.app, req)
+    data = json.loads(reply)
     if tel is not None and not tel.get("ttft_s"):
         tel["ttft_s"] = round(max(0.0, time.monotonic() - tel["_t0"]), 3)
-    schedule_rewarm(request.app)
     if "results" not in data:
         return err(502, f"decision failed: {json.dumps(data)[:300]}")
     lines = []
@@ -2406,14 +2555,10 @@ async def decision(request):
     body.setdefault("model", "home")
     tel = start_telemetry(request, "decision", "decision", decision_machine(), False, prompt_preview_decision(body))
     try:
-        async with request.app["session"].post(f"{DECISION}/v1/decision", json=body,
-                                               headers={"X-Gateway-Forwarded": "1"}) as up:
-            data = await up.read()
-            status = up.status
-            tel["ttft_s"] = round(max(0.0, time.monotonic() - tel["_t0"]), 3)
-            tel["status_code"] = status
-            apply_nonstream_telemetry(tel, data, status)
-        schedule_rewarm(request.app)
+        status, data = await ask_decision_model(request.app, body)
+        tel["ttft_s"] = round(max(0.0, time.monotonic() - tel["_t0"]), 3)
+        tel["status_code"] = status
+        apply_nonstream_telemetry(tel, data, status)
         return web.Response(body=data, status=status, content_type="application/json")
     except asyncio.CancelledError:
         tel["status_code"] = 499
@@ -2488,21 +2633,14 @@ async def _ps5_classify_unified(app, user_text):
         "contexts": [user_text[:2500]],
     }
     try:
-        async with app["session"].post(
-            f"{DECISION}/v1/decision",
-            json=payload,
-            headers={"X-Gateway-Forwarded": "1"},
-            timeout=ClientTimeout(total=3.0),
-        ) as r:
-            if r.status != 200:
-                return {
-                    "is_trivial": False, "hard_coding": False, "hard_prob": 0.0,
-                    "multi_file": False, "ui_visual": False, "difficulty": "standard",
-                    "source": f"http_{r.status}",
-                }
-            out = await r.json(content_type=None)
-        if hasattr(app, "get") and app.get("ha_payload"):
-            schedule_rewarm(app)
+        status, reply = await ask_decision_model(app, payload, seconds=ROUTING_WAITS)
+        if status != 200:
+            return {
+                "is_trivial": False, "hard_coding": False, "hard_prob": 0.0,
+                "multi_file": False, "ui_visual": False, "difficulty": "standard",
+                "source": f"http_{status}",
+            }
+        out = json.loads(reply)
         fields = ((out.get("results") or [{}])[0]).get("fields") or {}
         def _bf(k):
             f = fields.get(k) or {}
@@ -2526,7 +2664,7 @@ async def _ps5_classify_unified(app, user_text):
             "multi_file": mf_val,
             "ui_visual": ui_visual,
             "difficulty": diff,
-            "source": "ps5",
+            "source": "small-models" if out.get("model") == "small-models" else "ps5",
         }
     except Exception:
         return {
@@ -2968,6 +3106,58 @@ def apply_catalog_sampling_defaults(body, mid, cat):
     return out
 
 
+def added_model(request, model):
+    """What a name means on the added machines: a model there, "auto" when we may pick, or None."""
+    if not added_machines:
+        return None
+    return added_machines.find(request.app, model) or ("auto" if added_machines.picks(request.app, model) else None)
+
+
+async def added_only(request):
+    """Kinds of requests that the gateway's own models do not take. Without added machines there is no such address."""
+    if request.method != "POST" or not (ONLY_ADDED or added_machines.rows(request.app, kind=None)):
+        raise web.HTTPNotFound()
+    try:
+        body = await request.json()
+        found = added_model(request, body.get("model"))
+    except Exception:
+        return err(400, "body must be a JSON object", "invalid_request_error")
+    return await added_machine_chat(request, body, found) if found else err(404, "unknown model", "invalid_request_error")
+
+
+async def added_machine_chat(request, body, found):
+    """A model on an added machine. The package picks the engine and relays."""
+    model, machine = str(body.get("model") or "auto"), found if found == "auto" else found.node
+    tel = start_telemetry(request, model, model, machine, bool(body.get("stream")), prompt_preview_chat(body))
+    tap = StreamTelemetry()
+
+    request[added_machines.PICKED] = lambda endpoint: tel.update(machine=endpoint.node)
+    request[added_machines.TAP] = lambda chunk: tap.feed(chunk, tel)
+    request[added_machines.GUARD] = lambda sent, send: loop_guard_for(request, sent, send, model)
+    log(f"[{request.get('client')}] {model} on {machine} stream={bool(body.get('stream'))}")
+    try:
+        resp = await added_machines.serve(request)
+        tel["status_code"] = resp.status
+        data = getattr(resp, "body", None)
+        if isinstance(data, bytes):
+            apply_nonstream_telemetry(tel, data, resp.status)
+        if resp.status >= 400 and not tel["error"]:
+            tel["error"] = f"HTTP {resp.status}"
+        return resp
+    except asyncio.CancelledError:
+        tel["status_code"] = 499
+        tel["error"] = "client disconnected"
+        raise
+    except Exception as e:
+        tel["status_code"] = 502
+        tel["error"] = type(e).__name__
+        log(f"{model} error: {e!r}")
+        return err(502, "connection lost")
+    finally:
+        tap.finalize(tel)
+        finish_telemetry(request.app, tel)
+
+
 async def chat(request):
     try:
         body = await request.json()
@@ -2987,7 +3177,12 @@ async def chat(request):
         mid = "gemma-3080"
     m = models_map.get(mid)
     if not m:
-        return err(404, f"unknown model {mid!r}; choose one of: {', '.join(models_map)}", "invalid_request_error")
+        if found := added_model(request, body.get("model")):
+            return await added_machine_chat(request, body, found)
+        if ONLY_ADDED:
+            mid, models_map = str(body.get("model") or "auto"), [row["id"] for row in added_machines.rows(request.app)]
+        names = f"choose one of: {', '.join(models_map)}" if models_map else "no model was found yet"
+        return err(404, f"unknown model {mid!r}; {names}", "invalid_request_error")
     routed_from = None
     allow_apex_scope = None
     hard = False
@@ -3788,8 +3983,8 @@ async def build_monitor_state(app, session=None):
     router_data = _read_json_file(ROUTER_FILE)
 
     cache = app.setdefault("monitor_cache", {"ts": 0.0, "nodes": None, "ha_recent": []})
-    nodes = cache.get("nodes")
-    if nodes is None or (mono - float(cache.get("ts") or 0.0)) >= MONITOR_CACHE_TTL_SEC:
+    nodes = {} if ONLY_ADDED else cache.get("nodes")
+    if not ONLY_ADDED and (nodes is None or (mono - float(cache.get("ts") or 0.0)) >= MONITOR_CACHE_TTL_SEC):
         # Gemini A5: Coalesce concurrent refreshes behind one in-flight task (14 probes, never 42!)
         inflight_task = app.get("_monitor_refresh_task") if hasattr(app, "get") else None
         if inflight_task is None or inflight_task.done():
@@ -3956,17 +4151,23 @@ async def on_startup(app):
     app["live_catalog"] = _BASE_CATALOG
     app["strata3080_coord"] = Strata3080Coordinator()
     app["splash_m5_coord"] = SplashM5Coordinator()
+    app["small_models"] = load_small_models()
+    if ONLY_ADDED:
+        return
     app["desktop_status_task"] = asyncio.create_task(desktop_status_loop(app))
     app["payload_task"] = asyncio.create_task(ha_payload_loop(app))
 
 
 async def on_cleanup(app):
-    app["desktop_status_task"].cancel()
-    app["payload_task"].cancel()
+    for name in ("desktop_status_task", "payload_task"):
+        if name in app:
+            app[name].cancel()
     await app["session"].close()
 
 
 def main():
+    if ONLY_ADDED and not added_machines:
+        sys.exit("only_added_machines needs the gvs5h_router package: pip install ./gvs5h-router")
     app = web.Application(middlewares=[auth], client_max_size=64 * 1024 * 1024)
     app.router.add_get("/health", health)
     app.router.add_get("/v1/models", list_models)
@@ -3981,8 +4182,14 @@ def main():
     app.router.add_route("*", "/v1/audio/{tail:.*}", proxy_audio)
     app.on_startup.append(on_startup)
     app.on_cleanup.append(on_cleanup)
-    log("gateway started on 0.0.0.0:8090")
-    web.run_app(app, host="0.0.0.0", port=8090, print=None, access_log=None, handler_cancellation=True)
+    if added_machines:
+        for path in ("/v1/embeddings", "/v1/completions"):
+            app.router.add_route("*", path, added_only)
+        own = () if ONLY_ADDED else (STRATA, STRATA_3080, PS5, DECISION, STT_HTTP, M5_SPLASH)
+        added_machines.attach(app, served=own, scan_local=ONLY_ADDED)
+    host, port = str(_CONF.get("host", "0.0.0.0")), int(_CONF.get("port", 8090))
+    log(f"gateway started on {host}:{port}")
+    web.run_app(app, host=host, port=port, print=None, access_log=None, handler_cancellation=True)
 
 
 if __name__ == "__main__":

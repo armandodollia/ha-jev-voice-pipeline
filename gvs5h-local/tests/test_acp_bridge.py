@@ -1640,6 +1640,25 @@ class TestGvs5hOvernightPreset(unittest.TestCase):
             finally:
                 acp_bridge._SESSIONS.pop(sid, None)
 
+    def test_a_turn_is_judged_until_the_first_yes(self) -> None:
+        """A second one would end the turn."""
+        reply = {"content": "", "reasoning": "", "tool_calls": [], "finish_reason": "stop", "cancelled": False, "loop_detected": False, "usage": {}}
+        call = {"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}
+        replies = [{**reply, "tool_calls": [call]}, {**reply, "loop_detected": True, "loop_detail": "reasoning_judge circles=2x"},
+                   {**reply, "tool_calls": [call]}, {**reply, "content": "Done."}]
+        route = ("deepseek-v4.1-flash", {"solve_preset": "gvs5h-overnight", "batch_preset": "gvs5h-overnight", "work_type": "hard_reasoning",
+                                         "tooling_domain": "none", "excluded": [], "cluster": {}}, "")
+        sid = "judged-once"
+        self.addCleanup(acp_bridge._SESSIONS.pop, sid, None)
+        with tempfile.TemporaryDirectory() as state_dir, tempfile.TemporaryDirectory() as workdir, \
+             mock.patch.dict(os.environ, {"GVS5H_ACP_STATE_DIR": state_dir}), \
+             mock.patch.object(acp_bridge, "_triage_prompt_route", return_value=route), \
+             mock.patch.object(acp_bridge, "gateway_chat_stream", side_effect=replies) as asked, \
+             mock.patch.object(acp_bridge, "_notify"):
+            acp_bridge._load_or_create_session(sid, cwd=workdir)["preset"] = "gvs5h-overnight"
+            acp_bridge._handle_prompt(sid, {"prompt": [{"type": "text", "text": "Fix camera"}]})
+        self.assertEqual([c.kwargs.get("judge") for c in asked.call_args_list], [None, None, False, False])
+
     def test_persistent_live_mistral_solver_reuses_warm_history_and_resets_at_750k(self) -> None:
         """Consecutive gvs5h_solve calls on Mistral 5 Nano must reuse the exact same system prompt,
         session_id, and prior conversation history on Basalt 4090, and reset once est_tokens >= 750K."""
