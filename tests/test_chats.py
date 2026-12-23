@@ -19,16 +19,24 @@ def said(text="Done."):
 
 
 def ids(*messages, client="hermes"):
-    return chats.ids_from_opening(list(messages), client)
+    return chats.ids(list(messages), client)
 
 
 class WhichChat(unittest.TestCase):
-    def test_the_first_reply_makes_the_id_certain_and_it_stays(self):
-        opening = ids(SYSTEM, user(TASK))
-        replied = ids(SYSTEM, user(TASK), said())
-        self.assertEqual(len(opening), 1)
-        self.assertEqual(replied[1:], opening)
-        self.assertEqual(ids(SYSTEM, user(TASK), said(), user("go on"), said("Yes.")), replied)
+    def test_a_chat_that_grows_keeps_its_earlier_ids(self):
+        chat = [SYSTEM, user(TASK), said(), user("go on"), said("Yes.")]
+        found = [ids(*chat[:length]) for length in range(2, 6)]
+        self.assertEqual([len(one) for one in found], [1, 2, 3, 4])
+        for before, after in zip(found, found[1:]):
+            self.assertEqual(after[1:], before)
+
+    def test_more_steps_of_the_same_reply_are_the_same_point(self):
+        self.assertEqual(ids(user(TASK), said(), {"role": "tool", "content": "x"}, said("More.")), ids(user(TASK), said()))
+
+    def test_chats_with_the_same_start_are_apart_once_they_differ(self):
+        one, other = (ids(user("Wait for the task."), said("OK"), user(text)) for text in (TASK, "Another task"))
+        self.assertNotEqual(one[0], other[0])
+        self.assertEqual(one[1:], other[1:])
 
     def test_the_same_words_with_another_reply_are_another_chat(self):
         call = {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "function": {"name": "t", "arguments": "{}"}}]}
@@ -49,7 +57,12 @@ class WhichChat(unittest.TestCase):
 
     def test_no_id_without_a_user_message(self):
         for messages in ([], [SYSTEM], [user("")], None, ["odd"], {"role": "user"}):
-            self.assertEqual(chats.ids_from_opening(messages, "hermes"), [])
+            self.assertEqual(chats.ids(messages, "hermes"), [])
+
+    def test_a_chat_is_new_until_it_has_a_reply(self):
+        self.assertFalse(chats.has_reply([SYSTEM, user("Context"), user(TASK)]))
+        self.assertTrue(chats.has_reply([user(TASK), said()]))
+        self.assertFalse(chats.has_reply(None))
 
 
 class WhichJob(unittest.TestCase):

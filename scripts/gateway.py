@@ -383,9 +383,9 @@ def extract_session_id(request):
 
 
 def chat_ids(request, messages):
-    """The ID that the client sends, else those from how the chat opens. Hermes, for example, sends none."""
+    """The ID that the client sends, else those from what the chat says, the latest first. Hermes, for example, sends none."""
     sent = extract_session_id(request)
-    return [sent] if sent else chats.ids_from_opening(messages, request.get("client"))
+    return [sent] if sent else chats.ids(messages, request.get("client"))
 
 
 def prompt_preview_chat(body):
@@ -2847,10 +2847,9 @@ def _remembered_chat(app, request, messages, scope_key):
     """What the last request of this chat left, or None."""
     if request is None:
         return None
-    ids = chat_ids(request, messages)
-    if len(ids) == 1 and not extract_session_id(request):
-        return None                          # no reply yet, so what is known is from another chat that opened with the same words
-    return next(filter(None, (_get_session_affinity(app, chat, scope_key) for chat in ids)), None)
+    if not (chats.has_reply(messages) or extract_session_id(request)):
+        return None                          # a new chat, so what is known is from another one that opened with the same words
+    return next(filter(None, (_get_session_affinity(app, chat, scope_key) for chat in chat_ids(request, messages))), None)
 
 
 def _set_session_affinity(

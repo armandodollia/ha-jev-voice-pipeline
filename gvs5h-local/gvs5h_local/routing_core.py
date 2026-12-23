@@ -1476,7 +1476,8 @@ def select_route(
                 preserve_penalty -= 6.0
 
         # Multi-slot saturation check on same profile
-        if eff_same_profile and slots_tot > 0 and slots_act >= slots_tot and not is_explicit:
+        full = eff_same_profile and 0 < slots_tot <= slots_act
+        if full and not is_explicit:
             queue_s = 12.0
         else:
             queue_s = (slots_act / max(1, slots_tot)) * 2.0 if eff_same_profile else 0.0
@@ -1556,7 +1557,8 @@ def select_route(
                 "exp_time_s": round(exp_time_s, 2),
                 "swap_s": round(swap_s, 2),
                 "warm": eff_same_profile and warm_loaded,
-                "full": eff_same_profile and 0 < slots_tot <= slots_act,
+                # Whether a chat can move here: no queue, no failing model, and no overnight model that would have to be unloaded
+                "free": not (full or t_stat.get("circuit_open") or (needs_swap and warm_rec and warm_rec.get("overnight_only"))),
                 "promotion": prom_why,
                 "circuit_open": bool(t_stat.get("circuit_open")),
             }
@@ -1585,10 +1587,10 @@ def select_route(
     if stay:
         # A chat that moves loses its prompt cache, so it moves only to a stronger model that is free, or back to the 4090
         rank_now = catalog.rank_of(stay.model)
-        stronger = [c for c in candidates if needs_upgrade and c["rank"] > rank_now and not c["full"]]
+        stronger = [c for c in candidates if needs_upgrade and c["rank"] > rank_now and c["free"]]
         if stronger:
             best = stronger[0]
-        elif not (offload_recovered and best["node"] == "rtx4090" and best["rank"] >= rank_now and not best["full"]):
+        elif not (offload_recovered and best["node"] == "rtx4090" and best["rank"] >= rank_now and best["free"]):
             return stay
     eff = _pick_effort(catalog, best["model"], hard_coding, req.requested_effort)
     reason_parts = [

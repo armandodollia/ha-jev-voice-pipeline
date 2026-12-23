@@ -1,6 +1,5 @@
 """What a chat's messages say about the chat: which one it is, and which job the last message belongs to."""
 import hashlib
-import json
 
 from gvs5h_routing import extract_text_and_media
 
@@ -17,32 +16,42 @@ def fingerprint(*texts):
     return hashlib.sha256("\0".join(texts).encode("utf-8", "replace")).hexdigest()[:32]
 
 
-def _texts(messages, role):
-    """(position, text) of the messages of a role that have text."""
-    for position, message in enumerate(messages if isinstance(messages, list) else []):
-        if isinstance(message, dict) and message.get("role") == role and (text := text_of(message.get("content")).strip()):
-            yield position, text
+def _of(messages, *roles):
+    """(position, message) of each message with one of these roles."""
+    return [(position, message) for position, message in enumerate(messages if isinstance(messages, list) else [])
+            if isinstance(message, dict) and message.get("role") in roles]
 
 
-def ids_from_opening(messages, client):
-    """IDs for a client that sends none, the most certain one first. Each request repeats the whole chat, so its opening tells
-    chats apart. A chat that has no reply yet has one ID. After the first reply it has two, because another chat can open with
-    the same words but does not get the same reply."""
-    position, first = next(_texts(messages, "user"), (0, ""))
-    if not first:
-        return []
-    _, system = next(_texts(messages, "system"), (0, ""))
-    opening = "opening-" + fingerprint(str(client), system, first)
-    reply = next((m for m in messages[position + 1:] if isinstance(m, dict) and m.get("role") == "assistant"), None)
-    if reply is None:
-        return [opening]
-    said = json.dumps([text_of(reply.get("content")), reply.get("tool_calls")], sort_keys=True, default=str)
-    return ["chat-" + fingerprint(opening, said), opening]
+def _said(messages, role):
+    """(position, text) of each message of a role that has text."""
+    return [(position, text) for position, message in _of(messages, role) if (text := text_of(message.get("content")).strip())]
+
+
+def has_reply(messages):
+    return bool(_of(messages, "assistant"))
+
+
+def ids(messages, client):
+    """IDs of a chat whose client sends none, the latest first. Each request repeats the whole chat, so there is one ID for the
+    chat up to each message of the user, and one up to the start of each reply. Two chats share only the IDs from before they
+    differ. Later steps of a reply add none, because clients shorten them."""
+    system = next((text for _, text in _said(messages, "system")), "")
+    found, replied = [], True
+    for _, message in _of(messages, "user", "assistant"):
+        text, calls = text_of(message.get("content")).strip(), message.get("tool_calls")
+        if message["role"] == "user" and text:
+            found.append(fingerprint(found[-1] if found else fingerprint(str(client), system), "user", text))
+            replied = False
+        elif message["role"] == "assistant" and not replied:
+            call_ids = [str(call.get("id")) for call in calls if isinstance(call, dict)] if isinstance(calls, list) else []
+            found.append(fingerprint(found[-1], "assistant", text, *call_ids))
+            replied = True
+    return found[::-1]
 
 
 def job(messages):
     """(text, position) of the message that asked for the current work: the last one that is more than a short reply, or the
     first one if none is."""
-    said = [(text, position) for position, text in _texts(messages, "user")]
+    said = [(text, position) for position, text in _said(messages, "user")]
     asked = [one for one in said if len(one[0]) > SHORT_REPLY]
     return asked[-1] if asked else said[0] if said else ("", 0)

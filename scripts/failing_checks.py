@@ -7,8 +7,8 @@ import shlex
 
 from chats import text_of
 
-SHOWS_A_PART = re.compile(r"(tail|head)( +[-+=\w]+)*")
-EXIT_CODE = re.compile(r"^(?:(?:command|process) )?exit(?:ed with)? (?:code|status):? (-?\d+)\b", re.I | re.M)
+SHOWS_A_PART = re.compile(r"(tail|head)( +(-\d+|-[nc] *[-+]?\d+|-[qv]|--(lines|bytes)=[-+]?\d+))*")
+EXIT_CODE = re.compile(r"^(?:(?:command|process) )?exit(?:ed with)? (?:code|status):? (-?\d{1,9})\b", re.I | re.M)
 SAYS_FAILED = re.compile(
     r"\b[1-9]\d* (failed|failures?|errors?)\b|^(FAILED|--- FAIL:)|^Traceback \(most recent call last\)"
     r"|\berror(\[\w+\]| \w+)?: |^npm (error|ERR!)", re.M)
@@ -17,7 +17,7 @@ SAYS_FAILED = re.compile(
 def _json(text):
     try:
         return json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
 
 
@@ -34,17 +34,19 @@ def _check(call):
         command = shlex.join(map(str, command))
     if not isinstance(command, str):
         return None
-    run, _, last = command.rpartition("|")
-    hidden = not run.endswith("|") and SHOWS_A_PART.fullmatch(last.strip()) is not None
+    run, pipe, last = command.rpartition("|")
+    hidden = bool(pipe) and not run.endswith("|") and SHOWS_A_PART.fullmatch(last.strip()) is not None
     run = (run.rstrip().removesuffix("2>&1") if hidden else command).strip()
     return run and ((run, str(arguments.get("workdir") or arguments.get("cwd") or "")), hidden)
 
 
 def _failed(output, hidden_exit_code):
     result = _json(output)
-    if isinstance(result, dict) and type(result.get("exit_code")) is int:
-        code, output = result["exit_code"], str(result.get("output") or "")
-    else:
+    code = None
+    if isinstance(result, dict):
+        code = result.get("exit_code")
+        output = str(result["output"] or "") if "output" in result else output
+    if type(code) is not int:                # False is no exit code
         codes = EXIT_CODE.findall(output)
         code = int(codes[-1]) if codes else None
     if code or (code == 0 and not hidden_exit_code):

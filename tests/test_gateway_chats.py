@@ -99,6 +99,25 @@ class Chats(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.route(*first, SAID, user("and the next one")), NANO)
         self.assertTrue(self.decision.hard_coding)
 
+    async def test_two_chats_that_differ_only_later_do_not_mix(self):
+        self.on_4090.update(available=False)
+        start = [user("Reply OK, then wait for the task."), {"role": "assistant", "content": "OK"}]
+        await self.route(start[0])
+        self.difficulty[TASK] = "frontier"
+        self.on_4090.update(available=True, warm_model=NANO, slots_total=1)
+        self.assertEqual(await self.route(*start, user(TASK)), NANO)
+        self.on_4090.update(available=False)
+        m5 = await self.route(start[0])
+        self.on_4090.update(available=True, slots_active=1)
+        self.assertEqual(await self.route(*start, user(OTHER_TASK)), m5)
+        self.on_4090.update(slots_active=0)
+        self.assertEqual(await self.route(*start, user(TASK), SAID, user("go on")), NANO)
+
+    async def test_a_new_chat_with_two_messages_is_judged_afresh(self):
+        for _ in range(2):
+            await self.route(user("Some context."), user(TASK))
+            self.assertNotIn("session_affinity", self.reason)
+
     async def test_messages_that_are_no_list_do_not_break_it(self):
         for messages in ({"role": "user", "content": "hi"}, "hi", None):
             await gateway.resolve_gvs5h_auto_detailed(self.app, {"messages": messages}, request=Request(self.app, "hermes", {}))
@@ -220,6 +239,18 @@ class Chats(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.route(user(TASK), *failed(3)), m5)
         self.on_4090.update(slots_active=0)
         self.assertEqual(await self.route(user(TASK), *failed(3)), NANO)
+
+    async def test_it_does_not_go_where_it_could_not_be_answered(self):
+        """The 4090 does not unload DeepSeek for another model, and a model that keeps failing gets no new work."""
+        self.on_4090.update(available=False)
+        m5 = await self.route(user(TASK))
+        self.on_4090.update(available=True, warm_model="deepseek-v4.1-flash", slots_total=1)
+        self.assertEqual(await self.route(user(TASK), *failed(3)), m5)
+        self.on_4090.update(available=False)
+        self.on_3080 = {"available": True, "model": "mistral5-3080", "loaded": True, "slots_total": 1, "slots_active": 0}
+        with mock.patch.object(gateway, "_gateway_breaker_telemetry", return_value={"mistral5-3080": {"circuit_open": True}}):
+            self.assertEqual(await self.route(user(TASK), *failed(3)), m5)
+        self.assertEqual(await self.route(user(TASK), *failed(3)), "mistral5-3080")
 
     async def test_a_chat_on_a_strong_3080_model_does_not_go_back_to_a_weaker_one(self):
         self.on_4090.update(available=False)

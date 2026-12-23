@@ -56,6 +56,12 @@ class FailingChecks(unittest.TestCase):
                            ("a | tail -1\nb", "a | tail -1\nc"), ("ls | grep x", "ls | grep y")):
             self.assertEqual(self.most(run(one, FAILED), run(other, FAILED)), 1, one)
 
+    def test_head_and_tail_by_themselves_are_commands(self):
+        for command in ("head -n 1 Makefile", ["tail", "-n", "10", "LOG"], "tail -5"):
+            self.assertEqual(self.most(run(command, FAILED), run(command, FAILED)), 2, command)
+        self.assertEqual(self.most(run("make | tail -5 one", FAILED), run("make | tail -5 two", FAILED)), 1)   # reads a file, not make
+        self.assertEqual(self.most(*[run(f"make | {end}", FAILED) for end in ("head", "tail -5", "tail -n 5", "head -c100", "tail --lines=3 -q")]), 5)
+
     def test_an_empty_command_is_no_check(self):
         self.assertEqual(self.most(run("  ", FAILED), run(" | tail -3", FAILED)), 0)
 
@@ -103,7 +109,16 @@ class FailingChecks(unittest.TestCase):
         self.assertEqual(failing_checks.most(None), 0)
         without_id = {"role": "assistant", "tool_calls": [{"function": {"arguments": '{"command": "pytest"}'}}]}
         self.assertEqual(failing_checks.most([without_id, {"role": "tool", "content": "Exit code: 1"}]), 0)
-        self.assertEqual(self.most(run("pytest", {"output": "2 failed", "exit_code": False})), 1)
+
+    def test_output_in_json_without_a_usable_exit_code_is_read(self):
+        for result in ({"output": "Exit code: 1"}, {"output": "FAILED tests/a.py", "exit_code": False}, {"output": "2 failed", "exit_code": None}):
+            self.assertEqual(self.most(run("check", result)), 1, result)
+        for result in ({"output": "5 passed"}, {"output": None}, {"output": "Exit code: 0"}):
+            self.assertEqual(self.most(run("check", result)), 0, result)
+
+    def test_absurd_output_is_fine(self):
+        for text in ("Exit code: " + "9" * 5000, '{"exit_code": ' + "9" * 5000 + "}", "[" * 100_000):
+            self.assertEqual(self.most(run("check", text)), 0)
 
 
 if __name__ == "__main__":
