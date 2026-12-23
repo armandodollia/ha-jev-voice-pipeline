@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 
 import aiohttp
 
-from . import discovery, engines
+from . import discovery
 from .config import AGENT_PORT, DEFAULT_PORTS, engine_key, local_node_name, slug
 from .engines import EngineInfo, ModelInfo
 
@@ -180,7 +180,7 @@ class Registry:
         facts: dict[str, Any] = {}
         fixed = [e for e in cfg.get("engines") or [] if e.get("url")]
         for entry, info in zip(fixed, await asyncio.gather(*(
-                engines.identify(self.session, str(e["url"]), engine_key(e)) for e in fixed))):
+                self._memory.identify(self.session, str(e["url"]), engine_key(e)) for e in fixed))):
             if info:
                 found.append(info)
             else:

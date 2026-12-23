@@ -87,6 +87,7 @@ class Probe:
     def __init__(self, session: aiohttp.ClientSession, url: str, api_key: str = "", timeout: float = 5.0) -> None:
         self.session, self.url, self.api_key = session, url.rstrip("/"), api_key
         self.timeout = aiohttp.ClientTimeout(total=timeout)
+        self.timed_out = False
         self._cache: dict[str, asyncio.Task[Reply]] = {}
 
     async def get(self, path: str) -> Reply:
@@ -112,7 +113,8 @@ class Probe:
                 except ValueError:
                     data = None
                 return Reply(r.status, data, r.headers.get("Server", ""))
-        except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError):     # ValueError: a key with a line break
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError) as e:     # ValueError: a key with a line break
+            self.timed_out = self.timed_out or isinstance(e, asyncio.TimeoutError)
             return Reply()
 
 
@@ -383,9 +385,12 @@ DETECTORS = (_detect_basalt, _detect_ollama, _detect_strata, _detect_splash, _de
 
 
 async def identify(session: aiohttp.ClientSession, url: str, api_key: str = "", timeout: float = 5.0) -> EngineInfo | None:
-    """What is running at `url`? None when it is not a model server (or is one of our own services)."""
+    """What is running at `url`? None when it is not a model server (or is one of our own services). Raises TimeoutError
+    when it is too slow to tell. Some engines answer nothing else while they generate."""
     p = Probe(session, url, api_key, timeout)
     health = await p.get("/health")
+    if p.timed_out:
+        raise TimeoutError
     if health.obj().get("service") == AGENT_SERVICE:
         return None
     for detect in DETECTORS:
@@ -400,6 +405,8 @@ async def identify(session: aiohttp.ClientSession, url: str, api_key: str = "", 
     looks_like_openai = isinstance(models.data, dict) and "error" in models.data
     if models.status in (401, 403) and looks_like_openai:
         return EngineInfo("unknown", p.url, state="needs_key", note="needs an API key")
+    if p.timed_out:
+        raise TimeoutError
     return None
 
 

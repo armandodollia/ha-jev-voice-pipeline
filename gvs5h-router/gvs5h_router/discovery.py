@@ -26,16 +26,33 @@ class AgentError(RuntimeError):
 
 
 class PortMemory:
-    """Remembers ports that answered but were not model servers, so other services are not probed every refresh."""
+    """Remembers what answered on each port: other services, so they are not probed every refresh, and model servers,
+    which are not gone when they are too busy to answer."""
 
     def __init__(self) -> None:
         self._until: dict[str, float] = {}
+        self._engines: dict[str, EngineInfo] = {}
+        self._silent: set[str] = set()
 
     def skip(self, url: str) -> bool:
         return self._until.get(url, 0.0) > time.monotonic()
 
-    def remember(self, url: str) -> None:
-        self._until[url] = time.monotonic() + NOT_AN_ENGINE_TTL_S
+    async def identify(self, session: aiohttp.ClientSession, url: str, api_key: str = "") -> EngineInfo | None:
+        """The engine at `url`. One that takes too long is taken to be as it was, but not twice in a row."""
+        try:
+            found = await engines.identify(session, url, api_key)
+        except TimeoutError:
+            found = None if url in self._silent else self._engines.get(url)
+            self._silent.add(url)
+        else:
+            self._silent.discard(url)
+            if found:
+                self._engines[url] = found
+            else:
+                self._engines.pop(url, None)
+        if url not in self._engines:
+            self._until[url] = time.monotonic() + NOT_AN_ENGINE_TTL_S
+        return found
 
 
 def base_url(host: str, port: int) -> str:
@@ -54,17 +71,15 @@ async def port_open(host: str, port: int, timeout: float) -> bool:
 async def scan_ports(session: aiohttp.ClientSession, host: str, ports: list[int], *,
                      memory: PortMemory | None = None) -> list[EngineInfo]:
     connect_timeout = 0.5 if host in ("127.0.0.1", "localhost") else 2.0
+    memory = memory or PortMemory()
 
     async def check(port: int) -> EngineInfo | None:
         url = base_url(host, port)
-        if memory and memory.skip(url):
+        if memory.skip(url):
             return None
         if not await port_open(host, port, connect_timeout):
             return None
-        found = await engines.identify(session, url)
-        if found is None and memory:
-            memory.remember(url)
-        return found
+        return await memory.identify(session, url)
 
     return [e for e in await asyncio.gather(*(check(p) for p in dict.fromkeys(ports))) if e]
 

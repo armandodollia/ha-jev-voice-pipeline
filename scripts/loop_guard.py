@@ -99,10 +99,11 @@ def let_finish(task):
 
 
 class _Watch:
-    """Shows the thinking of one reply to the judge, now and then."""
+    """Shows the thinking of one reply to the judge, now and then. A judge that costs next to nothing can look at all of
+    it, once per `every` characters."""
 
-    def __init__(self, judge):
-        self.judge, self.task = judge, None
+    def __init__(self, judge, every=None):
+        self.judge, self.every, self.task = judge, every, None
         self.yeses, self.next = 0, WINDOW             # when to look again, in characters of thinking
 
     def stuck(self, reply):
@@ -114,10 +115,10 @@ class _Watch:
             yes = self.task.exception() is None and self.task.result()
             self.task = None
             self.yeses = self.yeses + 1 if yes else 0
-            self.next = reply.thought + (AGAIN if yes else EVERY)
+            self.next = reply.thought + (AGAIN if yes else self.every or EVERY)
         elif reply.thought >= self.next:
             text = reply.tails[THINKING][-WINDOW:]
-            if self.yeses or reply.thought >= LONG or len(zlib.compress(raw := text.encode(errors="replace"))) < DENSE * len(raw):
+            if self.every or self.yeses or reply.thought >= LONG or len(zlib.compress(raw := text.encode(errors="replace"))) < DENSE * len(raw):
                 self.task = asyncio.create_task(self.judge(text))
             else:
                 self.next = reply.thought + WINDOW // 3
@@ -168,6 +169,29 @@ def _is_whole(line):
         return False
 
 
+def _is_error(line):
+    """Whether a line that is not part of the reply any more has news from the engine. Half a line has none."""
+    name, colon, value = (part.strip() for part in line.partition(b":"))
+    if not colon:
+        return not any(field.startswith(name) for field in (b"data", b"event", b"id", b"retry"))
+    if name != b"data":
+        return not _is_known(name, value)
+    try:
+        event = json.loads(value)
+        return not isinstance(event, dict) or event.get("object") == "error" or _has_problem(event)
+    except ValueError:
+        return not (value.startswith(b"{") or b"[DONE]".startswith(value))
+
+
+def _is_known(name, value):
+    """Whether a line without data means nothing."""
+    return name in (b"", b"id", b"retry") or name == b"event" and value in (b"", b"message")
+
+
+def _has_problem(event):
+    return any(event.get(key) for key in PROBLEM)
+
+
 def _is_reply(data):
     """Whether `data` is a plain reply. Some engines give one even when they are asked to stream."""
     try:
@@ -214,8 +238,7 @@ class _Reply:
         name, _, value = line.partition(b":")
         value = value.strip()
         if name != b"data":
-            known = name in (b"", b"id", b"retry") or name == b"event" and value in (b"", b"message")
-            self.odd = self.odd or not known
+            self.odd = self.odd or not _is_known(name, value)
         elif value == b"[DONE]":
             self.done = True
         else:
@@ -227,7 +250,7 @@ class _Reply:
 
     def _event(self, event):
         choices = event.get("choices") or [] if isinstance(event, dict) else None
-        if not isinstance(choices, list) or event.get("object") not in KINDS or any(event.get(key) for key in PROBLEM):
+        if not isinstance(choices, list) or event.get("object") not in KINDS or _has_problem(event):
             self.odd = True
             return None
         _keep(self.top, {k: v for k, v in event.items() if k != "choices" and not (k in ("id", "created") and self.top.get(k))})
@@ -280,16 +303,35 @@ class _Reply:
         return f"\n\ndata: {json.dumps(event)}\n\ndata: [DONE]\n\n".encode()
 
 
+async def _late_error(chunks, lines, rest):
+    """What the engine still had to say when a loop was seen in the middle of an event, if that is an error. `lines` were
+    read, `rest` is the start of the next one."""
+    def ends_event(line):
+        return line.startswith(b"data:") or not line.strip()
+
+    begun = b""                                       # what `lines` has of that event, such as its name
+    for line in lines.split(b"\n")[:-1]:
+        begun = b"" if ends_event(line) else begun + line + b"\n"
+    late = rest
+    try:
+        while (begun or late) and not any(map(ends_event, (begun + late).split(b"\n")[:-1])):
+            late += await anext(chunks)
+    except (StopAsyncIteration, ClientError, OSError, TimeoutError):
+        pass                                          # that was all of it
+    return _before_done(late) if any(map(_is_error, (begun + late).split(b"\n"))) else b""
+
+
 class LoopGuard:
     """Send `body` of this object to the engine, then read the reply with `chunks` or `read`.
 
     `send(body)` posts to the engine. `retry(body)` gives the body of the second try, or is None to leave this request
     alone. `on_loop(what)` is told about every loop. `judge(text)` says whether thinking goes in circles, when there is
-    a model to ask. An error counts as a no.
+    a model to ask. An error counts as a no. `judge_every` is for a judge that is quick enough to look that often.
     """
 
-    def __init__(self, body, send, retry, on_loop, judge=None):
-        self.send, self.retry, self.on_loop, self.judge = send, retry, on_loop, judge
+    def __init__(self, body, send, retry, on_loop, judge=None, judge_every=None):
+        self.send, self.retry, self.on_loop = send, retry, on_loop
+        self.judge, self.judge_every = judge, judge_every
         self.body = self.asked = body
         self.streams = bool(body.get("stream"))       # whether the client wants a stream
         if retry and not self.streams:
@@ -346,15 +388,18 @@ class LoopGuard:
         elif reply.loop:
             yield reply.ending()
 
-    @staticmethod
-    async def _read(up, reply, judge):
+    async def _read(self, up, reply, judge):
         """Feeds `reply` and yields the complete lines, until it ends or loops."""
-        watch = _Watch(judge)
+        watch = _Watch(judge, self.judge_every)
+        chunks = up.content.iter_any()
         try:
-            async for chunk in up.content.iter_any():
+            async for chunk in chunks:
                 lines = reply.feed(chunk)
                 if not reply.loop and not reply.ended and watch.stuck(reply):
                     reply.loop = "thinking, the same points in other words"
+                if reply.loop and (error := await _late_error(chunks, lines, reply.rest)):
+                    reply.odd = reply.answering = True
+                    lines += error
                 yield lines
                 if reply.loop:
                     return

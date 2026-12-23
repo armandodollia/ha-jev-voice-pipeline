@@ -34,7 +34,7 @@ class SmallModels:
 
     def __init__(self, folder, load=Encoder):
         folder = Path(folder)
-        self.loops = LoopDetector(load(folder / "loops")) if (folder / "loops").is_dir() else None
+        self.loops = LoopDetector(folder / "loops") if (folder / "loops").is_dir() else None
         self.tasks = TaskClassifier(load(folder / "tasks")) if (folder / "tasks").is_dir() else None
         self._turn = asyncio.Lock()     # one at a time, so they never take more than a few processor cores
 

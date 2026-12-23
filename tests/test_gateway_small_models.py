@@ -3,6 +3,7 @@ import asyncio
 import json
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -179,13 +180,23 @@ class SmallModelsInGateway(unittest.IsolatedAsyncioTestCase):
 
     async def test_the_solver_is_told_when_to_judge_its_own_runs(self):
         small = Small()
-        small.loops = object()
+        small.loops = SimpleNamespace(look_every=6000)
         presets = Path(__file__).resolve().parents[1] / "gvs5h-local" / "presets.json"
         self.enterContext(mock.patch.object(gateway, "GVS5H_PRESETS_SERVE", str(presets)))
         for found, expected in ((small, True), (None, None)):
             client = await self.start(small=found)
             async with client.get("/v1/gvs5h/presets") as r:
-                self.assertIs((await r.json()).get("loop_judge"), expected)
+                served = await r.json()
+            self.assertIs(served.get("loop_judge"), expected)
+            self.assertEqual(served.get("loop_judge_every"), 6000 if found else None)
+
+    async def test_the_guard_looks_as_often_as_the_judge_wants(self):
+        small = Small()
+        small.loops = SimpleNamespace(look_every=6000)
+        for found, expected in ((small, 6000), (None, None)):
+            with mock.patch.object(gateway, "LoopGuard") as guard, mock.patch.object(gateway, "LOOP_JUDGE", True):
+                gateway.loop_guard_for(SimpleNamespace(app={"small_models": found}, headers={}), {}, None, "m")
+            self.assertEqual(guard.call_args.kwargs["judge_every"], expected)
 
     async def test_models_that_cannot_be_loaded_are_logged_and_left_out(self):
         for folder, package, logs in ((None, {}, 0), ("/nowhere", {}, 1), ("x", {"small_models": None}, 1)):

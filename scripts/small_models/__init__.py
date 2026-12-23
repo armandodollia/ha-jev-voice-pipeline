@@ -4,9 +4,10 @@ They are for setups without a second machine to ask, and for questions that shou
   loops/   whether a model's thinking goes in circles
   tasks/   what kind of work a prompt asks for
 
-A model is a folder with `model.onnx`, `tokenizer.json` and `model.json`, which says how to use it. A new version is
-another folder. Needs onnxruntime and tokenizers (requirements.txt here). Without them, or without a folder, the gateway
-works as if this package were not there.
+A model is a folder with `model.json`, which says how to use it. loops/ has nothing else: its model is a weighted sum of
+measurements of the text. tasks/ also has `model.onnx` and `tokenizer.json`, and needs onnxruntime and tokenizers
+(requirements.txt here). A new version is another folder. When a model can't be loaded, the gateway works as if this
+package were not there.
 """
 from .decisions import SmallModels
 

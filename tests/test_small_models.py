@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -13,8 +14,12 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import loop_guard  # noqa: E402
 from small_models import SmallModels  # noqa: E402
 from small_models.encoder import shortened  # noqa: E402
+from small_models.features import features  # noqa: E402
 
-LOOPS = {"prefix": "Thinking:\n", "window": 6000, "cutoff": 0.6}
+# Says yes when little of the second half is new.
+LOOPS = {"window": 6000, "cutoff": 0.6, "bias": 0.0, "weights": [["new5", -4.0, 0.5, 0.25]]}
+CIRCLING = "Wait, maybe the lock is taken twice. But then the test would hang. " * 200
+MOVING = " ".join(f"Step {n} reads page{n} and adds {n * n} to total{n % 7}." for n in range(400))
 WORK = ["quick_chat", "research", "single_code"]
 TASKS = {"heads": {"hard_coding": ["no", "yes"], "work_type": WORK, "ui_visual": ["no", "yes"]},
          "use": ["hard_coding", "work_type"], "temperature": {"work_type": 1.0}, "cutoff": {"hard_coding": 0.3},
@@ -53,10 +58,24 @@ class SmallModelsTest(unittest.TestCase):
     def test_the_guards_question_is_answered_so_that_the_cutoff_is_where_it_says_yes(self):
         models = self.models(loops=LOOPS)
         for sure, stuck in ((0.59, False), (0.61, True), (0.99, True), (0.01, False)):
-            FakeEncoder.outputs = {"loops": [logit(sure)]}
-            reply = {"results": self.ask(models, loop_guard.question("x" * 9000))}
+            with mock.patch.object(models.loops, "probability", return_value=sure):
+                reply = {"results": self.ask(models, loop_guard.question("x" * 9000))}
             self.assertIs(loop_guard.is_stuck(reply), stuck, sure)
-        self.assertEqual(FakeEncoder.seen[0], "Thinking:\n" + "x" * 6000)
+
+    def test_thinking_that_goes_in_circles_is_told_from_thinking_that_moves_on(self):
+        models = self.models(loops=LOOPS)
+        for text, stuck in ((CIRCLING, True), (MOVING, False), (CIRCLING + MOVING, False), (MOVING + CIRCLING, True)):
+            reply = {"results": self.ask(models, loop_guard.question(text))}
+            self.assertIs(loop_guard.is_stuck(reply), stuck, text[:30])
+        self.assertEqual(FakeEncoder.seen, [])                                  # needs none of the packages the encoder does
+
+    def test_any_text_can_be_measured(self):
+        names = features("").keys()
+        self.assertEqual(len(names), 36)
+        for text in ("", "\n" * 50, "...", "7", "\ud800 half a character", "思考しています。" * 40, MOVING):
+            measured = features(text)
+            self.assertEqual(measured.keys(), names)
+            self.assertTrue(all(math.isfinite(value) for value in measured.values()), text[:20])
 
     def test_a_long_text_keeps_its_start_and_its_end(self):
         ids = list(range(10))

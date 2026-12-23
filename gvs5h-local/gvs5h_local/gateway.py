@@ -899,6 +899,12 @@ def loop_judge_enabled() -> bool:
     return on and not _use_direct_local_splash()
 
 
+def _loop_judge_every() -> int | None:
+    """How often the gateway's judge wants to look, in characters. It says so when it doesn't need the PS5 for that."""
+    every = load_config().get("loop_judge_every")
+    return every if type(every) is int and every > 0 else None
+
+
 def judge_thinking_via_gateway(text: str, *, timeout: float = LOOP_JUDGE_TIMEOUT_S) -> bool:
     """Ask the gateway's /v1/decision whether `text` goes in circles. An error or a late answer counts as no.
 
@@ -940,7 +946,7 @@ def _make_thinking_watch(
         return loop_judge.ThinkingWatch(judge)
     if judge is False or not may_retry or is_direct or not (judge or loop_judge_enabled()):
         return loop_judge.ThinkingWatch(None)
-    return loop_judge.ThinkingWatch(judge_thinking_via_gateway)
+    return loop_judge.ThinkingWatch(judge_thinking_via_gateway, _loop_judge_every())
 
 
 def _apply_model_sampling_defaults(

@@ -9,7 +9,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
-from gvs5h_router import cli, config
+from gvs5h_router import cli, config, engines
 from gvs5h_router.config import ConfigError
 from gvs5h_router.server import REGISTRY, agent_app
 
@@ -235,6 +235,19 @@ class AgentTest(Base):
         self.assertEqual(list(reg.endpoints), ["a:8b@pc"])
         await reg.refresh()
         self.assertEqual(list(reg.endpoints), [])
+
+    async def test_an_engine_too_busy_to_answer_one_poll_stays_and_comes_back_later(self):
+        busy, idle = await self.fake(fakes.ollama({"a:8b": {}})), await self.fake(fakes.ollama({"b:8b": {}}))
+        for settings in ({"ports": [busy.port, idle.port]},
+                         {"ports": [9], "engines": [{"url": busy.url}, {"url": idle.url}]}):
+            c = await self.router(nodes={"pc": {"host": "127.0.0.1", "agent_port": 9, **settings}})
+            reg = c.server.app[REGISTRY]
+            with mock.patch.object(engines.identify, "__defaults__", ("", 0.2)):
+                for busy.hangs, models in ((True, ["a:8b@pc", "b:8b@pc"]), (True, ["b:8b@pc"]), (True, ["b:8b@pc"]),
+                                           (False, ["a:8b@pc", "b:8b@pc"]), (True, ["a:8b@pc", "b:8b@pc"])):
+                    await reg.refresh()
+                    self.assertEqual(sorted(reg.endpoints), models)
+            busy.hangs = False
 
     async def test_facts_that_make_no_sense_are_left_out(self):
         for said, taken in ((64, 64), (15.5, 15.5), ("32", None), (-1, None), (True, None), (float("nan"), None), ([], None)):

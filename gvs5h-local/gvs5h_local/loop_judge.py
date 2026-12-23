@@ -68,11 +68,13 @@ class ThinkingWatch:
     """Shows the thinking of one reply to the judge now and then, in a thread next to the stream.
 
     The stream never waits for it. Two yeses in a row, AGAIN characters apart, count as stuck. A yes that
-    arrives once the answer has started or the reply has ended is ignored.
+    arrives once the answer has started or the reply has ended is ignored. A judge that costs next to nothing
+    can look at all of it, once per `every` characters.
     """
 
-    def __init__(self, judge: Callable[[str], bool] | None) -> None:
+    def __init__(self, judge: Callable[[str], bool] | None, every: int | None = None) -> None:
         self.judge = judge
+        self.every = every
         self.yeses = 0
         self.next_at = WINDOW
         self.thought_chars = 0
@@ -96,11 +98,11 @@ class ThinkingWatch:
                 return False
             self._asked = False
             self.yeses = self.yeses + 1 if yes else 0
-            self.next_at = self.thought_chars + (AGAIN if yes else EVERY)
+            self.next_at = self.thought_chars + (AGAIN if yes else self.every or EVERY)
         elif self.thought_chars >= self.next_at:
             raw = self._tail.encode("utf-8", errors="replace")
             dense = len(zlib.compress(raw)) < DENSE * len(raw)
-            if self.yeses or self.thought_chars >= LONG or dense:
+            if self.every or self.yeses or self.thought_chars >= LONG or dense:
                 self._asked = True
                 threading.Thread(target=self._ask, args=(self.judge, self._tail), daemon=True).start()
             else:

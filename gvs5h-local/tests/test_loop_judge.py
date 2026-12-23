@@ -373,6 +373,18 @@ class TestLoopJudgeStreamingBehavior(unittest.TestCase):
         expected = 1 + (n - loop_judge.LONG) // loop_judge.EVERY
         self.assertEqual(len(asked), expected)
 
+    def test_the_gateway_says_how_often_its_judge_wants_to_look(self) -> None:
+        text = _prose_of_numbers(40000)
+        for every, looks in ((8000, 5), (None, 0), ("8000", 0), (True, 0), (0, 0), (-8000, 0)):
+            with self.subTest(every=every), mock.patch.object(
+                gateway, "load_config", return_value={"loop_judge": True, "loop_judge_every": every}
+            ), mock.patch.object(gateway, "judge_thinking_via_gateway", return_value=False) as judge:
+                watch = gateway._make_thinking_watch(None, is_direct=False, may_retry=True)
+                for at in range(0, len(text), 400):
+                    watch.feed_reasoning(text[at : at + 400])
+                    time.sleep(0.0005)
+                self.assertEqual(judge.call_count, looks)
+
     def test_second_try_is_never_judged(self) -> None:
         judge, asked = self._make_judge(True, True, True, True)
         verbatim_loop = _sse_deltas(_think(PARAGRAPH * 60))

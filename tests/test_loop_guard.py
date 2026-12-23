@@ -90,19 +90,25 @@ class Engine:
         finish = "stop"
         try:
             for d in reply:
-                await asyncio.sleep(0.0005)           # like a model, one piece at a time
+                await asyncio.sleep(0.005 if isinstance(reply, Raw) else 0.0005)      # like a model, one piece at a time
                 if isinstance(d, bytes):
                     await out.write(d)
                     continue
                 if "tool_calls" in d:
                     finish = "tool_calls"
                 await out.write(b"data: " + json.dumps({**head, "choices": [{"index": 0, "delta": d, "finish_reason": None}]}).encode() + b"\n\n")
+            if isinstance(reply, Raw):
+                return out
             await out.write(b"data: " + json.dumps({**head, "choices": [{"index": 0, "delta": {}, "finish_reason": finish}], "timings": {"predicted_per_second": 5}}).encode() + b"\n\n")
             await out.write(b"data: " + json.dumps({**head, "choices": [], "usage": {"completion_tokens": 7}}).encode() + b"\n\ndata: [DONE]\n\n")
         except ConnectionResetError:
             self.cut += 1
             raise
         return out
+
+
+class Raw(list):
+    """Pieces of a stream as they come over the wire, with nothing after them."""
 
 
 def think(text, size=40):
@@ -119,7 +125,7 @@ GOOD = [{"role": "assistant", "content": ""}, *think("short thought"), *say("the
 
 @unittest.skipIf(loop_guard is None, SKIP)
 class Guard(unittest.IsolatedAsyncioTestCase):
-    async def ask(self, *replies, retry=lambda b: {**b, "temperature": 0.9}, judge=None, **body):
+    async def ask(self, *replies, retry=lambda b: {**b, "temperature": 0.9}, judge=None, judge_every=None, **body):
         self.engine = Engine(*replies)
         app = web.Application()
         app.router.add_post("/", self.engine.chat)
@@ -130,7 +136,7 @@ class Guard(unittest.IsolatedAsyncioTestCase):
         self.loops = []
         async with ClientSession() as session:
             send = lambda b: session.post(server.make_url("/"), json=b)
-            guard = loop_guard.LoopGuard(self.body, send, retry, self.loops.append, judge)
+            guard = loop_guard.LoopGuard(self.body, send, retry, self.loops.append, judge, judge_every)
             async with send(guard.body) as up:
                 if body.get("stream"):
                     return b"".join([c async for c in guard.chunks(up)]).decode()
@@ -319,6 +325,34 @@ class Guard(unittest.IsolatedAsyncioTestCase):
         both = web.Response(body=loop + b'data: {"error": {"message": "out of memory"}}\n\n', content_type="text/event-stream")
         status, _, data = await self.ask(both, web.json_response({"own": "reply"}, status=503))
         self.assertEqual((status, json.loads(data)), (503, {"own": "reply"}))
+
+    async def test_an_error_that_is_only_half_there_when_a_loop_is_seen_counts_too(self):
+        loop = b"data: " + json.dumps({"choices": [{"index": 0, "delta": {"reasoning_content": LOOP}}]}).encode() + b"\n\n"
+        known, unknown = {"error": {"message": "out of memory"}}, {"type": "overloaded"}
+        data = b"data: " + json.dumps(known).encode()
+        for event in (data + b"\n\n", data + b"\r\n\r\n", data, b"event: error\n" + data + b"\n\n", b"id: 7\n" + data + b"\n\n",
+                      b"event: error\nid: 7\ndata: " + json.dumps(unknown).encode() + b"\n\n"):
+            error = known if data in event else unknown
+            for at in range(1, len(event) + 1, 5):
+                for more in (b"", b"data: [DONE]\n\n") if event.endswith(b"\n") else (b"",):
+                    with self.subTest(event=event, at=at, more=more):
+                        pieces = [loop + event[:at], event[at:] + more]
+                        text = await self.ask(Raw(pieces), stream=True)
+                        self.assertIn(error, self.events(text))
+                        self.assertEqual((len(self.engine.bodies), self.finish(text)), (1, ["length"]))
+                        status, _, reply = await self.ask(Raw(pieces), web.json_response(error, status=503))
+                        self.assertEqual((status, json.loads(reply)), (503, error))
+
+    async def test_an_ordinary_event_that_is_only_half_there_when_a_loop_is_seen_changes_nothing(self):
+        event = lambda text: b"data: " + json.dumps({"choices": [{"index": 0, "delta": {"reasoning_content": text}}]}).encode() + b"\n\n"
+        late = b"id: 7\n" + event("late")
+        for at in range(1, len(late) - 1, 5):
+            for pieces in ([event(LOOP) + late[:at], late[at:]], [event(LOOP) + late[:at]]):
+                for stream in (False, True):
+                    with self.subTest(at=at, pieces=len(pieces), stream=stream):
+                        got = await self.ask(Raw(pieces), GOOD, stream=stream)
+                        self.assertEqual(self.joined(got, "content") if stream else json.loads(got[2])["choices"][0]["message"]["content"], "the answer")
+                        self.assertEqual(len(self.engine.bodies), 2)
 
     async def test_errors_come_back_as_they_are(self):
         for again in ({}, {"retry": None}, {"stream": True}):
@@ -526,6 +560,11 @@ class Guard(unittest.IsolatedAsyncioTestCase):
         n = 120000
         await self.ask(think(prose_of_numbers(n), 400), judge=self.judge(), stream=True)
         self.assertEqual(len(self.asked), 1 + (n - loop_guard.LONG) // loop_guard.EVERY)
+
+    async def test_a_quick_judge_looks_at_ordinary_thinking_too(self):
+        n = 40000
+        await self.ask(think(prose_of_numbers(n), 400), judge=self.judge(), stream=True, judge_every=8000)
+        self.assertEqual(len(self.asked), 1 + (n - loop_guard.WINDOW) // 8000)
 
     async def test_the_second_try_is_never_judged(self):
         for stream in (False, True):

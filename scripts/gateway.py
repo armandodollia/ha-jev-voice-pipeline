@@ -669,7 +669,7 @@ async def gvs5h_presets(request):
     """Shared gvs5h-local presets + live merged catalog in one RTT for every client machine."""
     if ONLY_ADDED:
         await added_machines.ready(request.app)
-        cfg = {"loop_judge": judges_loops(request.app), **added_machines.presets(request.app)}
+        cfg = {**loop_judge_settings(request.app), **added_machines.presets(request.app)}
         return web.json_response(cfg, headers={"Cache-Control": "no-store"})
     try:
         with open(GVS5H_PRESETS_SERVE, encoding="utf-8") as f:
@@ -679,7 +679,7 @@ async def gvs5h_presets(request):
     if isinstance(cfg, dict):
         cfg = dict(cfg)
         if request is not None and judges_loops(request.app):
-            cfg.setdefault("loop_judge", True)                # the solver watches its own runs, see gvs5h_local/loop_judge.py
+            cfg = {**loop_judge_settings(request.app), **cfg}
         try:
             cfg["catalog"] = _get_live_catalog(request.app if request is not None else None).to_dict()
         except Exception:
@@ -939,6 +939,18 @@ def judges_loops(app):
     return bool(small and small.loops) if LOOP_JUDGE is None else bool(LOOP_JUDGE)
 
 
+def judge_every(app):
+    """How often the loop judge can look, in characters. None when that is the decision machine, which has better things to do."""
+    small = app.get("small_models")
+    return small.loops.look_every if small and small.loops else None
+
+
+def loop_judge_settings(app):
+    """For the solver, which watches its own runs, see gvs5h_local/loop_judge.py."""
+    every = judge_every(app)
+    return {"loop_judge": judges_loops(app), **({"loop_judge_every": every} if every else {})}
+
+
 async def _ask_decision_machine(app, payload):
     async with app["session"].post(f"{DECISION}/v1/decision", json=payload, headers={"X-Gateway-Forwarded": "1"}) as r:
         status, reply = r.status, await r.read()
@@ -1005,7 +1017,8 @@ def loop_guard_for(request, body, send, model):
     cat = _get_live_catalog(request.app)
     return LoopGuard(body, send, (lambda b: second_try(b, model, cat)) if watch else None,
                      lambda what: log(f"[{request.get('client')}] {model}: stopped a loop ({what})"),
-                     (lambda text: thinks_in_circles(request.app, text)) if judges_loops(request.app) else None)
+                     (lambda text: thinks_in_circles(request.app, text)) if judges_loops(request.app) else None,
+                     judge_every=judge_every(request.app))
 
 
 async def proxy(request, url, body, headers=None, response_headers=None):
