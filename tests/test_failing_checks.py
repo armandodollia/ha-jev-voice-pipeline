@@ -72,7 +72,8 @@ class FailingChecks(unittest.TestCase):
         self.assertEqual(self.most(run("  ", FAILED), run(" | tail -3", FAILED)), 0)
 
     def test_a_long_command_takes_no_time(self):
-        for command in ("echo " + " " * 50_000 + "done", "a | tail" + " -1" * 20_000 + "!"):
+        for command in ("echo " + " " * 50_000 + "done", "a | tail" + " -1" * 20_000 + "!", *(f"a | tail{option * 23} log" for option in
+                        (" -1234", " -n 20", " -qn+20k", " -qv", " --lines 100", " --bytes=100k", " --quiet", "  -n  20"))):
             started = time.perf_counter()
             self.most(run(command, FAILED))
             self.assertLess(time.perf_counter() - started, 1)
