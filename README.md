@@ -506,7 +506,7 @@ If your 24 GB card does not have 64 GB of system RAM for a big MoE tier, you can
 
 ### Use your own machines
 
-`gvs5h-router setup` gets a gateway running on your own hardware ([quick start](gvs5h-router/README.md#quick-start-on-one-machine)). It finds your model server, writes the settings and key and tests them with a first answer. It sets `"only_added_machines": true`, so the gateway looks for local model servers and checks machines you add with `gvs5h-router nodes add`. It lists chat models as `model@machine` at `GET /v1/models` and builds solver presets from them. Ask for `auto` to favor a stronger model or `auto-fast` to favor a smaller one. Use the full ID to pick a specific machine.
+`gvs5h-router setup` gets a gateway running on your own hardware ([quick start](gvs5h-router/README.md#quick-start-on-one-machine)). It finds your model server, gets a first answer through the gateway, then writes the settings and key. It sets `"only_added_machines": true`, so the gateway looks for local model servers and checks machines you add with `gvs5h-router nodes add`. It lists chat models as `model@machine` at `GET /v1/models` and builds solver presets from them. Ask for `auto` to favor a stronger model or `auto-fast` to favor a smaller one. Use the full ID to pick a specific machine.
 
 To [add machines to the home cluster](gvs5h-router/README.md#if-the-gateway-already-serves-its-own-models), leave `only_added_machines` at its default of `false`. Ask for added models by name. The home aliases below still use the home catalog.
 

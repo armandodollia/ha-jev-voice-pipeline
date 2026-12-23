@@ -21,7 +21,7 @@ pip install ./gvs5h-router
 gvs5h-router setup
 ```
 
-`setup` finds the model server, writes the gateway's settings and key, and starts the gateway once to get a first answer. Then it prints the command that starts the gateway for good, and the address and key file for your apps. These settings keep the gateway on this computer and use only the models it finds.
+`setup` finds the model server and starts the gateway once to get a first answer from it. If that works, it writes the gateway's settings and key. Then it prints the command that starts the gateway for good, and the address and key file for your apps. These settings keep the gateway on this computer and use only the models it finds.
 
 If `setup` finds no server, it asks for the port or address. You can also pass it with `--server 9000`, plus `--server-key-file <file>` if the server wants a key. If port 8090 is taken, pick another one for the gateway with `--port` and use it below too. You can run `setup` again at any time. It keeps your settings and key.
 

@@ -10,7 +10,7 @@ import socket
 import sys
 import tempfile
 import unittest
-from pathlib import Path, PureWindowsPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from unittest import mock
 
 from aiohttp import web
@@ -63,8 +63,8 @@ class AddressTest(unittest.TestCase):
             self.assertNotIn("hunter2", str(caught.exception))
 
     def test_the_command_fits_the_shell(self):
-        parts = Path("/my repo/python"), Path("/r/gateway.py")
-        self.assertEqual(setup._command(*parts), "'/my repo/python' /r/gateway.py")
+        with mock.patch.object(setup, "Path", PurePosixPath), mock.patch.object(setup.os, "name", "posix"):
+            self.assertEqual(setup._command(PurePosixPath("/my repo/python"), PurePosixPath("/r/gateway.py")), "'/my repo/python' /r/gateway.py")
         bash = [PureWindowsPath(r"C:\r\python.exe"), PureWindowsPath(r"C:\my repo\gateway.py")]
         with mock.patch.object(setup, "Path", PureWindowsPath), mock.patch.object(setup.os, "name", "nt"):
             with mock.patch.dict(os.environ, {"MSYSTEM": "MINGW64"}):
@@ -77,34 +77,36 @@ class AddressTest(unittest.TestCase):
 
 class GatewayFilesTest(Checkout, unittest.IsolatedAsyncioTestCase):
     async def test_new_settings_stay_on_this_computer(self):
-        port = free_port()
-        gw = await gateway_files.prepare(self.scripts, port)
-        self.assertEqual(json.loads(self.settings.read_text()), {"only_added_machines": True, "host": "127.0.0.1", "port": port})
-        self.assertEqual(gw.url, f"http://127.0.0.1:{port}")
-        self.assertEqual(self.key.read_text().strip(), gw.key)
-        self.assertGreater(len(gw.key), 30)
+        plan = gateway_files.Plan(self.scripts, 8123)
+        plan.write()
+        self.assertEqual(json.loads(self.settings.read_text()), {"only_added_machines": True, "host": "127.0.0.1", "port": 8123})
+        self.assertEqual(plan.gateway.url, "http://127.0.0.1:8123")
+        self.assertEqual(self.key.read_text().strip(), plan.gateway.key)
+        self.assertGreater(len(plan.gateway.key), 30)
         if os.name == "posix":
             self.assertEqual(self.key.stat().st_mode & 0o77, 0)
 
     async def test_a_second_run_changes_nothing(self):
-        self.settings.write_text('{"only_added_machines": true, "port": %d, "loop_guard": false}' % (port := free_port()))
+        self.settings.write_text('{"only_added_machines": true, "port": 8123, "loop_guard": false}')
         before = self.settings.read_text()
-        first = await gateway_files.prepare(self.scripts, None)
-        self.assertEqual(await gateway_files.prepare(self.scripts, None), first)
+        plan = gateway_files.Plan(self.scripts, None)
+        plan.write()
+        first = plan.gateway
+        plan.write()
+        self.assertEqual(plan.gateway, first)
         self.assertEqual(self.settings.read_text(), before)                 # also without a host, that means every address
-        self.assertEqual(first.url, f"http://127.0.0.1:{port}")
+        self.assertEqual(first.url, "http://127.0.0.1:8123")
 
     async def test_settings_that_cannot_work_are_left_as_they_are(self):
-        with socket.create_server(("127.0.0.1", 0)) as other:
-            taken = other.getsockname()[1]
-            for text, port in (('{"only_added_machines": true, "port": "oops"}', None), ('{"only_added_machines": true, "port": null}', None),
-                               ('{"only_added_machines": true, "host": 5}', None), ('{"only_added_machines": true, "port": true}', None), ('{"only_added_machines": true}', 70000),
-                               ('{"only_added_machines": true}', 0), ('{"only_added_machines": true}', taken)):
-                self.settings.write_text(text)
-                with self.assertRaises(config.ConfigError, msg=text):
-                    await gateway_files.prepare(self.scripts, port)
-                self.assertEqual(self.settings.read_text(), text)
-                self.assertFalse(self.key.exists())
+        for text, port in (('{"only_added_machines": true, "port": "oops"}', None), ('{"only_added_machines": true, "port": null}', None),
+                           ('{"only_added_machines": true, "port": "oops"}', 8123), ('{"only_added_machines": true, "port": true}', None),
+                           ('{"only_added_machines": true, "host": 5}', None), ('{"only_added_machines": true}', 70000),
+                           ('{"only_added_machines": true}', 0)):
+            self.settings.write_text(text)
+            with self.assertRaises(config.ConfigError, msg=text):
+                gateway_files.Plan(self.scripts, port).write()
+            self.assertEqual(self.settings.read_text(), text)
+            self.assertFalse(self.key.exists())
 
     @unittest.skipIf(os.name != "posix", "no such permissions")
     async def test_keys_that_others_could_read_become_private(self):
@@ -113,7 +115,7 @@ class GatewayFilesTest(Checkout, unittest.IsolatedAsyncioTestCase):
         for path in (config.key_path(), self.key):
             path.chmod(0o644)
         config.ensure_key()
-        await gateway_files.prepare(self.scripts, free_port())
+        gateway_files.Plan(self.scripts, None).write()
         for path, text in ((config.key_path(), "c\n"), (self.key, "g\n")):
             self.assertEqual((path.stat().st_mode & 0o777, path.read_text()), (0o600, text))
 
@@ -121,7 +123,7 @@ class GatewayFilesTest(Checkout, unittest.IsolatedAsyncioTestCase):
         for text in ('{"strata_url": "http://box:8081"}', "not json", "[]"):
             self.settings.write_text(text)
             with self.assertRaises(config.ConfigError):
-                await gateway_files.prepare(self.scripts, None)
+                gateway_files.Plan(self.scripts, None).write()
             self.assertEqual(self.settings.read_text(), text)
             self.assertFalse(self.key.exists())
 
@@ -202,20 +204,23 @@ class SetupTest(Checkout, Base):
         self.assertEqual(code, 1)
         self.assertIn("400", out)
 
-    async def test_uses_a_gateway_that_already_runs(self):
+    async def test_a_gateway_that_already_runs_is_left_alone(self):
+        """It may still know an older server or key, so its answer would say nothing about the new settings."""
         f = await self.fake(fakes.llamacpp())
         config.save({"name": "me", "local": {"ports": [f.port]}})
-        gw = await gateway_files.prepare(self.scripts, self.port)
-        async with gateway_files.running(gw, "Tiny-1.7B-Q4_0@me"):
-            with mock.patch.object(gateway_files, "_start", side_effect=AssertionError("started twice")):
-                code, out, _ = await self.run_setup()
-            self.assertEqual(code, 0, out)
-            self.assertIn("already running", out)
-            self.assertNotIn("Start the gateway", out)
-            self.assertTrue(await discovery.port_open("127.0.0.1", self.port, 2))      # and leaves it running
+        self.settings.write_text(json.dumps({"only_added_machines": True, "port": self.port}))
+        self.key.parent.mkdir()
+        self.key.write_text("k")
+        gw = await self.fake(self.gateway({"data": [{"id": "auto"}, {"id": "Tiny-1.7B-Q4_0@me"}]}), port=self.port)
+        code, out, _ = await self.run_setup()
+        self.assertEqual(code, 0, out)
+        self.assertIn("already running", out)
+        self.assertNotIn("Start the gateway", out)
+        self.assertEqual(gw.seen, [])
+        self.assertIn(f"hello from {f.port}", out)
 
     async def test_waits_until_the_gateway_has_found_the_model(self):
-        """It lists `auto` before it has looked at the machine, and other models before one that is new."""
+        """It lists `auto` before it has looked at the machine."""
         def listed(*names):
             return {"data": [{"id": n} for n in names]}
         gw = await self.fake(self.gateway(listed("auto", "old@me")))
@@ -223,8 +228,36 @@ class SetupTest(Checkout, Base):
             await asyncio.sleep(0.5)
             gw.replies["/v1/models"] = listed("auto", "old@me", "new@me")
         finding = asyncio.create_task(find_one())
-        async with gateway_files.running(gateway_files.Gateway(self.scripts, "127.0.0.1", gw.port, "k"), "new@me"):
-            self.assertTrue(finding.done())
+        await gateway_files._wait_for(gateway_files.Gateway(self.scripts, "127.0.0.1", gw.port, "k"), "new@me",
+                                      mock.Mock(returncode=None), self.scripts)
+        self.assertTrue(finding.done())
+
+    async def test_nothing_changes_when_the_gateway_cannot_start_or_gets_no_answer(self):
+        f = await self.fake(fakes.llamacpp())
+        config.save({"name": "me", "local": {"ports": [f.port]}})
+        cluster = config.config_path().read_text()
+        for text, status, why in (('{"only_added_machines": true, "hold_max_hours": "oops"}', 200, "stopped"),
+                                  ('{"only_added_machines": true}', 400, "400")):
+            f.chat_status = status
+            self.settings.write_text(text)
+            code, out, _ = await self.run_setup(server=str(f.port))
+            self.assertEqual(code, 1, out)
+            self.assertIn("Nothing was changed", out)
+            self.assertIn(why, out)
+            self.assertEqual((self.settings.read_text(), config.config_path().read_text()), (text, cluster))
+            self.assertFalse(self.key.exists() or config.key_path().exists())
+
+    async def test_settings_changed_while_it_waits_for_the_answer_stay(self):
+        f = await self.fake(fakes.llamacpp())
+        config.save({"name": "me", "local": {"ports": [f.port]}})
+        self.settings.write_text('{"only_added_machines": true, "loop_guard": true}')
+        async def ask(*_):
+            self.settings.write_text('{"only_added_machines": true, "loop_guard": false}')
+            return "hello"
+        with mock.patch.object(gateway_files, "ask", ask):
+            code, out, _ = await self.run_setup()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(json.loads(self.settings.read_text()), {"only_added_machines": True, "loop_guard": False, "port": self.port})
 
     @staticmethod
     def gateway(models):
@@ -262,7 +295,8 @@ class SetupTest(Checkout, Base):
         code, out, _ = await self.run_setup()
         self.assertEqual(code, 0, out)
         self.assertIn(f"hello from {here.port}", out)
-        self.assertEqual(there.seen, [])
+        self.assertEqual(there.paths, [])                    # not even to see what it has
+        self.assertEqual(list(config.load()["nodes"]), ["other"])
 
     async def test_says_so_when_this_machine_is_left_out(self):
         config.save({"scan_local": False})
@@ -298,7 +332,9 @@ class SetupTest(Checkout, Base):
         f = await self.fake(fakes.llamacpp())
         empty = self.scripts.parent / "empty.key"
         empty.write_text("\n")
-        for path, error in ((empty, config.ConfigError), (self.scripts / "none.key", OSError)):
+        other = self.scripts.parent / "utf16.key"
+        other.write_text("key", encoding="utf-16")
+        for path, error in ((empty, config.ConfigError), (other, config.ConfigError), (self.scripts / "none.key", OSError)):
             with self.assertRaises(error):
                 await self.run_setup(server=str(f.port), server_key_file=str(path))
         self.assertFalse(config.config_path().exists())

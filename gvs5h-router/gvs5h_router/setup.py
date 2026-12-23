@@ -113,10 +113,10 @@ async def _find(cfg: dict[str, Any], typed: str | None, key_file: str | None,
 
 async def run(scripts: Path, *, server: str | None = None, server_key_file: str | None = None, port: int | None = None,
               ask: Callable[[str], str] | None = None) -> int:
-    cfg = config.load()
-    if server_key_file and not Path(server_key_file).expanduser().read_text(encoding="utf-8").strip():
-        raise ConfigError(f"{server_key_file} is empty")
-    await gateway_files.plan(scripts, port)             # before any question, because without a gateway the answers are useless
+    cfg, plan = config.load(), gateway_files.Plan(scripts, port)
+    if server_key_file:
+        config.read_key(Path(server_key_file).expanduser())
+    await gateway_files.is_running(plan.gateway)            # before any question: raises when the gateway could not start
     if not cfg["scan_local"]:
         raise ConfigError(f'"scan_local" is false in {config.config_path()}, so the gateway does not look for models on this machine. '
                           "Set it to true and run this again")
@@ -125,20 +125,22 @@ async def run(scripts: Path, *, server: str | None = None, server_key_file: str 
     if not models:
         return 1
     print("Found " + ", ".join(sorted(m.id for m in models)))
-    gw = await gateway_files.prepare(scripts, port)
-    config.ensure_key()
-    if named:
-        config.save(named.added_to(config.load()))      # read again, because the question may have been open for a while
     print("Asking for a first answer through the gateway. This can take a while if the model has to load.")
     began = time.monotonic()
     try:
-        async with gateway_files.running(gw, models[0].id) as ran_before:
-            answer = await gateway_files.ask(gw, models[0], PROMPT)
+        async with gateway_files.trial(plan, named.added_to(cfg) if named else cfg, models[0].id) as tried:
+            answer = await gateway_files.ask(tried, models[0], PROMPT)
     except GatewayError as e:
-        print(f"The settings are written, but {e}")
+        print(f"Nothing was changed, because {e}")
         return 1
     print(f"{models[0].id} answered after {time.monotonic() - began:.0f} s: {answer}\n")
-    print("It works. " + ("The gateway is already running." if ran_before else f"Start the gateway with:\n  {_command(sys.executable, gw.program)}"))
+    plan.write()
+    config.ensure_key()
+    if named:
+        config.save(named.added_to(config.load()))          # read again, because it can have changed since
+    gw = plan.gateway
+    print("It works. " + ("The gateway is already running. It uses new settings for model servers within a minute."
+                          if await gateway_files.is_running(gw) else f"Start the gateway with:\n  {_command(sys.executable, gw.program)}"))
     print(f"\nThen use this in your apps:\n  Address: {gw.url}/v1\n  Key:     the text in {gw.key_file}\n  Model:   auto")
     return 0
 

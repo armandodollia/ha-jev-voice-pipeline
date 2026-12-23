@@ -144,6 +144,17 @@ def write_private(path: Path, text: str) -> None:
     os.replace(tmp, path)
 
 
+def read_key(path: Path) -> str:
+    """A key that the user has in a file."""
+    try:
+        key = path.read_text(encoding="utf-8").strip()
+    except UnicodeDecodeError:
+        raise ConfigError(f"{path} is not plain text. Save it as UTF-8") from None
+    if not key:
+        raise ConfigError(f"{path} is empty")
+    return key
+
+
 def make_private(path: Path) -> None:
     """For a key that was there before. Windows has no such permissions, there the folder of the user protects it."""
     if os.name == "posix" and path.is_file() and path.stat().st_mode & 0o077:

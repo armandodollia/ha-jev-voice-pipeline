@@ -56,7 +56,7 @@ def _print_models(registry: Registry) -> None:
 
 def cmd_init(args: argparse.Namespace) -> int:
     cfg = config.load()
-    key = Path(args.key_file).expanduser().read_text(encoding="utf-8") if args.key_file else None
+    key = config.read_key(Path(args.key_file).expanduser()) if args.key_file else None
     config.ensure_key(key)
     config.save(cfg)
     print(f"Settings: {config.config_path()}\nCluster key: {config.key_path()}")
@@ -215,7 +215,7 @@ def _add_node(args: argparse.Namespace, cfg: dict[str, Any], target: str) -> int
         print(f"{foreign} {NOT_YOURS}", file=sys.stderr)
         return 1
     if args.key_file and not config.load_key():
-        config.ensure_key(Path(args.key_file).expanduser().read_text(encoding="utf-8"))
+        config.ensure_key(config.read_key(Path(args.key_file).expanduser()))
     host = peer.host if peer else target
     name = config.slug(args.name or (peer.name if peer else (target if target[0].isdigit() else target.split(".")[0])))
     before = cfg["nodes"].get(name, {})
@@ -274,7 +274,7 @@ def _bind(value: str | None) -> list[str]:
 
 
 def cmd_agent(args: argparse.Namespace) -> int:
-    config.ensure_key(Path(args.key_file).expanduser().read_text(encoding="utf-8") if args.key_file else None)
+    config.ensure_key(config.read_key(Path(args.key_file).expanduser()) if args.key_file else None)
     port = args.port or AGENT_PORT
     app = agent_app(config.load(), config.load_key())
     hosts = _bind(args.host)

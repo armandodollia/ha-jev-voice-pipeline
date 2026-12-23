@@ -46,6 +46,8 @@ from urllib.parse import urlsplit
 from aiohttp import ClientConnectionResetError, ClientSession, ClientTimeout, ServerDisconnectedError, TCPConnector, web
 
 ROOT = Path(__file__).resolve().parent
+# Holds config.json, secrets/ with the gateway's own keys, and gateway.log. `gvs5h-router setup` tries settings in a folder of their own.
+HOME = Path(os.environ.get("GATEWAY_HOME") or ROOT)
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
@@ -74,11 +76,11 @@ from loop_guard import LoopGuard, is_stuck, let_finish, question  # noqa: E402
 
 # One key per machine (2026-11-18): secrets\gateway-key.txt is "desktop" (PC, MacBook); every
 # secrets\keys\<label>.txt adds a key named <label>. Delete a file to cut that machine off (read at each request).
-KEY_DIR = ROOT / "secrets" / "keys"
+KEY_DIR = HOME / "secrets" / "keys"
 
 
 def load_keys():
-    keys = {(ROOT / "secrets" / "gateway-key.txt").read_text(encoding="utf-8").strip(): "desktop"}
+    keys = {(HOME / "secrets" / "gateway-key.txt").read_text(encoding="utf-8").strip(): "desktop"}
     if KEY_DIR.is_dir():
         for f in KEY_DIR.glob("*.txt"):
             k = f.read_text(encoding="utf-8").strip()
@@ -104,7 +106,7 @@ SESSION_ID_HEADERS = (
     "x-grok-session-id",
 )
 try:
-    _CONF = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
+    _CONF = json.loads((HOME / "config.json").read_text(encoding="utf-8"))
 except Exception:
     _CONF = {}
 # For other people's hardware: no models of its own, only the machines added with `gvs5h-router nodes add` and this one.
@@ -119,7 +121,7 @@ SMALL_MODELS = _CONF.get("small_models")                      # folder with the 
 HERMES_CLIENTS = set(_CONF.get("hermes_clients", ["hermes-pc"]))
 BASALT_ALT_COOLDOWN_SEC = float(_CONF.get("basalt_alt_cooldown_sec", 180))  # idle window before Hermes reclaims Basalt
 M5_SPLASH_PROMPT_BUDGET = int(_CONF.get("m5_splash_prompt_budget", 900000))
-LOG = ROOT / "gateway.log"
+LOG = HOME / "gateway.log"
 DESKTOP_STATUS_URL = os.environ.get("GATEWAY_DESKTOP_STATUS_URL") or _CONF.get("desktop_status_url", "http://192.168.1.10:8089/status")
 STT_HTTP = os.environ.get("GATEWAY_STT_HTTP_URL") or _CONF.get("stt_http_url", "http://127.0.0.1:10310")
 STRATA = os.environ.get("GATEWAY_STRATA_URL") or _CONF.get("strata_url", "http://192.168.1.10:8081")

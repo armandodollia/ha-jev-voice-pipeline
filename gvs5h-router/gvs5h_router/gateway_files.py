@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import secrets
 import signal
+import socket
 import sys
 import tempfile
 import time
@@ -18,7 +20,7 @@ from typing import Any
 import aiohttp
 
 from . import discovery
-from .config import PORT, TEXT, ConfigError, check, make_private, write_private
+from .config import PORT, TEXT, ConfigError, check, make_private, read_key, write_private
 from .registry import Endpoint
 from .selection import AUTO
 
@@ -81,30 +83,41 @@ def _settings(path: Path) -> dict[str, Any]:
     return found
 
 
-async def plan(scripts: Path, port: int | None) -> tuple[Gateway, dict[str, Any]]:
-    """The gateway and its settings, with what is missing in them. What is already set stays, except for a new `port`. Raises
-    when the gateway could not start with them. Writes nothing."""
-    before, key_file = _settings(scripts / "config.json"), _key_file(scripts)
-    now = {**(before or {"only_added_machines": True, "host": "127.0.0.1"}), **({} if port is None else {"port": port})}
-    host, number = now.get("host", DEFAULT_HOST), now.get("port", DEFAULT_PORT)
-    check(host, TEXT, "host")
-    check(number, PORT, "port")
-    key = key_file.read_text(encoding="utf-8").strip() if key_file.is_file() else ""
-    gw = Gateway(scripts, EVERY_ADDRESS.get(host, host), int(number), key or secrets.token_urlsafe(32))
-    await is_running(gw)
-    return gw, now
+@dataclass(frozen=True)
+class Plan:
+    """What the gateway's files will be. What is already set stays, except for a new port."""
+
+    scripts: Path
+    port: int | None
+
+    @property
+    def settings(self) -> dict[str, Any]:
+        """From the file as it is now, because it can change while we wait for an answer."""
+        found = _settings(self.scripts / "config.json") or {"only_added_machines": True, "host": "127.0.0.1"}
+        for given in (found, {**found, **({} if self.port is None else {"port": self.port})}):
+            check(given.get("host", DEFAULT_HOST), TEXT, "host")
+            check(given.get("port", DEFAULT_PORT), PORT, "port")
+        return given
+
+    @property
+    def gateway(self) -> Gateway:
+        """With the key it has now, "" if there is none."""
+        settings, key_file = self.settings, _key_file(self.scripts)
+        host = str(settings.get("host", DEFAULT_HOST))
+        return Gateway(self.scripts, EVERY_ADDRESS.get(host, host), int(settings.get("port", DEFAULT_PORT)),
+                       read_key(key_file) if key_file.is_file() and key_file.stat().st_size else "")
+
+    def write(self) -> None:
+        settings, path, key_file = self.settings, self.scripts / "config.json", _key_file(self.scripts)
+        if settings != _settings(path):
+            write_private(path, _text(settings))
+        if not self.gateway.key:
+            write_private(key_file, secrets.token_urlsafe(32) + "\n")
+        make_private(key_file)
 
 
-async def prepare(scripts: Path, port: int | None) -> Gateway:
-    """Writes the settings and the key, where they are not there yet."""
-    gw, settings = await plan(scripts, port)
-    path = scripts / "config.json"
-    if settings != _settings(path):
-        write_private(path, json.dumps(settings, indent=2) + "\n")
-    if not gw.key_file.is_file() or gw.key_file.read_text(encoding="utf-8").strip() != gw.key:
-        write_private(gw.key_file, gw.key + "\n")
-    make_private(gw.key_file)
-    return gw
+def _text(settings: dict[str, Any]) -> str:
+    return json.dumps(settings, indent=2) + "\n"
 
 
 async def _reply(gw: Gateway, path: str, key: str = "") -> tuple[int, Any]:
@@ -131,14 +144,9 @@ async def is_running(gw: Gateway) -> bool:
     if not await discovery.port_open(gw.host, gw.port, 2.0):
         return False
     status, health = await _reply(gw, "/health")
-    if status == 200 and isinstance(health, dict) and "tier_4090" in health and AUTO in await _models(gw):
+    if gw.key and status == 200 and isinstance(health, dict) and "tier_4090" in health and AUTO in await _models(gw):
         return True
     raise ConfigError(f"port {gw.port} is used by another program. Pick a free one with --port")
-
-
-async def _start(gw: Gateway, output: Any) -> asyncio.subprocess.Process:
-    return await asyncio.create_subprocess_exec(sys.executable, str(gw.program),
-                                                stdin=asyncio.subprocess.DEVNULL, stdout=output, stderr=output)
 
 
 @contextmanager
@@ -169,28 +177,38 @@ async def _stop(process: asyncio.subprocess.Process) -> None:
             raise
 
 
+def _free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
 @asynccontextmanager
-async def running(gw: Gateway, model: str) -> AsyncIterator[bool]:
-    """The gateway once it lists `model`. Gives True for one that ran before, which is left running. Otherwise it runs only in here."""
-    if await is_running(gw):
-        await _wait_for(gw, model)
-        yield True
-        return
-    with tempfile.TemporaryFile() as output, _ends_when_told():
-        process = await _start(gw, output)
-        try:
-            await _wait_for(gw, model, process, output)
-            yield False
-        finally:
-            await _stop(process)
+async def trial(plan: Plan, cluster: dict[str, Any], model: str) -> AsyncIterator[Gateway]:
+    """The gateway with these settings once it lists `model`. It has a folder and a port of its own and only looks at this machine, so
+    it changes nothing, contacts no other machine and leaves a gateway that already runs alone."""
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder, _ends_when_told():
+        home = Path(folder)
+        gw = Gateway(plan.scripts, "127.0.0.1", _free_port(), secrets.token_urlsafe(32))
+        write_private(home / "config.json", _text({**plan.settings, "host": gw.host, "port": gw.port}))
+        write_private(_key_file(home), gw.key + "\n")
+        write_private(home / "cluster.json", _text({**cluster, "nodes": {}}))
+        with (home / "output.txt").open("w+b") as output:
+            process = await asyncio.create_subprocess_exec(
+                sys.executable, str(gw.program), env={**os.environ, "GATEWAY_HOME": folder, "GVS5H_ROUTER_HOME": folder},
+                stdin=asyncio.subprocess.DEVNULL, stdout=output, stderr=output)
+            try:
+                await _wait_for(gw, model, process, home / "output.txt")
+                yield gw
+            finally:
+                await _stop(process)
 
 
-async def _wait_for(gw: Gateway, model: str, process: asyncio.subprocess.Process | None = None, output: Any = None) -> None:
+async def _wait_for(gw: Gateway, model: str, process: asyncio.subprocess.Process, output: Path) -> None:
     deadline = time.monotonic() + START_S
     while model not in await _models(gw):
-        if process and process.returncode is not None:
-            output.seek(0)
-            last = output.read().decode(errors="replace").strip().splitlines()[-1:]
+        if process.returncode is not None:
+            last = output.read_text(encoding="utf-8", errors="replace").strip().splitlines()[-1:]
             raise GatewayError(f"the gateway stopped: {last[0] if last else f'exit code {process.returncode}'}")
         if time.monotonic() > deadline:
             raise GatewayError(f"the gateway did not find {model} within {START_S:.0f} seconds")

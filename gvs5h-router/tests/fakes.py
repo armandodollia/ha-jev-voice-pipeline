@@ -66,7 +66,9 @@ class Fake:
         app.router.add_route("*", "/{tail:.*}", self.handle)
         self.server = TestServer(app)
 
-    async def start(self) -> "Fake":
+    async def start(self, port: int | None = None) -> "Fake":
+        if port:
+            self.server.port = port
         await self.server.start_server()
         return self
 
