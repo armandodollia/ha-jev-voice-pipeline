@@ -1,5 +1,6 @@
 """How often the same check has failed since it last passed. A model that cannot get a test to pass may need a stronger one."""
-from collections import Counter
+from collections import defaultdict
+from itertools import takewhile
 import json
 import re
 
@@ -47,9 +48,10 @@ def _failed(output, hidden_exit_code):
     return bool(SAYS_FAILED.search(output))
 
 
-def most(messages):
-    """The highest number of failures of one check, counted from its last pass."""
-    checks, failures = {}, Counter()
+def most(messages, runs=1):
+    """The highest number of failures of one check since it last passed. Checks with fewer `runs` are not looked at, because
+    reading every output of a long job takes time."""
+    checks, outputs = {}, defaultdict(list)
     for message in messages if isinstance(messages, list) else []:
         if not isinstance(message, dict):
             continue
@@ -59,5 +61,9 @@ def most(messages):
                 checks[str(call.get("id"))] = check
         if message.get("role") == "tool" and (check := checks.get(str(message.get("tool_call_id")))):
             command, hidden = check
-            failures[command] = failures[command] + 1 if _failed(text_of(message.get("content")), hidden) else 0
-    return max(failures.values(), default=0)
+            outputs[command].append((message.get("content"), hidden))
+    return max((_failures_at_the_end(ran) for ran in outputs.values() if len(ran) >= runs), default=0)
+
+
+def _failures_at_the_end(ran):
+    return sum(1 for _ in takewhile(lambda run: _failed(text_of(run[0]), run[1]), reversed(ran)))

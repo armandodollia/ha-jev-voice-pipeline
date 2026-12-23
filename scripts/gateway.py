@@ -3057,7 +3057,7 @@ async def resolve_gvs5h_auto_detailed(app, body, *, allow_apex=True, request=Non
         "ui_vis": ui_vis,
     }
     # Not part of what is remembered: after the check passes, the job is as hard as it was judged.
-    if allow_apex and not explicit_m and (failures := failing_checks.most(msgs_list[job_start:])) >= STRONGER_AFTER_FAILURES:
+    if allow_apex and not explicit_m and (failures := failing_checks.most(msgs_list[job_start:], STRONGER_AFTER_FAILURES)) >= STRONGER_AFTER_FAILURES:
         hard, diff, hc_prob = True, "frontier", 1.0
         src_tag += f" same_check_failed_{failures}x"
     body["_gvs5h_hard"] = hard

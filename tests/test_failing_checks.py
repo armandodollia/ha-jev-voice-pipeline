@@ -3,6 +3,7 @@ import json
 import sys
 from pathlib import Path
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import failing_checks
@@ -59,6 +60,12 @@ class FailingChecks(unittest.TestCase):
         hidden = {"output": "2 failed, 5 passed", "exit_code": 0}
         self.assertEqual(self.most(run("pytest -q | tail -3", hidden), run("pytest -q | tail -3", hidden)), 2)
         self.assertEqual(self.most(run("grep -c failed log.txt", hidden)), 0)
+
+    def test_checks_that_ran_less_often_are_not_read(self):
+        calls = messages(*[run(f"run {n}", FAILED) for n in range(50)], run("pytest", FAILED), run("pytest", FAILED))
+        with mock.patch.object(failing_checks, "_failed", return_value=True) as failed:
+            self.assertEqual(failing_checks.most(calls, 2), 2)
+        self.assertEqual(failed.call_count, 2)
 
     def test_only_commands_count(self):
         """A file may contain any text, and an edit that did not match is not a check."""
