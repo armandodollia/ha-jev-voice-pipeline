@@ -144,7 +144,7 @@ CHOICE = {"index", "delta", "finish_reason", "native_finish_reason", "stop_reaso
 PROBLEM = ("error", "message", "detail", "code")
 TEXTS = ("role", "content", *THOUGHTS)
 REFUSALS = (401, 403, 404, 429)      # these have nothing to do with streaming, so asking again would change nothing
-ENDS = ("stop", "length", "content_filter")            # how a reply of nothing but text can come to its end
+ENDS = ("stop", "length", "content_filter", "eos", "eos_token", "stop_sequence")      # how a reply of nothing but text can come to its end
 
 
 def _is_done(line):

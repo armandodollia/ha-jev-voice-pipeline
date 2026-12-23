@@ -232,6 +232,9 @@ class Guard(unittest.IsolatedAsyncioTestCase):
         with self.subTest("no line end after the last event"):
             got = await self.rebuilt(event(content="hi"), end=b"data: " + json.dumps(event("stop")).encode())
             self.assertEqual((got["choices"][0]["finish_reason"], got["choices"][0]["message"]["content"]), ("stop", "hi"))
+        with self.subTest("other words for a proper end"):
+            for end in ("eos", "eos_token", "stop_sequence"):
+                self.assertEqual((await self.rebuilt(event(end, content="hi")))["choices"][0]["finish_reason"], end)
         with self.subTest("half an emoji"):
             self.assertEqual((await self.rebuilt(event("stop", content="\ud83d")))["choices"][0]["message"]["content"], "\ud83d")
             text = await self.ask([*think(CIRCLES[:9000] + "\ud83d"), *say("x")], judge=self.judge(), stream=True)

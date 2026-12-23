@@ -2445,14 +2445,11 @@ async def jev(request, body, _m):
     if not users:
         return err(400, "send a question", "invalid_request_error")
     req, _ = parse_jev(text_of(users[-1].get("content")))
-    session: ClientSession = request.app["session"]
     t0 = time.time()
-    async with session.post(f"{DECISION}/v1/decision", json=req,
-                            headers={"X-Gateway-Forwarded": "1"}) as up:
-        data = await up.json(content_type=None)
+    _, reply = await ask_decision_model(request.app, req)
+    data = json.loads(reply)
     if tel is not None and not tel.get("ttft_s"):
         tel["ttft_s"] = round(max(0.0, time.monotonic() - tel["_t0"]), 3)
-    schedule_rewarm(request.app)
     if "results" not in data:
         return err(502, f"decision failed: {json.dumps(data)[:300]}")
     lines = []

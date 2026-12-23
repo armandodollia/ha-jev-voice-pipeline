@@ -106,12 +106,15 @@ class SmallModelsInGateway(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_question_whose_client_left_is_not_cut_off(self):
         """PS5LM can crash on that. A solver that is done leaves its last question open."""
-        client = await self.start(small=None)
-        self.takes = 0.2
-        with self.assertRaises(TimeoutError):
-            await asyncio.wait_for(self.ask(client, OTHER), 0.1)
-        await asyncio.sleep(0.3)
-        self.assertEqual((len(self.asked), self.answered, self.rewarm.call_count), (1, 1, 1))
+        chat = {"model": "jev-decision", "messages": [{"role": "user", "content": "Is it warm?"}]}
+        for path, payload in (("/v1/decision", OTHER), ("/v1/chat/completions", chat)):
+            with self.subTest(path):
+                client = await self.start(small=None)
+                self.takes = 0.2
+                with self.assertRaises(TimeoutError):
+                    await asyncio.wait_for(client.post(path, json=payload), 0.1)
+                await asyncio.sleep(0.3)
+                self.assertEqual((len(self.asked), self.answered, self.rewarm.call_count), (1, 1, 1))
 
     async def test_routing_goes_on_without_a_slow_machine_and_does_not_cut_it_off(self):
         for small, source in ((Small(), "small-models"), (None, "fallback")):
