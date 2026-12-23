@@ -2012,7 +2012,7 @@ def explain_route(
     """Read-only dry-run explanation of how Auto/Daily would route a prompt."""
     if served.discovered(cfg := load_config()):
         if mode not in served.AUTO_NAMES:
-            mode, _ = get_preset(mode)
+            mode, _ = get_preset(mode, cfg)
         cls = classify_work_ps5(prompt_text, has_verify_cmd=has_verify_cmd, use_remote=False)
         return {"classification": cls, "route": served.route(cfg, mode, cls, needs_vision=needs_vision)}
     eff_cluster = cluster if cluster is not None else fetch_cluster_availability()

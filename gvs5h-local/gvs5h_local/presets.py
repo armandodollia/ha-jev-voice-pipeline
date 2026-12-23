@@ -295,8 +295,8 @@ def list_presets() -> dict[str, dict[str, Any]]:
     return dict(cfg.get("presets") or {})
 
 
-def get_preset(name: str | None = None) -> tuple[str, dict[str, Any]]:
-    cfg = load_config()
+def get_preset(name: str | None = None, cfg: dict[str, Any] | None = None) -> tuple[str, dict[str, Any]]:
+    cfg = cfg or load_config()
     presets = cfg.get("presets") or {}
     chosen = (name or "").strip() or cfg.get("default_preset", "auto")
     if served.discovered(cfg) and (chosen in served.AUTO_NAMES or not presets):

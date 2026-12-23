@@ -22,6 +22,7 @@ import asyncio
 import json
 import zlib
 from contextlib import aclosing
+from itertools import takewhile
 
 from aiohttp import ClientError, ClientPayloadError, ServerDisconnectedError
 
@@ -151,8 +152,8 @@ def _is_done(line):
     return name == b"data" and value.strip() == b"[DONE]"
 
 
-def _without_done(lines):
-    return b"\n".join(line for line in lines.split(b"\n") if not _is_done(line))
+def _before_done(lines):
+    return b"\n".join(takewhile(lambda line: not _is_done(line), lines.split(b"\n")))
 
 
 def _is_whole(line):
@@ -205,6 +206,8 @@ class _Reply:
 
     def _line(self, line):
         """Takes in one line and returns which limit applies to the text in it."""
+        if self.done:
+            return None
         name, _, value = line.partition(b":")
         value = value.strip()
         if name != b"data":
@@ -324,15 +327,18 @@ class LoopGuard:
             if (again := await self._ask_again()) is not None:
                 reply = _Reply()
                 try:
-                    async for lines in self._lines(again, reply):
-                        yield _without_done(lines)    # `ending` may have to say something before that
+                    async with aclosing(self._lines(again, reply)) as pieces:
+                        async for lines in pieces:
+                            yield _before_done(lines)     # `ending` may have to say something before that
+                            if reply.done:
+                                break
                 except (ClientError, OSError, TimeoutError):
                     pass                              # ended below
                 finally:
                     again.close()
-                if not reply.loop and _is_whole(rest := reply.rest):
+                if not reply.loop and not reply.done and _is_whole(rest := reply.rest):
                     reply.feed(b"\n")
-                    yield _without_done(rest)
+                    yield _before_done(rest)
             yield reply.ending()
         elif reply.loop:
             yield reply.ending()
@@ -373,13 +379,16 @@ class LoopGuard:
         if not self.rebuilds:
             return up.status, up.content_type, await up.read()
         if not self._readable(up):
-            if up.content_type == "application/json" and (up.status in REFUSALS or up.status == 200):
+            refused = up.status in REFUSALS and up.content_type != STREAM
+            if refused or up.status == 200 and up.content_type == "application/json":
                 data = await up.read()
-                if up.status in REFUSALS or _is_reply(data):
+                if refused or _is_reply(data):
                     return up.status, up.content_type, data
             up.close()
             return await self._as_written()
         reply = await self._collect(up, self.judge)
+        if reply.odd:
+            return await self._as_written()
         if reply.loop and (again := await self._ask_again()) is not None:
             try:
                 second = await self._collect(again)
@@ -388,8 +397,6 @@ class LoopGuard:
             finally:
                 again.close()
             reply = reply if second.odd else second
-        elif reply.odd and not reply.loop:
-            return await self._as_written()
         return 200, "application/json", json.dumps(reply.as_json()).encode()
 
     async def _as_written(self):
@@ -407,9 +414,9 @@ class LoopGuard:
         except ClientPayloadError as e:
             raise ServerDisconnectedError() from e
         reply.feed(b"\n")                             # the last event may come without a line end
-        reply.odd = reply.odd or not reply.choice.get("finish_reason")
-        if reply.loop:
-            self._stop(up, reply)
-        elif reply.odd:
+        reply.odd = reply.odd or not reply.loop and not reply.choice.get("finish_reason")
+        if reply.odd:
             up.close()                                # some engines only take one request at a time
+        elif reply.loop:
+            self._stop(up, reply)
         return reply

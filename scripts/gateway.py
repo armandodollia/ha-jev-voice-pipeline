@@ -939,32 +939,35 @@ def judges_loops(app):
     return bool(small and small.loops) if LOOP_JUDGE is None else bool(LOOP_JUDGE)
 
 
-async def _ask_decision_machine(app, payload, seconds):
-    timeout = ClientTimeout(total=seconds, sock_connect=5)
-    async with app["session"].post(f"{DECISION}/v1/decision", json=payload, headers={"X-Gateway-Forwarded": "1"}, timeout=timeout) as r:
+async def _ask_decision_machine(app, payload):
+    async with app["session"].post(f"{DECISION}/v1/decision", json=payload, headers={"X-Gateway-Forwarded": "1"}) as r:
         status, reply = r.status, await r.read()
     schedule_rewarm(app)
     return status, reply
 
 
 SMALL_STEPS_IN = 2           # seconds. The machine takes 0.3, and the solver gives up after 5
+ROUTING_WAITS = 3
 
 
-async def ask_decision_model(app, payload, seconds=1800):
+async def ask_decision_model(app, payload, seconds=None):
     """(status, reply bytes) of a /v1/decision request, then an HA re-warm. The small models take the questions about
-    loops, so those never keep the decision machine busy, and the ones they know when that machine doesn't answer."""
+    loops, so those never keep the decision machine busy, and the ones they know when that machine doesn't answer.
+    After `seconds` this raises TimeoutError, but the machine still gets to finish."""
     small = app.get("small_models")
     small = small if small and small.can_answer(payload) else None
     if small and (ONLY_ADDED or small.asks_about_loops(payload)):
         return 200, json.dumps(await small.answer(payload)).encode()
-    asked = asyncio.create_task(_ask_decision_machine(app, payload, seconds))
+    asked = asyncio.create_task(_ask_decision_machine(app, payload))
     try:
-        await asyncio.wait({asked}, timeout=SMALL_STEPS_IN if small else None)
+        await asyncio.wait({asked}, timeout=SMALL_STEPS_IN if small else seconds)
     finally:
         if not asked.done():
             let_finish(asked)
     if small and (not asked.done() or asked.exception() or asked.result()[0] >= 500):
         return 200, json.dumps(await small.answer(payload)).encode()
+    if not asked.done():
+        raise TimeoutError
     return asked.result()
 
 
@@ -2620,7 +2623,7 @@ async def _ps5_classify_unified(app, user_text):
         "contexts": [user_text[:2500]],
     }
     try:
-        status, reply = await ask_decision_model(app, payload, seconds=3)
+        status, reply = await ask_decision_model(app, payload, seconds=ROUTING_WAITS)
         if status != 200:
             return {
                 "is_trivial": False, "hard_coding": False, "hard_prob": 0.0,

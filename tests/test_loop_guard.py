@@ -201,8 +201,9 @@ class Guard(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_refusal_that_has_nothing_to_do_with_streaming_is_final(self):
         for status in (401, 403, 404, 429):
-            got = await self.ask(web.json_response({"error": "no"}, status=status))
-            self.assertEqual((got[0], json.loads(got[2]), len(self.engine.bodies)), (status, {"error": "no"}, 1))
+            for kind in ("application/json", "application/problem+json", "text/plain"):
+                got = await self.ask(web.Response(text="no", status=status, content_type=kind))
+                self.assertEqual((*got, len(self.engine.bodies)), (status, kind, b"no", 1))
 
     async def rebuilt(self, *events, end=b"data: [DONE]\n\n"):
         lines = b"".join(b"data: " + json.dumps(e).encode() + b"\n\n" for e in events)
@@ -273,6 +274,18 @@ class Guard(unittest.IsolatedAsyncioTestCase):
             choice = json.loads(data)["choices"][0]
             self.assertEqual((status, choice["finish_reason"], choice["message"]["content"]), (200, "length", None))
             self.assertEqual(len(self.engine.bodies), 2)
+
+    async def test_a_second_try_that_only_loops_after_its_answer_is_kept(self):
+        _, _, data = await self.ask(think(LOOP), [*say("The answer is 42. "), *say(LOOP)])
+        reply = json.loads(data)
+        self.assertEqual((reply["id"], reply["choices"][0]["finish_reason"]), ("c2", "length"))
+        self.assertTrue(reply["choices"][0]["message"]["content"].startswith("The answer is 42. "))
+
+    async def test_an_error_counts_more_than_a_loop_in_the_same_piece(self):
+        loop = b"data: " + json.dumps({"choices": [{"index": 0, "delta": {"content": LOOP}}]}).encode() + b"\n\n"
+        both = web.Response(body=loop + b'data: {"error": {"message": "out of memory"}}\n\n', content_type="text/event-stream")
+        status, _, data = await self.ask(both, web.json_response({"own": "reply"}, status=503))
+        self.assertEqual((status, json.loads(data)), (503, {"own": "reply"}))
 
     async def test_errors_come_back_as_they_are(self):
         for again in ({}, {"retry": None}, {"stream": True}):
@@ -405,6 +418,22 @@ class Guard(unittest.IsolatedAsyncioTestCase):
                 with self.subTest(tail=tail, cut=cut), mock.patch(f"{__name__}.Engine", Breaks):
                     text = await self.ask(think(LOOP), stream=True)
                     self.assertEqual((self.joined(text, "content"), self.finish(text), text.count("[DONE]")), ("half", [finish], 1))
+
+    async def test_a_second_try_is_over_at_done_even_when_the_connection_stays_open(self):
+        class StaysOpen(Engine):
+            async def chat(self, request):
+                if not self.bodies:
+                    return await super().chat(request)
+                self.bodies.append(await request.json())
+                out = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+                await out.prepare(request)
+                await out.write(b'data: {"choices": [{"index": 0, "delta": {"content": "hi"}, "finish_reason": ' + end + b'}]}\n\ndata: [DONE]\n\n'
+                                b'data: {"choices": [{"index": 0, "delta": {"content": "late"}, "finish_reason": "stop"}]}\n\ndata: {"x')
+                await asyncio.sleep(30)
+        for end, finish in ((b'"stop"', "stop"), (b"null", "length")):
+            with mock.patch(f"{__name__}.Engine", StaysOpen):
+                text = await asyncio.wait_for(self.ask(think(LOOP), stream=True), 5)
+                self.assertEqual((self.joined(text, "content"), self.finish(text), text.count("[DONE]")), ("hi", [finish], 1))
 
     async def test_nothing_follows_a_second_try_that_loops_too(self):
         half = json.dumps({"choices": [{"index": 0, "delta": {"reasoning_content": LOOP}}]}) + "\n\ndata: " + json.dumps({"choices": [{"delta": {"content": "late"}}]})

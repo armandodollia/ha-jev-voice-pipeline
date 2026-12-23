@@ -234,6 +234,10 @@ class Registry:
                 memory_gb=node.facts.get("memory_gb"), engine_busy=any(m.busy for m in eng.models),
                 state=self._states.setdefault((eng.url, info.backend_id), State()))
 
+    def was_replaced(self, ep: Endpoint) -> bool:
+        """Whether the server that had this model has others now."""
+        return ep.key not in self._by_key and any(e.url == ep.url for e in self.endpoints.values())
+
     def resolve(self, requested: str) -> list[Endpoint]:
         """The user's own endpoints for a full id, a bare model name (any machine), or an alias."""
         want = requested.strip().lower()

@@ -231,8 +231,33 @@ class AddedMachines(GatewayCase):
             engine.replies = {**fakes.llamacpp("/models/alice/coder.gguf").replies}
             await self.app[REGISTRY].refresh()
             asked.clear()
-            self.assertEqual((await self.ask(c, name)).status, 503, name)
-            self.assertEqual(set(asked), {"/models/alice/coder.gguf"}, name)
+            self.assertEqual((await self.ask(c, name)).status, 502, name)
+            self.assertEqual(asked, ["/models/alice/coder.gguf"], name)
+
+    async def test_a_second_try_never_goes_to_another_model_at_the_same_address(self):
+        engine = await self.start(fakes.llamacpp("/models/alice/coder.gguf"))
+        other = fakes.llamacpp("/models/bob/coder.gguf")
+        self.addAsyncCleanup(other.server.close)
+        config.save({**config.load(), "models": {"coder": {"drop_params": ["model"]}}})
+        self.save(attic={"host": "127.0.0.1", "ports": [engine.port], "agent_port": 9})
+        c = await self.gateway(1)
+        asked = []
+
+        async def swaps(request):
+            asked.append(1)
+            engine.replies = other.replies
+            await self.app[REGISTRY].refresh()
+            if refuses:
+                return web.json_response({}, status=503)
+            return await fakes.stream(request, *({"choices": [{"delta": {"reasoning_content": "over and over again " * 5}}]} for _ in range(60)))
+        engine.infer = swaps
+        for refuses, stream in ((True, False), (False, False), (False, True)):
+            engine.replies = fakes.llamacpp("/models/alice/coder.gguf").replies
+            await self.app[REGISTRY].refresh()
+            asked.clear()
+            r = await self.ask(c, "coder@attic", stream=stream)
+            self.assertEqual((r.status, len(asked)), (502 if refuses else 200, 1), (refuses, stream))
+            self.assertEqual("length" in await r.text(), not refuses)
 
     async def test_a_plain_reply_that_breaks_off_is_taken_over_by_another_machine(self):
         a, b = [await self.start(fakes.ollama({"gemma:27b": {}})) for _ in range(2)]

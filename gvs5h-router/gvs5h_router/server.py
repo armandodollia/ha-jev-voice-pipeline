@@ -264,9 +264,14 @@ async def infer(request: web.Request) -> web.StreamResponse:
 
 def _sender(registry: Registry, ep: Endpoint, path: str) -> Callable[[dict[str, Any]], Any]:
     auth_header = {"Authorization": f"Bearer {ep.api_key}"} if ep.api_key else {}
-    return lambda body: registry.session.post(
-        ep.url + path, json={k: v for k, v in body.items() if k not in ep.drop_params}, headers=auth_header,
-        timeout=UPSTREAM_TIMEOUT, allow_redirects=False)
+
+    def send(body: dict[str, Any]) -> Any:
+        if registry.was_replaced(ep):         # the loop guard asks a second time, and that may be much later
+            raise aiohttp.ClientConnectionError(f"{ep.id} is gone")
+        return registry.session.post(
+            ep.url + path, json={k: v for k, v in body.items() if k not in ep.drop_params}, headers=auth_header,
+            timeout=UPSTREAM_TIMEOUT, allow_redirects=False)
+    return send
 
 
 # --- agent ----------------------------------------------------------------------------------------

@@ -113,6 +113,16 @@ class SmallModelsInGateway(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0.3)
         self.assertEqual((len(self.asked), self.answered, self.rewarm.call_count), (1, 1, 1))
 
+    async def test_routing_goes_on_without_a_slow_machine_and_does_not_cut_it_off(self):
+        for small, source in ((Small(), "small-models"), (None, "fallback")):
+            client = await self.start(small=small)
+            self.takes = 0.3
+            with mock.patch.multiple(gateway, SMALL_STEPS_IN=0.05, ROUTING_WAITS=0.1):
+                self.assertEqual((await gateway._ps5_classify_unified(client.server.app, "Write a compiler"))["source"], source)
+            self.assertEqual(self.answered, 0)
+            await asyncio.sleep(0.4)
+            self.assertEqual((self.answered, self.cut_off, self.rewarm.call_count), (1, 0, 1))
+
     async def test_a_machine_that_never_answers_does_not_keep_questions_open_for_good(self):
         self.enterContext(mock.patch.object(loop_guard, "LET_FINISH", 0.1))
         client = await self.start(small=None)
