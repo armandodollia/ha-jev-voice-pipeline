@@ -144,10 +144,10 @@ class Guard(unittest.IsolatedAsyncioTestCase):
         return [json.loads(x) for x in out[:-1]]
 
     def joined(self, text, key):
-        return "".join((e["choices"][0]["delta"].get(key) or "") for e in self.events(text) if e["choices"])
+        return "".join((e["choices"][0]["delta"].get(key) or "") for e in self.events(text) if e.get("choices"))
 
     def finish(self, text):
-        return [e["choices"][0]["finish_reason"] for e in self.events(text) if e["choices"] and e["choices"][0]["finish_reason"]]
+        return [e["choices"][0].get("finish_reason") for e in self.events(text) if e.get("choices") and e["choices"][0].get("finish_reason")]
 
     # --- plain replies ---
 
@@ -164,7 +164,13 @@ class Guard(unittest.IsolatedAsyncioTestCase):
         """Only the engine knows what a plain reply looks like after an error, or with parts that are not text."""
         call = {"index": 0, "id": "a", "function": {"name": "f", "arguments": '{"x'}}
         for odd in ({"tool_calls": [call]}, {"annotations": [{"url": "x"}]}, {"x": {"k": 1}}, b'data: {"error": {"message": "too long"}}\n\n',
-                    b'data: {"choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}}]}\n\n'):
+                    b'data: {"choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}}]}\n\n',
+                    b'data: {"choices": [{"index": 1, "delta": {"content": "second"}}]}\n\n',
+                    b'data: {"choices": [{"index": 0, "delta": {"content": "a"}}, {"index": 1, "delta": {"content": "b"}}]}\n\n',
+                    b'data: {"choices": [{"index": 0, "delta": {"content": "a"}, "logprobs": {"content": [{"token": "a"}]}}]}\n\n',
+                    b'data: {"choices": [{"index": 0,\ndata: "delta": {"content": "on two lines"}}]}\n\n', b'data: {"choices": [{"in\n\n',
+                    b'data: ["x"]\n\n', b'data: {"choices": ["x"]}\n\n', b'data: {"choices": [{"delta": "x"}]}\n\n', b'data: {"choices": "x"}\n\n',
+                    b'event: error\ndata: {"message": "too long"}\n\n', b'{"error": "no event at all"}\n'):
             for status in (200, 400, 503):
                 got = await self.ask([*think("a"), odd], web.json_response({"own": "reply"}, status=status))
                 self.assertEqual((got[0], got[1], json.loads(got[2])), (status, "application/json", {"own": "reply"}), odd)
@@ -187,6 +193,13 @@ class Guard(unittest.IsolatedAsyncioTestCase):
             choice = got["choices"][0]
             self.assertEqual((got["model"], got["usage"], choice["finish_reason"], choice["message"]), (
                 "m", {"n": 7}, "stop", {"role": "assistant", "content": "hi"}))
+        with self.subTest("a later part of the usage adds to the earlier one"):
+            got = await self.rebuilt({**event(content="hi"), "usage": {"prompt": 3, "details": {"cached": 1}}},
+                                     {**event("stop"), "usage": {"completion": 7, "details": {"thinking": 2}}})
+            self.assertEqual(got["usage"], {"prompt": 3, "completion": 7, "details": {"cached": 1, "thinking": 2}})
+        with self.subTest("comments and event names"):
+            got = await self.rebuilt(event(content="hi"), end=b": ping\n\nid: 4\nretry: 5\nevent: message\ndata: " + json.dumps(event("stop")).encode() + b"\n\ndata:[DONE]\n\n")
+            self.assertEqual(got["choices"][0]["message"]["content"], "hi")
         with self.subTest("no line end after the last event"):
             got = await self.rebuilt(event(content="hi"), end=b"data: " + json.dumps(event("stop")).encode())
             self.assertEqual((got["choices"][0]["finish_reason"], got["choices"][0]["message"]["content"]), ("stop", "hi"))
@@ -251,6 +264,18 @@ class Guard(unittest.IsolatedAsyncioTestCase):
         with mock.patch(f"{__name__}.Engine", Dies), self.assertRaises(ServerDisconnectedError):
             await self.ask([])
 
+    async def test_a_reply_is_ready_at_done_even_when_the_connection_stays_open(self):
+        class StaysOpen(Engine):
+            async def chat(self, request):
+                out = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+                await out.prepare(request)
+                await out.write(b'data: {"choices": [{"index": 0, "delta": {"content": "hi"}, "finish_reason": "stop"}]}\n\ndata: [DONE]\n\n')
+                await asyncio.sleep(30)
+                return out
+        with mock.patch(f"{__name__}.Engine", StaysOpen):
+            _, _, data = await asyncio.wait_for(self.ask([]), 5)
+            self.assertEqual(json.loads(data)["choices"][0]["message"]["content"], "hi")
+
     # --- streamed replies ---
 
     async def test_stream_passes_byte_for_byte(self):
@@ -291,12 +316,37 @@ class Guard(unittest.IsolatedAsyncioTestCase):
             return up(GOOD)
         guard = loop_guard.LoopGuard({"stream": True}, send, dict, lambda what: None)
         text = b"".join([c async for c in guard.chunks(up(say("intro " + LOOP)))]).decode()
-        self.assertEqual(self.joined(text + "data: [DONE]\n\n", "content"), "the answer")
+        self.assertEqual(self.joined(text, "content"), "the answer")
 
     async def test_a_call_to_a_tool_is_never_taken_back(self):
         call = {"tool_calls": [{"index": 0, "id": "a", "type": "function", "function": {"name": "f", "arguments": "{}"}}]}
         text = await self.ask([call, *think(LOOP)], stream=True)
         self.assertEqual((self.finish(text), len(self.engine.bodies)), (["length"], 1))
+
+    async def test_nothing_but_thinking_is_ever_taken_back(self):
+        """The client has these already, so a second reply after them would give it both."""
+        for sent in ({"function_call": {"name": "f"}}, {"refusal": "no"}, {"audio": {"id": "a"}}, {"content": [{"type": "text", "text": "x"}]},
+                     b'data: {"error": {"message": "too long"}}\n\n', b'data: {"choices": [{"index": 1, "delta": {"content": "second"}}]}\n\n'):
+            text = await self.ask([sent, *think(LOOP)], stream=True)
+            self.assertEqual((self.finish(text), len(self.engine.bodies)), (["length"], 1), sent)
+
+    async def test_a_second_try_that_breaks_off_still_ends_the_stream(self):
+        class Breaks(Engine):
+            async def chat(self, request):
+                if not self.bodies:
+                    return await super().chat(request)
+                self.bodies.append(await request.json())
+                out = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+                await out.prepare(request)
+                await out.write(b'data: {"choices": [{"index": 0, "delta": {"content": "half"}}]}\n\n')
+                if cut:
+                    await asyncio.sleep(0.05)
+                    request.transport.abort()
+                return out
+        for cut in (False, True):
+            with mock.patch(f"{__name__}.Engine", Breaks):
+                text = await self.ask(think(LOOP), stream=True)
+                self.assertEqual((self.joined(text, "content"), self.finish(text)), ("half", ["length"]))
 
     async def test_a_loop_in_the_arguments_of_a_tool_is_ended(self):
         call = [{"tool_calls": [{"index": 0, "function": {"arguments": PARAGRAPH}}]} for _ in range(400)]

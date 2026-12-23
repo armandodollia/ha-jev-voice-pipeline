@@ -3,7 +3,7 @@
 What the client gets when a reply loops:
   - a plain reply: only the second try. The engine is asked to stream, so the loop is seen while it happens, and the
     client still gets one JSON reply. That is only done for text. When anything else shows up in the stream, such as an
-    error, the request is sent again as the client wrote it, and the engine's own reply is passed on;
+    error, the engine is stopped and gets the request as the client wrote it, and its own reply is passed on;
   - a streamed reply that has only sent thinking so far: a comment line, then the second try in the same stream;
   - a streamed reply whose answer has started: that cannot be taken back, so the stream ends there.
 A reply that ends early says finish_reason "length", like any reply that was cut off. Clients know that value. OpenCode
@@ -121,16 +121,24 @@ def _strings(value):
 
 
 def _keep(target, values):
-    """Some engines send a field again without a value in later events. That must not replace the real one."""
-    target.update({k: v for k, v in values.items() if v is not None and not (v in ("", {}) and target.get(k))})
+    """Some engines send a field again without a value in later events, or in parts. That must not replace the real one."""
+    for key, value in values.items():
+        if isinstance(value, dict) and isinstance(target.get(key), dict):
+            _keep(target[key], value)
+        elif value is not None and not (value in ("", {}) and target.get(key)):
+            target[key] = value
+
+
+THOUGHTS = ("reasoning_content", "reasoning")
 
 
 class _Reply:
-    """Reads one streamed reply. `answering` is set once text or a tool call came, `loop` once it repeats itself.
-    `kept` stays true until the client was sent part of the answer. `odd` is set when more than text came."""
+    """Reads one streamed reply. `answering` is set once the client was given something else than thinking, `loop` once
+    the reply repeats itself. `kept` stays true until the client was sent part of the answer. `odd` is set by everything
+    that is not plainly a piece of text, so that a reply is only put together (`rebuild`) from what is understood."""
 
-    def __init__(self):
-        self.rest = b""
+    def __init__(self, rebuild=False):
+        self.rebuild, self.rest = rebuild, b""
         self.tails = {THINKING: "", ANSWER: ""}
         self.unchecked = self.thought = 0
         self.answering, self.kept, self.loop = False, True, ""
@@ -142,8 +150,8 @@ class _Reply:
         lines, newline, self.rest = (self.rest + chunk).rpartition(b"\n")
         limit = None
         for line in lines.split(b"\n"):
-            if line.startswith(b"data:"):
-                limit = self._event(line[5:].strip()) or limit
+            limit = self._line(line.strip()) or limit
+        self.answering = self.answering or self.odd
         if limit and not self.ended and self.unchecked >= CHECK_EVERY:
             self.unchecked = 0
             if period := repeats(self.tails[limit], limit):
@@ -154,43 +162,51 @@ class _Reply:
     def ended(self):
         return self.done or self.choice.get("finish_reason")
 
-    def _event(self, data):
-        """Takes in one event and returns which limit applies to the text in it."""
-        if data == b"[DONE]":
+    def _line(self, line):
+        """Takes in one line and returns which limit applies to the text in it."""
+        name, _, value = line.partition(b":")
+        value = value.strip()
+        if name != b"data":
+            known = name in (b"", b"id", b"retry") or name == b"event" and value in (b"", b"message")
+            self.odd = self.odd or not known
+        elif value == b"[DONE]":
             self.done = True
+        else:
+            try:
+                return self._event(json.loads(value))
+            except ValueError:
+                self.odd = True
+        return None
+
+    def _event(self, event):
+        choices = event.get("choices") or [] if isinstance(event, dict) else None
+        if not isinstance(choices, list) or event.get("error"):
+            self.odd = True
             return None
-        try:
-            event = json.loads(data)
-        except ValueError:
-            return None
-        if not isinstance(event, dict):
-            return None
-        self.odd = self.odd or bool(event.get("error"))
         _keep(self.top, {k: v for k, v in event.items() if k != "choices" and not (k in ("id", "created") and self.top.get(k))})
-        choices = event.get("choices")
-        choice = choices[0] if isinstance(choices, list) and choices else None
-        if not isinstance(choice, dict):
+        if not choices:
             return None
-        _keep(self.choice, {k: v for k, v in choice.items() if k != "delta"})
-        self.odd = self.odd or "message" in choice
-        delta = choice.get("delta")
+        choice = choices[0] if isinstance(choices[0], dict) else {"index": None}
+        delta = choice.get("delta") or {}
+        rest = {k: v for k, v in choice.items() if k != "delta"}
+        if len(choices) > 1 or choice.get("index", 0) != 0 or not isinstance(delta, dict) or any(isinstance(v, (dict, list)) and v for v in rest.values()):
+            self.odd = True
+        _keep(self.choice, rest)
         return self._delta(delta) if isinstance(delta, dict) else None
 
     def _delta(self, delta):
-        thinking = _strings(delta.get("reasoning_content")) or _strings(delta.get("reasoning"))
+        thinking = next((t for key in THOUGHTS if (t := _strings(delta.get(key)))), "")
         answer = _strings(delta.get("content"))
+        for call in delta["tool_calls"] if isinstance(delta.get("tool_calls"), list) else ():
+            function = call.get("function") if isinstance(call, dict) else None
+            answer += _strings(function.get("arguments")) if isinstance(function, dict) else ""
         for key, value in delta.items():
-            if key == "tool_calls" and isinstance(value, list):
-                for call in value:
-                    if isinstance(call, dict):
-                        function = call.get("function")
-                        answer += _strings(function.get("arguments")) if isinstance(function, dict) else ""
-                        self.answering = True
+            if value and key not in (*THOUGHTS, "role"):
+                self.answering = True
             if not isinstance(value, str):
                 self.odd = self.odd or bool(value)
-            elif key != "role":
+            elif self.rebuild and key != "role":
                 self.texts.setdefault(key, []).append(value)
-        self.answering = self.answering or bool(answer)
         limit = ANSWER if answer else THINKING
         if text := answer or thinking:
             self.unchecked += len(text)
@@ -260,13 +276,17 @@ class LoopGuard:
         if reply.loop and reply.kept:
             yield TRYING_AGAIN
             if (again := await self._ask_again()) is not None:
+                reply = _Reply()
                 try:
-                    reply = _Reply()
                     async for lines in self._lines(again, reply):
                         yield lines
+                except (ClientError, OSError, TimeoutError):
+                    pass                              # ended below
                 finally:
                     again.close()
-        if reply.loop:
+            if not reply.ended:
+                yield reply.ending()
+        elif reply.loop:
             yield reply.ending()
 
     @staticmethod
@@ -316,21 +336,24 @@ class LoopGuard:
                 again.close()
             reply = reply if second.odd else second
         elif reply.odd and not reply.loop:
-            up.close()                                # some engines only take one request at a time
             async with self.send(self.asked) as own:
                 return own.status, own.content_type, await own.read()
         return 200, "application/json", json.dumps(reply.as_json()).encode()
 
     async def _collect(self, up, judge=None):
-        reply = _Reply()
+        reply = _Reply(rebuild=True)
         try:
-            async for _ in self._read(up, reply, judge):
-                pass
+            async with aclosing(self._read(up, reply, judge)) as pieces:
+                async for _ in pieces:
+                    if reply.done or reply.odd:
+                        break
         except ClientPayloadError as e:
             raise ServerDisconnectedError() from e
         reply.feed(b"\n")                             # the last event may come without a line end
         if reply.loop:
             self._stop(up, reply)
-        elif not (reply.done or reply.odd or reply.choice.get("finish_reason")):
+        elif reply.odd:
+            up.close()                                # some engines only take one request at a time
+        elif not reply.ended:
             raise ServerDisconnectedError()
         return reply

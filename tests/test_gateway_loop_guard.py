@@ -174,7 +174,7 @@ class LoopGuardInGateway(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(second.get("presence_penalty"), 0.5 if penalties else None)
                     same = lambda b: {k: v for k, v in b.items() if k not in ("temperature", "presence_penalty")}
                     self.assertEqual(same(first), same(second))
-        self.assertFalse(self.app.get("reservations"))
+        self.assertFalse(self.app.get("active_reservations"))
 
     async def test_solver_runs_and_unusual_requests_are_left_alone(self):
         self.loops = 99
