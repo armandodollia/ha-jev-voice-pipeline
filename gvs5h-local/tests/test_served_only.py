@@ -6,7 +6,7 @@ import json
 import tempfile
 import unittest
 
-from tests.served import FAST, LEAD, ServedGateway, empty_config, run_against, served_config
+from tests.served import FAST, LEAD, ServedGateway, empty_config, renamed, run_against, served_config
 
 SOLVE = """
 import tempfile
@@ -108,6 +108,80 @@ print(json.dumps({"preset": s["preset"], "options": [k for k, _ in b.preset_opti
         said = json.dumps(gateway.requests[0]).lower()
         for name in ("4090", "3080", "m5 pro", "ps5", "nano-", "glimmer", "cascade", "qwen4", "mistral"):
             self.assertNotIn(name, said)
+
+    PICTURE = """
+from gvs5h_local import acp_bridge as b
+said = []
+b._send = lambda msg: said.append(json.dumps(msg))
+s = b._load_or_create_session("s1", cwd=os.getcwd())
+s["preset"] = {preset!r}
+b._handle_prompt("s1", {{"prompt": [{{"type": "text", "text": "What is this?"}},
+                                  {{"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo="}}]}})
+print(json.dumps({{"route": s.get("_turn_route"), "said": " ".join(said)}}))
+"""
+
+    def test_chat_with_a_picture(self):
+        sees = served_config()
+        sees["catalog"]["models"][FAST]["modalities"] = ["text", "image"]
+        for preset, solve in (("auto", "solo"), ("solo", "solo"), ("team", "team"), ("batch", "batch")):
+            with self.subTest(preset=preset):
+                gateway, res, elsewhere = self.run_solver(self.PICTURE.format(preset=preset))
+                self.assertEqual((gateway.requests, elsewhere), ([], []))
+                self.assertIn("No online cluster model currently supports image", res["said"])
+                gateway, res, elsewhere = self.run_solver(self.PICTURE.format(preset=preset), sees)
+                self.assertEqual((gateway.models, elsewhere), ([FAST], []))
+                self.assertEqual((res["route"]["solve_preset"], res["route"]["orchestrator_model"]), (solve, FAST))
+                self.assertIn("iVBORw0KGgo=", json.dumps(gateway.requests))
+                self.assertNotIn("PS5", json.dumps(gateway.requests))
+
+    def test_chat_when_machines_are_named_like_those_of_the_home_cluster(self):
+        for names in ({"studio": "m5_pro", "laptop": "ps5"}, {"studio": "rtx3080", "laptop": "rtx4090"}):
+            with self.subTest(names=names):
+                gateway = ServedGateway(renamed(served_config(), names))
+                self.addCleanup(gateway.close)
+                gateway.tool_calls = [("cluster_status", {}), ("swarm_explore", {
+                    "tasks": [{"id": "a", "prompt": "Look"}, {"id": "b", "prompt": "word " * 20000}], "max_rounds": 1})]
+                proc, elsewhere = run_against(gateway, """
+from gvs5h_local import acp_bridge as b
+b._send = lambda msg: None
+s = b._load_or_create_session("s1", cwd=os.getcwd())
+b._handle_prompt("s1", {"prompt": [{"type": "text", "text": "Look at out.py"}]})
+print(json.dumps({m["tool_call_id"]: m["content"] for m in s["messages"] if m["role"] == "tool"}))
+""")
+                self.assertEqual(proc.returncode, 0, proc.stderr[-3000:])
+                status = json.loads(proc.stdout.strip().splitlines()[-1])["call_0"]
+                self.assertLessEqual(set(gateway.models), set(gateway.config["catalog"]["models"]))
+                self.assertEqual((elsewhere, [p for p in gateway.paths if "decision" in p]), ([], []))
+                for model in gateway.config["catalog"]["models"]:
+                    self.assertIn(f"=avail:{model}", status)
+
+    def test_a_gateway_that_goes_away_is_not_replaced(self):
+        for ask in ("gateway_chat", "gateway_chat_stream"):
+            with self.subTest(ask=ask):
+                gateway = ServedGateway(served_config())
+                self.addCleanup(gateway.close)
+                gateway.answers = 1
+                proc, elsewhere = run_against(gateway, f"""
+from gvs5h_local import gateway as g
+from gvs5h_local.presets import load_config
+load_config()
+try:
+    print("got", g.{ask}({LEAD!r}, [{{"role": "user", "content": "hi"}}], attempts=2))
+except Exception as e:
+    print("got", e)
+""")
+                self.assertIn("got", proc.stdout, proc.stderr[-3000:])
+                self.assertEqual((gateway.models, elsewhere), ([], []))
+
+    def test_the_tools_are_described_for_the_gateway_at_hand(self):
+        _, res, _ = self.run_solver("""
+import asyncio
+from gvs5h_local.mcp_server import mcp
+print(json.dumps({t.name: t.description for t in asyncio.run(mcp.list_tools())}))
+""")
+        self.assertEqual(set(res), {"gvs5h_presets", "gvs5h_solve", "gvs5h_batch"})
+        for name in ("overnight", "daily", "4090", "M5", "Hermes", "wave"):
+            self.assertNotIn(name, " ".join(res.values()))
 
     def test_presets_command(self):
         gateway = ServedGateway(served_config())

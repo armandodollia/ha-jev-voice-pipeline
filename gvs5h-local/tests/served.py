@@ -61,6 +61,14 @@ def served_config() -> dict[str, Any]:
     }
 
 
+def renamed(config: dict[str, Any], names: dict[str, str]) -> dict[str, Any]:
+    """The same machines under other names."""
+    text = json.dumps(config)
+    for old, new in names.items():
+        text = text.replace(old, new)
+    return json.loads(text)
+
+
 def empty_config() -> dict[str, Any]:
     """What the same gateway serves while no machine has a model running."""
     return {"generated_by": "gvs5h-router", "default_preset": "auto", "model_ctx": {}, "model_hard_max_tokens": {},
@@ -72,6 +80,7 @@ class ServedGateway:
 
     def __init__(self, config: dict[str, Any]) -> None:
         self.config = config
+        self.answers: int | None = None  # after so many requests the connection breaks, as when the gateway is down
         self.tool_calls: list[tuple[str, dict[str, Any]]] = []  # what the chat model asks for, once
         self.requests: list[dict[str, Any]] = []
         self.models: list[str] = []
@@ -89,6 +98,11 @@ class ServedGateway:
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
                 self.wfile.write(raw)
+
+            def parse_request(self) -> bool:
+                down = outer.answers is not None and len(outer.paths) >= outer.answers
+                self.close_connection = self.close_connection or down
+                return not down and super().parse_request()
 
             def do_GET(self) -> None:
                 outer.paths.append(self.path)

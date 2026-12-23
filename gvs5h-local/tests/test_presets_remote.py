@@ -94,6 +94,25 @@ class TestSharedPresets(unittest.TestCase):
         self.assertEqual(cfg["m5_max_lanes"], 2)
         self.assertEqual(cfg["default_preset"], "daily")
 
+    def test_a_gateway_that_found_no_models_yet_is_not_forgotten_in_an_outage(self):
+        """Else the solver would use this package's own presets, which name other machines."""
+        empty = {"generated_by": "gvs5h-router", "presets": {}, "_fetched_from_url": "https://gw.example/v1/gvs5h/presets"}
+        later = {**empty, "presets": {"solo": {}}}
+        now = mock.patch.object(presets.time, "monotonic", side_effect=lambda: clock[0])
+        clock = [1000.0]
+        with now, mock.patch.object(presets, "_fetch_remote", side_effect=[empty, None, later]) as fetch:
+            self.assertEqual(presets.load_config()["presets"], {})
+            self.assertEqual(presets.load_config()["presets"], {})
+            self.assertEqual(fetch.call_count, 2, "it is asked every time")
+            self.assertEqual(presets.load_config()["presets"], {})
+            self.assertEqual(fetch.call_count, 2, "but not right after an outage")
+            clock[0] += 10
+            self.assertEqual(set(presets.load_config()["presets"]), {"solo"})
+        presets._REMOTE.update(cfg=None, ts=0.0, fail_ts=0.0)
+        _write(self.cache_path, empty)
+        with mock.patch.object(presets, "_fetch_remote", return_value=None):
+            self.assertEqual(presets.load_config()["presets"], {})
+
 
 class TestAutoBatchTable(unittest.TestCase):
     def test_defaults_and_overrides(self):

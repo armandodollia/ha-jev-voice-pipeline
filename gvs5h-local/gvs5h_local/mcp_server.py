@@ -29,6 +29,13 @@ def _dynamic_presets_description() -> str:
         return "List available local GVS5H presets along with live gateway health and M5 Pro status."
 
 
+def _description(tool: str, home: str) -> str:
+    try:
+        return served.TOOL_HELP[tool] if served.discovered(load_config()) else home
+    except Exception:
+        return home
+
+
 def _instructions() -> str:
     try:
         if served.discovered(load_config()):
@@ -81,7 +88,8 @@ def tool_gvs5h_presets(check_health: bool = True) -> dict[str, Any]:
 
 @mcp.tool(
     name="gvs5h_solve",
-    description=(
+    description=_description(
+        "gvs5h_solve",
         "Solve one self-contained coding, assembly, or verification task using the local GVS5H "
         "fresh-context loop across live cluster GPUs. Provide output_files and verify_cmd whenever possible "
         "so the loop retries with real compiler/test feedback until exit code 0. Primary modes: auto "
@@ -117,7 +125,8 @@ def tool_gvs5h_solve(
 
 @mcp.tool(
     name="gvs5h_batch",
-    description=(
+    description=_description(
+        "gvs5h_batch",
         "Run a batch of independent tasks in parallel across the preset's GPU slot pool (preset='auto' "
         "picks the optimal catalog-sized pool with auto-offload and optional wave escalation; preset='daily' "
         "uses the Hermes-safe zero-swap pool). Each item needs: id, task, and optional workdir, non-overlapping "

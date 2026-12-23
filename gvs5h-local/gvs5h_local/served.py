@@ -57,16 +57,26 @@ class ServedCatalog(ModelCatalog):
         return self._lead
 
 
+def _node(name: str) -> str:
+    """Everywhere else in this package the names of the home cluster mean its machines, so a found one gets another."""
+    return f"{name}@gateway" if name in HOME_NODES else name
+
+
+def _nodes(cfg: dict[str, Any]) -> dict[str, Any]:
+    return {_node(name): node for name, node in ((cfg.get("catalog") or {}).get("nodes") or {}).items()}
+
+
 def catalog(cfg: dict[str, Any]) -> ServedCatalog:
-    return ServedCatalog(cfg.get("catalog") or {"models": {}}, lead_model(cfg))
+    data = cfg.get("catalog") or {}
+    models = {mid: {**model, "node": _node(str(model.get("node") or ""))} for mid, model in (data.get("models") or {}).items()}
+    return ServedCatalog({**data, "nodes": _nodes(cfg), "models": models}, lead_model(cfg))
 
 
 def cluster(cfg: dict[str, Any]) -> dict[str, Any]:
     """Which machines can be used. The home cluster's are listed as absent, because the solver asks for them by name."""
-    nodes = (cfg.get("catalog") or {}).get("nodes") or {}
     return {
         **{name: {"available": False, "state": "unavailable"} for name in HOME_NODES},
-        **{name: {"available": node.get("online") is not False, "served": True} for name, node in nodes.items()},
+        **{name: {"available": node.get("online") is not False, "served": True} for name, node in _nodes(cfg).items()},
     }
 
 
@@ -94,9 +104,13 @@ def route(
     needs_vision: bool = False,
     needs_video: bool = False,
 ) -> dict[str, Any]:
-    """The route for auto and daily, in the form of router.resolve_session_route."""
-    solve_preset, batch_preset = auto_preset(cfg, "task"), auto_preset(cfg, "batch")
+    """The route for auto, daily or one preset, in the form of router.resolve_session_route."""
     lead, models = lead_model(cfg), catalog(cfg)
+    if mode in AUTO_NAMES:
+        solve_preset, batch_preset = auto_preset(cfg, "task"), auto_preset(cfg, "batch")
+    else:
+        solve_preset = batch_preset = mode
+        lead = cfg["presets"][mode].get("model") or lead
     needed = {kind for kind, wanted in (("image", needs_vision), ("video", needs_video)) if wanted}
     able = [m for m in (lead, *chat_models(cfg)) if needed <= set(models.modalities_of(m))]
     model = able[0] if able else lead
@@ -117,7 +131,7 @@ def route(
 
 
 _PRESET_HELP = "Optional preset (see cluster_status). Leave it out to use the one the gateway picks."
-_TOOL_HELP = {
+TOOL_HELP = {
     "run_command": (
         "Run a short shell command in the workspace directory (e.g., pytest, git status, git diff, running an existing "
         "script, a quick look at a file). Do not write or debug large scripts with it, and do not edit code files. "
@@ -148,7 +162,7 @@ def tool_specs(specs: list[dict[str, Any]]) -> list[dict[str, Any]]:
             continue
         spec = copy.deepcopy(spec)
         function = spec["function"]
-        function["description"] = _TOOL_HELP.get(function["name"], function["description"])
+        function["description"] = TOOL_HELP.get(function["name"], function["description"])
         properties = function["parameters"]["properties"]
         if "preset" in properties:
             properties["preset"]["description"] = _PRESET_HELP

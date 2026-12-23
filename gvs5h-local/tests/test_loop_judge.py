@@ -168,7 +168,6 @@ class TestLoopJudgeHelpers(unittest.TestCase):
         ask = next(n for n in guard.body if isinstance(n, ast.FunctionDef) and n.name == "question")
         exec(compile(ast.Module([ask], []), str(guard_path), "exec"), scope)
         self.assertEqual(loop_judge.question("text"), scope["question"]("text"))
-        self.assertIn(loop_judge.GATEWAY_TRIES_AGAIN, guard_path.read_text(encoding="utf-8"))
 
 
 class TestLoopJudgeStreamingBehavior(unittest.TestCase):
@@ -388,21 +387,15 @@ class TestLoopJudgeStreamingBehavior(unittest.TestCase):
         self.assertEqual(len(asked), 1)
         self.assertFalse(meta.get("loop_detected", False))
 
-    def test_upstream_gateway_retry_comment_resets_tail_and_disables_judge(self) -> None:
-        judge, asked = self._make_judge(True, True)
-        lines = _sse_deltas(
-            [
-                *_think(CIRCLES[:2000]),
-                ": the model was repeating itself, trying again\n",
-                *_think(CIRCLES),
-                *_say("gateway retried ok"),
-            ]
-        )
-        out, meta, bodies, _, _ = self._run_chat([lines], judge=judge, delay_s=0.0002)
-        self.assertEqual(out, "gateway retried ok")
-        self.assertEqual(len(bodies), 1)
-        self.assertEqual(asked, [])
-        self.assertFalse(meta.get("loop_detected", False))
+    def test_the_gateway_is_told_that_its_guard_is_not_needed(self) -> None:
+        """Else both would judge the same thinking."""
+        _, _, _, headers, _ = self._run_chat([_sse_deltas(_say("ok"))], judge=None, run_id=None)
+        with mock.patch.object(gateway, "gateway_api_key", return_value="k"), \
+             mock.patch.object(gateway, "_use_direct_local_splash", return_value=False), \
+             mock.patch("urllib.request.urlopen", return_value=_SlowFakeSSEResponse(_sse_deltas(_say("ok")))) as sent:
+            gateway.gateway_chat_stream("mistral5-nano", [{"role": "user", "content": "x"}])
+        for got in (headers[0], dict(sent.call_args.args[0].header_items())):
+            self.assertEqual(got.get("X-gvs5h-loop-guard"), "client")
 
 
 class TestLoopJudgeOverRealHTTP(unittest.TestCase):
@@ -488,6 +481,22 @@ class TestLoopJudgeOverRealHTTP(unittest.TestCase):
             first.join(5.0)
             self.assertFalse(gateway.judge_thinking_via_gateway("three"))
         self.assertEqual([body["contexts"] for _, _, body in recorded], [["one"], ["three"]])
+
+    def test_a_late_yes_is_a_no_but_the_question_is_not_cut_off(self) -> None:
+        """PS5LM can crash when a request to it is cut off."""
+        yes = {"new_info": {"value": False, "probability": 0.94}, "state": {"value": "going in circles", "probability": 0.91}}
+
+        def handle(_path, _hdrs, _body):
+            time.sleep(0.4)
+            return 200, {"results": [{"fields": yes}]}
+
+        base, _ = self._start_server(handle)
+        with mock.patch.dict(os.environ, {"GVS5H_GATEWAY_BASE": base, "GVS5H_GATEWAY_KEY": "secret-k"}), \
+             mock.patch("urllib.request.urlopen", side_effect=urllib.request.build_opener().open):
+            for seconds, stuck in ((0.1, False), (5.0, True)):
+                asked = time.monotonic()
+                self.assertIs(gateway.judge_thinking_via_gateway("one", timeout=seconds), stuck)
+                self.assertGreaterEqual(time.monotonic() - asked, 0.4)
 
 
 if __name__ == "__main__":

@@ -197,6 +197,11 @@ def _gateway_key(local: dict[str, Any]) -> str:
         return ""
 
 
+def _is_usable(cfg: Any) -> bool:
+    """Whether a gateway's copy says what to use. One that found its own models may have none at the moment."""
+    return isinstance(cfg, dict) and isinstance(cfg.get("presets"), dict) and bool(cfg["presets"] or served.discovered(cfg))
+
+
 def _fetch_remote(url: str, local: dict[str, Any]) -> dict[str, Any] | None:
     headers = {"Accept": "application/json"}
     key = _gateway_key(local)
@@ -211,9 +216,7 @@ def _fetch_remote(url: str, local: dict[str, Any]) -> dict[str, Any] | None:
             cfg = json.loads(r.read().decode("utf-8"))
     except Exception:
         return None
-    if not isinstance(cfg, dict) or not isinstance(cfg.get("presets"), dict):
-        return None
-    if not cfg["presets"] and not served.discovered(cfg):
+    if not _is_usable(cfg):
         return None
     schema_v = cfg.get("schema_version")
     if schema_v is not None:
@@ -240,7 +243,8 @@ def load_config() -> dict[str, Any]:
 
     The shared copy is cached in memory for GVS5H_PRESETS_TTL seconds (default 60) and on disk. When
     the gateway can't be reached, the last copy fetched (memory, then disk) is used, then the local
-    presets.json, and the fetch is retried after 5 minutes. A gateway that has no models yet is asked every time.
+    presets.json, and the fetch is retried after 5 minutes. A gateway that has no models yet is asked every time, or
+    5 seconds after it could not be reached.
     """
     local = _read_json(presets_path())
     if os.environ.get("GVS5H_PRESETS_FILE", "").strip():
@@ -254,12 +258,11 @@ def load_config() -> dict[str, Any]:
         if _REMOTE.get("url") and _REMOTE["url"] != url:
             _REMOTE.update(cfg=None, ts=0.0, fail_ts=0.0, url=url)
         cached = _REMOTE["cfg"]
-        if cached is not None and now - _REMOTE["ts"] < ttl:
+        no_models = cached is not None and not cached["presets"]
+        if cached is not None and not no_models and now - _REMOTE["ts"] < ttl:
             return _merge_local(cached, local)
-        if not _REMOTE["fail_ts"] or now - _REMOTE["fail_ts"] >= max(ttl, 300.0):
+        if not _REMOTE["fail_ts"] or now - _REMOTE["fail_ts"] >= (5.0 if no_models else max(ttl, 300.0)):
             remote = _fetch_remote(url, local)
-            if remote is not None and not remote["presets"]:
-                return _merge_local(remote, local)
             if remote is not None:
                 _REMOTE.update(cfg=remote, ts=now, fail_ts=0.0, url=url)
                 try:
@@ -277,11 +280,7 @@ def load_config() -> dict[str, Any]:
     try:
         disk = _read_json(_cache_path())
         disk_url = str(disk.get("_fetched_from_url") or "")
-        if (
-            isinstance(disk.get("presets"), dict)
-            and disk["presets"]
-            and (not disk_url or disk_url == url)
-        ):
+        if _is_usable(disk) and (not disk_url or disk_url == url):
             with _REMOTE_LOCK:
                 if _REMOTE["cfg"] is None:
                     _REMOTE.update(cfg=disk, ts=0.0, url=url)

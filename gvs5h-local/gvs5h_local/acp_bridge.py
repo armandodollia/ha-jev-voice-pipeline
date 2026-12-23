@@ -1059,7 +1059,7 @@ def _tool_cluster_status(s: dict[str, Any]) -> dict[str, Any]:
 
     machines = {
         name: {"models": [m for m in models if cat.is_node_model(m, name)], **node}
-        for name, node in cluster.items() if name not in served.HOME_NODES
+        for name, node in cluster.items() if node.get("served")
     } if served.discovered(load_config()) else {
         "rtx_4090_basalt": {
             "models": [m for m in models if cat.is_node_model(m, "rtx4090")],
@@ -2557,7 +2557,7 @@ def _triage_prompt_route(
     clean = _T3_INSTR_RE.sub("", user_text or "").strip()
     cluster = _poll_cluster_availability()
     preset = s["preset"]
-    if preset in served.AUTO_NAMES and served.discovered(cfg := load_config()):
+    if served.discovered(cfg := load_config()):
         cls = classify_work_ps5(clean, prompt_chars=max(len(clean), _text_chars(s.get("messages"))), use_remote=False)
         route = served.route(cfg, preset, cls, needs_vision=needs_vision, needs_video=needs_video)
         return route["orchestrator_model"], route, ""

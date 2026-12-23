@@ -738,12 +738,15 @@ def _ensure_local_splash_profile(model: str, timeout: int = 80) -> None:
             pass
 
 
+def _has_local_splash() -> bool:
+    """Whether this machine's Splash may stand in for the gateway. Not for one that found its own models."""
+    return local_splash_api_key() is not None and not served.discovered(load_config())
+
+
 def _use_direct_local_splash() -> bool:
     if direct_splash_forced():
         return local_splash_api_key() is not None
-    if time.monotonic() < _HOME_GATEWAY_OFFLINE_UNTIL:
-        return local_splash_api_key() is not None
-    return False
+    return time.monotonic() < _HOME_GATEWAY_OFFLINE_UNTIL and _has_local_splash()
 
 
 def _resolve_chat_endpoint(model: str) -> tuple[str, str, str, bool]:
@@ -879,6 +882,7 @@ def trim_repetition_tail(text: str, period: int) -> str:
     return text[:end].rstrip()
 
 
+WATCHED_HERE = {"X-GVS5H-Loop-Guard": "client"}  # tells the gateway that this side looks for loops itself
 LOOP_JUDGE_TIMEOUT_S = 3.0
 _LOOP_JUDGE_BUSY = threading.Lock()
 
@@ -894,10 +898,11 @@ def loop_judge_enabled() -> bool:
 
 
 def judge_thinking_via_gateway(text: str, *, timeout: float = LOOP_JUDGE_TIMEOUT_S) -> bool:
-    """Ask the gateway's /v1/decision whether `text` goes in circles. An error or no answer in time counts as no.
+    """Ask the gateway's /v1/decision whether `text` goes in circles. An error or a late answer counts as no.
 
-    The question is never cut off when the reply moves on, because PS5LM can crash on that. One question at a time per
-    process: a batch would otherwise queue dozens on the PS5, so while one is open the others count as no.
+    The question is never cut off, neither when the reply moves on nor when it takes too long, because PS5LM can crash on
+    that. One question at a time per process: a batch would otherwise queue dozens on the PS5, so while one is open the
+    others count as no.
     """
     if not _LOOP_JUDGE_BUSY.acquire(blocking=False):
         return False
@@ -912,8 +917,10 @@ def judge_thinking_via_gateway(text: str, *, timeout: float = LOOP_JUDGE_TIMEOUT
                 "X-Gateway-Forwarded": "1",
             },
         )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.status == 200 and loop_judge.is_stuck(json.loads(resp.read()))
+        asked = time.monotonic()
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            stuck = resp.status == 200 and loop_judge.is_stuck(json.loads(resp.read()))
+        return stuck and time.monotonic() - asked < timeout
     except Exception:
         return False
     finally:
@@ -1014,6 +1021,7 @@ def gateway_chat(
             "Accept": "text/event-stream",
             "Authorization": f"Bearer {api_key}",
             "User-Agent": "gvs5h-local/0.1",
+            **WATCHED_HERE,
         }
         if headers:
             for k, v in headers.items():
@@ -1089,9 +1097,6 @@ def gateway_chat(
                 if not line:
                     continue
                 if line.startswith(":"):
-                    if line.startswith(loop_judge.GATEWAY_TRIES_AGAIN):
-                        reasoning_tail = ""
-                        watch.stop()
                     continue
                 if not line.startswith("data:"):
                     continue
@@ -1199,7 +1204,7 @@ def gateway_chat(
             if (
                 not is_direct
                 and isinstance(e, (urllib.error.URLError, TimeoutError, OSError))
-                and local_splash_api_key() is not None
+                and _has_local_splash()
                 and _local_splash_reachable()
                 and attempt + 1 < attempts_limit
                 and not check_gateway_health(timeout=2).get("healthy")
@@ -1368,6 +1373,7 @@ def gateway_chat_stream(
             "Accept": "text/event-stream",
             "Authorization": f"Bearer {api_key}",
             "User-Agent": "gvs5h-local-acp/0.1",
+            **WATCHED_HERE,
         }
         if headers:
             for k, v in headers.items():
@@ -1505,9 +1511,6 @@ def gateway_chat_stream(
                     if not line:
                         continue
                     if line.startswith(":"):
-                        if line.startswith(loop_judge.GATEWAY_TRIES_AGAIN):
-                            reasoning_tail = ""
-                            watch_s.stop()
                         continue
                     if not line.startswith("data:"):
                         continue
@@ -1607,7 +1610,7 @@ def gateway_chat_stream(
                     not emitted_any
                     and not is_direct
                     and isinstance(e, (urllib.error.URLError, TimeoutError, OSError))
-                    and local_splash_api_key() is not None
+                    and _has_local_splash()
                     and _local_splash_reachable()
                     and attempt + 1 < attempts_limit
                     and not check_gateway_health(timeout=2).get("healthy")

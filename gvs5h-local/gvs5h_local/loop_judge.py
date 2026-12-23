@@ -1,6 +1,6 @@
 """Thinking that goes in circles in other words, which no exact check can see. A decision model judges it.
 
-The question and the limits are those of the gateway's scripts/loop_guard.py, which leaves solver runs to this check.
+The question and the limits are those of the gateway's scripts/loop_guard.py, which leaves the solver's requests to this check.
 Asking is left to the caller (`judge`), so nothing here knows about gateways or models.
 """
 
@@ -35,7 +35,6 @@ SCHEMA: dict[str, Any] = {
         ],
     },
 }
-GATEWAY_TRIES_AGAIN = ": the model was repeating itself"  # the comment the gateway sends before its second try
 
 
 def question(text: str) -> dict[str, Any]:
