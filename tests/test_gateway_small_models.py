@@ -99,6 +99,24 @@ class SmallModelsInGateway(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.ask(client, question("x")), (200, "ps5"))
         self.assertEqual(self.asked, [{**question("x")}])
 
+    async def test_the_judge_is_on_by_itself_only_with_a_small_loop_model(self):
+        loops, no_loops = Small(), Small()
+        loops.loops, no_loops.loops = object(), None
+        for setting, small, on in ((None, loops, True), (None, no_loops, False), (None, None, False),
+                                   (False, loops, False), (True, None, True)):
+            with self.subTest(setting=setting, small=small), mock.patch.object(gateway, "LOOP_JUDGE", setting):
+                self.assertIs(gateway.judges_loops({"small_models": small}), on)
+
+    async def test_the_solver_is_told_when_to_judge_its_own_runs(self):
+        small = Small()
+        small.loops = object()
+        presets = Path(__file__).resolve().parents[1] / "gvs5h-local" / "presets.json"
+        self.enterContext(mock.patch.object(gateway, "GVS5H_PRESETS_SERVE", str(presets)))
+        for found, expected in ((small, True), (None, None)):
+            client = await self.start(small=found)
+            async with client.get("/v1/gvs5h/presets") as r:
+                self.assertIs((await r.json()).get("loop_judge"), expected)
+
     async def test_models_that_cannot_be_loaded_are_logged_and_left_out(self):
         for folder, package, logs in ((None, {}, 0), ("/nowhere", {}, 1), ("x", {"small_models": None}, 1)):
             with mock.patch.object(gateway, "SMALL_MODELS", folder), mock.patch.object(gateway, "log") as log, \

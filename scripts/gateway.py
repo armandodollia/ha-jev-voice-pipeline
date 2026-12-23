@@ -113,8 +113,8 @@ HOLD_MAX_HOURS = float(_CONF.get("hold_max_hours", 4))        # a held request g
 HOLD_KEEPALIVE_SEC = float(_CONF.get("hold_keepalive_sec", 15))
 HOLD_POLL_SEC = 5
 LOOP_GUARD = bool(_CONF.get("loop_guard", True))              # false: never stop a model that repeats itself
-# Whether a decision model may say that a model's thinking goes in circles. It can be the small one below, or the PS5's.
-LOOP_JUDGE = bool(_CONF.get("loop_judge", False))
+# Whether a decision model may say that a model's thinking goes in circles. Not set: only the small one below may.
+LOOP_JUDGE = _CONF.get("loop_judge")
 SMALL_MODELS = _CONF.get("small_models")                      # folder with the models of small_models/, None: don't use them
 HERMES_CLIENTS = set(_CONF.get("hermes_clients", ["hermes-pc"]))
 BASALT_ALT_COOLDOWN_SEC = float(_CONF.get("basalt_alt_cooldown_sec", 180))  # idle window before Hermes reclaims Basalt
@@ -669,7 +669,8 @@ async def gvs5h_presets(request):
     """Shared gvs5h-local presets + live merged catalog in one RTT for every client machine."""
     if ONLY_ADDED:
         await added_machines.ready(request.app)
-        return web.json_response(added_machines.presets(request.app), headers={"Cache-Control": "no-store"})
+        cfg = {"loop_judge": judges_loops(request.app), **added_machines.presets(request.app)}
+        return web.json_response(cfg, headers={"Cache-Control": "no-store"})
     try:
         with open(GVS5H_PRESETS_SERVE, encoding="utf-8") as f:
             cfg = json.load(f)
@@ -677,6 +678,8 @@ async def gvs5h_presets(request):
         return err(503, f"gvs5h presets unavailable: {e}", "server")
     if isinstance(cfg, dict):
         cfg = dict(cfg)
+        if request is not None and judges_loops(request.app):
+            cfg.setdefault("loop_judge", True)                # the solver watches its own runs, see gvs5h_local/loop_judge.py
         try:
             cfg["catalog"] = _get_live_catalog(request.app if request is not None else None).to_dict()
         except Exception:
@@ -929,6 +932,11 @@ def load_small_models():
     return None
 
 
+def judges_loops(app):
+    small = app.get("small_models")
+    return bool(small and small.loops) if LOOP_JUDGE is None else bool(LOOP_JUDGE)
+
+
 async def ask_decision_model(app, payload, **options):
     """(status, reply bytes) of a /v1/decision request, then an HA re-warm. The small models take the questions about
     loops, so those never keep the decision machine busy, and the ones they know when that machine doesn't answer."""
@@ -976,7 +984,7 @@ def loop_guard_for(request, body, send, model):
     cat = _get_live_catalog(request.app)
     return LoopGuard(body, send, (lambda b: second_try(b, model, cat)) if watch else None,
                      lambda what: log(f"[{request.get('client')}] {model}: stopped a loop ({what})"),
-                     (lambda text: thinks_in_circles(request.app, text)) if LOOP_JUDGE else None)
+                     (lambda text: thinks_in_circles(request.app, text)) if judges_loops(request.app) else None)
 
 
 async def proxy(request, url, body, headers=None, response_headers=None):
