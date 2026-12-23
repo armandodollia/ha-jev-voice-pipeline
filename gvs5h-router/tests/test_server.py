@@ -275,7 +275,6 @@ class AgentTest(Base):
     async def test_a_slow_health_check_hides_nothing(self):
         engine = await self.fake(fakes.llamacpp())
         engine.hangs = ("/health",)
-        c = await self.router()
         with mock.patch.object(engines.look, "__defaults__", ("", 0.2)):
             c = await self.router(engine)
         self.assertEqual(len(c.server.app[REGISTRY].endpoints), 1)
@@ -284,6 +283,7 @@ class AgentTest(Base):
         gone, idle = await self.fake(fakes.ollama({"a:8b": {}})), await self.fake(fakes.ollama({"b:8b": {}}))
         opened = discovery.port_open
         refuse = mock.patch.object(discovery, "port_open", lambda host, port, timeout: asyncio.sleep(0, False) if port == gone.port else opened(host, port, timeout))
+        self.addCleanup(mock.patch.stopall)
 
         def hang():
             refuse.stop()
