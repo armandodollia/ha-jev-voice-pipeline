@@ -6,11 +6,12 @@ import os
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from gvs5h_local import acp_bridge, presets, solver
+from gvs5h_local import acp_bridge, gateway, presets, solver
 from gvs5h_local.routing_core import plan_phase_topology
 from tests.test_council_invariants import _full_cluster
 
@@ -36,6 +37,7 @@ class RelayRun:
         self.pcfg = pcfg
         self.calls: list[tuple[str, str]] = []
         self.leases: list[tuple[str, str]] = []
+        self.regain: set[bool] = set()
         self.run_id = ""
         self._lock = threading.Lock()
 
@@ -71,9 +73,10 @@ class RelayRun:
         class FakeLease:
             lease_id, lease_lost, lease_conflict = "lease", False, False
 
-            def __init__(self, node, profile, *, run_id, **_kw):
+            def __init__(self, node, profile, *, run_id, regain=False, **_kw):
                 self.node, self.profile = node, profile
                 run.run_id = run_id
+                run.regain.add(regain)
 
             def start(self, **_kw):
                 run.leases.append((self.node, self.profile))
@@ -180,6 +183,65 @@ class TestLeadNodeSwap(unittest.TestCase):
             worker_pool=[WRITER, HELPER], swap_lead_node=True,
         )
         self.assertEqual(topo["worker_pool"], [HELPER])
+
+
+class TestLeaseRecovery(unittest.TestCase):
+    """A relay solve keeps its models when the gateway drops out for longer than a lease lasts."""
+
+    def _run_keeper(self, answers: list, *, regain: bool = True) -> tuple[gateway.LeaseKeeper, list[str]]:
+        """Renew through the scripted answers (the last one repeats), with every failed renewal outlasting the lease."""
+        clock = {"t": 1000.0}
+        left = list(answers)
+        released: list[str] = []
+        used_up = threading.Event()
+
+        def acquire(*_a, **_kw):
+            answer = left.pop(0) if len(left) > 1 else left[0]
+            if len(left) == 1:
+                used_up.set()
+            if answer is None:
+                clock["t"] += 100.0
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        fake_time = mock.Mock(wraps=time, monotonic=lambda: clock["t"])
+        with mock.patch.object(gateway, "time", fake_time), \
+             mock.patch.object(gateway, "acquire_gateway_lease", side_effect=acquire), \
+             mock.patch.object(gateway, "release_gateway_lease", side_effect=lambda lid, **_kw: released.append(lid)):
+            keeper = gateway.LeaseKeeper("rtx4090", "glimmer", run_id="r", regain=regain)
+            keeper.renew_every_s = keeper.retry_every_s = 0.01
+            keeper.start()
+            used_up.wait(2.0)
+            time.sleep(0.05)
+            keeper.stop()
+        return keeper, released
+
+    def test_lease_is_taken_back_after_an_outage(self) -> None:
+        keeper, released = self._run_keeper(["before", None, None, "after"])
+        self.assertFalse(keeper.lease_lost)
+        self.assertEqual(released, ["after"])
+
+    def test_lease_is_taken_back_when_another_run_lets_go(self) -> None:
+        keeper, released = self._run_keeper(["before", None, gateway.GatewayLeaseConflictError("409"), "after"])
+        self.assertFalse(keeper.lease_lost)
+        self.assertFalse(keeper.lease_conflict)
+        self.assertEqual(released, ["after"])
+
+    def test_lease_stays_lost_while_the_gateway_is_away(self) -> None:
+        keeper, _ = self._run_keeper(["before", None])
+        self.assertTrue(keeper.lease_lost)
+
+    def test_other_presets_still_give_up_after_an_outage(self) -> None:
+        keeper, _ = self._run_keeper(["before", None, "after"], regain=False)
+        self.assertTrue(keeper.lease_lost)
+
+    def test_only_the_relay_asks_for_recovery(self) -> None:
+        for preset, regain in ((PRESET, True), ("gvs5h-overnight", False)):
+            with self.subTest(preset=preset):
+                run = RelayRun(write=lambda *_: 42, review="done", pcfg=presets.get_preset(preset)[1])
+                run.solve()
+                self.assertEqual(run.regain, {regain})
 
 
 class TestRelayMode(unittest.TestCase):

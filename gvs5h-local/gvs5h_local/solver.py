@@ -5307,7 +5307,9 @@ def solve_task(
             """Hold a gateway lease until the profile changes or the solve ends; returns the failed attempt on a conflict."""
             if any(lk.node == node and lk.profile == profile for lk in active_leases):
                 return None
-            lk = LeaseKeeper(node, profile, run_id=run_lease_id, ttl_s=90.0, renew_every_s=30.0)
+            lk = LeaseKeeper(
+                node, profile, run_id=run_lease_id, ttl_s=90.0, renew_every_s=30.0, regain=bool(cur_pcfg.get("swap_lead_node"))
+            )
             try:
                 if lk.start(cancel_event=ws.cancel_event, on_progress=on_progress):
                     active_leases.append(lk)

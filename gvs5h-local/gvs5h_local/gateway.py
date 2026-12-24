@@ -502,6 +502,9 @@ class LeaseKeeper:
 
     Uses a bounded 90s TTL renewed every 30s so even a SIGKILL'd worker frees the GPU promptly,
     and normal exits/cancellations/exceptions release immediately.
+
+    With regain=True a lease that ran out (gateway outage or restart) is taken back as soon as the gateway answers,
+    and only a lease that is still missing at the end counts as lost.
     """
 
     def __init__(
@@ -512,12 +515,15 @@ class LeaseKeeper:
         run_id: str = "",
         ttl_s: float = 90.0,
         renew_every_s: float = 30.0,
+        regain: bool = False,
     ) -> None:
         self.node = node
         self.profile = profile
         self.run_id = run_id
         self.ttl_s = max(30.0, float(ttl_s))
         self.renew_every_s = max(5.0, min(float(renew_every_s), self.ttl_s / 2.0))
+        self.retry_every_s = min(5.0, max(1.0, self.renew_every_s / 3.0))
+        self.regain = regain
         self.lease_id: str | None = None
         self.acquired: bool = False
         self.lease_lost: bool = False
@@ -595,7 +601,12 @@ class LeaseKeeper:
                             self.lease_conflict = True
                             self.lease_lost = True
                             renewed = None
-                        if self.lease_lost:
+                        if renewed and self.regain:
+                            self.lease_id = renewed
+                            self.lease_lost = self.lease_conflict = False
+                            self._last_ok_mono = time.monotonic()
+                            wait_interval = self.renew_every_s
+                        elif self.lease_lost:
                             pass
                         elif renewed:
                             # Astra #4: If the lease already expired before renewal succeeded (or gateway issued a brand-new
@@ -614,11 +625,13 @@ class LeaseKeeper:
                             if (time.monotonic() - (self._last_ok_mono or 0.0)) >= self.ttl_s:
                                 self.lease_lost = True
                             else:
-                                wait_interval = min(5.0, max(1.0, self.renew_every_s / 3.0))
+                                wait_interval = self.retry_every_s
                     if renewed_to_release:
                         release_gateway_lease(renewed_to_release)
                     if self.lease_lost:
-                        break
+                        if not self.regain:
+                            break
+                        wait_interval = self.retry_every_s
             self._thread = threading.Thread(target=_beat, daemon=True)
             self._thread.start()
         return self.lease_id
