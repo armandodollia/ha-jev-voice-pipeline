@@ -151,6 +151,13 @@ class RouterTest(Base):
         await self.chat(await self.router(f), max_tokens=32768)
         self.assertLess(f.seen[0]["max_tokens"], 4096)
 
+    async def test_a_reply_without_a_limit_is_not_cut_by_the_engine(self):
+        for fake, limited in ((fakes.openai_like(None, "m-8B-4bit", header="BaseHTTP/0.6 Python/3.12.4"), True),
+                              (fakes.llamacpp(), False)):
+            f = await self.fake(fake)
+            await self.chat(await self.router(f))
+            self.assertEqual(f.seen[0].get("max_tokens", 0) > 100_000, limited)
+
     async def test_bad_requests(self):
         c = await self.router(await self.fake(fakes.llamacpp()))
         self.assertEqual((await self.chat(c, "nope")).status, 404)

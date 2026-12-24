@@ -166,31 +166,31 @@ def est_prompt_tokens(
     return fp.total_prompt_tokens
 
 
-def safe_max_tokens(
+def output_limit(
     model_name: str,
     messages: list[dict[str, Any]],
-    role_cap: int | None = None,
+    requested: int | None,
     tools: list[dict[str, Any]] | None = None,
-    *,
-    strict: bool = False,
-) -> int:
+) -> dict[str, int]:
+    """The request's output limit fields. Without a requested limit there are none, and the engine gives a reply the
+    rest of its context."""
+    if not requested or requested <= 0:
+        return {}
     cfg = load_config()
     cat = get_catalog(cfg)
     cat_ctx = cat.ctx_of(model_name, 0) if cat.get(model_name) else 0
     model_ctx = int((cfg.get("model_ctx") or {}).get(model_name) or cat_ctx or 131072)
     est_prompt = est_prompt_tokens(messages, tools=tools)
-    if strict and est_prompt >= model_ctx - 256:
-        return 0
     avail = model_ctx - est_prompt - CONTEXT_SAFETY_MARGIN
     if avail < 256:
-        avail = max(0 if strict else 128, model_ctx - est_prompt - 256)
-    cap = int(role_cap) if (role_cap is not None and role_cap > 0) else 16384
+        avail = max(128, model_ctx - est_prompt - 256)
+    cap = int(requested)
     hard_cap = (cfg.get("model_hard_max_tokens") or {}).get(model_name)
     if hard_cap is None and cat.get(model_name):
         hard_cap = cat.hard_max_tokens_of(model_name)
     if hard_cap is not None:
         cap = min(cap, int(hard_cap))
-    return max(0 if strict else 128, min(cap, avail))
+    return {"max_tokens": max(128, min(cap, avail))}
 
 
 _SPLASH_HYSTERESIS_LOCK = threading.Lock()
@@ -998,18 +998,21 @@ def gateway_chat(
     no_substitute: bool = False,
     cancel_event: threading.Event | None = None,
     chunk_timeout: int = 300,
-    wall_timeout: int = 1800,
+    stall_timeout: int = 1800,
     attempts: int = 3,
     meta: dict[str, Any] | None = None,
     judge: Callable[[str], bool] | bool | None = None,
 ) -> str:
-    """SSE streaming call to the home gateway with safe max_tokens and immediate socket close on abort."""
+    """SSE streaming call to the home gateway with immediate socket close on abort.
+
+    A reply may take as long as it needs while it keeps coming; ``stall_timeout`` is the longest wait for more of it.
+    """
     if cancel_event is not None and cancel_event.is_set():
         if meta is not None:
             meta["cancelled"] = True
             meta["finish_reason"] = "cancelled"
         return ""
-    cur_max = safe_max_tokens(model, messages, role_cap=max_tokens)
+    limit = output_limit(model, messages, max_tokens)
 
     last_text = ""
     attempts_limit = max(1, min(3, int(attempts)))
@@ -1044,7 +1047,7 @@ def gateway_chat(
             "messages": req_messages,
             "stream": True,
             "stream_options": {"include_usage": True},
-            "max_tokens": cur_max,
+            **limit,
         }
         _apply_model_sampling_defaults(
             body,
@@ -1065,7 +1068,7 @@ def gateway_chat(
             data=json.dumps(body).encode("utf-8"),
             headers=req_headers,
         )
-        t_start = time.monotonic()
+        t_start = t_last = time.monotonic()
         t_first: float | None = None
         content_parts: list[str] = []
         reasoning_parts: list[str] = []
@@ -1094,8 +1097,8 @@ def gateway_chat(
             while True:
                 if cancel_event is not None and cancel_event.is_set():
                     raise _RequestCancelled()
-                if time.monotonic() - t_start > wall_timeout:
-                    raise TimeoutError(f"gateway wall timeout >{wall_timeout}s")
+                if time.monotonic() - t_last > stall_timeout:
+                    raise TimeoutError(f"nothing from the gateway for more than {stall_timeout}s")
                 raw_line = resp.readline()
                 if not raw_line:
                     if cancel_event is not None and cancel_event.is_set():
@@ -1104,6 +1107,7 @@ def gateway_chat(
                 line = raw_line.decode("utf-8", errors="replace").strip()
                 if not line or line.startswith(":") or not line.startswith("data:"):
                     continue
+                t_last = time.monotonic()
                 payload = line[5:].strip()
                 if payload == "[DONE]":
                     watch.stop()
@@ -1173,8 +1177,8 @@ def gateway_chat(
                 continue
             if e.code == 400 and any(
                 s in low for s in ("context", "maximum context", "too long", "exceeds", "n_ctx")
-            ) and cur_max > 256:
-                cur_max = max(128, cur_max // 2)
+            ) and limit.get("max_tokens", 0) > 256:
+                limit = {"max_tokens": limit["max_tokens"] // 2}
                 continue
             if e.code >= 500:
                 try:
@@ -1305,7 +1309,6 @@ def gateway_chat(
                 "elapsed_s": round(elapsed_s, 3),
                 "decode_tps": round(decode_tps, 2) if decode_tps is not None else None,
                 "attempts": attempt + 1,
-                "max_tokens_sent": cur_max,
                 "reasoning_effort": reasoning_effort,
                 "reasoning_budget_tokens": reasoning_budget_tokens,
             })
@@ -1346,12 +1349,12 @@ def gateway_chat_stream(
     on_reasoning_delta: Callable[[str], None] | None = None,
     cancel_event: threading.Event | None = None,
     chunk_timeout: int = 300,
-    wall_timeout: int = 1800,
+    stall_timeout: int = 1800,
     attempts: int = 2,
     judge: Callable[[str], bool] | bool | None = None,
 ) -> dict[str, Any]:
     """SSE streaming call to the home gateway supporting OpenAI tools, reasoning_content, and live callbacks."""
-    cur_max = safe_max_tokens(model, messages, role_cap=max_tokens, tools=tools)
+    limit = output_limit(model, messages, max_tokens, tools=tools)
 
     attempts_limit = max(1, min(3, int(attempts)))
     last_err: Exception | None = None
@@ -1393,7 +1396,7 @@ def gateway_chat_stream(
             "messages": messages,
             "stream": True,
             "stream_options": {"include_usage": True},
-            "max_tokens": cur_max,
+            **limit,
         }
         _apply_model_sampling_defaults(
             body,
@@ -1415,7 +1418,7 @@ def gateway_chat_stream(
             data=json.dumps(body).encode("utf-8"),
             headers=req_headers,
         )
-        t_start = time.monotonic()
+        t_start = t_last = time.monotonic()
         t_first: float | None = None
         content_parts: list[str] = []
         reasoning_parts: list[str] = []
@@ -1506,14 +1509,15 @@ def gateway_chat_stream(
                     if cancel_event is not None and cancel_event.is_set():
                         cancelled = True
                         break
-                    if time.monotonic() - t_start > wall_timeout:
-                        raise TimeoutError(f"gateway wall timeout >{wall_timeout}s")
+                    if time.monotonic() - t_last > stall_timeout:
+                        raise TimeoutError(f"nothing from the gateway for more than {stall_timeout}s")
                     raw_line = resp.readline()
                     if not raw_line:
                         break
                     line = raw_line.decode("utf-8", errors="replace").strip()
                     if not line or line.startswith(":") or not line.startswith("data:"):
                         continue
+                    t_last = time.monotonic()
                     payload = line[5:].strip()
                     if payload == "[DONE]":
                         watch_s.stop()
@@ -1584,9 +1588,9 @@ def gateway_chat_stream(
                 not emitted_any
                 and e.code == 400
                 and any(s in low for s in ("context", "maximum context", "too long", "exceeds", "n_ctx"))
-                and cur_max > 256
+                and limit.get("max_tokens", 0) > 256
             ):
-                cur_max = max(128, cur_max // 2)
+                limit = {"max_tokens": limit["max_tokens"] // 2}
                 continue
             if e.code >= 500:
                 try:

@@ -385,9 +385,9 @@ class TestSolverLoops(unittest.TestCase):
             proc.terminate()
             proc.wait(timeout=5)
 
-    def test_cascade_fast_22_raises_max_tokens_after_cutoff(self) -> None:
+    def test_cascade_fast_22_goes_on_with_the_low_effort_attempt_after_a_cutoff(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            solve_calls: list[tuple[str | None, int | None]] = []
+            solve_calls: list[str | None] = []
 
             def fake_chat(model, messages, **kwargs):
                 meta = kwargs.get("meta")
@@ -396,11 +396,10 @@ class TestSolverLoops(unittest.TestCase):
                     if meta is not None:
                         meta.update({"completion_tokens": 10, "prompt_tokens": 10, "finish_reason": "stop"})
                     return "summary"
-                mt = kwargs.get("max_tokens")
-                solve_calls.append((kwargs.get("reasoning_effort"), mt))
-                if (mt or 0) < 24576:
+                solve_calls.append(kwargs.get("reasoning_effort"))
+                if len(solve_calls) == 1:
                     if meta is not None:
-                        meta.update({"completion_tokens": mt or 0, "prompt_tokens": 50, "finish_reason": "length"})
+                        meta.update({"completion_tokens": 900, "prompt_tokens": 50, "finish_reason": "length"})
                     return "### FILE: out.py\n```python\nVAL = "
                 if meta is not None:
                     meta.update({"completion_tokens": 20, "prompt_tokens": 50, "finish_reason": "stop"})
@@ -425,10 +424,7 @@ class TestSolverLoops(unittest.TestCase):
                     cluster_override=cluster,
                 )
             self.assertTrue(res["passed"], solve_calls)
-            # minimal fast attempt is cut off, so the low-effort heavy attempt starts at the raised cap
-            self.assertEqual(solve_calls[0][0], "minimal")
-            self.assertEqual(solve_calls[1], ("low", 24576))
-            self.assertEqual(len(solve_calls), 2, solve_calls)
+            self.assertEqual(solve_calls, ["minimal", "low"])
 
     def test_cascade_fast_22_skips_multiagent_and_retries_low_effort(self) -> None:
         with tempfile.TemporaryDirectory() as td:

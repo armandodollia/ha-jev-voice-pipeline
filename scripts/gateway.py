@@ -4174,7 +4174,8 @@ async def on_startup(app):
     # are never throttled per-host to 127.0.0.1:8081; Basalt's Router handles swap draining/gating.
     app["session"] = ClientSession(
         connector=TCPConnector(limit=100, limit_per_host=0),
-        timeout=ClientTimeout(total=1800, sock_connect=5),
+        # A reply may take as long as it needs while it keeps coming.
+        timeout=ClientTimeout(total=None, sock_connect=5, sock_read=1800),
     )
     app["gw_started_at"] = time.time()
     app["inflight"] = {}

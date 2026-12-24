@@ -45,7 +45,7 @@ jobs:
       # One process per file, because each test file changes the settings of the gateway module.
       - run: for t in tests/test_*.py; do echo "$t"; python -m unittest -b "$t" || failed=1; done; exit ${failed:-0}
       - if: matrix.python != '3.10'
-        run: python -m unittest -b tests.test_served_auto_presets tests.test_served_only tests.test_loop_judge
+        run: python -m unittest -b tests.test_served_auto_presets tests.test_served_only tests.test_loop_judge tests.test_no_output_cap
         working-directory: gvs5h-local
 
   private-data:

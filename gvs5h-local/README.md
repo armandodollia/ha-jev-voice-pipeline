@@ -65,6 +65,8 @@ The machines and presets below apply to this repo's home cluster. The gateway co
 
 The gateway serves its shared `presets.json` at `GET /v1/gvs5h/presets`. By default the solver caches it in memory for 60 seconds and saves a copy on disk. If a fetch fails, it tries the cache and then its local presets. The gateway address, key file and default preset stay local.
 
+Replies have no length or total time limit: the solver sends no `max_tokens`, so an engine can use the rest of its context, and it gives up only after 30 minutes without new output. `thinking_budgets` in `presets.json` limits thinking alone, per role and effort, so that a long think still ends in an answer.
+
 #### Primary modes
 
 - **`auto` (default on Mac):** PS5 `jev-decision` classifies each request and picks the best preset automatically:

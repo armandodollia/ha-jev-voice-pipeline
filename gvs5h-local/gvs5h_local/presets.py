@@ -314,25 +314,15 @@ def build_role_route(
     model: str,
     effort: str,
     role: str,
-    max_tokens_cap: int | None = None,
     extra: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    """Only thinking is bounded, so that a long think still ends in an answer. The answer itself has no limit."""
     cfg = load_config()
-    role_budgets = (cfg.get("role_budgets") or {}).get(role) or {}
-    budget_pair = role_budgets.get(effort)
-    if budget_pair and len(budget_pair) == 2:
-        rb, mt = int(budget_pair[0]), int(budget_pair[1])
-    else:
-        rb, mt = None, int(max_tokens_cap or 16384)
-
-    max_tok = min(int(max_tokens_cap), mt) if max_tokens_cap else mt
-    route: dict[str, Any] = {
-        "model": model,
-        "reasoning_effort": effort,
-        "max_tokens": max_tok,
-    }
-    if rb is not None:
-        route["reasoning_budget_tokens"] = min(rb, max(512, max_tok - 1024))
+    route: dict[str, Any] = {"model": model, "reasoning_effort": effort}
+    budget = ((cfg.get("thinking_budgets") or {}).get(role) or {}).get(effort)
+    if budget:
+        context = (cfg.get("model_ctx") or {}).get(model) or get_catalog(cfg).ctx_of(model, 131072)
+        route["reasoning_budget_tokens"] = min(int(budget), int(context) // 2)
     if extra:
         route.update(extra)
     return route
@@ -351,21 +341,20 @@ def build_multiagent_routes(
     *,
     mgr_effort: str = "low",
     wrk_effort: str = "medium",
-    max_tokens: int = 32768,
     use_json_mgr: bool = True,
     cutoff_model: str | None = None,
 ) -> dict[str, dict[str, Any]]:
     eff_cutoff = cutoff_model or _default_cutoff_model()
     pm_extra = {"response_format": PRIMARY_MANAGE_JSON_SCHEMA} if use_json_mgr else None
-    wrk = build_role_route(model, wrk_effort, "worker", max_tokens)
+    wrk = build_role_route(model, wrk_effort, "worker")
     return {
         "default": wrk,
-        "primary_plan": build_role_route(model, mgr_effort, "primary_plan", max_tokens),
-        "lead_oracle": build_role_route(model, mgr_effort, "primary_plan", max_tokens),
-        "primary_manage": build_role_route(model, mgr_effort, "primary_manage", max_tokens, extra=pm_extra),
-        "ideation": build_role_route(model, wrk_effort, "ideation", max_tokens),
+        "primary_plan": build_role_route(model, mgr_effort, "primary_plan"),
+        "lead_oracle": build_role_route(model, mgr_effort, "primary_plan"),
+        "primary_manage": build_role_route(model, mgr_effort, "primary_manage", extra=pm_extra),
+        "ideation": build_role_route(model, wrk_effort, "ideation"),
         "worker": wrk,
-        "finalize": build_role_route(model, wrk_effort, "finalize", max_tokens),
+        "finalize": build_role_route(model, wrk_effort, "finalize"),
         "cutoff_summary": {
             "model": eff_cutoff,
             "reasoning_effort": "none",
@@ -383,7 +372,6 @@ def build_heterogeneous_routes(
     mgr_effort: str | None = None,
     manage_model: str | None = None,
     ideation_model: str | None = None,
-    max_tokens: int = 32768,
     use_json_mgr: bool = True,
     cutoff_model: str | None = None,
 ) -> dict[str, dict[str, Any]]:
@@ -396,15 +384,15 @@ def build_heterogeneous_routes(
     eff_ideate_model = ideation_model or plan_model
     eff_cutoff = cutoff_model or _default_cutoff_model()
     pm_extra = {"response_format": PRIMARY_MANAGE_JSON_SCHEMA} if use_json_mgr else None
-    wrk = build_role_route(worker_model, worker_effort, "worker", max_tokens)
+    wrk = build_role_route(worker_model, worker_effort, "worker")
     return {
         "default": wrk,
-        "primary_plan": build_role_route(plan_model, mgr_effort or plan_effort, "primary_plan", max_tokens),
-        "lead_oracle": build_role_route(plan_model, mgr_effort or plan_effort, "primary_plan", max_tokens),
-        "ideation": build_role_route(eff_ideate_model, plan_effort, "ideation", max_tokens),
-        "finalize": build_role_route(plan_model, plan_effort, "finalize", max_tokens),
+        "primary_plan": build_role_route(plan_model, mgr_effort or plan_effort, "primary_plan"),
+        "lead_oracle": build_role_route(plan_model, mgr_effort or plan_effort, "primary_plan"),
+        "ideation": build_role_route(eff_ideate_model, plan_effort, "ideation"),
+        "finalize": build_role_route(plan_model, plan_effort, "finalize"),
         "primary_manage": build_role_route(
-            eff_mgr_model, mgr_effort or plan_effort, "primary_manage", max_tokens, extra=pm_extra
+            eff_mgr_model, mgr_effort or plan_effort, "primary_manage", extra=pm_extra
         ),
         "worker": wrk,
         "cutoff_summary": {

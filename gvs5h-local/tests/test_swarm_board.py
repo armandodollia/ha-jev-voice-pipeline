@@ -337,10 +337,10 @@ class TestSwarmBoardWorkerAndSolver(unittest.TestCase):
             self.assertEqual(acp_bridge.orchestrator_model_for_preset("gvs5h-nano-audit"), "qwen4-3080-swarm")
             self.assertEqual(acp_bridge.orchestrator_model_for_preset("gvs5h-daily"), "qwen4-35b-a3b")
             self.assertEqual(acp_bridge.orchestrator_model_for_preset("gvs5h-offload"), "qwen4-m5-pro")
-            route = presets.build_role_route("qwen4-35b-a3b", "xhigh", "worker", 40960)
+            route = presets.build_role_route("qwen4-35b-a3b", "xhigh", "worker")
             self.assertEqual(route["reasoning_effort"], "xhigh")
             self.assertEqual(route["reasoning_budget_tokens"], 24576)
-            self.assertEqual(route["max_tokens"], 40960)
+            self.assertNotIn("max_tokens", route)
 
     def test_shared_file_shelf_save_as_round_ledger_and_ps5_coach(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -602,7 +602,6 @@ class TestSwarmBoardWorkerAndSolver(unittest.TestCase):
                 "board_max_iters": 1,
                 "cutoff_model": "mistral5-nano",
                 "uses_m5": True,
-                "max_tokens": 40960,
             }
             with mock.patch.dict(os.environ, {"GVS5H_PRESETS_URL": "off", "GVS5H_SWARM_BOARD_COLLECT_ALL": "1"}), \
                  mock.patch.object(solver, "get_preset", return_value=("custom-nano-board", custom_board)), \

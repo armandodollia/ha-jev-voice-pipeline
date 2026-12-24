@@ -44,19 +44,12 @@ class M5LaneCap(unittest.TestCase):
 class ManagerEffort(unittest.TestCase):
     def test_heterogeneous_managers_use_mgr_effort(self):
         routes = presets.build_heterogeneous_routes(
-            "qwen4-35b-a3b", M5, plan_effort="high", worker_effort="medium", mgr_effort="xhigh", max_tokens=32768
+            "qwen4-35b-a3b", M5, plan_effort="high", worker_effort="medium", mgr_effort="xhigh"
         )
         self.assertEqual(routes["primary_plan"]["reasoning_effort"], "xhigh")
         self.assertEqual(routes["primary_manage"]["reasoning_effort"], "xhigh")
         self.assertEqual(routes["ideation"]["reasoning_effort"], "high")
         self.assertEqual(routes["worker"]["reasoning_effort"], "medium")
-
-    def test_xhigh_manager_budgets_leave_room_for_output(self):
-        routes = presets.build_multiagent_routes("qwen4-35b-a3b", mgr_effort="xhigh", max_tokens=12288)
-        for role in ("primary_plan", "primary_manage"):
-            r = routes[role]
-            self.assertEqual(r["reasoning_effort"], "xhigh")
-            self.assertGreaterEqual(r["max_tokens"] - r["reasoning_budget_tokens"], 2048, role)
 
     def test_shipped_presets_run_managers_at_xhigh(self):
         cfg = presets.load_config()

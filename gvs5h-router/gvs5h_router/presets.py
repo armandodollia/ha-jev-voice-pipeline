@@ -42,7 +42,7 @@ def build_presets(registry: Registry) -> dict[str, Any]:
     lead = lead_first[0]
     fast = next((e for e in _ordered(registry, AUTO_FAST) if e.model.loaded is not False), lead)
     base = {"model": lead.id, "gate_model": None, "cutoff_model": fast.id, "uses_m5": False, "parallel_workers": 1,
-            "max_parallel": 1, "max_tokens": max(256, min(32768, lead.context // 2)),
+            "max_parallel": 1,
             "max_context_chars": max(2000, min(240000, int(lead.context * 1.2)))}
     arms_from = [lead, *(e for e in _one_per_engine(ranked) if e.url != lead.url and e.model.loaded is not False)]
     peers = [e for e in arms_from if e is not lead][:MAX_PEERS]
@@ -58,7 +58,6 @@ def build_presets(registry: Registry) -> dict[str, Any]:
         presets["team"] = {**base, "engine": "multiagent", "mgr_effort": "high", "wrk_effort": "high",
                            "use_json_mgr": False, "manager_decides_done": True, "multi_max_iters": 2,
                            "test_board_pool": [p.id for p in peers], "test_board_effort": "medium",
-                           "test_board_max_tokens": max(256, min(12288, min(p.context for p in peers) // 2)),
                            "test_board_decision_model": None,
                            "desc": f"{lead.id} leads, {len(peers)} other model(s) write tests against its work"}
     out["auto_presets"] = {"task": "solo", "batch": "batch"}

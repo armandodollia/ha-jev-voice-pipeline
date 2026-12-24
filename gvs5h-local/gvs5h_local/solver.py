@@ -68,7 +68,7 @@ from .routing_core import (
 from .telemetry import compute_dynamic_tail_cutoff, get_telemetry_store
 from .tooling import build_tooling_guidance
 from .proc_guard import cleanup_orphaned_sandbox_processes, run_guarded_command
-from .worker_agent import PYTHON_WORKER_TOOL_SPECS, WorkerSandbox, run_tool_worker
+from .worker_agent import MIN_ANSWER_ROOM, PYTHON_WORKER_TOOL_SPECS, WorkerSandbox, run_tool_worker
 
 
 def _worker_tool_mode(ws: "LedgerWorkspace | None" = None, *, model: str | None = None) -> str:
@@ -365,7 +365,6 @@ def _execute_tool_worker_attempt(
     prior_messages: list[dict[str, Any]] | None = None,
     pinned_system_prompt: str | None = None,
     pinned_session_id: str | None = None,
-    total_token_budget: int | None = None,
     live_ctx: int | None = None,
 ) -> dict[str, Any]:
     """Run a full tool-calling worker inside an isolated copy-on-write sandbox and verify its result."""
@@ -502,7 +501,6 @@ def _execute_tool_worker_attempt(
             tool_mode=tool_mode,
             reasoning_effort=route.get("reasoning_effort"),
             reasoning_budget_tokens=route.get("reasoning_budget_tokens"),
-            max_tokens=int(route.get("max_tokens") or 16384),
             temperature=temperature,
             session_id=session_id,
             flow_id=flow_id,
@@ -520,7 +518,6 @@ def _execute_tool_worker_attempt(
             capture_messages=capture_messages,
             prior_messages=prior_messages,
             run_id=getattr(ws, "run_lease_id", ws.task_id),
-            total_token_budget=total_token_budget,
             live_ctx=eff_live_ctx,
         )
         ws.record_call({
@@ -1342,7 +1339,6 @@ def _ws_chat(
     }
 
     eff_messages = list(messages)
-    eff_max_tokens = route.get("max_tokens")
     eff_live_ctx = _live_ctx_for_model(model, getattr(ws, "cluster", None))
     if eff_live_ctx and eff_live_ctx > 0 and eff_messages:
         from .worker_agent import _trim_worker_history
@@ -1352,19 +1348,16 @@ def _ws_chat(
                 eff_messages[0],
                 eff_messages[1:],
                 tool_specs=[],
-                max_tokens=int(eff_max_tokens or 4096),
+                thinking_budget=route.get("reasoning_budget_tokens"),
                 live_ctx=eff_live_ctx,
             )
-        est_p = est_prompt_tokens(eff_messages, tools=None)
-        avail_out = max(256, int(eff_live_ctx) - est_p - 1024)
-        eff_max_tokens = min(int(eff_max_tokens), avail_out) if eff_max_tokens else avail_out
 
     m = meta if meta is not None else {}
     call_kwargs: dict[str, Any] = {
         "temperature": temperature,
         "reasoning_effort": route.get("reasoning_effort"),
         "reasoning_budget_tokens": route.get("reasoning_budget_tokens"),
-        "max_tokens": eff_max_tokens,
+        "max_tokens": route.get("max_tokens"),
         "response_format": route.get("response_format"),
         "headers": headers,
         "meta": m,
@@ -1624,16 +1617,6 @@ def _evaluate_candidate(
         return run_verify_cmd(td, verify_cmd, timeout_s=timeout_s, cancel_event=cancel_event, host_workdir=workdir)
 
 
-TOKEN_LIMIT_PREFIX = "Model hit output token limit:"
-
-
-def _hit_token_limit(verify: dict[str, Any] | None) -> bool:
-    if (verify or {}).get("hit_token_limit"):
-        return True
-    out = str((verify or {}).get("output") or "")
-    return out.startswith(TOKEN_LIMIT_PREFIX) or out.startswith("Cutoff:")
-
-
 def _run_single_retry(
     ws: LedgerWorkspace,
     full_problem: str,
@@ -1647,18 +1630,9 @@ def _run_single_retry(
     timeout_s: int = 120,
     verify_lock: threading.Lock | None = None,
     on_progress: Callable[[str], None] | None = None,
-    length_retry_max_tokens: int | None = None,
     worker_max_rounds: int | None = None,
 ) -> tuple[bool, dict[str, str], str, dict[str, Any] | None]:
-    """``length_retry_max_tokens`` raises the output cap for later attempts after one hits the token limit."""
     role_routes = {"single": route, "default": route, "cutoff_summary": cutoff_route}
-
-    def _raise_cap() -> None:
-        nonlocal route, role_routes
-        if length_retry_max_tokens and int(route.get("max_tokens") or 0) < length_retry_max_tokens:
-            route = dict(route, max_tokens=int(length_retry_max_tokens))
-            role_routes = {"single": route, "default": route, "cutoff_summary": cutoff_route}
-            _emit_progress(on_progress, f"[{ws.task_id}] raising single max_tokens to {length_retry_max_tokens} after cutoff")
     best_files: dict[str, str] = {}
     final_text = ""
     last_verify: dict[str, Any] | None = None
@@ -1743,15 +1717,14 @@ def _run_single_retry(
         if meta.get("finish_reason") == "length" and not parse_file_blocks(reply, output_files):
             _emit_progress(
                 on_progress,
-                f"[{ws.task_id}] single attempt {it} hit token limit -> cutoff summary via {cutoff_route['model']}",
+                f"[{ws.task_id}] single attempt {it} ran out of context -> cutoff summary via {cutoff_route['model']}",
             )
             summary = _cutoff_summarize(ws, role_routes, "single attempt", reply)
             ws.append("notes.md", f"\n## single:{it} (cutoff)\n{summary}\n")
             last_verify = {
                 "ran": True, "passed": False, "returncode": 1,
-                "output": f"{TOKEN_LIMIT_PREFIX} {summary}", "hit_token_limit": True,
+                "output": f"Model ran out of context: {summary}",
             }
-            _raise_cap()
             continue
 
         if output_files:
@@ -1774,10 +1747,6 @@ def _run_single_retry(
                 return True, cand, final_text, last_verify
             if not verify_cmd and cand:
                 return True, cand, sec.get("NOTES") or "", last_verify
-            if meta.get("finish_reason") == "length":
-                # A truncated reply can still parse as a partial file; flag it so the next try gets room.
-                last_verify = dict(last_verify, hit_token_limit=True)
-                _raise_cap()
         else:
             sec = parse_sections(reply)
             final_text = sec.get("ANSWER") or strip_think(reply)
@@ -1916,7 +1885,6 @@ def _run_fast_race(
     verify_cmd: str | None,
     fast_pool: list[str],
     fast_effort: str,
-    max_tokens: int,
     cutoff_route: dict[str, Any],
     *,
     timeout_s: int = 120,
@@ -1952,7 +1920,7 @@ def _run_fast_race(
     def _run_one_fast(branch_idx: int, model_name: str) -> dict[str, Any]:
         if race_cancel.is_set():
             return {"branch": branch_idx, "model": model_name, "files": {}, "answer": "", "notes": "", "verify": {"ran": False, "passed": False, "returncode": -1, "output": "CANCELLED"}}
-        route = build_role_route(model_name, branch_efforts[branch_idx - 1], "single", max_tokens)
+        route = build_role_route(model_name, branch_efforts[branch_idx - 1], "single")
         routes = {"single": route, "cutoff_summary": cutoff_route}
         temp = round(0.2 + 0.1 * ((branch_idx - 1) % 4), 2)
         extra = (
@@ -2103,7 +2071,6 @@ def _run_parallel_race(
     fast_pool: list[str] | None = None,
     gate_tier: str | None = None,
     effort: str = "medium",
-    max_tokens: int = 32768,
     cutoff_route: dict[str, Any],
     max_iters: int = 5,
     timeout_s: int = 120,
@@ -2144,7 +2111,7 @@ def _run_parallel_race(
         def _run_branch(branch_idx: int, model_name: str, blind: bool) -> dict[str, Any]:
             if race_cancel.is_set():
                 return {"branch": branch_idx, "model": model_name, "files": {}, "answer": "", "notes": "", "verify": {"ran": False, "passed": False, "returncode": -1, "output": "CANCELLED"}}
-            route = build_role_route(model_name, effort, "single", max_tokens)
+            route = build_role_route(model_name, effort, "single")
             routes = {"single": route, "default": route, "cutoff_summary": cutoff_route}
             temp = round(0.2 + 0.08 * ((branch_idx - 1) % 5), 2)
             if it == 1 or blind:
@@ -2758,7 +2725,6 @@ def _run_swarm_board(
     *,
     effort: str = "xhigh",
     lead_effort: str | None = None,
-    max_tokens: int = 40960,
     max_iters: int = 2,
     max_tool_rounds: int = 0,
     max_wakes: int = 1,
@@ -2839,7 +2805,7 @@ def _run_swarm_board(
                         "verify": {"ran": False, "passed": False, "returncode": -1, "output": "CANCELLED"},
                     }
                 seat_eff = lead_effort if (model_name == models[0] and lead_effort) else effort
-                route = build_role_route(model_name, seat_eff, "worker", max_tokens)
+                route = build_role_route(model_name, seat_eff, "worker")
                 temp = round(0.25 + 0.08 * ((seat_idx - 1) % 4), 2)
                 teammates = [s for s in seats if s != seat_name]
                 sys_intro = _swarm_board_system_intro(seat_name, teammates, seat_idx=seat_idx)
@@ -3406,14 +3372,11 @@ def _run_multiagent(
     manager_decides_done: bool = False,
     test_board_pool: list[str] | None = None,
     test_board_effort: str = "medium",
-    test_board_max_tokens: int = 12288,
     test_board_grace_s: float = 20.0,
     test_board_decision_model: str | None = "jev-decision",
     auditor_model: str | None = None,
     auditor_effort: str = "high",
-    auditor_max_tokens: int = 32768,
     auditor_max_rounds: int = 0,
-    auditor_total_tokens: int = 32768,
     skip_ideation: bool = False,
     pinned_lead_kv: bool = False,
     lead_r1_role: str = "none",
@@ -3522,7 +3485,6 @@ def _run_multiagent(
     last_verify: dict[str, Any] | None = initial_verify
     base_worker_route = _resolve_route("worker", role_routes)
     base_worker_model = str(base_worker_route.get("model") or "unknown")
-    base_worker_max_tokens = int(base_worker_route.get("max_tokens") or 32768)
     base_worker_effort = str(worker_effort_override or base_worker_route.get("reasoning_effort") or "medium")
 
     def _check_required_repros(cand_files: dict[str, str]) -> tuple[bool, list[str]]:
@@ -3609,7 +3571,7 @@ def _run_multiagent(
         eff_routes = role_routes
         if branch_model and branch_model != base_worker_model:
             eff_routes = dict(role_routes)
-            eff_routes["worker"] = build_role_route(branch_model, base_worker_effort, "worker", base_worker_max_tokens)
+            eff_routes["worker"] = build_role_route(branch_model, base_worker_effort, "worker")
 
         m_ctx = cat.ctx_of(eff_model, 131072)
         inline_cap = 4000 if m_ctx <= 65536 else 24000
@@ -3684,7 +3646,7 @@ def _run_multiagent(
             cutoff_m = _resolve_route("cutoff_summary", eff_routes).get("model", cat.default_model_for_node("m5_pro"))
             _emit_progress(
                 on_progress,
-                f"[{ws.task_id}] round {iter_idx} branch {branch_idx} ({eff_model}) hit token limit -> cutoff summary via {cutoff_m}",
+                f"[{ws.task_id}] round {iter_idx} branch {branch_idx} ({eff_model}) ran out of context -> cutoff summary via {cutoff_m}",
             )
             cut_summary = _cutoff_summarize(ws, eff_routes, next_instr, reply)
             return {
@@ -3862,11 +3824,11 @@ def _run_multiagent(
                             "Do NOT implement a full reference module; write and publish `deep_invariants_tests.py` "
                             "via `share_file` directly so the lead receives it on time."
                         )
-                        t_route = build_role_route(tmodel, "high", "worker", max(24576, int(test_board_max_tokens)))
+                        t_route = build_role_route(tmodel, "high", "worker")
                         t_timeout = min(120, timeout_s)
                     else:
                         slice_name, slice_guide = _TEST_BOARD_SLICES[idx % len(_TEST_BOARD_SLICES)]
-                        t_route = build_role_route(tmodel, test_board_effort, "worker", test_board_max_tokens)
+                        t_route = build_role_route(tmodel, test_board_effort, "worker")
                         t_timeout = min(60, timeout_s)
                     t_sys = (
                         f"You are adversarial test specialist `{seat}` on a parallel adversarial test board "
@@ -3935,7 +3897,7 @@ def _run_multiagent(
                 cur_toks = max(1, len(cur_ledger_preview) // 3)
                 fitting = [
                     wm for wm in raw_pool_base
-                    if (cur_toks + max(4096, int(base_worker_max_tokens * 0.25))) <= cat.ctx_of(wm, 131072)
+                    if cur_toks + MIN_ANSWER_ROOM <= cat.ctx_of(wm, 131072)
                 ]
                 round_worker_pool = fitting if fitting else [plan_model]
             else:
@@ -4188,16 +4150,15 @@ def _run_multiagent(
                 # Harvest parallel test board scripts once after first passing candidate (advisory evidence only!)
                 _harvest_bg_test_board(best_files, str(winner.get("model", base_worker_model)), evaluate_against_cand=True)
 
-                # Optional white-box adversarial code audit (isolated snapshot + total token cap + ALL_CLEAR parsing!)
+                # Optional white-box adversarial code audit (isolated snapshot + bounded rounds + ALL_CLEAR parsing!)
                 auditor_all_clear = False
                 if auditor_model and not auditor_ran and it < eff_max_iters and best_files and not ws.is_cancelled():
                     auditor_ran = True
-                    eff_aud_max = min(int(auditor_max_tokens), max(4096, int(auditor_total_tokens)))
                     _emit_progress(
                         on_progress,
-                        f"[{ws.task_id}] launching white-box adversarial code audit via {auditor_model} (effort={auditor_effort}, cap={eff_aud_max})",
+                        f"[{ws.task_id}] launching white-box adversarial code audit via {auditor_model} (effort={auditor_effort})",
                     )
-                    aud_route = build_role_route(auditor_model, auditor_effort, "worker", eff_aud_max)
+                    aud_route = build_role_route(auditor_model, auditor_effort, "worker")
                     aud_ro_files = dict(best_files)
                     aud_ro_files.update(peer_audit_sandbox_files)
                     peer_list_note = (
@@ -4227,7 +4188,6 @@ def _run_multiagent(
                         "write & verify `_auditor_repro.py` and summarize each proven bug."
                     )
                     try:
-                        # Bound rounds AND cumulative completion tokens across rounds (Astra #5)
                         eff_aud_rounds = int(auditor_max_rounds) if int(auditor_max_rounds) > 0 else 6
                         aud_res = _execute_tool_worker_attempt(
                             ws,
@@ -4247,7 +4207,6 @@ def _run_multiagent(
                             on_progress=on_progress,
                             force_tool_mode="python",
                             readonly_seed_files=aud_ro_files,
-                            total_token_budget=int(auditor_total_tokens),
                         )
                         aud_summary = (aud_res.get("answer") or aud_res.get("notes") or "").strip()
                         aud_files = aud_res.get("files") or {}
@@ -4698,7 +4657,6 @@ def solve_plan_fanout(
             temperature=0.2,
             reasoning_effort="low",
             reasoning_budget_tokens=4096,
-            max_tokens=16384,
             response_format={"type": "json_object"},
             cancel_event=cancel_event,
         )
@@ -5287,7 +5245,6 @@ def solve_task(
     ) -> dict[str, Any]:
         nonlocal gate_tier, board_summary, out_live_state
         eng = cur_pcfg["engine"]
-        m_tokens = int(cur_pcfg.get("max_tokens", 32768))
         p_models, m_info = _effective_pool(cur_pcfg, min_mac_free_pct, cluster=cluster)
         r_primary = (
             attempt_slot_override
@@ -5360,7 +5317,7 @@ def solve_task(
         if use_live_solver:
             live_effort = str(cur_pcfg.get("wrk_effort") or "xhigh")
             w_max_rounds = int(cur_pcfg["worker_max_rounds"]) if cur_pcfg.get("worker_max_rounds") is not None else None
-            live_route = build_role_route(p_model, live_effort, "worker", m_tokens)
+            live_route = build_role_route(p_model, live_effort, "worker")
             a_passed, a_files, a_text, a_verify, out_live_state = _run_live_solver_turn(
                 ws,
                 cur_problem,
@@ -5404,14 +5361,14 @@ def solve_task(
             base_effort = cur_pcfg.get("wrk_effort", "high")
             w_max_rounds = int(cur_pcfg["worker_max_rounds"]) if cur_pcfg.get("worker_max_rounds") is not None else None
             if cur_gate_tier == "fast_single" and base_effort == "high" and max_iters > 1 and verify_cmd:
-                fast_route = build_role_route(p_model, "medium", "single", m_tokens)
+                fast_route = build_role_route(p_model, "medium", "single")
                 a_passed, a_files, a_text, a_verify = _run_single_retry(
                     ws, cur_problem, workdir, norm_outputs, verify_cmd, fast_route, c_route,
                     max_iters=1, timeout_s=timeout_s, verify_lock=v_lock,
                     on_progress=on_progress, worker_max_rounds=w_max_rounds,
                 )
             if not a_passed:
-                route = build_role_route(p_model, base_effort, "single", m_tokens)
+                route = build_role_route(p_model, base_effort, "single")
                 a_passed, a_files, a_text, a_verify = _run_single_retry(
                     ws, cur_problem, workdir, norm_outputs, verify_cmd, route, c_route,
                     max_iters=max_iters, timeout_s=timeout_s, verify_lock=v_lock,
@@ -5424,7 +5381,7 @@ def solve_task(
             if is_m5_model(wrk_m) and m_info.get("m5_skipped_fallback_to_4090"):
                 wrk_m = plan_m
             if cur_gate_tier == "fast_single" and verify_cmd and not is_het:
-                fast_route = build_role_route(wrk_m, cur_pcfg.get("wrk_effort", cur_pcfg.get("worker_effort", "medium")), "single", m_tokens)
+                fast_route = build_role_route(wrk_m, cur_pcfg.get("wrk_effort", cur_pcfg.get("worker_effort", "medium")), "single")
                 _emit_progress(on_progress, f"[{tid_safe}] fast-first attempt on {wrk_m} (gated by {gate_model})")
                 a_passed, a_files, a_text, a_verify = _run_single_retry(
                     ws, cur_problem, workdir, norm_outputs, verify_cmd, fast_route, c_route,
@@ -5527,7 +5484,6 @@ def solve_task(
                         worker_effort=str(cur_pcfg.get("worker_effort", cur_pcfg.get("wrk_effort", "medium"))),
                         mgr_effort=cur_pcfg.get("mgr_effort"),
                         manage_model=cur_pcfg.get("manage_model"),
-                        max_tokens=m_tokens,
                         use_json_mgr=bool(cur_pcfg.get("use_json_mgr", True)),
                         cutoff_model=topo["cutoff_model"],
                     )
@@ -5536,7 +5492,6 @@ def solve_task(
                         p_model,
                         mgr_effort=str(cur_pcfg.get("mgr_effort", "low")),
                         wrk_effort=str(cur_pcfg.get("wrk_effort", "medium")),
-                        max_tokens=m_tokens,
                         use_json_mgr=bool(cur_pcfg.get("use_json_mgr", True)),
                         cutoff_model=topo["cutoff_model"],
                     )
@@ -5555,14 +5510,11 @@ def solve_task(
                     manager_decides_done=bool(cur_pcfg.get("manager_decides_done", False)),
                     test_board_pool=eff_tb,
                     test_board_effort=str(cur_pcfg.get("test_board_effort", "medium")),
-                    test_board_max_tokens=int(cur_pcfg.get("test_board_max_tokens", 12288)),
                     test_board_grace_s=float(cur_pcfg.get("test_board_grace_s", 20.0)),
                     test_board_decision_model=_eff_ps5_decision(cur_pcfg, "test_board_decision_model"),
                     auditor_model=eff_aud,
                     auditor_effort=str(cur_pcfg.get("auditor_effort", "high")),
-                    auditor_max_tokens=int(cur_pcfg.get("auditor_max_tokens", 32768)),
                     auditor_max_rounds=int(cur_pcfg.get("auditor_max_rounds", 6)),
-                    auditor_total_tokens=int(cur_pcfg.get("auditor_total_tokens", 32768)),
                     skip_ideation=bool(cur_pcfg.get("skip_ideation", is_het)),
                     pinned_lead_kv=bool(cur_pcfg.get("pinned_lead_kv", is_het)),
                     lead_r1_role="none",
@@ -5594,7 +5546,6 @@ def solve_task(
                 eff_board_pool,
                 effort=cur_pcfg.get("wrk_effort", "xhigh"),
                 lead_effort=cur_pcfg.get("lead_effort"),
-                max_tokens=m_tokens,
                 max_iters=max(1, min(max_iters, int(cur_pcfg.get("board_max_iters", 2)))),
                 max_tool_rounds=int(cur_pcfg.get("max_tool_rounds", 0)),
                 max_wakes=int(cur_pcfg.get("max_wakes", 1)),
@@ -5662,7 +5613,6 @@ def solve_task(
                 fast_pool=eff_fast_pool,
                 gate_tier=cur_gate_tier,
                 effort=cur_pcfg.get("wrk_effort", "medium"),
-                max_tokens=m_tokens,
                 cutoff_route=c_route,
                 max_iters=max_iters,
                 timeout_s=timeout_s,
@@ -5735,7 +5685,6 @@ def solve_task(
                         verify_cmd,
                         eff_fast_pool,
                         cur_pcfg.get("fast_effort", "medium"),
-                        m_tokens,
                         c_route,
                         timeout_s=timeout_s,
                         verify_lock=v_lock,
@@ -5747,7 +5696,7 @@ def solve_task(
                         on_progress,
                         f"[{tid_safe}] fast-first attempt on {fast_model} (effort={cur_pcfg.get('fast_effort', 'medium')})",
                     )
-                    fast_route = build_role_route(fast_model, cur_pcfg.get("fast_effort", "medium"), "single", m_tokens)
+                    fast_route = build_role_route(fast_model, cur_pcfg.get("fast_effort", "medium"), "single")
                     a_passed, a_files, a_text, a_verify = _run_single_retry(
                         ws, cur_problem, workdir, norm_outputs, verify_cmd, fast_route, c_route,
                         max_iters=1, timeout_s=timeout_s, verify_lock=v_lock,
@@ -5779,10 +5728,7 @@ def solve_task(
                     on_progress,
                     f"[{tid_safe}] heavy single-shot on {heavy_model} (effort={heavy_effort}, iters={heavy_iters})",
                 )
-                heavy_single_route = build_role_route(heavy_model, heavy_effort, "single", m_tokens)
-                length_retry = int(cur_pcfg.get("length_retry_max_tokens") or 0) or None
-                if length_retry and _hit_token_limit(a_verify):
-                    heavy_single_route = dict(heavy_single_route, max_tokens=max(length_retry, int(heavy_single_route["max_tokens"])))
+                heavy_single_route = build_role_route(heavy_model, heavy_effort, "single")
                 heavy_prompt = cur_problem
                 if a_verify and a_verify.get("ran") and not a_verify.get("passed"):
                     heavy_prompt = (
@@ -5792,7 +5738,7 @@ def solve_task(
                 a_passed, h_files, h_text, h_verify = _run_single_retry(
                     ws, heavy_prompt, workdir, norm_outputs, verify_cmd, heavy_single_route, c_route,
                     max_iters=heavy_iters, timeout_s=timeout_s, verify_lock=v_lock,
-                    on_progress=on_progress, length_retry_max_tokens=length_retry,
+                    on_progress=on_progress,
                 )
                 if h_files:
                     a_files = h_files
@@ -5821,7 +5767,6 @@ def solve_task(
                     heavy_model,
                     mgr_effort=cur_pcfg.get("mgr_effort", "low"),
                     wrk_effort=cur_pcfg.get("wrk_effort", "medium"),
-                    max_tokens=m_tokens,
                     use_json_mgr=bool(cur_pcfg.get("use_json_mgr", True)),
                     cutoff_model=c_model,
                 )
@@ -5874,7 +5819,6 @@ def solve_task(
                                 ws, cur_problem, workdir, norm_outputs, verify_cmd, esc_pool,
                                 effort=str(esc_cfg.get("wrk_effort", "high")),
                                 lead_effort=esc_cfg.get("lead_effort"),
-                                max_tokens=int(esc_cfg.get("max_tokens", m_tokens)),
                                 max_iters=1,
                                 max_tool_rounds=int(esc_cfg.get("max_tool_rounds", 0)),
                                 max_wakes=int(esc_cfg.get("max_wakes", 1)),
@@ -6058,7 +6002,6 @@ def solve_task(
                     "engine": "single_retry",
                     "model": next_m,
                     "wrk_effort": "xhigh" if cat.rank_of(next_m) >= 3 else "high",
-                    "max_tokens": min(32768, cat.hard_max_tokens_of(next_m)),
                     "gate_model": None,
                 }
                 att_x = _run_preset_attempt(

@@ -548,10 +548,6 @@ TOOL_SPECS: list[dict[str, Any]] = [
                         "type": "integer",
                         "description": "Max tool rounds per sub-agent (default 6, max 12).",
                     },
-                    "max_tokens": {
-                        "type": "integer",
-                        "description": "Max tokens per explorer reply (default 4096, max 8192).",
-                    },
                 },
                 "required": ["tasks"],
             },
@@ -1518,7 +1514,6 @@ def _tool_swarm_explore(sid: str, s: dict[str, Any], tcid: str, args: dict[str, 
     if effort not in ("low", "medium", "high"):
         effort = "medium"
     max_rounds = max(1, min(12, int(args.get("max_rounds") or 6)))
-    max_tokens = max(512, min(8192, int(args.get("max_tokens") or 4096)))
 
     cluster = (s.get("_turn_route") or {}).get("cluster") or _poll_cluster_availability()
     mac_ok = bool((cluster.get("m5_pro") or {}).get("available", True))
@@ -1646,7 +1641,6 @@ def _tool_swarm_explore(sid: str, s: dict[str, Any], tcid: str, args: dict[str, 
                     tool_choice="auto" if exp_tools else None,
                     temperature=0.25,
                     reasoning_effort=effort,
-                    max_tokens=max_tokens,
                     headers={
                         "x-session-id": exp_session,
                         "x-llm-flow-id": exp_session,
@@ -1701,7 +1695,6 @@ def _tool_swarm_explore(sid: str, s: dict[str, Any], tcid: str, args: dict[str, 
                     tools=None,
                     temperature=0.2,
                     reasoning_effort=wrap_effort,
-                    max_tokens=4096,
                     headers={
                         "x-session-id": exp_session,
                         "x-llm-flow-id": exp_session,
@@ -2980,7 +2973,6 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
                 tool_choice="auto" if eff_tools else None,
                 temperature=round_temp,
                 reasoning_effort=effort,
-                max_tokens=16384,
                 headers={
                     "x-session-id": acp_session_hdr,
                     "x-llm-flow-id": acp_session_hdr,
@@ -3388,7 +3380,6 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
             tools=None,
             temperature=0.2,
             reasoning_effort=wrap_effort,
-            max_tokens=12288,
             headers={
                 "x-session-id": acp_session_hdr,
                 "x-llm-flow-id": acp_session_hdr,

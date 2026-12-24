@@ -2132,13 +2132,17 @@ def _sbx_run_python(
     }
 
 
+# Context kept free for the answer, besides what the model may think.
+MIN_ANSWER_ROOM = 8192
+
+
 def _trim_worker_history(
     model: str,
     sys_msg: dict[str, Any],
     msgs: list[dict[str, Any]],
     *,
     tool_specs: list[dict[str, Any]] | None = None,
-    max_tokens: int = 0,
+    thinking_budget: int | None = None,
     live_ctx: int | None = None,
 ) -> list[dict[str, Any]]:
     specs = tool_specs if tool_specs is not None else WORKER_TOOL_SPECS
@@ -2150,7 +2154,7 @@ def _trim_worker_history(
     eff_cands = [c for c in (static_ctx, cat_ctx, int(live_ctx or 0)) if c and c > 0]
     model_ctx = min(eff_cands) if eff_cands else 131072
     # Physical context hard cap (Astra #5): never emit a prompt that exceeds model_ctx - safety margin!
-    reserve = max(2048, min(int(max_tokens or 0) if max_tokens and max_tokens < model_ctx // 2 else 4096, model_ctx // 3))
+    reserve = max(2048, min(int(thinking_budget or 0) + MIN_ANSWER_ROOM, model_ctx // 3))
     hard_limit = max(2048, model_ctx - reserve)
     if model_ctx >= 1048576:
         budget = min(hard_limit, int(model_ctx * 0.78), max(PERSISTENT_SOLVER_MAX_TOKENS, 750000))
@@ -2289,7 +2293,6 @@ def run_tool_worker(
     tool_mode: str = "standard",
     reasoning_effort: str | None = "medium",
     reasoning_budget_tokens: int | None = None,
-    max_tokens: int = 16384,
     temperature: float = 0.2,
     session_id: str = "gvs5h-wrk",
     flow_id: str = "gvs5h-wrk:tool",
@@ -2305,7 +2308,6 @@ def run_tool_worker(
     prior_messages: list[dict[str, Any]] | None = None,
     run_id: str | None = None,
     no_substitute: bool = False,
-    total_token_budget: int | None = None,
     live_ctx: int | None = None,
 ) -> dict[str, Any]:
     """Execute a full agentic tool-calling loop inside `sbx` until the worker finishes, stalls, or cancels."""
@@ -2351,23 +2353,10 @@ def run_tool_worker(
             cancelled = True
             break
 
-        call_max_tokens = int(max_tokens)
-        if total_token_budget is not None and int(total_token_budget) > 0:
-            rem_budget = int(total_token_budget) - total_ctok
-            if rem_budget < 256:
-                finish_reason = "budget_exhausted"
-                break
-            call_max_tokens = min(call_max_tokens, rem_budget)
-
         rounds_ran = r_idx
         req_msgs = [sys_msg] + _trim_worker_history(
-            model, sys_msg, msgs, tool_specs=active_specs, max_tokens=call_max_tokens, live_ctx=live_ctx
+            model, sys_msg, msgs, tool_specs=active_specs, thinking_budget=reasoning_budget_tokens, live_ctx=live_ctx
         )
-        if live_ctx and int(live_ctx) > 0:
-            est_p = est_prompt_tokens(req_msgs, tools=active_specs)
-            # Astra #5: Match gateway.py CONTEXT_SAFETY_MARGIN (1024) so est_prompt + max_tokens + 1024 <= live_ctx!
-            avail_out = max(256, int(live_ctx) - est_p - 1024)
-            call_max_tokens = min(call_max_tokens, avail_out)
         req_hdrs = {
             "x-session-id": session_id,
             "x-llm-flow-id": flow_id,
@@ -2385,7 +2374,6 @@ def run_tool_worker(
             temperature=temperature,
             reasoning_effort=reasoning_effort,
             reasoning_budget_tokens=reasoning_budget_tokens,
-            max_tokens=call_max_tokens,
             headers=req_hdrs,
             run_id=run_id,
             no_substitute=no_substitute,
@@ -2398,7 +2386,7 @@ def run_tool_worker(
             peak_ptok = cur_ptok
         cur_ctok = int(usage.get("completion_tokens") or 0)
         if cur_ctok <= 0:
-            # Astra #5: If SSE stream omitted usage metadata, estimate consumed completion tokens so budgets stay bounded!
+            # Astra #5: If SSE stream omitted usage metadata, estimate consumed completion tokens so the totals stay right!
             _est_chars = (
                 len(str(res.get("content") or ""))
                 + len(str(res.get("reasoning") or ""))

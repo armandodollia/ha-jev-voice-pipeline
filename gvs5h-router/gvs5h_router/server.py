@@ -172,9 +172,15 @@ def choose(registry: Registry, body: dict[str, Any], kind: str) -> tuple[list[En
     return spread(found)[:MAX_ATTEMPTS], ""
 
 
+# mlx_lm.server ends a reply after 512 tokens unless the request names a limit. The other engines go on to the end of the context.
+MLX_NO_LIMIT = 1_000_000
+
+
 def _backend_body(body: dict[str, Any], ep: Endpoint, prompt_tokens: int) -> dict[str, Any]:
     out = {k: v for k, v in body.items() if k not in ep.drop_params}
     out["model"] = ep.model.backend_id
+    if ep.engine == "mlx" and "messages" in out and not (out.get("max_tokens") or out.get("max_completion_tokens")):
+        out["max_tokens"] = MLX_NO_LIMIT
     if ep.model.context:                  # vLLM and others reject prompt + max_tokens > context
         room = max(256, ep.model.context - int(prompt_tokens * 1.1) - MARGIN)
         for k in ("max_tokens", "max_completion_tokens"):

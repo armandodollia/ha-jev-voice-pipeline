@@ -35,7 +35,7 @@ def _node(name: str) -> dict[str, Any]:
 
 def served_config() -> dict[str, Any]:
     base = {"model": LEAD, "gate_model": None, "cutoff_model": FAST, "uses_m5": False, "parallel_workers": 1,
-            "max_parallel": 1, "max_tokens": 16384, "max_context_chars": 39321}
+            "max_parallel": 1, "max_context_chars": 39321}
     return {
         "generated_by": "gvs5h-router",
         "default_preset": "auto",
@@ -48,7 +48,7 @@ def served_config() -> dict[str, Any]:
                       "heavy_single_first": True, "use_json_mgr": False, "desc": "Many small tasks at once"},
             "team": {**base, "engine": "multiagent", "mgr_effort": "high", "wrk_effort": "high",
                      "use_json_mgr": False, "manager_decides_done": True, "multi_max_iters": 2,
-                     "test_board_pool": [FAST], "test_board_effort": "medium", "test_board_max_tokens": 12288,
+                     "test_board_pool": [FAST], "test_board_effort": "medium",
                      "test_board_decision_model": None, "desc": "One leads, the other writes tests"},
         },
         "auto_presets": {"task": "solo", "batch": "batch"},

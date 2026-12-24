@@ -1007,9 +1007,8 @@ class TestAcpBridgeLogic(unittest.TestCase):
             def fake_stream(model, messages, **kwargs):
                 stream_calls["n"] += 1
                 if kwargs.get("tools") is None:
-                    # Wrap-up summary call must not truncate inside thinking
                     self.assertIn("PS5 progress watchdog", messages[-1]["content"])
-                    self.assertGreaterEqual(int(kwargs.get("max_tokens") or 0), 12288)
+                    self.assertNotIn("max_tokens", kwargs)
                     self.assertEqual(kwargs.get("reasoning_effort"), "low")
                     return {"content": "Wrapped up findings cleanly.", "reasoning": "", "tool_calls": [], "finish_reason": "stop", "cancelled": False, "usage": {}}
                 for m in messages:
@@ -1404,8 +1403,6 @@ class TestGvs5hOvernightPreset(unittest.TestCase):
         self.assertEqual(ds["wrk_effort"], "high")
         self.assertEqual(ds["multi_max_iters"], nano["multi_max_iters"])
         self.assertEqual(ds["auditor_effort"], nano["auditor_effort"])
-        self.assertEqual(ds["auditor_max_tokens"], nano["auditor_max_tokens"])
-        self.assertEqual(ds["max_tokens"], nano["max_tokens"])
         self.assertTrue(ds["uses_m5"])
         # Zero-swap helper pool: M5 Pro 1M + pinned mistral5-3080 (zero 3080 swap ping-pong!)
         self.assertEqual(ds["test_board_pool"], ["qwen4-m5-pro", "mistral5-3080"])

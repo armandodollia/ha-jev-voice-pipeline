@@ -235,7 +235,6 @@ class TestDeepSeekRubricInvariants(unittest.TestCase):
                 "worker_pool": ["mistral5-nano", "qwen4-m5-pro"],
                 "lead_only_winners": True,
                 "multi_max_iters": 1,
-                "max_tokens": 16384,
                 "gate_model": None,
                 "use_json_mgr": False,
             }
@@ -284,7 +283,6 @@ class TestDeepSeekRubricInvariants(unittest.TestCase):
                 "mgr_effort": "low",
                 "wrk_effort": "high",
                 "multi_max_iters": 1,
-                "max_tokens": 16384,
                 "gate_model": None,
                 "use_json_mgr": False,
             }
@@ -345,7 +343,6 @@ class TestDeepSeekRubricInvariants(unittest.TestCase):
                 "mgr_effort": "low",
                 "wrk_effort": "medium",
                 "multi_max_iters": 1,
-                "max_tokens": 8192,
                 "gate_model": None,
                 "use_json_mgr": False,
             }
@@ -1019,10 +1016,7 @@ class TestCouncilRound3Blockers(unittest.TestCase):
                 "manager_decides_done": True,
                 "auditor_model": "qwen4-3080-256k",
                 "auditor_effort": "high",
-                "auditor_max_tokens": 16384,
-                "auditor_total_tokens": 16384,
                 "auditor_max_rounds": 4,
-                "max_tokens": 16384,
                 "gate_model": None,
                 "use_json_mgr": False,
             }
@@ -1183,7 +1177,7 @@ class TestCouncilRound3Blockers(unittest.TestCase):
             {"role": "assistant", "content": "working " * 5000},
             {"role": "user", "content": "continue " * 5000},
         ]
-        trimmed = worker_agent._trim_worker_history("qwen4-3080-swarm", sys_msg, huge_msgs, max_tokens=4096)
+        trimmed = worker_agent._trim_worker_history("qwen4-3080-swarm", sys_msg, huge_msgs)
         toks = gateway.est_prompt_tokens([sys_msg] + trimmed, tools=worker_agent.WORKER_TOOL_SPECS)
         self.assertLessEqual(toks, 32768, f"Trimmed prompt ({toks}) exceeded 32K ctx!")
 
@@ -1327,10 +1321,7 @@ class TestCouncilRound3Blockers(unittest.TestCase):
                 "manager_decides_done": True,
                 "auditor_model": "mistral5-3080",
                 "auditor_effort": "high",
-                "auditor_max_tokens": 8192,
-                "auditor_total_tokens": 8192,
                 "auditor_max_rounds": 2,
-                "max_tokens": 8192,
                 "gate_model": None,
                 "use_json_mgr": False,
             }
@@ -1338,7 +1329,6 @@ class TestCouncilRound3Blockers(unittest.TestCase):
                 "engine": "single_retry",
                 "model": "mistral5-nano",
                 "wrk_effort": "low",
-                "max_tokens": 8192,
                 "gate_model": None,
             }
 
@@ -1737,7 +1727,7 @@ class TestCouncilRound3Blockers(unittest.TestCase):
         # 7. Astra #5: live_ctx 16384 trims worker history strictly under 16384 tokens!
         big_msg = {"role": "user", "content": "word " * 25000}
         sys_m = {"role": "system", "content": "sys"}
-        trimmed = worker_agent._trim_worker_history("qwen4-3080-swarm", sys_m, [big_msg], live_ctx=16384, max_tokens=2048)
+        trimmed = worker_agent._trim_worker_history("qwen4-3080-swarm", sys_m, [big_msg], live_ctx=16384)
         self.assertLessEqual(worker_agent.est_prompt_tokens([sys_m] + trimmed), 16384)
 
         # 8. Astra #6: Checkpoint validates output file SHA-256 content AND implicit IDs never collide with explicit task_2!
@@ -1773,12 +1763,11 @@ class TestCouncilRound3Blockers(unittest.TestCase):
             self.assertEqual(len(b_res["results"]), 2)
             self.assertEqual(len({r["task_id"] for r in b_res["results"]}), 2)
 
-    def test_r4_board_peer_handoff_cumulative_audit_budget_and_winner_attribution(self) -> None:
+    def test_r4_board_peer_handoff_and_winner_attribution(self) -> None:
         """Opus B3/B4, Gemini #2, Astra #1/#5/#6:
         1. Unanimous >=2 assertion-proven swarm_board peer rejection populates peer_cross_test & blocks identical escalation.
         2. Missing-CSV peer scripts (FileNotFoundError) are marked invalid and never reject a correct candidate.
-        3. Cumulative total_token_budget stops multi-round auditor once exhausted.
-        4. Winning Nano candidate attribution is NOT overwritten by an ALL_CLEAR Qwen auditor call.
+        3. Winning Nano candidate attribution is NOT overwritten by an ALL_CLEAR Qwen auditor call.
         """
         # 1. swarm_board peer_cross_test -> solve_required_repros handoff blocks identical broken abs(x) on escalation!
         with tempfile.TemporaryDirectory() as td:
@@ -1837,43 +1826,7 @@ class TestCouncilRound3Blockers(unittest.TestCase):
             finally:
                 b.close("finished")
 
-        # 3. Cumulative total_token_budget caps multi-round run_tool_worker strictly!
-        with tempfile.TemporaryDirectory() as td:
-            sbx = worker_agent.WorkerSandbox(td, output_files=[], tag="ut_bud")
-            max_toks_seen: list[int] = []
-
-            def fake_stream(model, msgs, **kw):
-                max_toks_seen.append(int(kw.get("max_tokens") or 0))
-                return {
-                    "content": "inspecting",
-                    "reasoning": "",
-                    "tool_calls": [{"id": f"tc_{len(max_toks_seen)}", "type": "function", "function": {"name": "run_python", "arguments": '{"code":"print(1)"}'}}],
-                    "finish_reason": "tool_calls",
-                    "usage": {"prompt_tokens": 100, "completion_tokens": 20000},
-                    "elapsed_s": 1.0,
-                    "ttft_s": 0.1,
-                }
-
-            try:
-                with mock.patch.object(worker_agent, "gateway_chat_stream", side_effect=fake_stream):
-                    wres = worker_agent.run_tool_worker(
-                        sbx=sbx,
-                        model="qwen4-m5-pro",
-                        system_prompt="audit",
-                        user_prompt="check",
-                        tool_mode="python",
-                        max_tokens=32768,
-                        max_rounds=5,
-                        total_token_budget=32768,
-                    )
-                self.assertEqual(len(max_toks_seen), 2)
-                self.assertEqual(max_toks_seen[0], 32768)
-                self.assertEqual(max_toks_seen[1], 12768)
-                self.assertEqual(wres["finish_reason"], "budget_exhausted")
-            finally:
-                sbx.cleanup()
-
-        # 4. Winning Nano implementation + ALL_CLEAR Qwen audit attributes served_model & decode_tps to Nano, NOT Qwen!
+        # 3. Winning Nano implementation + ALL_CLEAR Qwen audit attributes served_model & decode_tps to Nano, NOT Qwen!
         with tempfile.TemporaryDirectory() as td:
             def fake_chat(model, messages, **kwargs):
                 sys_txt = messages[0]["content"] if messages else ""
@@ -2008,15 +1961,15 @@ class TestCouncilRound3Blockers(unittest.TestCase):
             solver._restore_originals(td, {"gone.py": "V = 0\n"}, originals_digest=orig_d)
             self.assertFalse(p_del.exists())
 
-        # 6. Astra #5 + Gemini #5: live_ctx wired through _execute_tool_worker_attempt & budget stops before exceeding cap!
+        # 6. Astra #5 + Gemini #5: live_ctx wired through _execute_tool_worker_attempt!
         with tempfile.TemporaryDirectory() as td:
             cl16 = _full_cluster(r3_model="qwen4-3080-swarm", r3_prof="swarm")
             cl16["rtx3080"].update(n_ctx=16384, slots_total=4)
-            seen_est: list[tuple[int, int]] = []
+            seen_est: list[int] = []
 
             def fake_stream_ctx(model, messages, **kw):
                 est_p = gateway.est_prompt_tokens(messages, tools=kw.get("tools"))
-                seen_est.append((est_p, int(kw.get("max_tokens") or 0)))
+                seen_est.append(est_p)
                 return {"content": "### FILE: f.py\n```python\nV = 1\n```\n### STATUS\nsolved", "reasoning": "", "tool_calls": [], "finish_reason": "stop", "usage": {"prompt_tokens": est_p, "completion_tokens": 20}, "elapsed_s": 0.1, "ttft_s": 0.05}
 
             with mock.patch.dict(os.environ, {"GVS5H_WORKER_TOOLS": "python", "GVS5H_PRESETS_URL": "off"}), \
@@ -2033,21 +1986,7 @@ class TestCouncilRound3Blockers(unittest.TestCase):
                     task_id="ut_r5_live_ctx",
                 )
             self.assertTrue(seen_est)
-            self.assertLessEqual(seen_est[0][0] + seen_est[0][1], 16384)
-
-            sbx_b = worker_agent.WorkerSandbox(td, output_files=[], tag="ut_r5_bud")
-            try:
-                b_calls = []
-                def _b_stream(model, msgs, **kw):
-                    b_calls.append(kw["max_tokens"])
-                    return {"content": "x", "reasoning": "", "tool_calls": [{"id": "tc1", "type": "function", "function": {"name": "run_python", "arguments": '{"code":"print(1)"}'}}], "finish_reason": "tool_calls", "usage": {"prompt_tokens": 100, "completion_tokens": 32700}, "elapsed_s": 0.1, "ttft_s": 0.05}
-                with mock.patch.object(worker_agent, "gateway_chat_stream", side_effect=_b_stream):
-                    wb = worker_agent.run_tool_worker(sbx=sbx_b, model="qwen4-m5-pro", system_prompt="a", user_prompt="b", tool_mode="python", max_tokens=32768, max_rounds=4, total_token_budget=32768)
-                self.assertEqual(len(b_calls), 1)
-                self.assertEqual(wb["completion_tokens"], 32700)
-                self.assertEqual(wb["finish_reason"], "budget_exhausted")
-            finally:
-                sbx_b.cleanup()
+            self.assertLess(seen_est[0], 16384)
 
         # 7. Astra #4 / Gemini #4: 3080 pinned LeaseKeeper 409 returns structured lease_conflict without uncaught crash, and lease_lost blocks publication!
         with tempfile.TemporaryDirectory() as td:
@@ -2196,21 +2135,6 @@ class TestCouncilRound3Blockers(unittest.TestCase):
             # Video on gvs5h-overnight marks unavailable=True
             _, rt_ov_vid, _ = acp._triage_prompt_route("r6_ov", s_ov, "Describe video", needs_video=True)
             self.assertTrue(rt_ov_vid["unavailable"])
-
-        # 8. Astra #5: Missing SSE usage metadata still consumes estimated tokens against total_token_budget!
-        with tempfile.TemporaryDirectory() as td:
-            sbx_u = worker_agent.WorkerSandbox(td, output_files=[], tag="ut_r6_usage")
-            seen_u = []
-            def _no_usage_stream(model, msgs, **kw):
-                seen_u.append(kw["max_tokens"])
-                return {"content": "x" * 98000, "reasoning": "", "tool_calls": [{"id": "t1", "type": "function", "function": {"name": "run_python", "arguments": '{"code":"print(1)"}'}}], "finish_reason": "tool_calls", "usage": {}, "elapsed_s": 0.1, "ttft_s": 0.05}
-            try:
-                with mock.patch.object(worker_agent, "gateway_chat_stream", side_effect=_no_usage_stream):
-                    wu = worker_agent.run_tool_worker(sbx=sbx_u, model="qwen4-m5-pro", system_prompt="a", user_prompt="b", tool_mode="python", max_tokens=32768, max_rounds=4, total_token_budget=32768)
-                self.assertEqual(len(seen_u), 1)
-                self.assertEqual(wu["finish_reason"], "budget_exhausted")
-            finally:
-                sbx_u.cleanup()
 
         # 9. Astra #6: Implicit output_files checkpoint hashes catch deleted source.py on resume!
         with tempfile.TemporaryDirectory() as td:
