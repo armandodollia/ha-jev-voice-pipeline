@@ -4944,6 +4944,22 @@ def _cluster_availability(min_mac_free_pct: int | None = None) -> dict[str, Any]
     return parse_cluster_availability(mon, mac_ok, mac_info)
 
 
+def _has_leases(cluster: dict[str, Any]) -> bool:
+    return bool(cluster.get("leases")) or any(isinstance(n, dict) and n.get("leased") for n in cluster.values())
+
+
+def _cluster_without_own_leases(run_id: str, min_mac_free_pct: int | None = None) -> dict[str, Any]:
+    """Live cluster state with this run's own leases left out, so they don't make its machines look taken."""
+    cluster = _cluster_availability(min_mac_free_pct)
+    fresh = {
+        k: {**n, "leased": False, "lease_profile": None, "lease_run_id": None}
+        if isinstance(n, dict) and n.get("lease_run_id") == run_id else n
+        for k, n in cluster.items()
+    }
+    fresh["leases"] = {lid: rec for lid, rec in (cluster.get("leases") or {}).items() if rec.get("run_id") != run_id}
+    return fresh
+
+
 def _effective_pool(
     preset_cfg: dict[str, Any],
     min_mac_free_pct: int | None = None,
@@ -5250,7 +5266,7 @@ def solve_task(
         attempt_initial_files: dict[str, str] | None = None,
         attempt_initial_verify: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        nonlocal gate_tier, board_summary, out_live_state
+        nonlocal gate_tier, board_summary, out_live_state, cluster
         eng = cur_pcfg["engine"]
         p_models, m_info = _effective_pool(cur_pcfg, min_mac_free_pct, cluster=cluster)
         r_primary = (
@@ -5314,6 +5330,10 @@ def solve_task(
             conflict = _hold_lease("rtx4090", cat.profile_of(p_model))
             if conflict:
                 return conflict
+            if active_leases and _has_leases(cluster):
+                # This run waited for another run's lease: its other leases end within the same second
+                ws.cancel_event.wait(1.0) if ws.cancel_event is not None else time.sleep(1.0)
+                cluster = ws.cluster = _cluster_without_own_leases(run_lease_id, min_mac_free_pct)
 
         # Live solver ONLY runs for solo single_retry presets (NEVER bypass boards/swarms/auditors! Astra #6)
         has_board_or_audit = bool(

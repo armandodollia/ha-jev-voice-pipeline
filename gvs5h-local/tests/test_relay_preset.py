@@ -36,6 +36,7 @@ class RelayRun:
         self.pcfg = pcfg
         self.calls: list[tuple[str, str]] = []
         self.leases: list[tuple[str, str]] = []
+        self.run_id = ""
         self._lock = threading.Lock()
 
     def _log(self, job: str, model: str) -> int:
@@ -70,8 +71,9 @@ class RelayRun:
         class FakeLease:
             lease_id, lease_lost, lease_conflict = "lease", False, False
 
-            def __init__(self, node, profile, **_kw):
+            def __init__(self, node, profile, *, run_id, **_kw):
                 self.node, self.profile = node, profile
+                run.run_id = run_id
 
             def start(self, **_kw):
                 run.leases.append((self.node, self.profile))
@@ -140,6 +142,21 @@ class TestRelayFlow(unittest.TestCase):
         run = RelayRun(write=lambda job, model, n: 42)
         run.solve()
         self.assertEqual(sorted(p for n, p in run.leases if n == "rtx4090"), sorted([LEAD, WRITER, FINISHER]))
+
+    def test_leases_of_a_run_that_just_ended_do_not_cost_the_solve_its_helpers(self) -> None:
+        def leased_by(run_id: str) -> dict:
+            cluster = _lead_loaded_cluster()
+            cluster["rtx4090"].update({"leased": True, "lease_profile": LEAD, "lease_run_id": run_id})
+            cluster["leases"] = {"l4": {"node": "rtx4090", "profile": LEAD, "run_id": run_id}}
+            return cluster
+
+        stale = leased_by("ended")
+        stale["leases"]["l3"] = {"node": "rtx3080", "profile": "mistral5", "run_id": "ended"}
+        run = RelayRun(write=lambda job, model, n: 42)
+        with mock.patch.object(solver, "_cluster_availability", side_effect=lambda *_a: leased_by(run.run_id)):
+            self.assertTrue(run.solve(stale)["passed"])
+        self.assertEqual(run.models("write")[-1], WRITER)
+        self.assertEqual(run.models("audit"), [AUDITOR])
 
 
 class TestLeadNodeSwap(unittest.TestCase):
