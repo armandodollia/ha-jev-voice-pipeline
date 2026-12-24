@@ -641,7 +641,7 @@ Templates live in `clients\`. Replace `llm-api.your-tailnet.ts.net` with your co
 ### OpenCode and T3 Code (`clients/opencode.example.json`, `clients/t3-code-gvs5h.example.json`)
 
 - Copy `clients/opencode.example.json` to `~/.config/opencode/opencode.json`: defaults to `home/gvs5h-auto` at `https://llm-api.your-tailnet.ts.net/v1` (`timeout: 15300000` ms) with all 4090, M5 Pro, 3080, Mistral 5 Nano 95B (1M), DeepSeek V4.1 Flash 1214 (1M), and PS5 `jev-decision` models and reasoning-effort variants.
-- Register `gvs5h-mcp` and `gvs5h-acp` in T3 Code using `clients/t3-code-gvs5h.example.json` for native `auto` / `daily` / `gvs5h-overnight` cluster orchestration.
+- Register `gvs5h-mcp` and `gvs5h-acp` in T3 Code using `clients/t3-code-gvs5h.example.json` for native `auto` / `daily` / `gvs5h-overnight` / `gvs5h-relay` cluster orchestration.
 
 ### Hermes (`clients/hermes-config.example.yaml`)
 

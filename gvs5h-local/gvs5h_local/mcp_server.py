@@ -22,7 +22,7 @@ def _dynamic_presets_description() -> str:
             return f"List the presets ({names}) and models of the gateway, and check that it answers."
         models = ", ".join(sorted(m for m, r in get_catalog().all_models().items() if r.get("kind") != "auto"))
         return (
-            "List available local GVS5H modes (auto, daily, gvs5h-overnight) and active presets "
+            "List available local GVS5H modes (auto, daily, gvs5h-overnight, gvs5h-relay) and active presets "
             f"({names}) across catalog models ({models}) along with live gateway health and M5 Pro status."
         )
     except Exception:
@@ -94,7 +94,7 @@ def tool_gvs5h_presets(check_health: bool = True) -> dict[str, Any]:
         "fresh-context loop across live cluster GPUs. Provide output_files and verify_cmd whenever possible "
         "so the loop retries with real compiler/test feedback until exit code 0. Primary modes: auto "
         "(self-adapting cluster router), daily (Hermes-safe zero heavy swap), gvs5h-overnight (lead-fleet "
-        "overnight mode), or any explicit preset returned by gvs5h_presets."
+        "overnight mode), gvs5h-relay (DeepSeek plans and reviews, Glimmer writes), or any explicit preset returned by gvs5h_presets."
     ),
 )
 def tool_gvs5h_solve(

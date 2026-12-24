@@ -151,7 +151,7 @@ class TestAcpBridgeLogic(unittest.TestCase):
         opts = acp_bridge.preset_options()
         keys = [k for k, _ in opts]
         # Dropdown shows Auto, Daily, and 4090-only DeepSeek; legacy presets remain valid aliases
-        self.assertEqual(keys, ["auto", "daily", "gvs5h-overnight"])
+        self.assertEqual(keys, ["auto", "daily", "gvs5h-overnight", "gvs5h-relay"])
         all_valid = acp_bridge.valid_preset_names()
         self.assertTrue(set(presets.list_presets().keys()).issubset(all_valid))
         self.assertIn("auto", all_valid)
@@ -308,7 +308,7 @@ class TestAcpBridgeLogic(unittest.TestCase):
                 new_resp = sent_messages[-1]["result"]
                 sid = new_resp["sessionId"]
                 self.assertEqual(new_resp["configOptions"][0]["currentValue"], "auto")
-                self.assertEqual([o["value"] for o in new_resp["configOptions"][0]["options"]], ["auto", "daily", "gvs5h-overnight"])
+                self.assertEqual([o["value"] for o in new_resp["configOptions"][0]["options"]], ["auto", "daily", "gvs5h-overnight", "gvs5h-relay"])
 
                 acp_bridge.handle_message(
                     {
@@ -392,7 +392,7 @@ class TestAcpBridgeLogic(unittest.TestCase):
                 r2 = json.loads(proc.stdout.readline())
                 sid = r2["result"]["sessionId"]
                 self.assertEqual(r2["result"]["configOptions"][0]["currentValue"], "auto")
-                self.assertEqual([o["value"] for o in r2["result"]["configOptions"][0]["options"]], ["auto", "daily", "gvs5h-overnight"])
+                self.assertEqual([o["value"] for o in r2["result"]["configOptions"][0]["options"]], ["auto", "daily", "gvs5h-overnight", "gvs5h-relay"])
 
                 proc.stdin.write(
                     json.dumps(

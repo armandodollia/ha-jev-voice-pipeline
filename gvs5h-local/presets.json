@@ -227,6 +227,55 @@
       "cutoff_model": "qwen4-m5-pro",
       "uses_m5": true
     },
+    "gvs5h-relay": {
+      "desc": "Experimental opt-in relay on one 4090: DeepSeek V4.1 Flash plans and reviews, Muse Glimmer 1.5 writes and repairs (with a Qwen4 draft from the M5), Mistral 5 Nano 95B on the 3080 tests and audits, and Mistral 5 Nano on the 4090 finishes when the repairs fail. Never auto-selected.",
+      "experimental": true,
+      "slot_4090": "deepseek-v4.1-flash",
+      "engine": "lead_fleet",
+      "model": "deepseek-v4.1-flash",
+      "plan_model": "deepseek-v4.1-flash",
+      "worker_model": "muse-glimmer-1.5",
+      "worker_pool": [
+        "muse-glimmer-1.5",
+        "muse-glimmer-1.5",
+        "qwen4-m5-pro"
+      ],
+      "swap_lead_node": true,
+      "repair_model": "muse-glimmer-1.5",
+      "finalize_model": "mistral5-nano",
+      "pin_3080_profile": "mistral5",
+      "pinned_lead_kv": true,
+      "skip_ideation": true,
+      "escalate_worker_to_lead_on_round": 2,
+      "lead_only_winners": false,
+      "max_parallel": 1,
+      "parallel_workers": 3,
+      "gate_model": null,
+      "plan_effort": "xhigh",
+      "mgr_effort": "xhigh",
+      "wrk_effort": "high",
+      "worker_effort": "high",
+      "worker_max_rounds": 0,
+      "use_json_mgr": false,
+      "manager_decides_done": true,
+      "multi_max_iters": 3,
+      "test_board_pool": [
+        "mistral5-3080"
+      ],
+      "test_board_effort": "high",
+      "test_board_grace_s": 90,
+      "test_board_decision_model": "jev-decision",
+      "auditor_policy": "cross_family",
+      "auditor_model": "mistral5-3080",
+      "auditor_effort": "high",
+      "auditor_max_rounds": 6,
+      "audit_rounds": [
+        2,
+        3
+      ],
+      "cutoff_model": "qwen4-m5-pro",
+      "uses_m5": true
+    },
     "cascade-batch-32": {
       "desc": "41-arm bulk batch beast: 32x 4090 home-batch (spec=0, int8, 765 t/s short / 806-870 t/s 22-slot clusters) + 1x M5 Pro 1M + 8x 3080 micro",
       "slot_4090": "qwen4-35b-a3b-batch",

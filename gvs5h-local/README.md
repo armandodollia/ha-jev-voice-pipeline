@@ -90,6 +90,9 @@ Replies have no length or total time limit: the solver sends no `max_tokens`, so
   - Bulk batch: `daily-batch` (concrete 4-slot pool: 1x 4090 `home` + 1x M5 + 3080 1M)
 - **`gvs5h-overnight` (explicit opt-in experimental overnight mode, never auto-selected):**
   - Lead: `deepseek-v4.1-flash` (`1M` ctx, Abliterated `EXL3 2.28bpw`, `spec=8 + route-tail-skip=2`, gated `supports_tools: false`) paired with non-4090 helpers (`qwen4-m5-pro`, `qwen4-3080-256k`) and cross-family white-box auditor (`mistral5-3080`). For proven autonomous tool-calling accuracy, use `nano-solo` / `gvs5h-nano-swarm32k` / `gvs5h-nano-audit`.
+- **`gvs5h-relay` (explicit opt-in, experimental, never auto-selected):**
+  - DeepSeek only plans and reviews. `muse-glimmer-1.5` writes two drafts on the same 4090 while `qwen4-m5-pro` writes one and `mistral5-3080` writes tests. DeepSeek reviews the best draft, Glimmer repairs it, and `mistral5-3080` audits the repair. `mistral5-nano` on the 4090 finishes when the repairs still fail.
+  - `swap_lead_node` lets one run swap models on the lead's machine, and the run leases every model it swaps to. `repair_model`, `finalize_model` and `audit_rounds` pick who repairs, who finishes, and which rounds may be audited.
 - **4090 Gaming / Offline Auto-Offload & Standalone Zero-4090 Pools:**
   - `gvs5h-offload` (M5 1M GVS5H + size-tiered 3080 test board: 4x 32K / 1x 1M / 1x 256K)
   - `gvs5h-offload-nano` (64 GB 3080 `mistral5-3080` 95B Compact 1M GVS5H + M5 1M adversarial test peer), `nano-3080-solo` (3080 standalone 95B Compact 1M)

@@ -109,9 +109,14 @@ PRESET_ORDER: list[tuple[str, str]] = [
     ("auto", "GVS5H · Auto (PS5 smart cluster, swaps + auto-offload)"),
     ("daily", "GVS5H · Daily (Hermes-safe, PC-friendly, zero 4090 swap)"),
     ("gvs5h-overnight", "GVS5H · Overnight (DeepSeek 4090 1M + M5 1M / 3080 256K helpers)"),
+    ("gvs5h-relay", "GVS5H · Relay (DeepSeek plans + reviews, Glimmer writes, Mistral tests + audits)"),
 ]
 
-DEEPSEEK_PRESET = "gvs5h-overnight"
+# Modes that solve with DeepSeek leading on the 4090, and what each one does inside a solve
+DEEPSEEK_PRESETS = {
+    "gvs5h-overnight": "DeepSeek 4090 1M 2-round xhigh GVS5H + parallel M5 Pro 1M & 3080 256K adversarial test board + sequential DeepSeek white-box audit",
+    "gvs5h-relay": "DeepSeek plans and reviews, Muse Glimmer writes and repairs on the same 4090, the 3080 frontier model tests and audits",
+}
 
 
 def _deepseek_model() -> str:
@@ -187,7 +192,7 @@ def orchestrator_model_for_preset(preset_name: str) -> str:
         return cat.default_model_for_node("rtx4090")
     presets = list_presets()
     pcfg = presets.get(name) or {}
-    if name == DEEPSEEK_PRESET or pcfg.get("engine") == "lead_fleet":
+    if name in DEEPSEEK_PRESETS or pcfg.get("engine") == "lead_fleet":
         return str(pcfg.get("plan_model") or pcfg.get("model") or cat.model_for_4090_tier("deepseek"))
     # Single-slot preserve_warm 4090 presets (e.g. Nano) use a non-4090 orchestrator to preserve 4090 KV!
     s4 = str(pcfg.get("slot_4090") or pcfg.get("model") or "")
@@ -1332,10 +1337,10 @@ def _tool_gvs5h_solve(sid: str, s: dict[str, Any], tcid: str, args: dict[str, An
     if constraint_block:
         task = task + constraint_block
     req_solve_preset = str(args.get("preset") or "").strip()
-    if s.get("preset") == DEEPSEEK_PRESET:
+    if s.get("preset") in DEEPSEEK_PRESETS:
         tr_cl = (s.get("_turn_route") or {}).get("cluster") or {}
         has_4090_now = bool((tr_cl.get("rtx4090") or {}).get("available", True))
-        preset = DEEPSEEK_PRESET if has_4090_now else "gvs5h-offload-nano"
+        preset = s["preset"] if has_4090_now else "gvs5h-offload-nano"
     else:
         preset = _guard_sticky_apex_preset(s, req_solve_preset or s["preset"])
     output_files = args.get("output_files")
@@ -1437,10 +1442,10 @@ def _tool_gvs5h_batch(sid: str, s: dict[str, Any], tcid: str, args: dict[str, An
     if not isinstance(tasks, list) or not tasks:
         return {"error": "tasks must be a non-empty array"}
     req_solve_preset = str(args.get("preset") or "").strip()
-    # Gemini A8 / Opus B13: Never force single-slot DEEPSEEK_PRESET onto batches; respect explicit batch preset or auto!
+    # Gemini A8 / Opus B13: Never force single-slot DEEPSEEK_PRESETS onto batches; respect explicit batch preset or auto!
     if req_solve_preset:
         preset = _guard_sticky_apex_preset(s, req_solve_preset)
-    elif s.get("preset") == DEEPSEEK_PRESET:
+    elif s.get("preset") in DEEPSEEK_PRESETS:
         preset = "auto"
     else:
         preset = _guard_sticky_apex_preset(s, s["preset"])
@@ -1529,7 +1534,7 @@ def _tool_swarm_explore(sid: str, s: dict[str, Any], tcid: str, args: dict[str, 
     r3_active = str((cluster.get("rtx3080") or {}).get("active_model") or "")
     r3_def = r3_active if (r3_active and cat.is_node_model(r3_active, "rtx3080")) else cat.default_model_for_node("rtx3080")
     r3_slots = cat.slots_of(r3_def) if r3_def else 1
-    if s.get("preset") == DEEPSEEK_PRESET:
+    if s.get("preset") in DEEPSEEK_PRESETS:
         # Keep 3080 pinned to mistral5-3080 (zero swap ping-pong!): M5 Pro 1M handles Qwen4 exploration!
         if mac_ok:
             slots = [m5_def] * m5_lanes
@@ -1944,13 +1949,13 @@ def _system_prompt(s: dict[str, Any], *, orch_model: str | None = None, turn_rou
     if served.discovered(load_config()):
         return _served_system_prompt(s["cwd"], eff_orch)
     tooling_block = build_tooling_guidance("none", workdir=s["cwd"])
-    if preset == DEEPSEEK_PRESET:
+    if preset in DEEPSEEK_PRESETS:
         return (
-            "You are the local GVS5H Overnight orchestrator running DeepSeek V4.1 Flash (`deepseek-v4.1-flash`, 1M context) "
+            "You are the local GVS5H orchestrator running DeepSeek V4.1 Flash (`deepseek-v4.1-flash`, 1M context) "
             "on the RTX 4090 Basalt, backed by maximum-context Qwen4 helper subagents on Apple M5 Pro (`qwen4-m5-pro`, 1M) "
-            "and RTX 3080 (`qwen4-3080-256k`, 256K) + PS5 `jev-decision`, with ZERO cloud models and ZERO 4090 model swaps.\n\n"
+            "and RTX 3080 (`qwen4-3080-256k`, 256K) + PS5 `jev-decision`, with ZERO cloud models.\n\n"
             f"Active workspace (cwd): {s['cwd']}\n"
-            f"Active GVS5H mode: {DEEPSEEK_PRESET} (DeepSeek 4090 1M + max-ctx Qwen4 helpers)\n"
+            f"Active GVS5H mode: {preset} (DeepSeek 4090 1M + max-ctx Qwen4 helpers)\n"
             f"Outer orchestrator model: {eff_orch}\n\n"
             f"{tooling_block}\n\n"
             "Operating guidelines:\n"
@@ -1960,7 +1965,7 @@ def _system_prompt(s: dict[str, Any], *, orch_model: str | None = None, turn_rou
             "on Apple M5 Pro (1M) + RTX 3080 (256K) in parallel without contending with DeepSeek on the 4090.\n"
             "3. Writing or fixing ANY non-trivial script, decrypter, tool, or code file (in workspace OR `/tmp`): NEVER hack large inline scripts inside `run_command`. "
             "Instead, identify exact `output_files`, relevant `context_files`, and a concrete `verify_cmd`, and call `gvs5h_solve` "
-            "(locked to `gvs5h-overnight`: DeepSeek 4090 1M 2-round xhigh GVS5H + parallel M5 Pro 1M & 3080 256K adversarial test board + sequential DeepSeek white-box audit) "
+            f"(locked to `{preset}`: {DEEPSEEK_PRESETS[preset]}) "
             "or `gvs5h_batch`.\n"
             "4. Do NOT hoard 6+ full files before calling `gvs5h_solve` — solver workers have full `read_file`/`run_python` sandbox tools "
             "and receive `context_files` directly. Once you know `output_files`, `context_files`, and `verify_cmd`, call `gvs5h_solve` IMMEDIATELY.\n"
@@ -2203,7 +2208,7 @@ def _maybe_compact_session(sid: str, s: dict[str, Any], model: str, sys_msg: dic
     m5_def_c = cat.default_model_for_node("m5_pro")
     r3_act_c = str(((turn_cluster or {}).get("rtx3080") or {}).get("active_model") or "")
     r3_def_c = r3_act_c if (r3_act_c and cat.is_node_model(r3_act_c, "rtx3080")) else cat.default_model_for_node("rtx3080")
-    if s.get("preset") == DEEPSEEK_PRESET:
+    if s.get("preset") in DEEPSEEK_PRESETS:
         # Keep 3080 pinned (zero swap!): M5 Pro 1M handles compaction!
         comp_model = m5_def_c if mac_ok else (r3_def_c if has_3080 else _deepseek_model())
     elif mac_ok:
@@ -2556,7 +2561,7 @@ def _triage_prompt_route(
         route = served.route(cfg, preset, cls, needs_vision=needs_vision, needs_video=needs_video)
         return route["orchestrator_model"], route, ""
 
-    if preset == DEEPSEEK_PRESET:
+    if preset in DEEPSEEK_PRESETS:
         cat = get_catalog()
         r4_avail = bool((cluster.get("rtx4090") or {}).get("available", True))
         r3_front = next(
@@ -2584,15 +2589,15 @@ def _triage_prompt_route(
             # helper (3080/M5) to keep DeepSeek warm on the 4090 AND allow read_file/gvs5h_solve tool calls!
             # If no helper is online, allow direct_solve kickoff to gvs5h-overnight for coding prompts.
             if r3_avail or m5_avail:
-                orch_m = pick_3080_orchestrator_model(cluster, DEEPSEEK_PRESET, prompt_chars=total_c, needs_vision=needs_vision)
+                orch_m = pick_3080_orchestrator_model(cluster, preset, prompt_chars=total_c, needs_vision=needs_vision)
                 if not cat.supports_tools(orch_m) or cat.node_of(orch_m) == "rtx4090":
                     orch_m = cat.default_model_for_node("m5_pro") if m5_avail else ds_model
             else:
                 orch_m = ds_model
-            solve_p = DEEPSEEK_PRESET
+            solve_p = preset
             batch_p = "auto"
             excl_ds: list[str] = []
-            summary = f"[gvs5h-overnight] orch={orch_m} -> 4090={ds_model}(1M pinned KV) + M5 1M Qwen4 + pinned 3080 frontier auditor"
+            summary = f"[{preset}] orch={orch_m} -> 4090={ds_model}(1M pinned KV) + M5 1M Qwen4 + pinned 3080 frontier auditor"
         else:
             # 4090 gaming/offline -> offload cleanly instead of 4-hour gateway HOLD!
             excl_ds = [f"4090({(cluster.get('rtx4090') or {}).get('state') or 'unavailable'})"]
@@ -2601,23 +2606,23 @@ def _triage_prompt_route(
                 orch_m = r3_front
                 solve_p = "gvs5h-offload-nano" if m5_avail else "nano-3080-solo"
                 batch_p = "offload-batch-32k" if m5_avail else "3080-only"
-                summary = f"[gvs5h-overnight] 4090 unavailable -> offloaded to {orch_m} ({solve_p})"
+                summary = f"[{preset}] 4090 unavailable -> offloaded to {orch_m} ({solve_p})"
             elif m5_avail:
                 orch_m = cat.default_model_for_node("m5_pro")
                 solve_p = "gvs5h-offload" if (r3_avail and not _node_lease_blocks_model(cluster, "rtx3080", r3_def_m)) else "mbp-1m"
                 batch_p = "mbp-1m"
-                summary = f"[gvs5h-overnight] 4090 unavailable -> offloaded to M5 Pro 1M ({solve_p})"
+                summary = f"[{preset}] 4090 unavailable -> offloaded to M5 Pro 1M ({solve_p})"
             elif r3_avail and not _node_lease_blocks_model(cluster, "rtx3080", r3_def_m):
                 orch_m = r3_def_m
                 solve_p = "3080-only"
                 batch_p = "3080-only"
-                summary = f"[gvs5h-overnight] 4090 unavailable -> offloaded to {orch_m} ({solve_p})"
+                summary = f"[{preset}] 4090 unavailable -> offloaded to {orch_m} ({solve_p})"
             else:
                 orch_m = ds_model
-                solve_p = DEEPSEEK_PRESET
+                solve_p = preset
                 batch_p = "auto"
                 ds_unavail = True
-                summary = f"[gvs5h-overnight] 4090 unavailable and no eligible helpers online -> unavailable"
+                summary = f"[{preset}] 4090 unavailable and no eligible helpers online -> unavailable"
         # Astra #3: Explicit overnight with unsupported media (video/image) returns clean unavailable rather than HTTP 400!
         if (needs_video and "video" not in cat.modalities_of(orch_m)) or (needs_vision and "image" not in cat.modalities_of(orch_m)):
             ds_unavail = True
@@ -2629,7 +2634,7 @@ def _triage_prompt_route(
             },
         )
         route = {
-            "mode": DEEPSEEK_PRESET,
+            "mode": preset,
             "orchestrator_model": orch_m,
             "solve_preset": solve_p,
             "batch_preset": batch_p,
@@ -2829,7 +2834,7 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
             and bool(turn_route.get("direct_solve"))
             and not image_parts
             and bool(clean_goal)
-            and (kickoff_preset in live_set_now or (kickoff_preset == DEEPSEEK_PRESET and not get_catalog().supports_tools(model)))
+            and (kickoff_preset in live_set_now or (kickoff_preset in DEEPSEEK_PRESETS and not get_catalog().supports_tools(model)))
             and bool((turn_route.get("cluster") or {}).get("rtx4090", {}).get("available", True))
         )
         if direct_eligible:

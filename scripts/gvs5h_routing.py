@@ -1944,6 +1944,7 @@ def plan_phase_topology(
     cutoff_model: str | None = None,
     m5_max_lanes: int = 1,
     pin_3080_profile: str | None = None,
+    swap_lead_node: bool = False,
 ) -> dict[str, Any]:
     """Enforce single-profile-per-node and joint M5/3080 slot caps across all phase pools.
 
@@ -1952,11 +1953,14 @@ def plan_phase_topology(
     - Total M5 Pro slots across worker_pool + test_board_pool <= m5_max_lanes.
     - Never repopulates an empty helper pool with a 1-slot lead.
     - Every surviving model is live and fits `prompt_tokens`.
+
+    `swap_lead_node` keeps models that share the lead's node, for a run that leases them all and swaps between them.
     """
     lead_cid = catalog.resolve_id(lead_model) or lead_model
     lead_node = catalog.node_of(lead_cid)
 
     def _fits_live(m: str | None) -> bool:
+        may_swap = bool(swap_lead_node and m and catalog.node_of(m) == lead_node)
         return is_model_eligible(
             catalog,
             m,
@@ -1964,6 +1968,8 @@ def plan_phase_topology(
             prompt_tokens=prompt_tokens,
             headroom_tokens=2048,
             allow_busy_3080_swap=True,
+            allow_swap_active_node=may_swap,
+            allow_evict_overnight=may_swap,
         )
 
     # Determine the single allowed 3080 profile for this phase (clear pin if offline/leased/foreign!)

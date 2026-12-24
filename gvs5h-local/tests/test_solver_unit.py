@@ -180,6 +180,7 @@ class TestSolverLoops(unittest.TestCase):
             "gvs5h-nano-board",
             "gvs5h-nano-audit",
             "gvs5h-overnight",
+            "gvs5h-relay",
             "glimmer-solo",
             "gvs5h-glimmer-board",
             "cascade-glimmer-8",

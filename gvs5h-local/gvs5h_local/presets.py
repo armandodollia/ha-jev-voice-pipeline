@@ -372,10 +372,11 @@ def build_heterogeneous_routes(
     mgr_effort: str | None = None,
     manage_model: str | None = None,
     ideation_model: str | None = None,
+    finalize_model: str | None = None,
     use_json_mgr: bool = True,
     cutoff_model: str | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Plan, manage, and finalize run on plan_model (the lead), workers on worker_model.
+    """Plan, manage, and finalize run on plan_model (the lead) unless overridden, workers on worker_model.
 
     manage_model defaults to plan_model so the lead grades worker output and directs repairs;
     cutoff_model defaults to a no-swap helper model derived from the capability catalog.
@@ -390,7 +391,7 @@ def build_heterogeneous_routes(
         "primary_plan": build_role_route(plan_model, mgr_effort or plan_effort, "primary_plan"),
         "lead_oracle": build_role_route(plan_model, mgr_effort or plan_effort, "primary_plan"),
         "ideation": build_role_route(eff_ideate_model, plan_effort, "ideation"),
-        "finalize": build_role_route(plan_model, plan_effort, "finalize"),
+        "finalize": build_role_route(finalize_model or plan_model, plan_effort, "finalize"),
         "primary_manage": build_role_route(
             eff_mgr_model, mgr_effort or plan_effort, "primary_manage", extra=pm_extra
         ),

@@ -3381,6 +3381,8 @@ def _run_multiagent(
     pinned_lead_kv: bool = False,
     lead_r1_role: str = "none",
     escalate_worker_to_lead_on_round: int = 0,
+    repair_model: str | None = None,
+    audit_rounds: list[int] | None = None,
     lead_only_winners: bool = False,
     worker_effort_override: str | None = None,
     timeout_s: int = 120,
@@ -3879,19 +3881,22 @@ def _run_multiagent(
 
         # 3. Manager <-> fresh worker loop
         raw_pool_base = list(worker_pool) if worker_pool else None
+        repairer = repair_model or plan_model
         last_passed_candidate: tuple[dict[str, str], str, dict[str, Any]] | None = None
         prev_next_instr: str | None = None
         lead_node = cat.node_of(plan_model)
         eff_max_iters = max(1, int(max_iters))
+        # By default the last round is not audited: only the finalizer could still act on what the audit finds
+        rounds_to_audit = audit_rounds or range(1, eff_max_iters)
 
         for it in range(1, eff_max_iters + 1):
             if ws.is_cancelled():
                 return False, best_files, final_text, last_verify
 
-            # Per-round worker pool selection: escalate to Lead on Round >= escalate_worker_to_lead_on_round
+            # Per-round worker pool selection: escalate to the repairer (the Lead by default) on Round >= escalate_worker_to_lead_on_round
             # and filter out any worker whose context window cannot fit the current rendered ledger!
             if escalate_worker_to_lead_on_round > 0 and it >= escalate_worker_to_lead_on_round:
-                round_worker_pool: list[str] | None = [plan_model]
+                round_worker_pool: list[str] | None = [repairer]
             elif raw_pool_base:
                 cur_ledger_preview = _ledger_prompt(ws, full_problem, best_files, last_verify, inline_file_cap=4000)
                 cur_toks = max(1, len(cur_ledger_preview) // 3)
@@ -4082,6 +4087,7 @@ def _run_multiagent(
                     ws.append("notes.md", f"\n## iter {it}\nAll parallel helper branches raised; escalating to lead {plan_model}.\n")
                     if round_worker_pool != [plan_model]:
                         raw_pool_base = [plan_model]
+                        repairer = plan_model
                     continue
 
                 results.sort(key=lambda r: r["branch"])
@@ -4152,7 +4158,7 @@ def _run_multiagent(
 
                 # Optional white-box adversarial code audit (isolated snapshot + bounded rounds + ALL_CLEAR parsing!)
                 auditor_all_clear = False
-                if auditor_model and not auditor_ran and it < eff_max_iters and best_files and not ws.is_cancelled():
+                if auditor_model and not auditor_ran and it in rounds_to_audit and best_files and not ws.is_cancelled():
                     auditor_ran = True
                     _emit_progress(
                         on_progress,
@@ -4305,6 +4311,7 @@ def _run_multiagent(
                 ws.append("notes.md", f"\n## iter {it}\nWorker raised before producing output; escalating to lead {plan_model}.\n")
                 if round_worker_pool != [plan_model]:
                     raw_pool_base = [plan_model]
+                    repairer = plan_model
                 continue
 
             # Record feedback from best non-passing attempt for next fresh worker
@@ -5280,25 +5287,33 @@ def solve_task(
             f"[{tid_safe}] starting preset={cur_preset_name} engine={eng} primary={p_model}",
         )
 
+        def _hold_lease(node: str, profile: str) -> dict[str, Any] | None:
+            """Hold a gateway lease until the profile changes or the solve ends; returns the failed attempt on a conflict."""
+            if any(lk.node == node and lk.profile == profile for lk in active_leases):
+                return None
+            lk = LeaseKeeper(node, profile, run_id=run_lease_id, ttl_s=90.0, renew_every_s=30.0)
+            try:
+                if lk.start(cancel_event=ws.cancel_event, on_progress=on_progress):
+                    active_leases.append(lk)
+            except GatewayLeaseConflictError as exc:
+                return {
+                    "passed": False,
+                    "deferred": False,
+                    "files": {},
+                    "text": f"Lease conflict: {exc}",
+                    "verify": {"ran": False, "passed": False, "returncode": 409, "output": str(exc)},
+                    "primary_model": p_model,
+                    "preset": cur_preset_name,
+                    "lease_conflict": True,
+                }
+            return None
+
         # Acquire short-TTL heartbeat-renewed gateway lease for preserve_warm/overnight lead profiles
         if cat.is_preserve_warm(p_model) and cat.node_of(p_model) == "rtx4090" and not in_batch_worker:
             _release_leases_for_profile_change("rtx4090", cat.profile_of(p_model))
-            if not any(lk.node == "rtx4090" and lk.profile == cat.profile_of(p_model) for lk in active_leases):
-                lk = LeaseKeeper("rtx4090", cat.profile_of(p_model), run_id=run_lease_id, ttl_s=90.0, renew_every_s=30.0)
-                try:
-                    if lk.start(cancel_event=ws.cancel_event, on_progress=on_progress):
-                        active_leases.append(lk)
-                except GatewayLeaseConflictError as exc:
-                    return {
-                        "passed": False,
-                        "deferred": False,
-                        "files": {},
-                        "text": f"Lease conflict: {exc}",
-                        "verify": {"ran": False, "passed": False, "returncode": 409, "output": str(exc)},
-                        "primary_model": p_model,
-                        "preset": cur_preset_name,
-                        "lease_conflict": True,
-                    }
+            conflict = _hold_lease("rtx4090", cat.profile_of(p_model))
+            if conflict:
+                return conflict
 
         # Live solver ONLY runs for solo single_retry presets (NEVER bypass boards/swarms/auditors! Astra #6)
         has_board_or_audit = bool(
@@ -5446,6 +5461,7 @@ def solve_task(
                     eff_aud_cand = raw_aud
 
                 m5_cap = int(m_info.get("splash_safe_lanes") or load_config().get("m5_max_lanes", 1))
+                swap_lead = bool(cur_pcfg.get("swap_lead_node", False))
                 topo = plan_phase_topology(
                     cat,
                     lead_model=plan_m,
@@ -5457,24 +5473,25 @@ def solve_task(
                     cutoff_model=c_model,
                     m5_max_lanes=m5_cap,
                     pin_3080_profile=cur_pcfg.get("pin_3080_profile"),
+                    swap_lead_node=swap_lead,
                 )
                 # Acquire short-TTL heartbeat-renewed 3080 lease if pinning a single 3080 profile for the whole phase
                 if topo.get("rtx3080_profile") and cur_pcfg.get("pin_3080_profile") and not in_batch_worker:
-                    lk3 = LeaseKeeper("rtx3080", topo["rtx3080_profile"], run_id=run_lease_id, ttl_s=90.0, renew_every_s=30.0)
-                    try:
-                        if lk3.start(cancel_event=ws.cancel_event, on_progress=on_progress):
-                            active_leases.append(lk3)
-                    except GatewayLeaseConflictError as exc:
-                        return {
-                            "passed": False,
-                            "deferred": False,
-                            "files": {},
-                            "text": f"Lease conflict: {exc}",
-                            "verify": {"ran": False, "passed": False, "returncode": 409, "output": str(exc)},
-                            "primary_model": p_model,
-                            "preset": cur_preset_name,
-                            "lease_conflict": True,
-                        }
+                    conflict = _hold_lease("rtx3080", topo["rtx3080_profile"])
+                    if conflict:
+                        return conflict
+
+                repair_m, finalize_m = (
+                    _pick_live_model(str(cur_pcfg[k]), cluster, [plan_m]) if cur_pcfg.get(k) else None
+                    for k in ("repair_model", "finalize_model")
+                )
+                if swap_lead:
+                    # The gateway only evicts an overnight lead for a run that leases the next model too
+                    swap_models = [m for m in [*topo["worker_pool"], repair_m, finalize_m] if m and cat.node_of(m) == cat.node_of(plan_m)]
+                    for m in dict.fromkeys(swap_models):
+                        conflict = _hold_lease(cat.node_of(m), cat.profile_of(m))
+                        if conflict:
+                            return conflict
 
                 if is_het:
                     routes = build_heterogeneous_routes(
@@ -5484,6 +5501,7 @@ def solve_task(
                         worker_effort=str(cur_pcfg.get("worker_effort", cur_pcfg.get("wrk_effort", "medium"))),
                         mgr_effort=cur_pcfg.get("mgr_effort"),
                         manage_model=cur_pcfg.get("manage_model"),
+                        finalize_model=finalize_m,
                         use_json_mgr=bool(cur_pcfg.get("use_json_mgr", True)),
                         cutoff_model=topo["cutoff_model"],
                     )
@@ -5519,6 +5537,8 @@ def solve_task(
                     pinned_lead_kv=bool(cur_pcfg.get("pinned_lead_kv", is_het)),
                     lead_r1_role="none",
                     escalate_worker_to_lead_on_round=int(cur_pcfg.get("escalate_worker_to_lead_on_round", 2 if is_het else 0)),
+                    repair_model=repair_m,
+                    audit_rounds=cur_pcfg.get("audit_rounds"),
                     lead_only_winners=bool(cur_pcfg.get("lead_only_winners", is_het)),
                     worker_effort_override=str(cur_pcfg.get("worker_effort", cur_pcfg.get("wrk_effort", "medium"))),
                     timeout_s=timeout_s,
