@@ -121,6 +121,19 @@ LOOP_GUARD = bool(_CONF.get("loop_guard", True))              # false: never sto
 # Whether a decision model may say that a model's thinking goes in circles. Not set: only the small one below may.
 LOOP_JUDGE = _CONF.get("loop_judge")
 SMALL_MODELS = _CONF.get("small_models")                      # folder with the models of small_models/, None: don't use them
+# Addresses that need a key for everything and only get models and chats, such as a machine that runs coding agents.
+_restricted = (_CONF.get("restricted_clients") or {}).get("addresses", ())
+RESTRICTED_ADDRESSES = frozenset([_restricted] if isinstance(_restricted, str) else _restricted)
+RESTRICTED_ROUTES = frozenset({("GET", "/v1/models"), ("POST", "/v1/chat/completions")})
+RESTRICTED_CHAT_FIELDS = frozenset("""
+    model messages tools tool_choice parallel_tool_calls functions function_call stream stream_options n stop seed user metadata store
+    temperature top_p top_k min_p typical_p presence_penalty frequency_penalty repeat_penalty repetition_penalty logit_bias logprobs
+    top_logprobs max_tokens max_completion_tokens response_format reasoning reasoning_effort reasoning_budget_tokens enable_thinking
+    thinking chat_template_kwargs prompt_cache_key prompt_cache_retention cache_prompt service_tier verbosity session_id
+""".split())
+RESTRICTED_MESSAGE_FIELDS = frozenset("""
+    role content name tool_calls tool_call_id function_call refusal reasoning reasoning_content reasoning_text reasoning_details cache_control
+""".split())
 HERMES_CLIENTS = set(_CONF.get("hermes_clients", ["hermes-pc"]))
 BASALT_ALT_COOLDOWN_SEC = float(_CONF.get("basalt_alt_cooldown_sec", 180))  # idle window before Hermes reclaims Basalt
 M5_SPLASH_PROMPT_BUDGET = int(_CONF.get("m5_splash_prompt_budget", 900000))
@@ -647,15 +660,62 @@ def finish_telemetry(app, tel):
         pass
 
 
+def unsafe_chat_part(body):
+    """What in a restricted client's chat could make an engine open a file or an address, None when nothing can."""
+    if not isinstance(body, dict) or not isinstance(body.get("messages"), list):
+        return "a body without a list of messages"
+    if unknown := body.keys() - RESTRICTED_CHAT_FIELDS:
+        return f"the field {min(unknown)!r}"
+    for message in body["messages"]:
+        if not isinstance(message, dict):
+            return "a message that is no object"
+        if unknown := message.keys() - RESTRICTED_MESSAGE_FIELDS:
+            return f"the message field {min(unknown)!r}"
+        content = message.get("content")
+        if content is None or isinstance(content, str):
+            continue
+        for part in content if isinstance(content, list) else [content]:
+            if not isinstance(part, dict):
+                return "a message part that is no object"
+            picture = part.get("image_url")
+            if part.get("type") == "text" and part.keys() <= {"type", "text", "cache_control"} and isinstance(part.get("text"), str):
+                continue
+            if (part.get("type") == "image_url" and part.keys() <= {"type", "image_url", "cache_control"} and isinstance(picture, dict)
+                    and picture.keys() <= {"url", "detail"} and str(picture.get("url")).startswith("data:image/")):
+                continue
+            return "a message part that is neither text nor a picture as a data:image/ URL"
+    return None
+
+
+async def refuse_restricted(request):
+    """The error for a restricted client's request with a valid key, None when it may pass. chat() refuses decision models."""
+    if (request.method, request.raw_path.partition("?")[0]) not in RESTRICTED_ROUTES:
+        return err(403, "this machine may only list models and send chats", "forbidden")
+    if any(name.lower().startswith("x-gvs5h-") for name in request.headers):
+        return err(403, "this machine may not use X-GVS5H headers", "forbidden")
+    if request.method != "POST":
+        return None
+    try:
+        unsafe = unsafe_chat_part(await request.json())
+    except ValueError:
+        unsafe = "a body that is not JSON"
+    return err(400, f"not allowed from this machine: {unsafe}", "invalid_request_error") if unsafe else None
+
+
 @web.middleware
 async def auth(request, handler):
-    if request.path in ("/health", "/") or request.path.startswith("/v1/audio/"):
+    restricted = (request.remote or "").removeprefix("::ffff:") in RESTRICTED_ADDRESSES
+    if not restricted and (request.path in ("/health", "/") or request.path.startswith("/v1/audio/")):
         return await handler(request)
     auth_header = request.headers.get("Authorization", "")
     label = load_keys().get(auth_header[7:].strip()) if auth_header.startswith("Bearer ") else None
     if not label:
         return err(401, "missing or wrong API key", "auth")
     request["client"] = label
+    if restricted:
+        request["restricted"] = True
+        if (refused := await refuse_restricted(request)) is not None:
+            return refused
     return await handler(request)
 
 
@@ -914,9 +974,10 @@ async def list_models(request):
     if ONLY_ADDED:
         added = [{"id": mid, "object": "model", "created": now, "owned_by": "home", "name": name} for mid, name in (
             ("auto", "The strongest model that fits"), ("auto-fast", "The smallest model that fits"))] + added
+    restricted = request is not None and request.get("restricted")   # chat() refuses decision models to these
     return web.json_response({"object": "list", "data": [
         {"id": mid, "object": "model", "created": now, "owned_by": "home", "name": m["name"],
-         "context_length": m["ctx"]} for mid, m in models_map.items()]
+         "context_length": m["ctx"]} for mid, m in models_map.items() if not (restricted and m["kind"] == "jev")]
         + added})
 
 
@@ -1606,8 +1667,8 @@ def prepare_basalt(body, m):
     if m.get("effort") is None:   # the client's own settings (Hermes)
         return
     body["reasoning_effort"] = m["effort"]
-    body.setdefault("chat_template_kwargs", {})["enable_thinking"] = m["effort"] != "none"
-    body["chat_template_kwargs"]["reasoning_effort"] = m["effort"]
+    body["chat_template_kwargs"] = {**(body.get("chat_template_kwargs") or {}),
+                                    "enable_thinking": m["effort"] != "none", "reasoning_effort": m["effort"]}
     if m["effort"] == "low":
         # 2026-11-18: hard thinking cap for the everyday coding-agent level (as the 4090 agent report used);
         # Strata wraps up the thinking at the cap and answers from there
@@ -3223,6 +3284,8 @@ async def chat(request):
             mid, models_map = str(body.get("model") or "auto"), [row["id"] for row in added_machines.rows(request.app)]
         names = f"choose one of: {', '.join(models_map)}" if models_map else "no model was found yet"
         return err(404, f"unknown model {mid!r}; {names}", "invalid_request_error")
+    if m["kind"] == "jev" and request.get("restricted"):
+        return err(403, "this machine may not ask the decision model", "forbidden")
     if not isinstance(body.get("messages"), list):
         return err(400, "messages must be a list", "invalid_request_error")
     routed_from = None
