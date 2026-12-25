@@ -13,7 +13,7 @@ Recorded runs for this voice pipeline and its local model stack. Voice accuracy 
 | **4090 bulk batch alias** | RTX 4090 (CachyOS, +700 MHz VRAM OC), `basalt_ada` `0.10.0` | `CodeAgent-v3-BF16-MTP` (`home-batch` / `qwen4-35b-a3b-batch`, 32 slots, `int8`, `spec: 0`, `vram-reserve-mib: 512`) | **806 med / 870 peak** decode (**311.4 E2E**, +9%) on 14.3K JSON clusters; **765 tok/s** on <4K prompts (vs 472 on `spec=8`) | [basalt_ada](engines/basalt-ada.md) |
 | **4090 mid-tier dense 30B** | RTX 4090 (CachyOS), `basalt_ada` `0.10.0` | `Muse-Glimmer-1.5-30B-Heretic-NVFP4` (`8x 512K` / auto-1M + `22x 64K` swarm, DFlash-2 `spec: 16`, vision+video) | **104.6 conv / 383.6 struct** 1-slot, **219 t/s** agg at 8x 512K, **291.9 t/s** agg at 22x 64K; Suite 4 `glimmer-solo` **75/76** (17.6m) & **76/76 (100%)** (18.7m) across 2 runs (**151/152 = 99.3%**) | [Swarm benchmarks](SWARM_BENCHMARKS.md) |
 | **4090 frontier 95B MoE** | RTX 4090 (CachyOS), `basalt_ada` `0.10.0` | `Mistral-5-Nano-95B-A7B-Unbound-MXFP4` (`mistral5-nano` `512K` fast / auto-1M >420K + `256K` Pixtral vision) | **157.4-159.3 t/s** sustained (**75/76** Suite 4 in 44.2m, 0 loops, 0 retries; prior OpenUncensored **76/76** in 55.3m & **80/80** Suite 6) | [Swarm benchmarks](SWARM_BENCHMARKS.md) |
-| **4090 overnight 763B MoE** | RTX 4090 (CachyOS), `basalt_ada` `0.10.0` | `DeepSeek-V4.1-Flash-1214-EXL3-2.280bpw-abl` (`1x 1M`, `fp8`, `spec: 8`, `route-tail-skip: 2`) | **42.2-47.0 t/s** sustained (Suite 4: `jsonpath` 20/20 in 19.0m, `rrule` 18/18 in 25.6m, `unified_patch` 18/18 after loop recovery); **explicit/overnight only** (`supports_tools: false`) | [basalt_ada](engines/basalt-ada.md) |
+| **4090 overnight 763B MoE** | RTX 4090 (CachyOS), `basalt_ada` `0.11.0-ada.1` (`-mtune=native`) | `DeepSeek-V4.1-Flash-1214-EXL3-2.280bpw-abl` (`1x 1M`, `fp8`, `spec: 3`, `draft-experts: 32`, `route-prior: 0.1`, `route-tail-skip: 3`) | **33.4-35.2 t/s** warm (**0 loops** across 147.7K tokens, `tariff_amendments` **4000/4000** in 33.4m, +50% faster than `skip=5` with no bloat); **explicit/overnight only** (`supports_tools: false`) | [DeepSeek routing sweep](#deepseek-v41-flash-on-basalt-0110-ada1-long-context-routing-and-anti-loop-sweep-december-24-2026) |
 | **M5 Pro node** | Apple M5 Pro 24 GiB, **Splash 1.8.1** + DFlash2 | `CodeAgent-v3` `IQ3_XXS` (`1m` default / `512x2`, **15G cap**, `nvfp4`, text-only) | **116.7 tok/s** peak on `1m` (`nvfp4` 93.8 live median vs `int8` 85.5), 260K prefill in 130 s then 77 tok/s, `m5_max_lanes: 1` | [Apple Silicon M5 Pro](#apple-silicon-m5-pro-splash-181-24-gib-unified-ram) |
 | **3080 6-profile Strata worker** | RTX 3080 10 GiB + **64 GiB RAM**, **Strata v0.2.37** | `CodeAgent-v3` (`strata-q4-lite 0.1.89`, `STRATA_BATCH_DF2=1`) + `mistral5-3080` Compact 1M (`strata-nemochonk 0.1.88`, CPU vision) | `qwen4-3080` `1m` default: **200-236 tok/s**; `256k`: **244 cold / 286 warm tok/s**; `64k`: **193.5-251 tok/s**; `micro` 8x: **167+ tok/s**; `mistral5-3080` Compact 1M: **50.2-61.8 tok/s** (3,100 t/s 4K pp) | [Strata](engines/strata.md) |
 | **PS5 dedicated decisions & router** | PlayStation 5, **PS5LM** (`decision_seqs=64`) | `Gemma 4 E4B QAT UD-Q4_K_XL` (tuned) | **143/143** HA voice eval (341 ms), paired 60-prompt 1-call `gvs5h-auto` classifier: **60/60** `is_trivial`, **60/60** `ui_visual`, **59/60** (98.3%, 0 FN) `hard_coding` at **269.8 ms** median vs 353.0 ms concurrent 2-call (**1.31x** faster) | [Live decision route](#live-decision-route) |
@@ -23,12 +23,57 @@ Recorded runs for this voice pipeline and its local model stack. Voice accuracy 
 
 ![GVS5H 4-Machine Local Cluster Complete Benchmark Report](assets/gvs5h-complete-cluster-benchmarks.png)
 
+![DeepSeek V4.1 Flash on Basalt v0.11.0-ada.1 Long-Context Routing and Anti-Loop Sweep](assets/deepseek-v41-basalt-011-routing-benchmarks.png)
+
+## DeepSeek V4.1 Flash on Basalt 0.11.0-ada.1: Long-Context Routing and Anti-Loop Sweep (December 24, 2026)
+
+Hardware: RTX 4090 (24 GB VRAM, `+700 MHz` OC) + 64 GB DDR5 RAM on CachyOS Linux, `armandodollia/basalt_ada` `v0.11.0-ada.1` (`08a0a6a7a`, built with `-DBASALT_HOST_TUNE=native` and CUDA 13.5), serving `DeepSeek-V4.1-Flash-1214-EXL3-2.280bpw-abl.basalt` (349 GB on Gen4 NVMe, 10,480 experts / 96.5 GiB spilled to SSD, `kv: fp8`, `1M` context, `temperature=1.0`, `top_p=0.95`, `presence_penalty=0.15`).
+
+Earlier runs with `route-tail-skip: 2` and `spec: 8` hit 42 to 47 tok/s raw decode, but dropping ranks 2 to 5 (up to 4 of 6 routed experts whenever off-GPU) caused two real repetition loops (`rrule` ran to 278K tokens before cancellation, `unified_patch` looped) and ~2x token bloat on passing runs (54 to 65K tokens vs 30 to 32K with tail-skip off). Turning tail-skip off eliminated loops but cut decode to 18.5 to 19.3 tok/s.
+
+### Stage 1 and 1b: Cold 42,443-Token Sweep (14 Configs, 2,048 High-Effort Tokens)
+
+Every config ran from a fresh model swap with an identical 42,443-token prompt (~89 s prefill, 467 to 485 tok/s) and 2,048 high-effort tokens. Zero loops triggered in any run.
+
+| Config | `spec` | `route-prior` | `route-tail-skip` | Cold decode (tok/s) | VRAM hit | SSD miss | Draft acc / dl |
+|---|---:|---:|---:|---:|---:|---:|---|
+| **`s3_p10_skip3` (live winner)** | **3** | **0.1** | **3** | **26.0** | **59.7%** | **5.1%** | **71% / 2.1** |
+| `s6_p10_skip3` | 6 | 0.1 | 3 | 25.5 | 56.8% | 5.5% | 75% / 2.2 |
+| `s6_p10_skip4` | 6 | 0.1 | 4 | 22.2 | 51.6% | 6.6% | 79% / 2.3 |
+| `s6_p15_skip5` | 6 | 0.15 | 5 | 21.8 | 63.5% | 5.2% | 72% / 1.8 |
+| `s3_p10_skip4` | 3 | 0.1 | 4 | 20.9 | 55.0% | 6.5% | 75% / 2.0 |
+| `s6_p10_skip5` (~0 KLD ref) | 6 | 0.1 | 5 | 20.8 | 56.6% | 5.5% | 74% / 2.0 |
+| `baseline_s3_p10_off` (prev live) | 3 | 0.1 | off | 19.2 | 56.6% | 6.6% | 73% / 2.0 |
+| `s6_p10_off` | 6 | 0.1 | off | 19.2 | 47.8% | 7.4% | 83% / 2.4 |
+| `s3_p10_skip5` | 3 | 0.1 | 5 | 19.0 | 50.7% | 7.4% | 77% / 2.2 |
+| `exact_s3_skip5` | 3 | off | 5 | 17.5 | 44.7% | 8.3% | 75% / 2.1 |
+| `s0_p10_skip5` (no drafter) | 0 | 0.1 | 5 | 17.0 | 62.8% | 5.8% | off |
+| `s0_p10_off` (no drafter) | 0 | 0.1 | off | 16.2 | 61.0% | 6.0% | off |
+| `exact_s0_skip5` (no drafter) | 0 | off | 5 | 16.0 | 56.1% | 6.6% | off |
+| `exact_s3_off` (zero lossy flags) | 3 | off | off | 14.9 | 46.2% | 9.7% | 77% / 2.0 |
+
+- **Keep DSpark on:** disabling drafting (`spec: 0`) reclaimed 2.41 GiB of VRAM and raised VRAM hit rate to 61 to 63%, but losing the 2.0 to 2.4x speculative token multiplier dropped decode by 2.0 to 3.8 tok/s.
+- **Cold vs warm:** long prefills empty the VRAM copy slots and refill them during decode, so 2K-token cold probes read ~30% lower than steady-state warm decode.
+
+### Stage 2: Warm Long-Context Head-to-Head (`skip=3` vs `skip=5`, Max Effort)
+
+Both configs ran full unconstrained `max` effort (`max_tokens=80000`) on `tariff_amendments` (17.5K prompt: full customs tariff prose plus 64 amending orders, graded against 4,000 hidden cases) and `jq_engine` (16.3K prompt), checked with both Basalt's phrase-loop guard and `gvs5h-local`'s streaming repetition detector.
+
+| Config | Task | Tokens | Warm decode | Wall time | VRAM hit | SSD miss | Loops | Hidden grade |
+|---|---|---:|---:|---:|---:|---:|---|---|
+| **`spec=3, prior=0.1, skip=3`** | `tariff_amendments` | 67,707 | **35.2 tok/s** | **33.4 min** | **74.2%** | **2.8%** | **0** | **4000/4000 pass** |
+| `spec=6, prior=0.1, skip=5` | `tariff_amendments` | 66,106 | 23.4 tok/s | 48.9 min | 57.4% | 5.0% | 0 | 4000/4000 pass |
+| **`spec=3, prior=0.1, skip=3`** | `jq_engine` | 80,000 (cap) | **33.4 tok/s** | **41.4 min** | **70.4%** | **2.7%** | **0** | cap reached |
+| `spec=6, prior=0.1, skip=5` | `jq_engine` | 80,000 (cap) | 22.3 tok/s | 61.1 min | 59.1% | 5.1% | 0 | cap reached |
+
+- **Result:** `spec: 3, draft-experts: 32, route-prior: 0.1, route-tail-skip: 3` ran **50% faster** than `skip=5` (saving 15.5 min on `tariff_amendments` and 19.7 min on `jq_engine`, peaking at 49.4 tok/s warm) and **~1.8x faster** than `skip` off (~19 tok/s), with zero loops across 147,707 generated tokens, no token bloat (+2.4% vs `skip=5`), and 4000/4000 hidden accuracy. Locked in as the live `deepseek-v4.1-flash` config in [`basalt/basalt_home.example.json`](../basalt/basalt_home.example.json).
+
 ## Machines
 
 | Machine | CPU | GPU | Memory | Runtime |
 | --- | --- | --- | --- | --- |
 | Linux / Steam Deck control plane | AMD Custom APU 0405 | AMD RDNA 2 iGPU | 16 GiB unified | Always-on Linux control plane: `gateway.py` + shared `gvs5h_routing.py` / `cluster_catalog.json`, `router.py`, `decision_profile.py`, Wyoming Whisper/Piper, `stt_http.py`, `ha_relay.py`, `rebble_asr_server.py`, `tsdproxy`, `llm-monitor` PWA |
-| 4090 desktop (always-on Linux node) | AMD Ryzen 7 7800X3D | NVIDIA RTX 4090, 24 GiB (+700 MHz VRAM OC, 450 W) | 64 GiB DDR5 | **CachyOS Linux**, CUDA 13.5 (`nvidia-open 620.85.02`, `O_DIRECT`/`io_uring`). `basalt_ada` `0.10.0` on `:8081` (9 aliases + `idle-sleep`) + `homellm-status.service` on `:8089` |
+| 4090 desktop (always-on Linux node) | AMD Ryzen 7 7800X3D | NVIDIA RTX 4090, 24 GiB (+700 MHz VRAM OC, 450 W) | 64 GiB DDR5 | **CachyOS Linux**, CUDA 13.5 (`nvidia-open 620.85.02`, `O_DIRECT`/`io_uring`). `basalt_ada` `0.11.0-ada.1` (`-mtune=native`) on `:8081` (9 aliases + `idle-sleep`) + `homellm-status.service` on `:8089` |
 | 3080 worker | AMD Ryzen 7 5800X | NVIDIA RTX 3080, 10 GiB | **64 GiB DDR4** | Windows (`High performance`), CUDA 13. **Strata `v0.2.37`** on Gen4 SN850X (6-profile auto-swap: `1x 1M` default / `1x 256K` / `2x 64K` / `4x 32K` / `8x 16K` Qwen4 + `1x 1M` `mistral5-3080` Compact + CPU vision) + `game-watch-3080.ps1` |
 | Mac | Apple M5 Pro | 20-core Apple GPU | 24 GiB unified | macOS. Splash `1.8.1` (Metal + DFlash2, `15G` cap, `nvfp4`, text-only, `1m` default / `512x2` via `:8096`) |
 | PlayStation 5 | AMD Zen 2 8-core | AMD RDNA 2 iGPU | 16 GiB unified | `PS5LM` dedicated `/v1/decision` node (`Gemma 4 E4B QAT`, `decision_seqs=64`, f16 KV) |

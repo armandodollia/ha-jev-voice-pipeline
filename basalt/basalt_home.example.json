@@ -1,5 +1,5 @@
 {
-  "_comment": "basalt_ada v0.10.0 on CachyOS Linux (armandodollia/basalt_ada branch main / ada-home-0.10.0, built with -DCMAKE_CUDA_ARCHITECTURES=89 -DBASALT_MODELS=\"qwen4exp;mistral5;deepseek41;museglimmer\" + CUDA 13.5, io_uring + O_DIRECT, +700 MHz real VRAM OC) on an RTX 4090 (24 GB VRAM, 64 GB RAM). Nine live aliases with Linux idle-sleep (frees VRAM while keeping weights pinned in RAM for ~2s wake): (1) 'home' (CodeAgent-v3-BF16-MTP, 22x 1M elastic KV, int8, spec=8, vram-reserve-mib=512, vision dynamic, ~249 t/s decode), (2) 'home-batch' (32x 1M elastic KV, int8, spec=0, text-only batch profile: ~311 t/s E2E on 14.3K prompts, ~765 t/s on <4K short prompts), (3) 'mistral5-nano' (Unbound MXFP4, 512K fast default, ~158 t/s sustained), (4) 'mistral5-nano-1m' (1M auto-promoted >420K tokens by gateway.py), (5) 'mistral5-nano-vision' (256K on-demand Pixtral), (6) 'deepseek-v4.1-flash' (EXL3 2.28bpw 1M overnight, spec=8, route-prior=0.1, route-tail-skip=2, ~42-47 t/s sustained), (7) 'muse-glimmer-1.5' (Meta Muse Glimmer 1.5 30B Heretic NVFP4, 8x 512K / auto-1M, nvfp4 KV, DFlash-2 spec=16, vision+video, ~104.6/383.6 t/s 1-slot, 219 t/s 8-slot), (8) 'muse-glimmer-1.5-1m' (1x 1M auto-promoted >420K tokens), and (9) 'muse-glimmer-1.5-swarm' (22x 64K, fp8 KV, spec=0, text-only, ~291.9 t/s agg). Keep packs and caches on a cool Gen4 NVMe (ext4/XFS or chattr +C on Btrfs).",
+  "_comment": "basalt_ada v0.11.0-ada.1 on CachyOS Linux (armandodollia/basalt_ada branch main / ada-home-0.11.0-ada.1, built with -DCMAKE_CUDA_ARCHITECTURES=89 -DBASALT_MODELS=\"qwen4exp;mistral5;deepseek41;museglimmer\" -DBASALT_HOST_TUNE=native + CUDA 13.5, io_uring + O_DIRECT, +700 MHz real VRAM OC) on an RTX 4090 (24 GB VRAM, 64 GB RAM). Nine live aliases with Linux idle-sleep (frees VRAM while keeping weights pinned in RAM for ~2s wake): (1) 'home' (CodeAgent-v3-BF16-MTP, 22x 1M elastic KV, int8, spec=8, vram-reserve-mib=512, vision dynamic, ~249 t/s decode), (2) 'home-batch' (32x 1M elastic KV, int8, spec=0, text-only batch profile: ~311 t/s E2E on 14.3K prompts, ~765 t/s on <4K short prompts), (3) 'mistral5-nano' (Unbound MXFP4, 512K fast default, ~158 t/s sustained), (4) 'mistral5-nano-1m' (1M auto-promoted >420K tokens by gateway.py), (5) 'mistral5-nano-vision' (256K on-demand Pixtral), (6) 'deepseek-v4.1-flash' (EXL3 2.28bpw 1M overnight, spec=3, draft-experts=32, route-prior=0.1, route-tail-skip=3, ~33.4-35.2 t/s warm with 0 loops across 147.7K tokens), (7) 'muse-glimmer-1.5' (Meta Muse Glimmer 1.5 30B Heretic NVFP4, 8x 512K / auto-1M, nvfp4 KV, DFlash-2 spec=16, vision+video, ~104.6/383.6 t/s 1-slot, 219 t/s 8-slot), (8) 'muse-glimmer-1.5-1m' (1x 1M auto-promoted >420K tokens), and (9) 'muse-glimmer-1.5-swarm' (22x 64K, fp8 KV, spec=0, text-only, ~291.9 t/s agg). Keep packs and caches on a cool Gen4 NVMe (ext4/XFS or chattr +C on Btrfs).",
   "version": 2,
   "models": [
     {
@@ -87,10 +87,10 @@
       "vram-reserve-mib": 0,
       "ram-reserve-mib": 1024,
       "reasoning-effort": "low",
-      "spec": 8,
+      "spec": 3,
       "draft-experts": 32,
       "route-prior": 0.1,
-      "route-tail-skip": 2,
+      "route-tail-skip": 3,
       "script-filter": "auto",
       "conversation-cache-disk-mib": 51200,
       "conversation-cache-dir": "/home/<you>/llm-models/conv-cache-deepseek41"
