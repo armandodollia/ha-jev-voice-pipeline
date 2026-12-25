@@ -134,6 +134,8 @@ RESTRICTED_CHAT_FIELDS = frozenset("""
 RESTRICTED_MESSAGE_FIELDS = frozenset("""
     role content name tool_calls tool_call_id function_call refusal reasoning reasoning_content reasoning_text reasoning_details cache_control
 """.split())
+# Models that take tools when a client asks for them by name, though the catalog keeps them out of automatic and solver tool work
+DIRECT_TOOL_MODELS = frozenset(_CONF.get("direct_tool_models") or ())
 HERMES_CLIENTS = set(_CONF.get("hermes_clients", ["hermes-pc"]))
 BASALT_ALT_COOLDOWN_SEC = float(_CONF.get("basalt_alt_cooldown_sec", 180))  # idle window before Hermes reclaims Basalt
 M5_SPLASH_PROMPT_BUDGET = int(_CONF.get("m5_splash_prompt_budget", 900000))
@@ -3350,7 +3352,8 @@ async def chat(request):
                 "unsupported_modality",
             )
         rec_m = cat.get(mid) or {}
-        if fp.has_tools and not rec_m.get("supports_tools", True):
+        asked_by_name = mid == direct_base_mid and mid in DIRECT_TOOL_MODELS
+        if fp.has_tools and not rec_m.get("supports_tools", True) and not asked_by_name:
             return err(
                 400,
                 f"Model {mid} has supports_tools=false and cannot serve tool-calling requests",

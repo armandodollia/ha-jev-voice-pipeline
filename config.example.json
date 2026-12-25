@@ -121,6 +121,7 @@
     "keyDir": "gateway-keys",
     "_keyDir": "optional: one <label>.txt per machine, each holding one key (the label shows in gateway.log). Re-read on every request: delete a file to cut that machine off",
     "_restricted_clients": "optional: \"restricted_clients\": { \"addresses\": [\"192.0.2.10\"] }. These machines need a key for everything, speech included, and may only list models and send chats",
+    "_direct_tool_models": "optional: \"direct_tool_models\": [\"deepseek-v4.1-flash\"]. Models that take tools when a client asks for them by name, though the catalog has supports_tools false. auto and daily never send them tools",
     "hold": { "maxHours": 4, "keepaliveSec": 15, "pollSec": 5,
       "_comment": "models with whenDown hold: keep the request open (SSE comment lines / leading spaces as keepalive) until the model is back, then run it. Clients need a timeout above maxHours (README > Client templates)" },
     "decisionUrl": "",
