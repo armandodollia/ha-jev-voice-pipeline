@@ -9,21 +9,56 @@ Recorded runs for this voice pipeline and its local model stack. Voice accuracy 
 | Role / route | Machine & runtime | Model / quant | Key measured result | Details |
 |---|---|---|---|---|
 | **SwarmBoard & 95B frontier solvers** | 4090 + M5 Pro + 3080 + PS5 | `nano-solo` default (`mistral5-nano`), opt-in `gvs5h-nano-swarm32k` / `gvs5h-nano-audit` | `nano-solo` **76/76 (100%)** Suite 4 in 55.3m (frontier default); historical `gvs5h-nano-swarm32k` **80/80 (100%)** Suite 6 in 168.3m (post-R3 Suite 4 57/76 in 132.5m -> opt-in / verify-fail fallback) | [Swarm benchmarks](SWARM_BENCHMARKS.md) |
-| **4090 default chat & coding** | RTX 4090 (CachyOS, +700 MHz VRAM OC), `basalt_ada` `0.10.0` | `CodeAgent-v3-BF16-MTP` (`home`, 22 slots, `vram-reserve-mib: 512`, `spec: 8`, `idle-sleep: 300s`) | **249 tok/s** solo (peak 259.4 / short 288.1), **760 med / 810 peak** decode (286 E2E) on 14.3K clusters, **87/108** codebench `xhigh`, 38/40 tools | [CodeAgent-v3 on Basalt](#codeagent-v3-on-basalt-073-december-2026) |
-| **4090 bulk batch alias** | RTX 4090 (CachyOS, +700 MHz VRAM OC), `basalt_ada` `0.10.0` | `CodeAgent-v3-BF16-MTP` (`home-batch` / `qwen4-35b-a3b-batch`, 32 slots, `int8`, `spec: 0`, `vram-reserve-mib: 512`) | **806 med / 870 peak** decode (**311.4 E2E**, +9%) on 14.3K JSON clusters; **765 tok/s** on <4K prompts (vs 472 on `spec=8`) | [basalt_ada](engines/basalt-ada.md) |
-| **4090 mid-tier dense 30B** | RTX 4090 (CachyOS), `basalt_ada` `0.10.0` | `Muse-Glimmer-1.5-30B-Heretic-NVFP4` (`8x 512K` / auto-1M + `22x 64K` swarm, DFlash-2 `spec: 16`, vision+video) | **104.6 conv / 383.6 struct** 1-slot, **219 t/s** agg at 8x 512K, **291.9 t/s** agg at 22x 64K; Suite 4 `glimmer-solo` **75/76** (17.6m) & **76/76 (100%)** (18.7m) across 2 runs (**151/152 = 99.3%**) | [Swarm benchmarks](SWARM_BENCHMARKS.md) |
-| **4090 frontier 95B MoE** | RTX 4090 (CachyOS), `basalt_ada` `0.10.0` | `Mistral-5-Nano-95B-A7B-Unbound-MXFP4` (`mistral5-nano` `512K` fast / auto-1M >420K + `256K` Pixtral vision) | **157.4-159.3 t/s** sustained (**75/76** Suite 4 in 44.2m, 0 loops, 0 retries; prior OpenUncensored **76/76** in 55.3m & **80/80** Suite 6) | [Swarm benchmarks](SWARM_BENCHMARKS.md) |
-| **4090 overnight 763B MoE** | RTX 4090 (CachyOS), `basalt_ada` `0.11.0-ada.1` (`-mtune=native`) | `DeepSeek-V4.1-Flash-1214-EXL3-2.280bpw-abl` (`1x 1M`, `fp8`, `spec: 3`, `draft-experts: 32`, `route-prior: 0.1`, `route-tail-skip: 3`) | **33.4-35.2 t/s** warm (**0 loops** across 147.7K tokens, `tariff_amendments` **4000/4000** in 33.4m, +50% faster than `skip=5` with no bloat); **explicit/overnight only** (`supports_tools: false`) | [DeepSeek routing sweep](#deepseek-v41-flash-on-basalt-0110-ada1-long-context-routing-and-anti-loop-sweep-december-24-2026) |
+| **4090 default chat & coding** | RTX 4090 (CachyOS, +700 MHz VRAM OC), `basalt_ada` `0.11.0-ada.3` | `CodeAgent-v3-IQ4NL-MTP` (`home`, 10.73 GiB `IQ4_NL` PLE + `ple-io: ram`, 22 slots, `vram-reserve-mib: 512`, `spec: 8`, 4 GiB RAM + 50 GiB disk cache, `idle-sleep: 300s`) | **307.8 tok/s** live solo (`ttft=0.1s`, 26 GiB free RAM; earlier `0.10.0` direct I/O: 249 solo, **760 med / 810 peak** decode on 14.3K clusters), **87/108** codebench `xhigh`, 38/40 tools | [v0.11.0-ada.3 tuning](#basalt-ada-v0110-ada3-tuning-rundown-spec-sweep-gcc-pgo-abba-iq4_nl-ple-repack-and-model-parking-december-26-2026) |
+| **4090 bulk batch alias** | RTX 4090 (CachyOS, +700 MHz VRAM OC), `basalt_ada` `0.11.0-ada.3` | `CodeAgent-v3-IQ4NL-MTP` (`home-batch` / `qwen4-35b-a3b-batch`, `ple-io: ram`, 32 slots, `int8`, `spec: 0`, `vram-reserve-mib: 512`) | **806 med / 870 peak** decode (**311.4 E2E**, +9%) on 14.3K JSON clusters; **765 tok/s** on <4K prompts (vs 472 on `spec=8`) | [basalt_ada](engines/basalt-ada.md) |
+| **4090 mid-tier dense 30B** | RTX 4090 (CachyOS), `basalt_ada` `0.11.0-ada.3` | `Muse-Glimmer-1.5-30B-Heretic-NVFP4` (`8x 512K` / auto-1M + `22x 64K` swarm, DFlash-2 `spec: 16`, 4 GiB RAM + 50 GiB disk cache, vision+video) | **104.6 conv / 383.6 struct** 1-slot, **219 t/s** agg at 8x 512K, **291.9 t/s** agg at 22x 64K; Suite 4 `glimmer-solo` **75/76** (17.6m) & **76/76 (100%)** (18.7m) across 2 runs (**151/152 = 99.3%**) | [Swarm benchmarks](SWARM_BENCHMARKS.md) |
+| **4090 frontier 95B MoE** | RTX 4090 (CachyOS), `basalt_ada` `0.11.0-ada.3` | `Mistral-5-Nano-95B-A7B-Unbound-MXFP4` (`mistral5-nano` `512K` fast / auto-1M >420K + `256K` Pixtral vision, `expert-profile` + `ram-reserve-mib: 1024`) | **220.3 conv / 1,064 struct / 219.7 prose t/s** (`basalt-bench` on `ada.3`); sustained Suite 4 **75/76** in 44.2m at 158 t/s, 0 loops (prior OpenUncensored **76/76** & **80/80** Suite 6) | [Swarm benchmarks](SWARM_BENCHMARKS.md) |
+| **4090 overnight 763B MoE** | RTX 4090 (CachyOS), `basalt_ada` `0.11.0-ada.3` (`-mtune=native`) | `DeepSeek-V4.1-Flash-1214-EXL3-2.280bpw-abl` (`1x 1M`, `fp8`, `spec: 6`, `draft-experts: 32`, `route-prior: 0.1`, `route-tail-skip: 3`, `prompt-replay: true`) | **58.1 weighted / 84.3 struct / 28.0 conv t/s** (`spec: 6` mirrored sweep, +8.6% weighted / +19.2% struct vs `spec: 3`); warm long-ctx **33.4-35.2 t/s**, **0 loops** across 147.7K tokens, `tariff_amendments` **4000/4000**; **explicit/overnight only** (`supports_tools: false`) | [v0.11.0-ada.3 tuning](#basalt-ada-v0110-ada3-tuning-rundown-spec-sweep-gcc-pgo-abba-iq4_nl-ple-repack-and-model-parking-december-26-2026) |
 | **M5 Pro node** | Apple M5 Pro 24 GiB, **Splash 1.8.1** + DFlash2 | `CodeAgent-v3` `IQ3_XXS` (`1m` default / `512x2`, **15G cap**, `nvfp4`, text-only) | **116.7 tok/s** peak on `1m` (`nvfp4` 93.8 live median vs `int8` 85.5), 260K prefill in 130 s then 77 tok/s, `m5_max_lanes: 1` | [Apple Silicon M5 Pro](#apple-silicon-m5-pro-splash-181-24-gib-unified-ram) |
 | **3080 6-profile Strata worker** | RTX 3080 10 GiB + **64 GiB RAM**, **Strata v0.2.37** | `CodeAgent-v3` (`strata-q4-lite 0.1.89`, `STRATA_BATCH_DF2=1`) + `mistral5-3080` Compact 1M (`strata-nemochonk 0.1.88`, CPU vision) | `qwen4-3080` `1m` default: **200-236 tok/s**; `256k`: **244 cold / 286 warm tok/s**; `64k`: **193.5-251 tok/s**; `micro` 8x: **167+ tok/s**; `mistral5-3080` Compact 1M: **50.2-61.8 tok/s** (3,100 t/s 4K pp) | [Strata](engines/strata.md) |
 | **PS5 dedicated decisions & router** | PlayStation 5, **PS5LM** (`decision_seqs=64`) | `Gemma 4 E4B QAT UD-Q4_K_XL` (tuned) | **143/143** HA voice eval (341 ms), paired 60-prompt 1-call `gvs5h-auto` classifier: **60/60** `is_trivial`, **60/60** `ui_visual`, **59/60** (98.3%, 0 FN) `hard_coding` at **269.8 ms** median vs 353.0 ms concurrent 2-call (**1.31x** faster) | [Live decision route](#live-decision-route) |
 | **Control-plane voice (STT + TTS)** | Steam Deck (Linux), Wyoming Whisper + Piper | `faster-whisper` + `piper` | **715 ms** E2E voice pipeline latency, always-on independent of gaming PCs | [Historical 20-Arm Milestone & Voice](#4-historical-20-arm-milestone-ps5-decisions-and-control-plane-voice) |
 
-![December 2026 Cluster Benchmarks (CachyOS 4090 + 64GB 3080 + M5 Pro + PS5)](assets/gvs5h-dec2026-cluster-benchmarks.png)
+![December 2026 Cluster Benchmarks (CachyOS 4090 Basalt 0.11.0-ada.3 + 64GB 3080 + M5 Pro + PS5)](assets/gvs5h-dec2026-cluster-benchmarks.png)
+
+![Basalt-Ada v0.11.0-ada.3 Tuning Rundown: Spec Sweep, GCC PGO ABBA, IQ4_NL PLE Repack & Model Parking](assets/basalt-ada-0110-ada3-tuning-benchmarks.png)
 
 ![GVS5H 4-Machine Local Cluster Complete Benchmark Report](assets/gvs5h-complete-cluster-benchmarks.png)
 
-![DeepSeek V4.1 Flash on Basalt v0.11.0-ada.1 Long-Context Routing and Anti-Loop Sweep](assets/deepseek-v41-basalt-011-routing-benchmarks.png)
+![DeepSeek V4.1 Flash on Basalt v0.11.0-ada.1..ada.3 Long-Context Routing, Anti-Loop & Spec Sweep](assets/deepseek-v41-basalt-011-routing-benchmarks.png)
+
+## Basalt-Ada v0.11.0-ada.3 Tuning Rundown: Spec Sweep, GCC PGO ABBA, IQ4_NL PLE Repack and Model Parking (December 26, 2026)
+
+Hardware: RTX 4090 (24 GB VRAM, `+700 MHz` OC) + Ryzen 7 7800X3D + 62 GiB DDR5 RAM on CachyOS Linux, `armandodollia/basalt_ada` `v0.11.0-ada.3` (`27adf9667`, `-DBASALT_HOST_TUNE=native`, CUDA 13.5).
+
+### 1. DeepSeek-V4.1-Flash `spec` 3 vs 6 vs 8 (mirrored `3 -> 6 -> 8 -> 8 -> 6 -> 3`)
+
+Measured with `basalt-bench -t conv,struct,prose --seed 1` on `DeepSeek-V4.1-Flash-1214-EXL3-2.280bpw-abl.basalt` (`--kv fp8 --max-context 1048576 --vram-reserve-mib 0 --ram-reserve-mib 1024 --draft-experts 32 --route-prior 0.1 --route-tail-skip 3 --prompt-replay`, 138 RAM experts/layer + 24 VRAM copies/layer):
+
+| `spec` | `conv` (runs / mean) | `prose` (runs / mean) | `struct` (runs / mean) | Weighted mean |
+|---|---:|---:|---:|---:|
+| `3` | 26.54, 26.21 (**26.38 t/s**) | 31.33, 32.47 (**31.90 t/s**) | 70.69, 70.77 (**70.73 t/s**) | **53.45 t/s** |
+| **`6` (live winner)** | 28.08, 27.94 (**28.01 t/s**, +6.2%) | 30.25, 31.46 (**30.86 t/s**, -3.3%) | 85.19, 83.44 (**84.32 t/s**, +19.2%) | **58.06 t/s (+8.6%)** |
+| `8` (clamped to 6) | 27.86, 28.09 (**27.98 t/s**) | 31.50, 30.12 (**30.81 t/s**) | 84.91, 83.75 (**84.33 t/s**) | **58.23 t/s (+8.9%)** |
+
+### 2. GCC PGO vs Stock (`BASALT_HOST_TUNE=native`) ABBA (`stock -> pgo -> pgo -> stock`)
+
+`llvm-bolt` was not installed. GCC PGO (`BASALT_PGO=GENERATE` -> trained on Mistral 5 Nano + DeepSeek -> `BASALT_PGO=USE`) showed ~0% net on Mistral 5 and +0.5% to +1.6% on DeepSeek, all inside run-to-run / draft-acceptance spread, so the clean 4-model stock binary was kept:
+
+| Model / Fixture | Stock (A1, A2 / mean) | PGO (B1, B2 / mean) | Delta | Notes |
+|---|---:|---:|---:|---|
+| Mistral 5 `conv` (`spec=4`) | 218.6, 221.9 (**220.25**) | 215.2, 217.9 (**216.55**) | -1.68% | Slightly lower draft acc on PGO |
+| Mistral 5 `struct` (`spec=4`) | 1018.3, 1064.4 (**1041.35**) | 1064.9, 1065.9 (**1065.40**) | +2.31% | Stock A1 draft-len outlier (14.52 vs 17.13) |
+| Mistral 5 `prose` (`spec=4`) | 218.9, 220.5 (**219.70**) | 217.6, 229.3 (**223.45**) | +1.71% | PGO B2 acc spike (50.8% vs 44.7-46.0%) |
+| DeepSeek `conv` (`spec=6`) | 27.2, 26.8 (**27.00**) | 27.9, 27.2 (**27.55**) | +2.04% | Output-length drift (972/1050 vs 841/812 tok) |
+| DeepSeek `struct` (`spec=6`) | 85.6, 84.9 (**85.25**) | 85.0, 86.4 (**85.70**) | +0.53% | Cleanest (identical 6,461 tok, 99.4% acc) |
+| DeepSeek `prose` (`spec=6`) | 31.2, 30.6 (**30.90**) | 31.5, 31.3 (**31.40**) | +1.62% | Within spread |
+
+### 3. `CodeAgent-v3` PLE Repack (`BF16` -> `IQ4_NL`) and `model-cache-mib: 28672`
+
+- `CodeAgent-v3-BF16-MTP.basalt` (`55.92 GiB`) carried a **38.15 GiB BF16** n-gram (PLE) table, so enabling `"ple-io": "ram"` hit 59/62 GiB RAM, tripped the 2048 MiB low-RAM guard, and caused a 40.5 s OOM-collision swap.
+- Repacking `per_layer_token_embd.weight` to `IQ4_NL` via Basalt's `model_sections.iq4_nl` shrank the pack to **`28.50 GiB`** (`-27.42 GiB`; `10.73 GiB` PLE table, 17/17 sections SHA-256 verified). With `"ple-io": "ram"`, `home` uses `36 GiB` / `26 GiB` free RAM with zero low-RAM warnings and runs **307.8 tok/s** live solo (`ttft=0.1 s`).
+- With `"model-cache-mib": 28672` on Linux: `home` on `ple-io: direct` (`26.0 GiB`) parks in RAM in 1.0 s and wakes in **2.1 s** (5.7x faster than a 12.0 s cold load); with `IQ4_NL` + `ple-io: ram` (`36.6 GiB` total), `muse-glimmer-1.5` (`25.2 GiB`) parks in RAM instead while `home` cold-loads in 12 to 14 s.
 
 ## DeepSeek V4.1 Flash on Basalt 0.11.0-ada.1: Long-Context Routing and Anti-Loop Sweep (December 24, 2026)
 
@@ -73,7 +108,7 @@ Both configs ran full unconstrained `max` effort (`max_tokens=80000`) on `tariff
 | Machine | CPU | GPU | Memory | Runtime |
 | --- | --- | --- | --- | --- |
 | Linux / Steam Deck control plane | AMD Custom APU 0405 | AMD RDNA 2 iGPU | 16 GiB unified | Always-on Linux control plane: `gateway.py` + shared `gvs5h_routing.py` / `cluster_catalog.json`, `router.py`, `decision_profile.py`, Wyoming Whisper/Piper, `stt_http.py`, `ha_relay.py`, `rebble_asr_server.py`, `tsdproxy`, `llm-monitor` PWA |
-| 4090 desktop (always-on Linux node) | AMD Ryzen 7 7800X3D | NVIDIA RTX 4090, 24 GiB (+700 MHz VRAM OC, 450 W) | 64 GiB DDR5 | **CachyOS Linux**, CUDA 13.5 (`nvidia-open 620.85.02`, `O_DIRECT`/`io_uring`). `basalt_ada` `0.11.0-ada.1` (`-mtune=native`) on `:8081` (9 aliases + `idle-sleep`) + `homellm-status.service` on `:8089` |
+| 4090 desktop (always-on Linux node) | AMD Ryzen 7 7800X3D | NVIDIA RTX 4090, 24 GiB (+700 MHz VRAM OC, 450 W) | 64 GiB DDR5 | **CachyOS Linux**, CUDA 13.5 (`nvidia-open 620.85.02`, `O_DIRECT`/`io_uring`). `basalt_ada` `0.11.0-ada.3` (`-mtune=native`) on `:8081` (9 aliases + `idle-sleep` + `model-cache-mib: 28672`) + `homellm-status.service` on `:8089` |
 | 3080 worker | AMD Ryzen 7 5800X | NVIDIA RTX 3080, 10 GiB | **64 GiB DDR4** | Windows (`High performance`), CUDA 13. **Strata `v0.2.37`** on Gen4 SN850X (6-profile auto-swap: `1x 1M` default / `1x 256K` / `2x 64K` / `4x 32K` / `8x 16K` Qwen4 + `1x 1M` `mistral5-3080` Compact + CPU vision) + `game-watch-3080.ps1` |
 | Mac | Apple M5 Pro | 20-core Apple GPU | 24 GiB unified | macOS. Splash `1.8.1` (Metal + DFlash2, `15G` cap, `nvfp4`, text-only, `1m` default / `512x2` via `:8096`) |
 | PlayStation 5 | AMD Zen 2 8-core | AMD RDNA 2 iGPU | 16 GiB unified | `PS5LM` dedicated `/v1/decision` node (`Gemma 4 E4B QAT`, `decision_seqs=64`, f16 KV) |

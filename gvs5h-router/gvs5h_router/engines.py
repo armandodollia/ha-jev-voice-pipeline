@@ -300,7 +300,7 @@ async def _detect_basalt(p: Probe) -> EngineInfo | None:
             slots=as_int(own.get("slots")),
             modalities=_input_modalities(m), params_b=params_from(str(m["id"])),
         ))
-    version = str(_dict(metrics.obj().get("engine")).get("version") or "")
+    version = str(_dict(metrics.obj().get("build")).get("version") or _dict(metrics.obj().get("engine")).get("version") or "")
     return EngineInfo("basalt", p.url, version, _state(listing), models, busy=_busy(slots))
 
 

@@ -83,6 +83,12 @@ class EngineTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((home.loaded, home.slots, "video" in home.modalities), (True, 22, True))
         self.assertEqual((batch.loaded, batch.slots, found.busy), (False, 32, 1))
 
+    async def test_basalt_reads_build_version_from_metrics(self):
+        fake = fakes.basalt()
+        fake.replies["/metrics"] = {"build": {"version": "0.11.0", "commit": "27adf96673"}, "engine": {"commit": "27adf96673"}}
+        found = await self.identify(fake)
+        self.assertEqual(found.version, "0.11.0")
+
     async def test_key_protected_server_is_reported_not_hidden(self):
         self.assertEqual((await self.identify(fakes.splash(key="k"))).state, "needs_key")
         self.assertEqual((await self.identify(fakes.splash(key="k"), key="k")).engine, "splash")
