@@ -27,6 +27,20 @@ Recorded runs for this voice pipeline and its local model stack. Voice accuracy 
 
 ![DeepSeek V4.1 Flash on Basalt v0.11.0-ada.1..ada.3 Long-Context Routing, Anti-Loop & Spec Sweep](assets/deepseek-v41-basalt-011-routing-benchmarks.png)
 
+## DeepSeek dynamic vision
+
+On December 26, 2026, the RTX 4090 ran DeepSeek V4.1 Flash 1214 EXL3 2.28bpw on Basalt Ada 0.11.0-ada.3 with 1M context, FP8 KV and DSpark spec 6. The same pack served text and images. With `"vision": "dynamic"`, Basalt borrows GPU space from cached experts to encode images and returns it afterward.
+
+| Gateway request | Basalt decode (tokens/s) | End-to-end seconds |
+|---|---|---|
+| Text, vision off | 17.6, 17.5, 20.3 | 11.31, 11.61, 10.22 |
+| Text, dynamic vision | 18.6, 22.5, 27.4 | 10.32, 8.78, 7.09 |
+| Text after three images | 22.6 | 8.45 |
+
+Each text pass started with an unmeasured warm-up, then three matched CPU cache locality prompts capped at 160 output tokens with reasoning off. The final text check used a different prompt on the same topic. Basalt restarted between passes and had more RAM available for experts in the second pass. These samples show no observed text slowdown, but they can't isolate the effect of the vision setting.
+
+Three different 640×480 PNGs each used 206 image tokens. Basalt logged 489, 476 and 478 ms for media processing. Time to first token was 5.4, 4.7 and 4.8 seconds. The gateway returned complete answers in 6.87, 5.93 and 6.05 seconds. DeepSeek correctly read MX724, JK518 and TZ936 and identified the red circle, blue square and green triangle. This checks simple printed text and shapes only.
+
 ## Basalt-Ada v0.11.0-ada.3 Tuning Rundown: Spec Sweep, GCC PGO ABBA, IQ4_NL PLE Repack and Model Parking (December 26, 2026)
 
 Hardware: RTX 4090 (24 GB VRAM, `+700 MHz` OC) + Ryzen 7 7800X3D + 62 GiB DDR5 RAM on CachyOS Linux, `armandodollia/basalt_ada` `v0.11.0-ada.3` (`27adf9667`, `-DBASALT_HOST_TUNE=native`, CUDA 13.5).

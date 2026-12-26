@@ -33,7 +33,7 @@ With only added machines, leave the solver preset on `auto`. It picks `solo` for
   - **Fast 35B (`home` 22x / `home-batch` 32x `spec=0` + 64GB 3080 `1x 1M` default / `BATCH_DF2=1` + text-only M5 Pro `1m`):** `home-race`, `apex-multi`, `gvs5h-qwen4-256k-board`, `swarm-board-32k`, and bulk batches `cascade-batch-32` (41 arms), `cascade-fast-22` / `cascade-32` (31 arms), `cascade-28-32k` (27 arms), `cascade-8` (7 arms).
 - **`daily` (Hermes-safe, 0 heavy swap):** `daily`, `daily-batch`, `daily-race`, `gvs5h-daily`, `gvs5h-daily-256k`, `daily-board`.
 - **Gaming offload (zero 4090):** `gvs5h-offload-nano` / `nano-3080-solo` (`mistral5-3080` Compact 1M @ 50-62 t/s + CPU vision), `gvs5h-offload`, `offload-batch-16k`, `offload-batch-32k`, `3080-micro`, `3080-swarm`, `3080-only` (`1x 1M` @ 200-236 t/s), `mbp-1m`.
-- **`gvs5h-overnight` (explicit opt-in only):** DeepSeek V4.1 Flash (`EXL3 2.28bpw`, 42-47 t/s, `supports_tools: false`, never auto-selected). Prefer `nano-solo` / `gvs5h-nano-swarm32k` / `gvs5h-nano-audit` for faster autonomous coding with tool support.
+- **`gvs5h-overnight` (explicit opt-in only):** DeepSeek V4.1 Flash with dynamic image input (`EXL3 2.28bpw`, 42-47 t/s, `supports_tools: false`, never auto-selected). Prefer `nano-solo` / `gvs5h-nano-swarm32k` / `gvs5h-nano-audit` for faster autonomous coding with tool support.
 
 ## Rules for Reliable Runs
 

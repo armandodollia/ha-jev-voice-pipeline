@@ -2584,11 +2584,17 @@ def _triage_prompt_route(
         ds_model = _deepseek_model()
         total_c = max(len(clean), _text_chars(s.get("messages")))
         ds_unavail = False
+        # Follow-ups replay images from earlier turns, even when the new prompt is text.
+        needs_vision = needs_vision or any(
+            extract_text_and_media(m.get("content"))[1] for m in s.get("messages", [])
+        )
         if r4_avail:
             # Opus B3: DeepSeek has supports_tools=false, so orchestrate ACP turns from a tool-capable non-4090
             # helper (3080/M5) to keep DeepSeek warm on the 4090 AND allow read_file/gvs5h_solve tool calls!
             # If no helper is online, allow direct_solve kickoff to gvs5h-overnight for coding prompts.
-            if r3_avail or m5_avail:
+            if needs_vision and cat.supports_modalities(ds_model, {"image"}):
+                orch_m = ds_model
+            elif r3_avail or m5_avail:
                 orch_m = pick_3080_orchestrator_model(cluster, preset, prompt_chars=total_c, needs_vision=needs_vision)
                 if not cat.supports_tools(orch_m) or cat.node_of(orch_m) == "rtx4090":
                     orch_m = cat.default_model_for_node("m5_pro") if m5_avail else ds_model

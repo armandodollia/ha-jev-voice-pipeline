@@ -8,7 +8,7 @@
   muse-glimmer-1.5                    Muse Glimmer 1.5 30B Heretic NVFP4 (Basalt, 4090, 8x 512K / auto-1M, DFlash-2, vision+video).
   muse-glimmer-1.5-1m                 Muse Glimmer 1.5 30B Heretic NVFP4 1M (Basalt, 4090, 1x 1M, DFlash-2, vision+video).
   muse-glimmer-1.5-swarm              Muse Glimmer 1.5 30B Heretic NVFP4 Swarm (Basalt, 4090, 22x 64K, fp8, text).
-  deepseek-v4.1-flash                 DeepSeek V4.1 Flash 1214 Uncensored UD-IQ1_M (Basalt, 4090, 1M, DSpark spec=3, overnight).
+  deepseek-v4.1-flash                 DeepSeek V4.1 Flash 1214 EXL3 (Basalt, 4090, 1M, dynamic vision, DSpark spec=6, overnight).
   mistral5-3080                       Concise NemoChonk Nano 95B Heretic Compact + CPU vision (Strata v0.2.37, 3080 64GB, 1x 1M).
 
 Basalt down (2026-11-19: a game or stream runs, or the supervisor is between tiers): a request that fits the 3080

@@ -387,7 +387,7 @@ def _has_eligible_vision_node(
     for mid, rec in cat.all_models().items():
         if rec.get("kind") in ("auto", "jev") or rec.get("tier") == "decision":
             continue
-        if "image" not in cat.modalities_of(mid):
+        if cat.is_overnight_only(mid) or "image" not in cat.modalities_of(mid):
             continue
         node = str(rec.get("node") or "")
         nst = (cluster or {}).get(node) or {}
@@ -421,7 +421,7 @@ def _pick_vision_model(
     for mid, rec in cat.all_models().items():
         if rec.get("kind") in ("auto", "jev") or rec.get("tier") == "decision":
             continue
-        if "image" not in cat.modalities_of(mid):
+        if cat.is_overnight_only(mid) or "image" not in cat.modalities_of(mid):
             continue
         node = str(rec.get("node") or "")
         nst = (cluster or {}).get(node) or {}

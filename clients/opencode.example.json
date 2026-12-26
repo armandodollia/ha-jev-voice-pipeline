@@ -615,10 +615,10 @@
           }
         },
         "deepseek-v4.1-flash": {
-          "name": "DeepSeek V4.1 Flash 1214 Uncensored UD-IQ1_M (Basalt, 4090, 1M, DSpark spec=3, overnight)",
+          "name": "DeepSeek V4.1 Flash 1214 EXL3 (Basalt, 4090, 1M, dynamic vision, overnight)",
           "tool_call": false,
           "reasoning": true,
-          "attachment": false,
+          "attachment": true,
           "limit": {
             "context": 1048576,
             "output": 40960

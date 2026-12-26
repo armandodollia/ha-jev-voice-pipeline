@@ -87,6 +87,7 @@
     {
       "model": "/home/<you>/llm-models/DeepSeek-V4.1-Flash-1214-EXL3-2.280bpw-abl.basalt",
       "alias": "deepseek-v4.1-flash",
+      "vision": "dynamic",
       "idle-sleep": 180,
       "gpu": "0",
       "kv": "fp8",

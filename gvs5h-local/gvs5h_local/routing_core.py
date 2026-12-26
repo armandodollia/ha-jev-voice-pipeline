@@ -791,7 +791,7 @@ def resolve_context_promotion(
             node = rec.get("node")
             alt_vis = []
             for m in catalog.all_models().values():
-                if m.get("node") != node:
+                if m.get("node") != node or not m.get("auto_selectable"):
                     continue
                 if not footprint.modalities.issubset(set(m.get("modalities") or ["text"])):
                     continue

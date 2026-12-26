@@ -518,7 +518,7 @@
       "ctx": 1048576,
       "hard_max_tokens": 240000,
       "slots": 1,
-      "modalities": ["text"],
+      "modalities": ["text", "image"],
       "supports_tools": false,
       "supports_penalties": true,
       "supported_efforts": ["max", "high", "low", "none"],

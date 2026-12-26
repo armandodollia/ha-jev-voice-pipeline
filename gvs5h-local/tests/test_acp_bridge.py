@@ -1412,6 +1412,20 @@ class TestGvs5hOvernightPreset(unittest.TestCase):
         self.assertEqual(cfg["model_ctx"]["qwen4-3080-256k"], 262144)
         self.assertEqual(cfg["model_hard_max_tokens"]["deepseek-v4.1-flash"], 240000)
 
+    def test_deepseek_image_turn_and_followup_use_native_vision(self) -> None:
+        cluster = {node: {"available": True} for node in ("rtx4090", "rtx3080", "m5_pro")}
+        with mock.patch.object(acp_bridge, "_poll_cluster_availability", return_value=cluster), mock.patch.object(acp_bridge, "_notify"):
+            for preset in ("gvs5h-overnight", "gvs5h-relay"):
+                session = {"preset": preset, "messages": []}
+                for attach in (True, False):
+                    model, route, _ = acp_bridge._triage_prompt_route("img", session, "Read it", needs_vision=attach)
+                    self.assertEqual(model, "deepseek-v4.1-flash")
+                    self.assertFalse(route["unavailable"])
+                    self.assertFalse(route["direct_solve"])
+                    session["messages"].append({"role": "user", "content": [{"type": "image_url"}]})
+                _, route, _ = acp_bridge._triage_prompt_route("vid", session, "Watch it", needs_video=True)
+                self.assertTrue(route["unavailable"])
+
     def test_triage_swarm_explore_and_solves_use_max_ctx_helpers_and_lock_4090_to_deepseek(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             s = {
