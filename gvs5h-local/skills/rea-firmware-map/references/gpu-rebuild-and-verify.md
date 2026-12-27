@@ -1,6 +1,6 @@
 # Phase 3 to 5: GPU Rebuild Batches, Package Verification, and Behavioral Mapping
 
-Reference guide for running the mechanical rebuild and behavioral verification phases across the local 3-GPU GVS5H pool (auto-scaling up to 41 arms: 32x `home-batch` / 22x `home` RTX 4090 Basalt `0.10.0` + 1x Apple M5 Pro Splash `1.8.1` + 8x RTX 3080 64GB Strata `v0.2.37`) using `local-gpu-batch`.
+Reference guide for running the mechanical rebuild and behavioral verification phases across the local 3-GPU GVS5H pool (auto-scaling up to 41 arms: 32x `home-batch` / 22x `home` RTX 4090 Basalt `0.11.0-ada.3` + 1x Apple M5 Pro Splash `1.8.1` + 8x RTX 3080 64GB Strata `v0.2.37`) using `local-gpu-batch`.
 
 ## 1. Phase 3: Byte-exact source rebuild via `local-gpu-batch`
 

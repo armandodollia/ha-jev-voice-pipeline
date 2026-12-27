@@ -188,7 +188,7 @@
       "uses_m5": true
     },
     "gvs5h-overnight": {
-      "desc": "Experimental opt-in overnight DeepSeek V4.1 Flash (UD-IQ1_M, text/tool-free lead) + helper fleet (M5 Pro 1M Qwen4 + 3080 Mistral 5 Nano 95B cross-family auditor). Never auto-selected.",
+      "desc": "Experimental opt-in overnight DeepSeek V4.1 Flash (EXL3 2.28bpw, text/tool-free lead) + helper fleet (M5 Pro 1M Qwen4 + 3080 Mistral 5 Nano 95B cross-family auditor). Never auto-selected.",
       "experimental": true,
       "slot_4090": "deepseek-v4.1-flash",
       "engine": "lead_fleet",
