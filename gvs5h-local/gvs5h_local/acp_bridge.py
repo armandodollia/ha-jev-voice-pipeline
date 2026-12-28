@@ -59,13 +59,20 @@ from .router import (
     resolve_worker_tool_mode,
     tier_for_4090_model,
 )
-from .routing_core import extract_text_and_media
+from .routing_core import (
+    ACCEPTED_SOLVE_EFFORTS,
+    PUBLIC_EFFORTS,
+    extract_text_and_media,
+    normalize_acp_effort,
+    resolve_effort_override,
+    wrap_up_effort,
+)
 from .solver import DEFAULT_ARTIFACT_ROOT, LIVE_SOLVER_MAX_TOKENS, pack_context_files, solve_batch, solve_task, strip_think
 from .tooling import build_tooling_guidance
 from .worker_agent import READONLY_PYTHON_TOOL_SPECS, WorkerSandbox, _sbx_run_python, tool_template_signature
 
 DEFAULT_PRESET = "auto"
-EFFORTS = ["none", "low", "medium", "high"]
+EFFORTS = list(PUBLIC_EFFORTS)
 # 0 = unlimited tool rounds per turn (stops only when model finishes or user cancels).
 MAX_TOOL_ROUNDS = int(os.environ.get("GVS5H_ACP_MAX_ROUNDS", "0"))
 LARGE_CTX_COMPACT_TOKENS = int(os.environ.get("GVS5H_1M_COMPACT_TOKENS", "750000"))
@@ -296,11 +303,7 @@ def _load_or_create_session(sid: str, cwd: str | None = None) -> dict[str, Any]:
         if preset not in valid_presets:
             preset = DEFAULT_PRESET
 
-        effort = saved.get("effort")
-        if effort in ("xhigh", "max"):
-            effort = "high"
-        if effort not in EFFORTS:
-            effort = None
+        effort = normalize_acp_effort(saved.get("effort"))
 
         sticky_tier = saved.get("sticky_4090_tier")
         valid_tiers = set(get_catalog().tier_ranks.keys()) or {"home", "swarm", "glimmer", "apex", "deepseek"}
@@ -546,8 +549,8 @@ TOOL_SPECS: list[dict[str, Any]] = [
                     },
                     "effort": {
                         "type": "string",
-                        "enum": ["low", "medium", "high"],
-                        "description": "Reasoning effort for explorer workers (default 'medium').",
+                        "enum": EFFORTS,
+                        "description": "Reasoning effort for explorer workers (defaults to session reasoning effort or 'medium').",
                     },
                     "max_rounds": {
                         "type": "integer",
@@ -607,6 +610,11 @@ TOOL_SPECS: list[dict[str, Any]] = [
                         "type": "string",
                         "description": "Optional subdir/path inside workspace (defaults to session cwd).",
                     },
+                    "reasoning_effort": {
+                        "type": "string",
+                        "enum": list(ACCEPTED_SOLVE_EFFORTS),
+                        "description": "Optional reasoning effort override (defaults to session effort, or preset-native when unset).",
+                    },
                 },
                 "required": ["task"],
             },
@@ -637,6 +645,11 @@ TOOL_SPECS: list[dict[str, Any]] = [
                                 "verify_cmd": {"type": "string"},
                                 "max_iters": {"type": "integer"},
                                 "workdir": {"type": "string"},
+                                "reasoning_effort": {
+                                    "type": "string",
+                                    "enum": list(ACCEPTED_SOLVE_EFFORTS),
+                                    "description": "Optional per-item reasoning effort override.",
+                                },
                             },
                             "required": ["id", "task"],
                         },
@@ -651,6 +664,11 @@ TOOL_SPECS: list[dict[str, Any]] = [
                     "timeout_s": {"type": "integer", "description": "Verify timeout per task (default 120)."},
                     "apply_on_pass_only": {"type": "boolean", "description": "Restore originals on fail (default true)."},
                     "checkpoint_file": {"type": "string", "description": "Optional JSONL checkpoint file path."},
+                    "reasoning_effort": {
+                        "type": "string",
+                        "enum": list(ACCEPTED_SOLVE_EFFORTS),
+                        "description": "Optional reasoning effort override for batch items without a per-item reasoning_effort.",
+                    },
                 },
                 "required": ["tasks"],
             },
@@ -1390,6 +1408,7 @@ def _tool_gvs5h_solve(sid: str, s: dict[str, Any], tcid: str, args: dict[str, An
         "cancel_event": s.get("cancel_event"),
         "tooling_domain": turn_domain if (preset not in ("auto", "daily") and turn_domain and turn_domain != "none") else None,
         "tool_mode": explicit_tool_mode,
+        "reasoning_effort": resolve_effort_override(args.get("reasoning_effort"), s.get("effort")),
     }
     if live_in is not None:
         solve_kwargs["live_solver_state"] = live_in
@@ -1489,6 +1508,7 @@ def _tool_gvs5h_batch(sid: str, s: dict[str, Any], tcid: str, args: dict[str, An
         on_progress=on_progress,
         cluster_override=turn_cluster,
         cancel_event=s.get("cancel_event"),
+        reasoning_effort=resolve_effort_override(args.get("reasoning_effort"), s.get("effort")),
     )
     compact_items = []
     for r in res.get("results") or []:
@@ -1515,9 +1535,7 @@ def _tool_swarm_explore(sid: str, s: dict[str, Any], tcid: str, args: dict[str, 
     if not isinstance(raw_tasks, list) or not raw_tasks:
         return {"error": "tasks must be a non-empty array of {id, prompt, context_files?}"}
     tasks = raw_tasks[:6]
-    effort = str(args.get("effort") or "medium").lower()
-    if effort not in ("low", "medium", "high"):
-        effort = "medium"
+    effort = normalize_acp_effort(args.get("effort")) or normalize_acp_effort(s.get("effort")) or "medium"
     max_rounds = max(1, min(12, int(args.get("max_rounds") or 6)))
 
     cluster = (s.get("_turn_route") or {}).get("cluster") or _poll_cluster_availability()
@@ -1693,7 +1711,7 @@ def _tool_swarm_explore(sid: str, s: dict[str, Any], tcid: str, args: dict[str, 
                 req_msgs = [sys_msg] + _trim_history_for_model(model, sys_msg, sub_msgs) + [
                     {"role": "user", "content": "Summarize all concrete findings so far in plain bullet points. No more tool calls."}
                 ]
-                wrap_effort = "low" if effort in ("high", "medium") else effort
+                wrap_effort = wrap_up_effort(effort)
                 res = gateway_chat_stream(
                     model,
                     req_msgs,
@@ -3384,7 +3402,7 @@ def _handle_prompt(sid: str, params: dict[str, Any]) -> dict[str, Any]:
                 {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": delta}},
             )
 
-        wrap_effort = "low" if effort in ("high", "medium") else effort
+        wrap_effort = wrap_up_effort(effort)
         wrap_res = gateway_chat_stream(
             model,
             req_messages,
@@ -3471,11 +3489,10 @@ def handle_message(msg: dict[str, Any]) -> None:
                     s["sticky_4090_tier"] = None
                 s["preset"] = str(val)
             elif cid == "reasoning_effort":
-                if val in ("xhigh", "max"):
-                    val = "high"
-                if val not in EFFORTS:
+                norm_val = normalize_acp_effort(val)
+                if norm_val is None:
                     raise RpcError(-32602, f"Invalid reasoning_effort: {val} (expected one of {', '.join(EFFORTS)})")
-                s["effort"] = str(val)
+                s["effort"] = norm_val
             else:
                 raise RpcError(-32602, f"Unknown configId: {cid}")
             _persist_session(s)

@@ -13,6 +13,7 @@ from . import served
 from .gateway import check_gateway_health, check_mac_resources
 from .presets import list_presets, load_config, presets_path
 from .router import explain_route
+from .routing_core import ACCEPTED_SOLVE_EFFORTS
 from .solver import solve_batch, solve_task
 
 
@@ -79,6 +80,12 @@ def main_solve(argv: list[str] | None = None) -> None:
     p.add_argument("--timeout", type=int, default=120, help="Timeout per verify_cmd run in seconds")
     p.add_argument("--keep-failed", action="store_true", help="Keep modified files in workdir even if verify fails")
     p.add_argument("--task-id", default=None, help="Optional task ID for session headers and artifacts")
+    p.add_argument(
+        "--effort",
+        default=None,
+        choices=list(ACCEPTED_SOLVE_EFFORTS),
+        help="Override reasoning effort for solver calls (default: preset-native)",
+    )
     p.add_argument("--dry-run", action="store_true", help="Explain routing decision without executing inference")
     p.add_argument("--json", action="store_true", help="Print full JSON result to stdout")
     args = p.parse_args(argv)
@@ -90,7 +97,12 @@ def main_solve(argv: list[str] | None = None) -> None:
         p.error("Provide --task or --task-file")
 
     if args.dry_run:
-        exp = explain_route(task_text, mode=args.preset, has_verify_cmd=bool(args.verify_cmd))
+        exp = explain_route(
+            task_text,
+            mode=args.preset,
+            has_verify_cmd=bool(args.verify_cmd),
+            requested_effort=args.effort,
+        )
         print(json.dumps(exp, indent=2))
         sys.exit(0)
 
@@ -105,6 +117,7 @@ def main_solve(argv: list[str] | None = None) -> None:
         timeout_s=args.timeout,
         apply_on_pass_only=not args.keep_failed,
         task_id=args.task_id,
+        reasoning_effort=args.effort,
     )
     if args.json:
         print(json.dumps(res, indent=2))
@@ -131,6 +144,12 @@ def main_batch(argv: list[str] | None = None) -> None:
     p.add_argument("--timeout", type=int, default=120, help="Timeout per verify_cmd run")
     p.add_argument("--checkpoint", default=None, help="JSONL checkpoint path for resume")
     p.add_argument("--keep-failed", action="store_true", help="Keep failed writes in workdir")
+    p.add_argument(
+        "--effort",
+        default=None,
+        choices=list(ACCEPTED_SOLVE_EFFORTS),
+        help="Override reasoning effort for batch tasks without a per-item reasoning_effort (default: preset-native)",
+    )
     p.add_argument("--json", action="store_true", help="Print full JSON batch report")
     args = p.parse_args(argv)
 
@@ -149,6 +168,7 @@ def main_batch(argv: list[str] | None = None) -> None:
         timeout_s=args.timeout,
         apply_on_pass_only=not args.keep_failed,
         checkpoint_file=args.checkpoint,
+        reasoning_effort=args.effort,
     )
     if args.json:
         print(json.dumps(res, indent=2))

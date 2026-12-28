@@ -40,6 +40,9 @@
             },
             "xhigh": {
               "reasoningEffort": "xhigh"
+            },
+            "max": {
+              "reasoningEffort": "max"
             }
           }
         },
@@ -68,6 +71,9 @@
             },
             "high": {
               "reasoningEffort": "high"
+            },
+            "max": {
+              "reasoningEffort": "max"
             }
           }
         },

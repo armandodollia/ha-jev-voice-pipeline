@@ -557,7 +557,7 @@ Set `small_models` to the parent folder of either or both models. The gateway ru
 
 ### Reasoning effort by task
 
-On the home cluster, `gvs5h-auto` asks the decision model whether the prompt is trivial, involves a difficult coding task or asks for visual work. The default confidence threshold for `hard_coding` is 0.80 (`ps5_swap_confidence_min`). The gateway takes the normal and hard-task effort levels from the [catalog](control-plane/cluster_catalog.json). A client that asks for `none`, `off`, `minimal` or `low` keeps it on normal tasks. `gvs5h-daily` skips classification.
+On the home cluster, `gvs5h-auto` asks the decision model whether the prompt is trivial, involves a difficult coding task or asks for visual work. The default confidence threshold for `hard_coding` is 0.80 (`ps5_swap_confidence_min`). The gateway takes the normal and hard-task effort levels from the [catalog](control-plane/cluster_catalog.json). A client that asks for `none`, `off`, `minimal`, `low` or `medium` keeps it (mapped through the target model's catalog `effort_map` and `supported_efforts`) on both normal and hard tasks, and unclamped models honor any explicit effort. `gvs5h-daily` skips classification.
 
 On Basalt 0.7.3, `xhigh` scored 87/108 on the coding bench against 80/108 for `high` ([benchmarks](docs/BENCHMARKS.md#codeagent-v3-on-basalt-073-december-2026)). Tests: `tests/test_gateway_effort.py`.
 

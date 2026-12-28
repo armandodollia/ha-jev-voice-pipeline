@@ -1619,22 +1619,72 @@ def select_route(
     )
 
 
-def _pick_effort(
+PUBLIC_EFFORTS: tuple[str, ...] = ("none", "low", "medium", "high", "max")
+ACCEPTED_SOLVE_EFFORTS: tuple[str, ...] = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+_ACCEPTED_SOLVE_EFFORT_SET: frozenset[str] = frozenset(ACCEPTED_SOLVE_EFFORTS)
+_PUBLIC_EFFORT_SET: frozenset[str] = frozenset(PUBLIC_EFFORTS)
+
+
+def normalize_effort_override(value: str | None) -> str | None:
+    """Validate and normalize an explicit solver reasoning_effort override (None/blank keeps preset defaults)."""
+    if value is None:
+        return None
+    eff = str(value).strip().lower()
+    if not eff:
+        return None
+    if eff not in _ACCEPTED_SOLVE_EFFORT_SET:
+        raise ValueError(
+            f"Invalid reasoning_effort: {value!r} "
+            f"(expected one of {', '.join(ACCEPTED_SOLVE_EFFORTS)})"
+        )
+    return eff
+
+
+def resolve_effort_override(*candidates: str | None) -> str | None:
+    """Normalize effort candidates in precedence order, returning the first non-empty override."""
+    for cand in candidates:
+        eff = normalize_effort_override(cand)
+        if eff is not None:
+            return eff
+    return None
+
+
+def normalize_acp_effort(value: str | None) -> str | None:
+    """Normalize an ACP reasoning_effort value to the 5-level public scale (legacy xhigh -> max)."""
+    if value is None:
+        return None
+    eff = str(value).strip().lower()
+    if eff == "xhigh":
+        eff = "max"
+    return eff if eff in _PUBLIC_EFFORT_SET else None
+
+
+def wrap_up_effort(effort: str | None) -> str:
+    """Choose reasoning effort for a final tool-less wrap-up turn."""
+    eff = str(effort or "").strip().lower()
+    if eff in ("max", "xhigh", "high", "medium"):
+        return "low"
+    return eff or "low"
+
+
+def pick_effort(
     catalog: ModelCatalog,
     model_id: str,
     hard_coding: bool,
     requested_effort: str | None = None,
 ) -> str:
+    """Single catalog-backed effort decision shared by virtual routing and gateway auto dispatch."""
     rec = catalog.get(model_id) or {}
     if rec.get("effort") is not None:
         return str(rec["effort"])
     cur = str(requested_effort or "").strip().lower()
-    if cur and not hard_coding and cur in ("none", "off", "minimal", "low"):
-        return map_effort_for_model(catalog, model_id, cur)
-    if cur and not rec.get("clamp_xhigh_to_high", False):
+    if cur and (not rec.get("clamp_xhigh_to_high", False) or cur in ("none", "off", "minimal", "low", "medium")):
         return map_effort_for_model(catalog, model_id, cur)
     target = str((rec.get("hard_auto_effort") if hard_coding else rec.get("default_auto_effort")) or "high")
     return map_effort_for_model(catalog, model_id, target)
+
+
+_pick_effort = pick_effort
 
 
 def map_effort_for_model(catalog: ModelCatalog, model_id: str, effort: str) -> str:
@@ -1648,8 +1698,12 @@ def map_effort_for_model(catalog: ModelCatalog, model_id: str, effort: str) -> s
     rec = catalog.get(model_id) or {}
     supported = rec.get("supported_efforts")
     if isinstance(supported, list) and supported and eff not in supported:
-        if eff in ("off", "minimal") and "none" in supported:
-            return "none"
+        if eff in ("none", "off", "minimal"):
+            for cand in ("none", "minimal", "low", supported[-1]):
+                if cand in supported:
+                    return cand
+        if eff == "max" and "xhigh" in supported and not rec.get("clamp_xhigh_to_high", False):
+            return "xhigh"
         # Closest safe fallback
         for cand in ("high", "low", "none", supported[0]):
             if cand in supported:

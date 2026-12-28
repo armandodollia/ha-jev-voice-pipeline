@@ -1864,6 +1864,112 @@ class TestGvs5hOvernightPreset(unittest.TestCase):
         self.assertEqual(acp_bridge.orchestrator_model_for_preset("cascade-glimmer-8"), "muse-glimmer-1.5")
         self.assertEqual(acp_bridge.orchestrator_model_for_preset("cascade-glimmer-22"), "muse-glimmer-1.5-swarm")
 
+    def test_config_options_expose_max_and_persist_across_reload(self) -> None:
+        sid = "acp-max-persist-test"
+        sent: list[dict] = []
+        with tempfile.TemporaryDirectory() as td:
+            try:
+                with mock.patch.object(acp_bridge, "_state_dir", return_value=Path(td)), \
+                     mock.patch.object(acp_bridge, "_send", side_effect=sent.append):
+                    opts = acp_bridge.config_options(sid)
+                    eff_opt = next(o for o in opts if o["id"] == "reasoning_effort")
+                    self.assertEqual([o["value"] for o in eff_opt["options"]], ["none", "low", "medium", "high", "max"])
+
+                    acp_bridge.handle_message({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "session/set_config_option",
+                        "params": {"sessionId": sid, "configId": "reasoning_effort", "value": "max"},
+                    })
+                    self.assertEqual(len(sent), 1)
+                    self.assertNotIn("error", sent[0])
+                    self.assertEqual(acp_bridge._SESSIONS[sid]["effort"], "max")
+
+                    # Reload from disk preserves "max" without clamping to "high".
+                    acp_bridge._SESSIONS.pop(sid, None)
+                    reloaded = acp_bridge._load_or_create_session(sid, cwd=td)
+                    self.assertEqual(reloaded["effort"], "max")
+            finally:
+                acp_bridge._SESSIONS.pop(sid, None)
+
+    def test_set_config_option_normalizes_legacy_xhigh_to_max(self) -> None:
+        sid = "acp-xhigh-alias-test"
+        sent: list[dict] = []
+        with tempfile.TemporaryDirectory() as td:
+            try:
+                with mock.patch.object(acp_bridge, "_state_dir", return_value=Path(td)), \
+                     mock.patch.object(acp_bridge, "_send", side_effect=sent.append):
+                    # Start from "low" so a rejected "xhigh" RPC can never falsely pass.
+                    acp_bridge.handle_message({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "session/set_config_option",
+                        "params": {"sessionId": sid, "configId": "reasoning_effort", "value": "low"},
+                    })
+                    self.assertEqual(acp_bridge._SESSIONS[sid]["effort"], "low")
+
+                    acp_bridge.handle_message({
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "session/set_config_option",
+                        "params": {"sessionId": sid, "configId": "reasoning_effort", "value": "xhigh"},
+                    })
+                    self.assertEqual(len(sent), 2)
+                    self.assertNotIn("error", sent[1])
+                    eff_opt = next(o for o in sent[1]["result"]["configOptions"] if o["id"] == "reasoning_effort")
+                    self.assertEqual(eff_opt["currentValue"], "max")
+                    self.assertEqual(acp_bridge._SESSIONS[sid]["effort"], "max")
+            finally:
+                acp_bridge._SESSIONS.pop(sid, None)
+
+    def test_tool_solve_and_batch_forward_session_effort_and_handle_blank_arg(self) -> None:
+        sid = "acp-effort-forward-test"
+        with tempfile.TemporaryDirectory() as td:
+            try:
+                with mock.patch.object(acp_bridge, "_state_dir", return_value=Path(td)):
+                    s = acp_bridge._load_or_create_session(sid, cwd=td)
+                    s["preset"] = "gvs5h-overnight"
+                    s["effort"] = "max"
+
+                    captured_solve: dict = {}
+
+                    def fake_solve(**kw):
+                        captured_solve.update(kw)
+                        return {"passed": True, "preset": kw["preset"], "primary_model": "deepseek-v4.1-flash", "files_written": []}
+
+                    with mock.patch.object(acp_bridge, "solve_task", side_effect=fake_solve), \
+                         mock.patch.object(acp_bridge, "_notify"):
+                        # Whitespace-only tool arg falls back cleanly to session effort ("max").
+                        acp_bridge._tool_gvs5h_solve(sid, s, "tc1", {"task": "fix bug", "reasoning_effort": "   "})
+                    self.assertEqual(captured_solve["reasoning_effort"], "max")
+
+                    # Unset session effort passes None so preset-native defaults stay intact.
+                    s["effort"] = None
+                    captured_solve.clear()
+                    with mock.patch.object(acp_bridge, "solve_task", side_effect=fake_solve), \
+                         mock.patch.object(acp_bridge, "_notify"):
+                        acp_bridge._tool_gvs5h_solve(sid, s, "tc2", {"task": "fix bug"})
+                    self.assertIsNone(captured_solve["reasoning_effort"])
+
+                    captured_batch: dict = {}
+
+                    def fake_batch(**kw):
+                        captured_batch.update(kw)
+                        return {"results": [], "passed": 0, "total": 0}
+
+                    s["effort"] = "low"
+                    with mock.patch.object(acp_bridge, "solve_batch", side_effect=fake_batch), \
+                         mock.patch.object(acp_bridge, "_notify"):
+                        acp_bridge._tool_gvs5h_batch(
+                            sid,
+                            s,
+                            "tc3",
+                            {"tasks": [{"id": "a", "task": "do a"}], "reasoning_effort": "  "},
+                        )
+                    self.assertEqual(captured_batch["reasoning_effort"], "low")
+            finally:
+                acp_bridge._SESSIONS.pop(sid, None)
+
 
 if __name__ == "__main__":
     unittest.main()

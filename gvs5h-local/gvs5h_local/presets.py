@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from . import served
-from .routing_core import ModelCatalog, load_catalog_dict
+from .routing_core import ModelCatalog, load_catalog_dict, map_effort_for_model
 
 PACKAGE_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_PRESETS_PATH = PACKAGE_ROOT / "presets.json"
@@ -318,10 +318,22 @@ def build_role_route(
 ) -> dict[str, Any]:
     """Only thinking is bounded, so that a long think still ends in an answer. The answer itself has no limit."""
     cfg = load_config()
+    cat = get_catalog(cfg)
     route: dict[str, Any] = {"model": model, "reasoning_effort": effort}
-    budget = ((cfg.get("thinking_budgets") or {}).get(role) or {}).get(effort)
+    role_budgets = (cfg.get("thinking_budgets") or {}).get(role) or {}
+    mapped_eff = map_effort_for_model(cat, model, effort)
+    if mapped_eff in ("none", "off"):
+        budget = None
+    else:
+        budget = role_budgets.get(effort)
+        if budget is None and effort == "max":
+            budget = role_budgets.get("xhigh")
+        if budget is None:
+            budget = role_budgets.get(mapped_eff)
+        if budget is None:
+            budget = role_budgets.get("low")
     if budget:
-        context = (cfg.get("model_ctx") or {}).get(model) or get_catalog(cfg).ctx_of(model, 131072)
+        context = (cfg.get("model_ctx") or {}).get(model) or cat.ctx_of(model, 131072)
         route["reasoning_budget_tokens"] = min(int(budget), int(context) // 2)
     if extra:
         route.update(extra)

@@ -52,6 +52,20 @@ class AutoEffort(unittest.TestCase):
         self.assertEqual(effort(self.apply(gateway.MISTRAL5_NANO_MODEL, True)), ("max", "max"))
         self.assertEqual(effort(self.apply(gateway.MISTRAL5_NANO_MODEL, False)), ("high", "high"))
 
+    def test_auto_effort_maps_explicit_effort_through_catalog(self):
+        self.assertEqual(effort(self.apply(gateway.MUSE_GLIMMER_MODEL, False, reasoning_effort="max")), ("xhigh", "xhigh"))
+        self.assertEqual(effort(self.apply(gateway.MISTRAL5_NANO_MODEL, False, reasoning_effort="none")), ("low", "low"))
+        self.assertEqual(effort(self.apply(gateway.MISTRAL5_NANO_MODEL, False, reasoning_effort="medium")), ("high", "high"))
+        self.assertEqual(effort(self.apply(gateway.QWEN4_MODEL, False, reasoning_effort="medium")), ("medium", "medium"))
+        self.assertEqual(effort(self.apply(gateway.QWEN4_MODEL, True, reasoning_effort="low")), ("low", "low"))
+        self.assertEqual(effort(self.apply(gateway.QWEN4_MODEL, True, reasoning_effort="medium")), ("medium", "medium"))
+        self.assertEqual(effort(self.apply(gateway.QWEN4_M5_MODEL, False, reasoning_effort="medium")), ("low", "low"))
+        self.assertEqual(effort(self.apply(gateway.QWEN4_M5_MODEL, True, reasoning_effort="low")), ("low", "low"))
+        self.assertEqual(effort(self.apply(gateway.QWEN4_M5_MODEL, True, reasoning_effort="medium")), ("low", "low"))
+        self.assertEqual(effort(self.apply(gateway.DEEPSEEK_V41_MODEL, False)), ("medium", "medium"))
+        self.assertEqual(effort(self.apply(gateway.DEEPSEEK_V41_MODEL, True)), ("max", "max"))
+        self.assertEqual(effort(self.apply(gateway.DEEPSEEK_V41_MODEL, False, reasoning_effort="none")), ("none", "none"))
+
 
 @unittest.skipIf(gateway is None, SKIP)
 class Clamp(unittest.TestCase):

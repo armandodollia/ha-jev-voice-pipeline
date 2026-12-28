@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
-from typing import Any
+from typing import Any, Literal
 
 from mcp.server.mcpserver import MCPServer
 
@@ -12,7 +12,11 @@ from . import served
 from .gateway import check_gateway_health, check_mac_resources
 from .presets import get_catalog, list_presets, load_config, presets_path
 from .router import explain_route
+from .routing_core import ACCEPTED_SOLVE_EFFORTS
 from .solver import solve_batch, solve_task
+
+EffortArg = Literal.__getitem__(ACCEPTED_SOLVE_EFFORTS)
+_EFFORT_LIST = "|".join(ACCEPTED_SOLVE_EFFORTS)
 
 
 def _dynamic_presets_description() -> str:
@@ -94,7 +98,8 @@ def tool_gvs5h_presets(check_health: bool = True) -> dict[str, Any]:
         "fresh-context loop across live cluster GPUs. Provide output_files and verify_cmd whenever possible "
         "so the loop retries with real compiler/test feedback until exit code 0. Primary modes: auto "
         "(self-adapting cluster router), daily (Hermes-safe zero heavy swap), gvs5h-overnight (lead-fleet "
-        "overnight mode), gvs5h-relay (DeepSeek plans and reviews, Glimmer writes), or any explicit preset returned by gvs5h_presets."
+        "overnight mode), gvs5h-relay (DeepSeek plans and reviews, Glimmer writes), or any explicit preset returned by gvs5h_presets. "
+        f"Optional reasoning_effort overrides the preset default ({_EFFORT_LIST})."
     ),
 )
 def tool_gvs5h_solve(
@@ -108,6 +113,7 @@ def tool_gvs5h_solve(
     timeout_s: int = 120,
     apply_on_pass_only: bool = True,
     task_id: str | None = None,
+    reasoning_effort: EffortArg | None = None,
 ) -> dict[str, Any]:
     return solve_task(
         task=task,
@@ -120,6 +126,7 @@ def tool_gvs5h_solve(
         timeout_s=timeout_s,
         apply_on_pass_only=apply_on_pass_only,
         task_id=task_id,
+        reasoning_effort=reasoning_effort,
     )
 
 
@@ -130,7 +137,8 @@ def tool_gvs5h_solve(
         "Run a batch of independent tasks in parallel across the preset's GPU slot pool (preset='auto' "
         "picks the optimal catalog-sized pool with auto-offload and optional wave escalation; preset='daily' "
         "uses the Hermes-safe zero-swap pool). Each item needs: id, task, and optional workdir, non-overlapping "
-        "output_files, context_files, verify_cmd, max_iters. Pass checkpoint_file (JSONL path) for fingerprinted resume."
+        "output_files, context_files, verify_cmd, max_iters, reasoning_effort. Pass checkpoint_file (JSONL path) for fingerprinted resume, "
+        f"and optional batch reasoning_effort ({_EFFORT_LIST}) for items without a per-item override."
     ),
 )
 def tool_gvs5h_batch(
@@ -142,6 +150,7 @@ def tool_gvs5h_batch(
     timeout_s: int = 120,
     apply_on_pass_only: bool = True,
     checkpoint_file: str | None = None,
+    reasoning_effort: EffortArg | None = None,
 ) -> dict[str, Any]:
     res = solve_batch(
         tasks=tasks,
@@ -152,6 +161,7 @@ def tool_gvs5h_batch(
         timeout_s=timeout_s,
         apply_on_pass_only=apply_on_pass_only,
         checkpoint_file=checkpoint_file,
+        reasoning_effort=reasoning_effort,
     )
     # Keep MCP response compact for the calling frontier agent; full detail lives in each artifact_dir/result.json
     compact_items = []

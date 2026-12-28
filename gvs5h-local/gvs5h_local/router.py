@@ -15,6 +15,8 @@ from .routing_core import (
     RouteRequest,
     detect_explicit_model_request,
     inspect_request_media_and_tokens,
+    map_effort_for_model,
+    normalize_effort_override,
     select_route,
 )
 from .telemetry import get_telemetry_store
@@ -1416,6 +1418,7 @@ def resolve_session_route(
     worker_tools_off: bool | None = None,
     needs_vision: bool = False,
     needs_video: bool = False,
+    requested_effort: str | None = None,
 ) -> dict[str, Any]:
     """Resolve concrete orchestrator model, solve_preset, and batch_preset for Auto or Daily."""
     norm_mode = "daily" if (mode or "").strip().lower() == "daily" else "auto"
@@ -1610,6 +1613,7 @@ def resolve_session_route(
             is_batch=(wt == "bulk_batch" or task_count >= 3),
             explicit_model=explicit_model,
             session_model=sticky_session_model,
+            requested_effort=requested_effort,
         ),
         cat,
         cluster,
@@ -2002,6 +2006,37 @@ def resolve_session_route(
     }
 
 
+def _apply_requested_effort_to_route(
+    route: dict[str, Any],
+    cat: ModelCatalog,
+    requested_effort: str | None,
+    cfg: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Expose explicit dry-run effort mapped for the selected solver model across every route variant."""
+    if requested_effort is None:
+        return route
+    out = dict(route)
+    out["requested_effort"] = requested_effort
+    presets_map = (cfg or {}).get("presets") or {}
+    pcfg = presets_map.get(str(out.get("solve_preset") or "")) or {}
+    target_model = str(
+        pcfg.get("plan_model")
+        or pcfg.get("heavy_model")
+        or pcfg.get("model")
+        or out.get("orchestrator_model")
+        or ""
+    )
+    if target_model:
+        eff = map_effort_for_model(cat, target_model, requested_effort)
+        if eff in ("xhigh", "max") and (cat.get(target_model) or {}).get("clamp_xhigh_to_high", False):
+            eff = "high"
+        out["effort_model"] = target_model
+        out["effort"] = eff
+    else:
+        out["effort"] = requested_effort
+    return out
+
+
 def explain_route(
     prompt_text: str,
     *,
@@ -2010,13 +2045,18 @@ def explain_route(
     needs_vision: bool = False,
     cluster: dict[str, Any] | None = None,
     sticky_4090_tier: str | None = None,
+    requested_effort: str | None = None,
 ) -> dict[str, Any]:
     """Read-only dry-run explanation of how Auto/Daily would route a prompt."""
-    if served.discovered(cfg := load_config()):
+    req_eff = normalize_effort_override(requested_effort)
+    cfg = load_config()
+    if served.discovered(cfg):
         if mode not in served.AUTO_NAMES:
             mode, _ = get_preset(mode, cfg)
-        cls = classify_work_ps5(prompt_text, has_verify_cmd=has_verify_cmd, use_remote=False, catalog=served.catalog(cfg))
-        return {"classification": cls, "route": served.route(cfg, mode, cls, needs_vision=needs_vision)}
+        cat_served = served.catalog(cfg)
+        cls = classify_work_ps5(prompt_text, has_verify_cmd=has_verify_cmd, use_remote=False, catalog=cat_served)
+        route = served.route(cfg, mode, cls, needs_vision=needs_vision)
+        return {"classification": cls, "route": _apply_requested_effort_to_route(route, cat_served, req_eff, cfg)}
     eff_cluster = cluster if cluster is not None else fetch_cluster_availability()
     ps5_avail = bool((eff_cluster.get("ps5") or {}).get("available", True))
     use_ps5 = ps5_avail and _cluster_can_accept_mode(
@@ -2039,8 +2079,9 @@ def explain_route(
         has_verify_cmd=has_verify_cmd,
         prompt_chars=len(prompt_text or ""),
         needs_vision=needs_vision,
+        requested_effort=req_eff,
     )
-    return {"classification": cls, "route": route}
+    return {"classification": cls, "route": _apply_requested_effort_to_route(route, get_catalog(cfg), req_eff, cfg)}
 
 
 def _cluster_can_accept_mode(

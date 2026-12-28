@@ -57,38 +57,44 @@
       "low": 4096,
       "medium": 6144,
       "high": 8192,
-      "xhigh": 10240
+      "xhigh": 10240,
+      "max": 10240
     },
     "primary_manage": {
       "low": 3072,
       "medium": 4096,
       "high": 6144,
-      "xhigh": 8192
+      "xhigh": 8192,
+      "max": 8192
     },
     "ideation": {
       "low": 4096,
       "medium": 6144,
       "high": 8192,
-      "xhigh": 12288
+      "xhigh": 12288,
+      "max": 12288
     },
     "worker": {
       "low": 6144,
       "medium": 8192,
       "high": 16384,
-      "xhigh": 24576
+      "xhigh": 24576,
+      "max": 24576
     },
     "finalize": {
       "low": 6144,
       "medium": 8192,
       "high": 16384,
-      "xhigh": 24576
+      "xhigh": 24576,
+      "max": 24576
     },
     "single": {
       "minimal": 2048,
       "low": 4096,
       "medium": 10240,
       "high": 16384,
-      "xhigh": 24576
+      "xhigh": 24576,
+      "max": 24576
     }
   },
   "presets": {

@@ -59,6 +59,7 @@ from gvs5h_routing import (  # noqa: E402
     inspect_request_media_and_tokens,
     map_effort_for_model,
     normalize_cluster_state,
+    pick_effort,
     resolve_context_promotion,
     select_route,
 )
@@ -2783,20 +2784,14 @@ async def _ps5_classify_auto(app, user_text):
 
 
 def apply_auto_effort(body, mid, m, hard, *, cat=None):
-    """Auto-routed requests: derive effort purely from catalog default_auto_effort / hard_auto_effort."""
+    """Auto-routed requests: resolve effort through shared routing_core.pick_effort."""
     if m.get("kind") not in ("strata", "strata3080", "external"):
         return body
     if m.get("effort") is not None:
         return body
     cat = cat or _BASE_CATALOG
-    rec = cat.get(mid) or {}
     cur = str(body.get("reasoning_effort") or "").strip().lower()
-    if not rec.get("clamp_xhigh_to_high", False) and cur:
-        return body
-    if not hard and cur in ("none", "off", "minimal", "low"):
-        return body
-    target = str((rec.get("hard_auto_effort") if hard else rec.get("default_auto_effort")) or "high")
-    eff = map_effort_for_model(cat, mid, target)
+    eff = pick_effort(cat, mid, hard, cur)
     body = dict(body)
     body["reasoning_effort"] = eff
     ctk = dict(body.get("chat_template_kwargs") or {})

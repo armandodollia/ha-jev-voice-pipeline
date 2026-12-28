@@ -62,7 +62,9 @@ from .routing_core import (
     expand_parametric_pool,
     inspect_request_media_and_tokens,
     next_escalation_model,
+    normalize_effort_override,
     pick_cross_family_auditor,
+    resolve_effort_override,
     plan_phase_topology,
 )
 from .telemetry import compute_dynamic_tail_cutoff, get_telemetry_store
@@ -3372,6 +3374,7 @@ def _run_multiagent(
     manager_decides_done: bool = False,
     test_board_pool: list[str] | None = None,
     test_board_effort: str = "medium",
+    frontier_test_effort: str = "high",
     test_board_grace_s: float = 20.0,
     test_board_decision_model: str | None = "jev-decision",
     auditor_model: str | None = None,
@@ -3826,7 +3829,7 @@ def _run_multiagent(
                             "Do NOT implement a full reference module; write and publish `deep_invariants_tests.py` "
                             "via `share_file` directly so the lead receives it on time."
                         )
-                        t_route = build_role_route(tmodel, "high", "worker")
+                        t_route = build_role_route(tmodel, frontier_test_effort, "worker")
                         t_timeout = min(120, timeout_s)
                     else:
                         slice_name, slice_guide = _TEST_BOARD_SLICES[idx % len(_TEST_BOARD_SLICES)]
@@ -4595,6 +4598,7 @@ def solve_plan_fanout(
     burst_threshold_tasks: int = 6,
     subtasks_override: list[dict[str, Any]] | None = None,
     wave0_contracts: dict[str, str] | None = None,
+    reasoning_effort: str | None = None,
 ) -> dict[str, Any]:
     """DeepSeek-led Plan-Then-Fanout engine for multi-file tasks:
     Phase 1: Lead produces validated disjoint-file DAG + optional Wave 0 contracts.
@@ -4604,6 +4608,7 @@ def solve_plan_fanout(
              reload Lead AT MOST ONCE if any subtask or integration fails.
     """
     t0 = time.monotonic()
+    eff_override = normalize_effort_override(reasoning_effort)
     cat = get_catalog()
     cluster = cluster_override if cluster_override is not None else fetch_cluster_availability()
     eff_lead = lead_model or cat.model_for_4090_tier("deepseek")
@@ -4655,6 +4660,7 @@ def solve_plan_fanout(
             '"interfaces": "exact signatures", "depends_on": [], "desc": "..."}]}. '
             "Every output file must be owned by at most ONE subtask with NO cycles."
         )
+        plan_route = build_role_route(eff_lead, eff_override or "low", "primary_plan")
         raw_plan = gateway_chat(
             eff_lead,
             [
@@ -4662,8 +4668,8 @@ def solve_plan_fanout(
                 {"role": "user", "content": plan_prompt},
             ],
             temperature=0.2,
-            reasoning_effort="low",
-            reasoning_budget_tokens=4096,
+            reasoning_effort=plan_route["reasoning_effort"],
+            reasoning_budget_tokens=plan_route.get("reasoning_budget_tokens"),
             response_format={"type": "json_object"},
             cancel_event=cancel_event,
         )
@@ -4709,6 +4715,7 @@ def solve_plan_fanout(
             cancel_event=cancel_event,
             on_progress=on_progress,
             pre_captured_originals_digest=originals_digest_pf,
+            reasoning_effort=eff_override,
         )
         res["plan_fanout_fallback"] = dag_err
         return res
@@ -4790,6 +4797,7 @@ def solve_plan_fanout(
                 on_progress=on_progress,
                 allow_mode_reroute=False,
                 in_batch_worker=True,
+                reasoning_effort=eff_override,
             )
 
         for w_idx, wave in enumerate(waves, start=1):
@@ -4869,6 +4877,7 @@ def solve_plan_fanout(
                 on_progress=on_progress,
                 allow_mode_reroute=False,
                 in_batch_worker=True,
+                reasoning_effort=eff_override,
             )
             passed = bool(rescue.get("passed"))
             integ_verify = rescue.get("verify")
@@ -5048,6 +5057,7 @@ def solve_task(
     max_context_chars_override: int | None = None,
     run_lease_id_override: str | None = None,
     shared_lease_keeper: LeaseKeeper | None = None,
+    reasoning_effort: str | None = None,
 ) -> dict[str, Any]:
     """Solve one task using a named GVS5H local preset (or 'auto' / 'daily' smart router).
 
@@ -5060,6 +5070,7 @@ def solve_task(
             "Refusing recursive solve_task inside an active GVS5H worker sandbox. "
             "Edit files directly with write_file/edit_file and run verify_cmd instead."
         )
+    eff_override = normalize_effort_override(reasoning_effort)
     t_start = time.monotonic()
     cat = get_catalog()
     cluster = cluster_override if cluster_override is not None else _cluster_availability(min_mac_free_pct)
@@ -5352,7 +5363,7 @@ def solve_task(
             and _worker_tools_enabled(ws, model=p_model)
         )
         if use_live_solver:
-            live_effort = str(cur_pcfg.get("wrk_effort") or "xhigh")
+            live_effort = eff_override or str(cur_pcfg.get("wrk_effort") or "xhigh")
             w_max_rounds = int(cur_pcfg["worker_max_rounds"]) if cur_pcfg.get("worker_max_rounds") is not None else None
             live_route = build_role_route(p_model, live_effort, "worker")
             a_passed, a_files, a_text, a_verify, out_live_state = _run_live_solver_turn(
@@ -5395,9 +5406,9 @@ def solve_task(
             _emit_progress(on_progress, f"[{tid_safe}] triage ({gate_model}) -> tier={cur_gate_tier}")
 
         if eng == "single_retry":
-            base_effort = cur_pcfg.get("wrk_effort", "high")
+            base_effort = eff_override or cur_pcfg.get("wrk_effort", "high")
             w_max_rounds = int(cur_pcfg["worker_max_rounds"]) if cur_pcfg.get("worker_max_rounds") is not None else None
-            if cur_gate_tier == "fast_single" and base_effort == "high" and max_iters > 1 and verify_cmd:
+            if not eff_override and cur_gate_tier == "fast_single" and base_effort == "high" and max_iters > 1 and verify_cmd:
                 fast_route = build_role_route(p_model, "medium", "single")
                 a_passed, a_files, a_text, a_verify = _run_single_retry(
                     ws, cur_problem, workdir, norm_outputs, verify_cmd, fast_route, c_route,
@@ -5418,7 +5429,7 @@ def solve_task(
             if is_m5_model(wrk_m) and m_info.get("m5_skipped_fallback_to_4090"):
                 wrk_m = plan_m
             if cur_gate_tier == "fast_single" and verify_cmd and not is_het:
-                fast_route = build_role_route(wrk_m, cur_pcfg.get("wrk_effort", cur_pcfg.get("worker_effort", "medium")), "single")
+                fast_route = build_role_route(wrk_m, eff_override or cur_pcfg.get("wrk_effort", cur_pcfg.get("worker_effort", "medium")), "single")
                 _emit_progress(on_progress, f"[{tid_safe}] fast-first attempt on {wrk_m} (gated by {gate_model})")
                 a_passed, a_files, a_text, a_verify = _run_single_retry(
                     ws, cur_problem, workdir, norm_outputs, verify_cmd, fast_route, c_route,
@@ -5515,13 +5526,14 @@ def solve_task(
                         if conflict:
                             return conflict
 
+                worker_eff = eff_override or str(cur_pcfg.get("worker_effort", cur_pcfg.get("wrk_effort", "medium")))
                 if is_het:
                     routes = build_heterogeneous_routes(
                         plan_m,
                         wrk_m,
-                        plan_effort=str(cur_pcfg.get("plan_effort", cur_pcfg.get("mgr_effort", "high"))),
-                        worker_effort=str(cur_pcfg.get("worker_effort", cur_pcfg.get("wrk_effort", "medium"))),
-                        mgr_effort=cur_pcfg.get("mgr_effort"),
+                        plan_effort=eff_override or str(cur_pcfg.get("plan_effort", cur_pcfg.get("mgr_effort", "high"))),
+                        worker_effort=worker_eff,
+                        mgr_effort=eff_override or cur_pcfg.get("mgr_effort"),
                         manage_model=cur_pcfg.get("manage_model"),
                         finalize_model=finalize_m,
                         use_json_mgr=bool(cur_pcfg.get("use_json_mgr", True)),
@@ -5530,8 +5542,8 @@ def solve_task(
                 else:
                     routes = build_multiagent_routes(
                         p_model,
-                        mgr_effort=str(cur_pcfg.get("mgr_effort", "low")),
-                        wrk_effort=str(cur_pcfg.get("wrk_effort", "medium")),
+                        mgr_effort=eff_override or str(cur_pcfg.get("mgr_effort", "low")),
+                        wrk_effort=worker_eff,
                         use_json_mgr=bool(cur_pcfg.get("use_json_mgr", True)),
                         cutoff_model=topo["cutoff_model"],
                     )
@@ -5549,11 +5561,12 @@ def solve_task(
                     initial_verify=a_verify,
                     manager_decides_done=bool(cur_pcfg.get("manager_decides_done", False)),
                     test_board_pool=eff_tb,
-                    test_board_effort=str(cur_pcfg.get("test_board_effort", "medium")),
+                    test_board_effort=eff_override or str(cur_pcfg.get("test_board_effort", "medium")),
+                    frontier_test_effort=eff_override or "high",
                     test_board_grace_s=float(cur_pcfg.get("test_board_grace_s", 20.0)),
                     test_board_decision_model=_eff_ps5_decision(cur_pcfg, "test_board_decision_model"),
                     auditor_model=eff_aud,
-                    auditor_effort=str(cur_pcfg.get("auditor_effort", "high")),
+                    auditor_effort=eff_override or str(cur_pcfg.get("auditor_effort", "high")),
                     auditor_max_rounds=int(cur_pcfg.get("auditor_max_rounds", 6)),
                     skip_ideation=bool(cur_pcfg.get("skip_ideation", is_het)),
                     pinned_lead_kv=bool(cur_pcfg.get("pinned_lead_kv", is_het)),
@@ -5562,7 +5575,7 @@ def solve_task(
                     repair_model=repair_m,
                     audit_rounds=cur_pcfg.get("audit_rounds"),
                     lead_only_winners=bool(cur_pcfg.get("lead_only_winners", is_het)),
-                    worker_effort_override=str(cur_pcfg.get("worker_effort", cur_pcfg.get("wrk_effort", "medium"))),
+                    worker_effort_override=worker_eff,
                     timeout_s=timeout_s,
                     verify_lock=v_lock,
                     on_progress=on_progress,
@@ -5586,8 +5599,8 @@ def solve_task(
                 norm_outputs,
                 verify_cmd,
                 eff_board_pool,
-                effort=cur_pcfg.get("wrk_effort", "xhigh"),
-                lead_effort=cur_pcfg.get("lead_effort"),
+                effort=eff_override or cur_pcfg.get("wrk_effort", "xhigh"),
+                lead_effort=eff_override or cur_pcfg.get("lead_effort"),
                 max_iters=max(1, min(max_iters, int(cur_pcfg.get("board_max_iters", 2)))),
                 max_tool_rounds=int(cur_pcfg.get("max_tool_rounds", 0)),
                 max_wakes=int(cur_pcfg.get("max_wakes", 1)),
@@ -5654,7 +5667,7 @@ def solve_task(
                 eff_race_pool,
                 fast_pool=eff_fast_pool,
                 gate_tier=cur_gate_tier,
-                effort=cur_pcfg.get("wrk_effort", "medium"),
+                effort=eff_override or cur_pcfg.get("wrk_effort", "medium"),
                 cutoff_route=c_route,
                 max_iters=max_iters,
                 timeout_s=timeout_s,
@@ -5706,6 +5719,7 @@ def solve_task(
                     if (len(raw_fast_pool) > 1 and verify_cmd)
                     else []
                 )
+                fast_eff = eff_override or str(cur_pcfg.get("fast_effort", "medium"))
                 race_efforts: list[str] | None = None
                 if (
                     cur_pcfg.get("heavy_in_fast_race")
@@ -5716,7 +5730,7 @@ def solve_task(
                 ):
                     base_pool = eff_fast_pool or [fast_model]
                     eff_fast_pool = [heavy_model] + base_pool
-                    race_efforts = [cur_pcfg.get("wrk_effort", "high")] + [cur_pcfg.get("fast_effort", "medium")] * len(base_pool)
+                    race_efforts = [eff_override or str(cur_pcfg.get("wrk_effort", "high"))] + [fast_eff] * len(base_pool)
                     heavy_raced = True
                 if len(eff_fast_pool) > 1:
                     a_passed, a_files, a_text, a_verify = _run_fast_race(
@@ -5726,7 +5740,7 @@ def solve_task(
                         norm_outputs,
                         verify_cmd,
                         eff_fast_pool,
-                        cur_pcfg.get("fast_effort", "medium"),
+                        fast_eff,
                         c_route,
                         timeout_s=timeout_s,
                         verify_lock=v_lock,
@@ -5736,9 +5750,9 @@ def solve_task(
                 else:
                     _emit_progress(
                         on_progress,
-                        f"[{tid_safe}] fast-first attempt on {fast_model} (effort={cur_pcfg.get('fast_effort', 'medium')})",
+                        f"[{tid_safe}] fast-first attempt on {fast_model} (effort={fast_eff})",
                     )
-                    fast_route = build_role_route(fast_model, cur_pcfg.get("fast_effort", "medium"), "single")
+                    fast_route = build_role_route(fast_model, fast_eff, "single")
                     a_passed, a_files, a_text, a_verify = _run_single_retry(
                         ws, cur_problem, workdir, norm_outputs, verify_cmd, fast_route, c_route,
                         max_iters=1, timeout_s=timeout_s, verify_lock=v_lock,
@@ -5764,7 +5778,7 @@ def solve_task(
             )
             if run_heavy_single:
                 attempted_any = True
-                heavy_effort = cur_pcfg.get("wrk_effort", "high")
+                heavy_effort = eff_override or cur_pcfg.get("wrk_effort", "high")
                 heavy_iters = max(1, int(cur_pcfg.get("heavy_single_iters", 1)))
                 _emit_progress(
                     on_progress,
@@ -5798,17 +5812,19 @@ def solve_task(
                     if raw_worker_pool
                     else None
                 )
+                cascade_mgr_eff = eff_override or cur_pcfg.get("mgr_effort", "low")
+                cascade_wrk_eff = eff_override or cur_pcfg.get("wrk_effort", "medium")
                 _emit_progress(
                     on_progress,
                     f"[{tid_safe}] escalating to multiagent on {heavy_model} "
-                    f"(mgr={cur_pcfg.get('mgr_effort', 'low')}, wrk={cur_pcfg.get('wrk_effort', 'medium')}"
+                    f"(mgr={cascade_mgr_eff}, wrk={cascade_wrk_eff}"
                     + (f", pool={_summarize_pool(eff_worker_pool)}" if eff_worker_pool else "")
                     + ")",
                 )
                 heavy_routes = build_multiagent_routes(
                     heavy_model,
-                    mgr_effort=cur_pcfg.get("mgr_effort", "low"),
-                    wrk_effort=cur_pcfg.get("wrk_effort", "medium"),
+                    mgr_effort=cascade_mgr_eff,
+                    wrk_effort=cascade_wrk_eff,
                     use_json_mgr=bool(cur_pcfg.get("use_json_mgr", True)),
                     cutoff_model=c_model,
                 )
@@ -5859,8 +5875,8 @@ def solve_task(
                             _emit_progress(on_progress, f"[{tid_safe}] hard-tail board rescue via {esc_name} ({len(esc_pool)} peers)")
                             b_ok, b_files, b_text, b_verify, b_summary = _run_swarm_board(
                                 ws, cur_problem, workdir, norm_outputs, verify_cmd, esc_pool,
-                                effort=str(esc_cfg.get("wrk_effort", "high")),
-                                lead_effort=esc_cfg.get("lead_effort"),
+                                effort=eff_override or str(esc_cfg.get("wrk_effort", "high")),
+                                lead_effort=eff_override or esc_cfg.get("lead_effort"),
                                 max_iters=1,
                                 max_tool_rounds=int(esc_cfg.get("max_tool_rounds", 0)),
                                 max_wakes=int(esc_cfg.get("max_wakes", 1)),
@@ -6043,7 +6059,7 @@ def solve_task(
                 esc_pcfg = {
                     "engine": "single_retry",
                     "model": next_m,
-                    "wrk_effort": "xhigh" if cat.rank_of(next_m) >= 3 else "high",
+                    "wrk_effort": eff_override or ("xhigh" if cat.rank_of(next_m) >= 3 else "high"),
                     "gate_model": None,
                 }
                 att_x = _run_preset_attempt(
@@ -6226,7 +6242,11 @@ def solve_task(
     return result
 
 
-def _task_fingerprint(item: dict[str, Any], default_workdir: str | None = None) -> str:
+def _task_fingerprint(
+    item: dict[str, Any],
+    default_workdir: str | None = None,
+    reasoning_effort: str | None = None,
+) -> str:
     """Stable content fingerprint of a batch item including context_files content SHA-256 (Astra #6)."""
     wd = str(item.get("workdir") or default_workdir or os.getcwd())
     ctx_hashes: dict[str, str | None] = {}
@@ -6236,13 +6256,16 @@ def _task_fingerprint(item: dict[str, Any], default_workdir: str | None = None) 
         if not p.is_absolute():
             p = Path(wd) / p
         ctx_hashes[spec] = _file_sha256(p)
-    payload = {
+    payload: dict[str, Any] = {
         "task": str(item.get("task") or ""),
         "verify_cmd": str(item.get("verify_cmd") or ""),
         "output_files": sorted(str(p) for p in (item.get("output_files") or [])),
         "context_files": ctx_hashes,
         "workdir": str(item.get("workdir") or default_workdir or ""),
     }
+    eff_fp = resolve_effort_override(item.get("reasoning_effort"), reasoning_effort)
+    if eff_fp is not None:
+        payload["reasoning_effort"] = eff_fp
     return hashlib.sha1(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()[:16]
 
 
@@ -6308,9 +6331,14 @@ def solve_batch(
     cancel_event: threading.Event | None = None,
     wave_escalate: bool = False,
     max_wave3_tasks: int = 10,
+    reasoning_effort: str | None = None,
     _shared_batch_written: tuple[dict[str, dict[str, str | None]], threading.Lock] | None = None,
 ) -> dict[str, Any]:
     """Run multiple independent tasks concurrently across the preset's GPU slot pool (zero mid-batch 4090 swaps)."""
+    batch_eff_override = normalize_effort_override(reasoning_effort)
+    for _it in tasks:
+        if _it.get("reasoning_effort") is not None:
+            normalize_effort_override(_it.get("reasoning_effort"))
     if os.environ.get("GVS5H_IN_WORKER_SANDBOX") == "1":
         raise RuntimeError(
             "Refusing recursive solve_batch inside an active GVS5H worker sandbox. "
@@ -6584,7 +6612,7 @@ def solve_batch(
 
     for idx, item in enumerate(tasks):
         tid = str(item.get("id") or item.get("task_id") or f"task_{idx + 1}")
-        fp_item = _task_fingerprint(item, default_workdir)
+        fp_item = _task_fingerprint(item, default_workdir, reasoning_effort=batch_eff_override)
         prev_rec = done_by_id.get(tid)
         # Astra #6: Verify fingerprint match AND that all declared output_files exist AND match recorded SHA-256 hashes!
         item_wd = str(item.get("workdir") or default_workdir or os.getcwd())
@@ -6913,6 +6941,7 @@ def solve_batch(
                         "error": f"Item context ({item_chars} chars) exceeds all eligible models",
                         "verify": {"ran": False, "passed": False, "returncode": -1, "output": "Item context exceeds all eligible models"},
                     }
+        item_eff = resolve_effort_override(item.get("reasoning_effort"), batch_eff_override)
         res = solve_task(
             task=str(item["task"]),
             workdir=str(item.get("workdir") or default_workdir or os.getcwd()),
@@ -6942,9 +6971,10 @@ def solve_batch(
             max_context_chars_override=eff_max_ctx_override,
             run_lease_id_override=batch_lease_run_id,
             shared_lease_keeper=batch_lease_keeper,
+            reasoning_effort=item_eff,
         )
         _record_batch_writes(item, res)
-        res["task_fingerprint"] = _task_fingerprint(item, default_workdir)
+        res["task_fingerprint"] = _task_fingerprint(item, default_workdir, reasoning_effort=item_eff)
         # Astra #6: Persist output SHA-256 hashes for BOTH declared output_files AND implicit files_written!
         item_wd = str(item.get("workdir") or default_workdir or os.getcwd())
         out_hashes: dict[str, str] = {}
@@ -7112,6 +7142,7 @@ def solve_batch(
                             cluster_override=cluster,
                             cancel_event=cancel_event,
                             wave_escalate=False,
+                            reasoning_effort=batch_eff_override,
                             _shared_batch_written=(batch_written, batch_written_lock),
                         )
                         for r2 in w2_out.get("results") or []:
@@ -7155,6 +7186,7 @@ def solve_batch(
                         cluster_override=cluster,
                         cancel_event=cancel_event,
                         wave_escalate=False,
+                        reasoning_effort=batch_eff_override,
                         _shared_batch_written=(batch_written, batch_written_lock),
                     )
                     for r3 in w3_out.get("results") or []:
