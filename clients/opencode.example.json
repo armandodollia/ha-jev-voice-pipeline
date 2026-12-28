@@ -624,7 +624,7 @@
             "output": 40960
           },
           "options": {
-            "reasoningEffort": "high"
+            "reasoningEffort": "medium"
           },
           "variants": {
             "none": {
@@ -632,6 +632,9 @@
             },
             "low": {
               "reasoningEffort": "low"
+            },
+            "medium": {
+              "reasoningEffort": "medium"
             },
             "high": {
               "reasoningEffort": "high"
