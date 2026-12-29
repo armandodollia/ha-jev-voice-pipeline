@@ -2464,16 +2464,15 @@ def _discover_peer_test_scripts(
 def _materialize_isolated_snapshot(workdir: str, overlay_files: dict[str, str], dst_dir: str) -> None:
     """Create a complete isolated copy of `workdir` in `dst_dir`, then apply `overlay_files`.
 
-    Preserves `.venv`, `venv`, `node_modules` (privately cloned via APFS COW on macOS) and in-tree
+    Preserves `.venv`, `venv`, `node_modules` (privately cloned, also when linked from elsewhere) and in-tree
     symlinks (rebased inside `dst_dir`) so project verifiers pass without exposing host files to writes.
     """
-    from .worker_agent import _clone_tree_isolated, _copy_symlink_isolated, _is_venv_dir
+    from .worker_agent import _clone_tree_isolated, _copy_symlink_isolated, _runtime_env_source
 
     wd_logical = Path(os.path.abspath(workdir))
     wd_path = Path(workdir).resolve()
     dst_path = Path(dst_dir).resolve()
     skip_names = {".git", "__pycache__", ".mypy_cache", ".pytest_cache"}
-    runtime_env_names = {".venv", "venv", "node_modules"}
     if wd_path.exists():
         for root_str, dirnames, filenames in os.walk(wd_path, followlinks=False):
             rel_root = Path(root_str).relative_to(wd_path)
@@ -2485,13 +2484,14 @@ def _materialize_isolated_snapshot(workdir: str, overlay_files: dict[str, str], 
                 dst_d = out_dir / d
                 if d in skip_names:
                     continue
+                env_dir = _runtime_env_source(src_d, wd_path)
+                if env_dir is not None:
+                    _clone_tree_isolated(
+                        env_dir, dst_d, real_workdir=wd_path, isolated_root=dst_path, logical_workdir=wd_logical
+                    )
+                    continue
                 if src_d.is_symlink():
                     _copy_symlink_isolated(src_d, dst_d, wd_path, dst_path)
-                    continue
-                if d in runtime_env_names or _is_venv_dir(src_d):
-                    _clone_tree_isolated(
-                        src_d, dst_d, real_workdir=wd_path, isolated_root=dst_path, logical_workdir=wd_logical
-                    )
                     continue
                 keep_dirs.append(d)
             dirnames[:] = keep_dirs

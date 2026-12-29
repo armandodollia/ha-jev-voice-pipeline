@@ -9,6 +9,7 @@ except ImportError:
 
 import io
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -31,6 +32,31 @@ class _FakeSSEResp:
 
 
 class TestWorkerSandboxAndTools(unittest.TestCase):
+    def test_a_linked_node_modules_works_in_checks_and_stays_untouched(self) -> None:
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as other:
+            tool = Path(other) / "node_modules" / ".bin" / "tool"
+            tool.parent.mkdir(parents=True)
+            tool.write_text("#!/bin/sh\necho found\n", encoding="utf-8")
+            tool.chmod(0o755)
+            inside = Path(td) / "app" / "deps"
+            inside.mkdir(parents=True)
+            (inside / "mark").write_text("inside", encoding="utf-8")
+            (Path(td) / "node_modules").symlink_to(Path(other) / "node_modules")
+            (Path(td) / "app" / "node_modules").symlink_to("deps")
+            check = "node_modules/.bin/tool && test -f app/node_modules/mark && echo changed > node_modules/.bin/tool"
+
+            verdict = solver._evaluate_candidate(td, {"f.txt": "x"}, check, 30, ["f.txt"])
+            self.assertTrue(verdict["passed"], verdict)
+
+            sbx = worker_agent.WorkerSandbox(td, output_files=["f.txt"], tag="linked")
+            try:
+                subprocess.run(check, shell=True, cwd=sbx.root, check=True)
+                self.assertTrue((sbx.root / "app" / "node_modules" / "mark").is_file())
+                self.assertEqual(sbx.collect_modified_files(), {})
+            finally:
+                sbx.cleanup()
+            self.assertIn("echo found", tool.read_text(encoding="utf-8"))
+
     def test_cow_sandbox_isolates_writes_edits_shell_redirection_and_hides_git(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

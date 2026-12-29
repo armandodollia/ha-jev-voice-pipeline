@@ -593,6 +593,15 @@ def _rewrite_isolated_env_and_cmd(
     return new_cmd, env
 
 
+def _runtime_env_source(src: Path, real_workdir: Path) -> Path | None:
+    """The folder to clone when `src` is a venv or node_modules, following a link to one outside the workspace."""
+    if not src.is_symlink():
+        return src if src.is_dir() and (src.name in _RUNTIME_ENV_DIRS or _is_venv_dir(src)) else None
+    target = Path(os.path.realpath(src))
+    outside = target.is_dir() and not _is_under(str(target), str(real_workdir))
+    return target if outside and src.name in _RUNTIME_ENV_DIRS else None
+
+
 def _clone_tree_isolated(
     src: Path,
     dst: Path,
@@ -788,14 +797,16 @@ class WorkerSandbox:
             pass
 
     def _copy_entry_isolated(self, src: Path, dst: Path) -> None:
-        if (src.name in _RUNTIME_ENV_DIRS or _is_venv_dir(src)) and src.is_dir() and not src.is_symlink():
+        env_dir = _runtime_env_source(src, self.real_workdir)
+        if env_dir is not None:
             # Opus N2/B1 + Gemini #3/#4 + Astra #2: Clone venv (by pyvenv.cfg) / node_modules privately and rewrite
             # host-pointing symlinks, editable .pth files, and venv bin scripts!
             _clone_tree_isolated(
-                src, dst, real_workdir=self.real_workdir, isolated_root=self.root, logical_workdir=self.logical_workdir
+                env_dir, dst, real_workdir=self.real_workdir, isolated_root=self.root, logical_workdir=self.logical_workdir
             )
             return
-        if src.name in SKIP_DIRS:
+        linked_env = src.is_symlink() and src.name in _RUNTIME_ENV_DIRS
+        if src.name in SKIP_DIRS and not linked_env:
             return
         if src.is_symlink():
             _copy_symlink_isolated(src, dst, self.real_workdir, self.root)
