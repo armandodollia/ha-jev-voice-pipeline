@@ -58,6 +58,8 @@ providers:
         context_length: 65536
       deepseek-v4.1-flash:
         context_length: 1048576
+      deepseek-v4.1-flash-fast:
+        context_length: 1048576
       qwen3.8-flash-next:
         context_length: 262144
       qwen3.8-flash-next-uncensored:

@@ -650,6 +650,36 @@
             }
           }
         },
+        "deepseek-v4.1-flash-fast": {
+          "name": "DeepSeek V4.1 Flash Fast P2f EXL3 (Basalt, 4090, 1M, dynamic vision, explicit)",
+          "tool_call": false,
+          "reasoning": true,
+          "attachment": true,
+          "limit": {
+            "context": 1048576,
+            "output": 40960
+          },
+          "options": {
+            "reasoningEffort": "medium"
+          },
+          "variants": {
+            "none": {
+              "reasoningEffort": "none"
+            },
+            "low": {
+              "reasoningEffort": "low"
+            },
+            "medium": {
+              "reasoningEffort": "medium"
+            },
+            "high": {
+              "reasoningEffort": "high"
+            },
+            "max": {
+              "reasoningEffort": "max"
+            }
+          }
+        },
         "jev-decision": {
           "name": "Jev decision (PS5) - fixed-choice answers",
           "tool_call": false,

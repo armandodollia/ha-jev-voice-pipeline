@@ -37,6 +37,7 @@
     "muse-glimmer-1.5-1m": 1048576,
     "muse-glimmer-1.5-swarm": 65536,
     "deepseek-v4.1-flash": 1048576,
+    "deepseek-v4.1-flash-fast": 1048576,
     "jev-decision": 4096
   },
   "model_hard_max_tokens": {
@@ -48,6 +49,7 @@
     "muse-glimmer-1.5-1m": 240000,
     "muse-glimmer-1.5-swarm": 32768,
     "deepseek-v4.1-flash": 240000,
+    "deepseek-v4.1-flash-fast": 240000,
     "qwen4-35b-a3b-batch": 131072,
     "home-batch": 131072,
     "jev-decision": 1024
@@ -281,6 +283,21 @@
       ],
       "cutoff_model": "qwen4-m5-pro",
       "uses_m5": true
+    },
+    "deepseek-fast": {
+      "desc": "Experimental opt-in solo DeepSeek V4.1 Flash Fast (EXL3 2.28bpw, P2f routing, medium default effort, text/tool-free). Never auto-selected.",
+      "experimental": true,
+      "slot_4090": "deepseek-v4.1-flash-fast",
+      "engine": "single_retry",
+      "model": "deepseek-v4.1-flash-fast",
+      "tool_mode": "none",
+      "max_parallel": 1,
+      "parallel_workers": 1,
+      "gate_model": null,
+      "wrk_effort": "medium",
+      "worker_max_rounds": 0,
+      "cutoff_model": "deepseek-v4.1-flash-fast",
+      "uses_m5": false
     },
     "cascade-batch-32": {
       "desc": "41-arm bulk batch beast: 32x 4090 home-batch (spec=0, int8, 765 t/s short / 806-870 t/s 22-slot clusters) + 1x M5 Pro 1M + 8x 3080 micro",

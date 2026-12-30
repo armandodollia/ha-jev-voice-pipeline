@@ -181,6 +181,7 @@ class TestSolverLoops(unittest.TestCase):
             "gvs5h-nano-audit",
             "gvs5h-overnight",
             "gvs5h-relay",
+            "deepseek-fast",
             "glimmer-solo",
             "gvs5h-glimmer-board",
             "cascade-glimmer-8",
