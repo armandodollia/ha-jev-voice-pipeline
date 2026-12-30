@@ -44,7 +44,7 @@ FALLBACK_MODELS = [
     ("custom:home-4090:muse-glimmer-1.5", f"{LABEL} · Muse Glimmer 1.5 30B (Basalt, 4090, 8x)"),
     ("custom:home-4090:mistral5-nano", f"{LABEL} · Mistral 5 Nano 95B (Basalt, 4090)"),
     ("custom:home-4090:deepseek-v4.1-flash", f"{LABEL} · DeepSeek V4.1 Flash (Basalt, 4090, overnight)"),
-    ("custom:home-4090:deepseek-v4.1-flash-fast", f"{LABEL} · DeepSeek V4.1 Flash Fast P2f (Basalt, 4090, explicit)"),
+    ("custom:home-4090:deepseek-v4.1-flash-fast", f"{LABEL} · DeepSeek V4.1 Flash (4090, fast)"),
     ("custom:home-4090:mistral5-3080", f"{LABEL} · Mistral 5 Nano 95B (Strata, 3080)"),
     ("custom:home-4090:qwen4-m5-pro", f"{LABEL} · CodeAgent-v3 Qwen4 35B-A3B (Splash, M5 Pro)"),
     ("openai-codex:gpt-6.1-sol", f"{LABEL} · GPT-6.1 Sol (ChatGPT, cloud)"),

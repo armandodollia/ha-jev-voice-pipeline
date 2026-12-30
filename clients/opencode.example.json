@@ -5,7 +5,7 @@
   "provider": {
     "home": {
       "npm": "@ai-sdk/openai-compatible",
-      "name": "Home GPUs (control-plane gateway over Tailscale)",
+      "name": "Home GPUs",
       "options": {
         "baseURL": "https://llm-api.your-tailnet.ts.net/v1",
         "timeout": 15300000,
@@ -13,7 +13,7 @@
       },
       "models": {
         "gvs5h-auto": {
-          "name": "GVS5H Auto (self-adapting cluster router across 4090, M5 Pro, 3080)",
+          "name": "GVS5H Auto (picks the best model and machine)",
           "tool_call": true,
           "reasoning": true,
           "attachment": true,
@@ -47,7 +47,7 @@
           }
         },
         "gvs5h-daily": {
-          "name": "GVS5H Daily (zero heavy swap, warm multi-slot reuse + M5/3080 overflow)",
+          "name": "GVS5H Daily (fast, no model swap)",
           "tool_call": true,
           "reasoning": true,
           "attachment": true,
@@ -78,7 +78,7 @@
           }
         },
         "qwen4-35b-a3b": {
-          "name": "CodeAgent-v3 Qwen4 35B-A3B (Basalt, 4090, 22x 1M elastic, spec=8, vision+video)",
+          "name": "Qwen4 35B (4090)",
           "tool_call": true,
           "reasoning": true,
           "attachment": true,
@@ -109,7 +109,7 @@
           }
         },
         "qwen4-35b-a3b-batch": {
-          "name": "CodeAgent-v3 Qwen4 35B-A3B Batch (Basalt, 4090, 32x 1M elastic, int8, spec=0)",
+          "name": "Qwen4 35B Batch (4090)",
           "tool_call": true,
           "reasoning": true,
           "attachment": false,
@@ -134,7 +134,7 @@
           }
         },
         "qwen4-35b-a3b-swarm": {
-          "name": "CodeAgent-v3 Qwen4 35B-A3B Swarm (Basalt, 4090, 22x 256K logical)",
+          "name": "Qwen4 35B Swarm (4090, 256K)",
           "tool_call": true,
           "reasoning": true,
           "attachment": true,
@@ -165,7 +165,7 @@
           }
         },
         "qwen4-35b-a3b-swarm-32k": {
-          "name": "CodeAgent-v3 Qwen4 35B-A3B Swarm 32K (Basalt, 4090, 22x 32K logical)",
+          "name": "Qwen4 35B Swarm (4090, 32K)",
           "tool_call": true,
           "reasoning": true,
           "attachment": true,
@@ -196,7 +196,7 @@
           }
         },
         "qwen4-35b-a3b-micro": {
-          "name": "CodeAgent-v3 Qwen4 35B-A3B Micro (Basalt, 4090, 22x 16K logical)",
+          "name": "Qwen4 35B Micro (4090, 16K)",
           "tool_call": true,
           "reasoning": true,
           "attachment": true,
@@ -224,7 +224,7 @@
           }
         },
         "qwen4-35b-a3b-uncensored": {
-          "name": "CodeAgent-v3 Qwen4 35B-A3B Uncensored (Basalt, 4090, 22x 1M elastic)",
+          "name": "Qwen4 35B Uncensored (4090)",
           "tool_call": true,
           "reasoning": true,
           "attachment": true,
@@ -255,7 +255,7 @@
           }
         },
         "qwen4-m5-pro": {
-          "name": "CodeAgent-v3 Qwen4 35B-A3B IQ3_XXS (Splash, M5 Pro, 1x 1M, text)",
+          "name": "Qwen4 35B (M5 Pro)",
           "tool_call": true,
           "reasoning": true,
           "attachment": false,
@@ -283,7 +283,7 @@
           }
         },
         "qwen4-m5-pro-swarm": {
-          "name": "CodeAgent-v3 Qwen4 35B-A3B IQ3_XXS Alias (Splash, M5 Pro, 1x 1M, text)",
+          "name": "Qwen4 35B Swarm (M5 Pro)",
           "tool_call": true,
           "reasoning": true,
           "attachment": false,
@@ -311,7 +311,7 @@
           }
         },
         "qwen4-3080": {
-          "name": "CodeAgent-v3 Qwen4 35B-A3B IQ3_XXS (Strata, 3080, 1x 1M, ADAPT_FETCH=2, CPU vision)",
+          "name": "Qwen4 35B (3080)",
           "tool_call": true,
           "reasoning": true,
           "attachment": true,
@@ -342,7 +342,7 @@
           }
         },
         "qwen4-3080-swarm": {
-          "name": "CodeAgent-v3 Qwen4 35B-A3B IQ3_XXS Swarm (Strata, 3080, 4x 32K, BATCH_DF2=1)",
+          "name": "Qwen4 35B Swarm (3080, 32K)",
           "tool_call": true,
           "reasoning": true,
           "attachment": true,
@@ -370,7 +370,7 @@
           }
         },
         "qwen4-3080-micro": {
-          "name": "CodeAgent-v3 Qwen4 35B-A3B IQ3_XXS Micro (Strata, 3080, 8x 16K, BATCH_DF2=1)",
+          "name": "Qwen4 35B Micro (3080, 16K)",
           "tool_call": true,
           "reasoning": true,
           "attachment": true,
@@ -398,7 +398,7 @@
           }
         },
         "qwen4-3080-256k": {
-          "name": "CodeAgent-v3 Qwen4 35B-A3B IQ3_XXS Long (Strata, 3080, 1x 256K, CPU vision)",
+          "name": "Qwen4 35B Long (3080, 256K)",
           "tool_call": true,
           "reasoning": true,
           "attachment": true,
@@ -423,7 +423,7 @@
           }
         },
         "mistral5-nano": {
-          "name": "Mistral 5 Nano 95B-A7B Uncensored MXFP4 (Basalt, 4090, 512K fast / auto-1M)",
+          "name": "Mistral 5 Nano 95B (4090)",
           "tool_call": true,
           "reasoning": true,
           "attachment": true,
@@ -450,7 +450,7 @@
           }
         },
         "mistral5-nano-vision": {
-          "name": "Mistral 5 Nano 95B-A7B Uncensored MXFP4 Vision (Basalt, 4090, 1x 256K, Pixtral)",
+          "name": "Mistral 5 Nano 95B Vision (4090)",
           "tool_call": true,
           "reasoning": true,
           "attachment": true,
@@ -477,7 +477,7 @@
           }
         },
         "mistral5-nano-1m": {
-          "name": "Mistral 5 Nano 95B-A7B Uncensored MXFP4 1M (Basalt, 4090, 1x 1M)",
+          "name": "Mistral 5 Nano 95B 1M (4090)",
           "tool_call": true,
           "reasoning": true,
           "attachment": false,
@@ -504,7 +504,7 @@
           }
         },
         "muse-glimmer-1.5": {
-          "name": "Muse Glimmer 1.5 30B Heretic NVFP4 (Basalt, 4090, 8x 512K / auto-1M, vision+video)",
+          "name": "Muse Glimmer 1.5 30B (4090)",
           "tool_call": true,
           "reasoning": true,
           "attachment": true,
@@ -534,7 +534,7 @@
           }
         },
         "muse-glimmer-1.5-1m": {
-          "name": "Muse Glimmer 1.5 30B Heretic NVFP4 1M (Basalt, 4090, 1x 1M, vision+video)",
+          "name": "Muse Glimmer 1.5 30B 1M (4090)",
           "tool_call": true,
           "reasoning": true,
           "attachment": true,
@@ -564,7 +564,7 @@
           }
         },
         "muse-glimmer-1.5-swarm": {
-          "name": "Muse Glimmer 1.5 30B Heretic NVFP4 Swarm (Basalt, 4090, 22x 64K, fp8)",
+          "name": "Muse Glimmer 1.5 30B Swarm (4090)",
           "tool_call": true,
           "reasoning": true,
           "attachment": false,
@@ -594,7 +594,7 @@
           }
         },
         "mistral5-3080": {
-          "name": "Concise NemoChonk Nano 95B Heretic Compact (Strata v0.2.37, 3080 64GB, 1x 1M + CPU vision)",
+          "name": "Mistral 5 Nano 95B (3080)",
           "tool_call": true,
           "reasoning": true,
           "attachment": true,
@@ -621,7 +621,7 @@
           }
         },
         "deepseek-v4.1-flash": {
-          "name": "DeepSeek V4.1 Flash 1214 EXL3 (Basalt, 4090, 1M, dynamic vision, overnight)",
+          "name": "DeepSeek V4.1 Flash (4090, slow)",
           "tool_call": false,
           "reasoning": true,
           "attachment": true,
@@ -651,7 +651,7 @@
           }
         },
         "deepseek-v4.1-flash-fast": {
-          "name": "DeepSeek V4.1 Flash Fast P2f EXL3 (Basalt, 4090, 1M, dynamic vision, explicit)",
+          "name": "DeepSeek V4.1 Flash (4090, fast)",
           "tool_call": false,
           "reasoning": true,
           "attachment": true,
@@ -681,7 +681,7 @@
           }
         },
         "jev-decision": {
-          "name": "Jev decision (PS5) - fixed-choice answers",
+          "name": "Jev Decision (PS5)",
           "tool_call": false,
           "reasoning": false,
           "limit": {

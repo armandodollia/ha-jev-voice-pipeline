@@ -561,7 +561,7 @@
       "effort_map": {"xhigh": "max", "minimal": "none", "off": "none"},
       "clamp_xhigh_to_high": false,
       "default_auto_effort": "medium",
-      "hard_auto_effort": "max",
+      "hard_auto_effort": "high",
       "sampling_defaults": {"min_temp": 1.0, "top_p": 0.95, "presence_penalty": 0.15},
       "auto_selectable": false,
       "allow_auto_reuse": false,
@@ -574,7 +574,7 @@
       "est_prefill_tps": 634.0,
       "est_output_ratio": 1.0,
       "explicit_keywords": ["deepseek-v4.1-flash-fast", "deepseek fast", "deepseek-fast"],
-      "name": "DeepSeek V4.1 Flash Fast P2f EXL3 2.28bpw (Basalt, 4090, 1x 1M, explicit)"
+      "name": "DeepSeek V4.1 Flash (4090, fast)"
     },
     "qwen4-3080": {
       "kind": "strata3080",
